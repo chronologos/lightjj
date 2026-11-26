@@ -91,13 +91,14 @@ describe('getCmLanguage', () => {
     ['foo.sh', 'bash'],
     ['foo.toml', 'toml'],
     ['foo.swift', 'swift'],
+    ['foo.cs', 'csharp'],
+    ['foo.md', 'markdown'],
   ])('%s → non-null (%s)', async (path) => {
     expect(await getCmLanguage(path)).not.toBeNull()
   })
 
   it.each([
     ['foo.txt'],
-    ['foo.md'],
     ['foo'],        // no extension
     ['Makefile'],
   ])('%s → null (plain text)', async (path) => {

@@ -621,6 +621,11 @@ body {
 .tok-literal                    { color: var(--syn-atom); }
 .tok-definition                 { color: var(--syn-property); }
 .tok-meta                       { color: var(--syn-comment); }
+.tok-heading                    { color: var(--syn-keyword); font-weight: 600; }
+.tok-strong                     { font-weight: 600; }
+.tok-emphasis                   { font-style: italic; }
+.tok-link                       { color: var(--syn-property); }
+.tok-url                        { color: var(--syn-string); }
 
 /* --- Annotation badge (DiffFileView diff-lines + MarkdownPreview blocks) ---
    Severity tint via filter on the 💬 glyph: hue-rotate off the base amber

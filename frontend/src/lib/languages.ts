@@ -63,6 +63,8 @@ export const LANGUAGES: Record<string, LangSpec> = {
   zig:        { exts: ['zig', 'zon'], legacy: () => import('./lang-zig').then(m => m.zigMode) },
   protobuf:   { exts: ['proto'], legacy: () => import('@codemirror/legacy-modes/mode/protobuf').then(m => m.protobuf) },
   swift:      { exts: ['swift'], legacy: () => import('@codemirror/legacy-modes/mode/swift').then(m => m.swift) },
+  csharp:     { exts: ['cs', 'csx', 'csharp'], legacy: () => import('@codemirror/legacy-modes/mode/clike').then(m => m.csharp) },
+  markdown:   { exts: ['md', 'markdown', 'mdx'], legacy: () => import('./lang-markdown').then(m => m.markdownMode as StreamParser<unknown>) },
 }
 
 // Derived ext → lang name. Also consumed by markdown-render to map fence-lang
