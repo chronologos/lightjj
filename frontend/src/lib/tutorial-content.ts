@@ -6,6 +6,9 @@ export interface TutorialFeature {
 }
 
 export const FEATURES: TutorialFeature[] = [
+  { version: '1.43.0', shortcut: '/', title: 'Revsets complete as you type', description: 'The filter bar suggests functions, your aliases, bookmarks, tags, workspaces and change IDs, and what fits inside an argument. Tab accepts; Enter still runs exactly what you typed unless you picked a suggestion. Down or Ctrl+Space lists everything, and the ? help lists every function.' },
+  { version: '1.43.0', shortcut: null, title: 'GitLab merge requests', description: 'Bookmarks on a GitLab repo show their open merge request, and "Create MR…" starts a new one. Needs the glab CLI, signed in. Self-hosted GitLab works when its host name contains "gitlab".' },
+  { version: '1.43.0', shortcut: null, title: 'C# and Markdown highlighting', description: 'Both are coloured in diffs, editors and the merge view.' },
   { version: '1.42.0', shortcut: 'Alt+click', title: 'Comment on previews and conflicts', description: 'The comment box now opens on rendered markdown previews and on conflict lines, and keeps what you\'ve typed if you switch views. Conflict lines show their line numbers again.' },
   { version: '1.42.0', shortcut: '[ ]', title: 'Hunk keys work with context expanded', description: '[ and ] land on each change even after you reveal hidden lines, in unified and split view. Read-only diffs, such as file history, no longer show expand buttons that did nothing.' },
   { version: '1.42.0', shortcut: null, title: 'Tabs remember and report more', description: 'A tab that can\'t be restored, like a repo on an unmounted drive, is kept for later launches. Background tabs show when their workspace goes stale, within about 30 seconds on local repos.' },
