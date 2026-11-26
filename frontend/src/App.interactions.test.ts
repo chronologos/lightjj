@@ -1297,6 +1297,28 @@ describe('App jj version floor', () => {
   })
 })
 
+describe('App revset completion', () => {
+  it('names load on focus, a suggestion only edits the draft, Enter submits it', async () => {
+    setFixtures({ revsetSymbols: { aliases: [{ name: 'mywork()', definition: 'mutable()' }], tags: [] } })
+    await mountApp()
+    expect(calls.some(c => c.method === 'revsetSymbols')).toBe(false)
+    const input = qs('.revset-input') as HTMLInputElement
+    input.focus()
+    await waitFor(() => calls.some(c => c.method === 'revsetSymbols') && calls.some(c => c.method === 'bookmarks'))
+    const logs = () => calls.filter(c => c.method === 'log')
+    const before = logs().length
+    input.value = 'mywo'
+    input.setSelectionRange(4, 4)
+    await fireEvent.input(input)
+    await waitFor(() => qs('.rs-label')?.textContent === 'mywork()')
+    await fireEvent.keyDown(input, { key: 'Tab' })
+    await waitFor(() => input.value === 'mywork()')
+    expect(logs()).toHaveLength(before)
+    await fireEvent.keyDown(input, { key: 'Enter' })
+    await waitFor(() => logs().at(-1)?.args[0] === 'mywork()')
+  })
+})
+
 describe('App Create PR affordance', () => {
   const badge = { name: 'feat', remote: 'origin' }
   it.each([['a/b', true], ['', false]])('github_repo=%j → offered: %s', async (githubRepo, offered) => {

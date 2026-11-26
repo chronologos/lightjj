@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/chronologos/lightjj/internal/jj"
@@ -1672,6 +1673,25 @@ func (s *Server) handleAliases(w http.ResponseWriter, r *http.Request) {
 	}
 	aliases := jj.ParseAliases(string(output))
 	s.writeJSON(w, r, http.StatusOK, aliases)
+}
+
+type revsetSymbolsResponse struct {
+	Aliases []jj.RevsetAlias `json:"aliases"`
+	Tags    []string         `json:"tags"`
+}
+
+// handleRevsetSymbols feeds the filter bar's completion with the names only jj
+// knows. Best-effort: a failing half comes back empty.
+func (s *Server) handleRevsetSymbols(w http.ResponseWriter, r *http.Request) {
+	var aliases, tags []byte
+	var wg sync.WaitGroup
+	wg.Go(func() { aliases, _ = s.Runner.Run(r.Context(), jj.ConfigRevsetAliases()) })
+	wg.Go(func() { tags, _ = s.Runner.Run(r.Context(), jj.TagList()) })
+	wg.Wait()
+	s.writeJSON(w, r, http.StatusOK, revsetSymbolsResponse{
+		Aliases: jj.ParseRevsetAliases(string(aliases)),
+		Tags:    jj.ParseTagNames(string(tags)),
+	})
 }
 
 type runAliasRequest struct {

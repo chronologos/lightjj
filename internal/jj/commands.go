@@ -389,6 +389,23 @@ func BookmarkListAll() CommandArgs {
 	return []string{"bookmark", "list", "-a", "--template", bookmarkListTemplate, "--color", "never", "--ignore-working-copy"}
 }
 
+// TagList emits local tag names, one JSON string per line (ParseTagNames).
+func TagList() CommandArgs {
+	return []string{"tag", "list", "--color", "never", "--ignore-working-copy",
+		"-T", `if(remote, "", json(name) ++ "\n")`}
+}
+
+func ParseTagNames(output string) []string {
+	names := []string{}
+	for line := range strings.SplitSeq(output, "\n") {
+		var name string
+		if json.Unmarshal([]byte(line), &name) == nil {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
 func GitFetch(flags ...string) CommandArgs {
 	args := []string{"git", "fetch"}
 	args = append(args, flags...)

@@ -891,6 +891,12 @@ export interface Alias {
   doc?: string // optional description from a table-form `{ definition, doc }` alias
 }
 
+/** Names the revset filter can complete that only jj knows. */
+export interface RevsetSymbols {
+  aliases: { name: string; definition: string; doc?: string }[]
+  tags: string[]
+}
+
 export interface PullRequest {
   forge: Forge
   bookmark: string
@@ -1374,6 +1380,8 @@ export const api = {
 
   gitFetch: (flags: string[] | undefined, onLine: (line: string) => void) =>
     streamPost('/api/git/fetch', { flags }, onLine),
+
+  revsetSymbols: () => request<RevsetSymbols>('/api/revset-symbols'),
 
   pullRequests: () => request<PullRequest[]>('/api/pull-requests'),
 

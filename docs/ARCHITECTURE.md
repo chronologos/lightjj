@@ -198,6 +198,7 @@ Tab routes are host-level (registered by `TabManager` in `tabs.go`, not in `rout
 |--------|------|---------|
 | GET | `/api/info` | Hostname, repo path, mode, default remote, jj version + whether it is below the supported floor (`jj_too_old`, `min_jj_version`) |
 | GET | `/api/aliases` | User-configured jj aliases |
+| GET | `/api/revset-symbols` | Revset aliases (jj's built-in ones included) and local tag names, for filter-bar completion |
 | POST | `/api/alias` | Run a configured alias (validated against config; streamed output) |
 | GET | `/api/pull-requests` | Open PR/MR info per bookmark via `gh` or `glab` (own `@me` set ∪ recent same-repo PRs; `mine` flag) |
 | GET | `/api/symbol` | rg-backed symbol definition lookup |

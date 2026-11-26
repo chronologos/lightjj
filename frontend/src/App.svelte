@@ -69,8 +69,10 @@
   // state_referenced_locally warning; we DO want the mount-time snapshot.
   const init = untrack(() => initialState)
 
-  import { api, effectiveId, prLabel, prNoun, multiRevset, computeConnectedCommitIds, getCached, prefetchRevision, onStale, onStaleWC, onPollFail, onSSEState, onNavigate, wireAutoRefresh, clearAllCaches, bookmarkPushFlags, agentBaseURL, type LogEntry, type FileChange, type OpEntry, type EvologEntry, type Workspace, type Alias, type PullRequest, type DiffTarget, type Bookmark, type MutationResult, type RemotesResponse, type StaleImmutableGroup, type NavigatePayload, type TabInfo, type Expect } from './lib/api'
+  import { api, effectiveId, prLabel, prNoun, multiRevset, computeConnectedCommitIds, getCached, prefetchRevision, onStale, onStaleWC, onPollFail, onSSEState, onNavigate, wireAutoRefresh, clearAllCaches, bookmarkPushFlags, agentBaseURL, type LogEntry, type FileChange, type OpEntry, type EvologEntry, type Workspace, type Alias, type PullRequest, type DiffTarget, type Bookmark, type MutationResult, type RemotesResponse, type RevsetSymbols, type StaleImmutableGroup, type NavigatePayload, type TabInfo, type Expect } from './lib/api'
   import { groupTabs } from './lib/tab-groups'
+  import RevsetInput from './lib/RevsetInput.svelte'
+  import { REVSET_FUNCTIONS, aliasDoc, type RevsetSources } from './lib/revset-complete'
   import { changeLink, findRevisionIndexByRef, isRevisionIdLike, locatorRevset } from './lib/url-intent'
   import { canCreatePR, bookmarkCreatePREligibility, prCompareUrl } from './lib/bookmark-sync'
   import MessageBar, { errorMessage, type Message } from './lib/MessageBar.svelte'
@@ -616,6 +618,7 @@
   let workspaceList = $derived(workspaces.value.workspaces)
   const aliasesLoader = createLoader(() => api.aliases(), [] as Alias[], undefined, { keepValueOnError: true })
   let aliases = $derived(aliasesLoader.value)
+  const revsetSymbols = createLoader(() => api.revsetSymbols(), { aliases: [], tags: [] } as RevsetSymbols, undefined, { keepValueOnError: true })
   const prs = createLoader(() => api.pullRequests(), [] as PullRequest[], undefined, { keepValueOnError: true })
   let pullRequests = $derived(prs.value)
   // Badges + Create-PR eligibility key on EVERY open PR (yours and same-repo
@@ -756,7 +759,8 @@
   let revisionGraphRef: ReturnType<typeof RevisionGraph> | undefined = $state(undefined)
   let diffPanelRef: ReturnType<typeof DiffPanel> | undefined = $state(undefined)
   let bookmarksPanelRef: ReturnType<typeof BookmarksPanel> | undefined = $state(undefined)
-  let revsetInputEl: HTMLInputElement | undefined = $state(undefined)
+  let revsetFocused = $state(false)
+  let revsetInputRef: ReturnType<typeof RevsetInput> | undefined = $state(undefined)
 
   // --- Derived ---
   // Scoped so it only re-scans when revisions changes, not on every loading/mutating flip.
@@ -921,7 +925,7 @@
     { label: 'Move up', shortcut: 'k', category: 'Navigation', action: noop, infoOnly: true },
     { label: 'Toggle check', shortcut: 'Space', category: 'Navigation', action: noop, infoOnly: true },
     { label: 'Load diff', shortcut: 'Enter', category: 'Navigation', action: noop, infoOnly: true },
-    { label: 'Focus revset filter', shortcut: '/', category: 'Navigation', action: () => revsetInputEl?.focus() },
+    { label: 'Focus revset filter', shortcut: '/', category: 'Navigation', action: () => revsetInputRef?.focus() },
     { label: 'Clear revset filter', category: 'Navigation', action: clearRevsetFilter, when: () => revsetFilter !== '' },
     ...STATIC_PRESETS.map(p => ({ label: `View: ${p.label}`, hint: p.revset, category: 'Navigation', action: () => applyRevsetExample(p.revset) })),
     { label: 'Jump to working copy (@)', shortcut: '@', category: 'Navigation', action: () => { if (workingCopyIndex >= 0) selectRevision(workingCopyIndex) }, when: () => workingCopyIndex >= 0 },
@@ -1324,7 +1328,7 @@
   const oplogSync = opSync({ run: () => oplog.load(), enabled: () => oplogOpen })
   const bookmarksSync = opSync({
     run: () => bookmarksPanel.load(),
-    enabled: () => activeView === 'branches',
+    enabled: () => activeView === 'branches' || revsetFocused,
   })
   // Evolog has NO op-sync — it is selection-scoped per-revision data, the other
   // identity granularity. Op-ids don't change when the cursor moves, and every
@@ -1347,6 +1351,12 @@
   const prsSync = opSync({ run: () => prs.load(), throttleMs: SLOW_MIRROR_MS })
   const aliasesSync = opSync({ run: () => aliasesLoader.load(), throttleMs: SLOW_MIRROR_MS })
   const remotesSync = opSync({ run: () => remotes.load(), throttleMs: SLOW_MIRROR_MS })
+  // Completion names for the filter bar: loaded while it (or its help) is in use.
+  const revsetSymbolsSync = opSync({
+    run: () => revsetSymbols.load(),
+    enabled: () => revsetFocused || revsetHelpOpen,
+    throttleMs: SLOW_MIRROR_MS,
+  })
   // startFresh: the scan never runs at mount or tab-switch — only in reaction
   // to operations that happen while the app is open.
   const staleImmSync = opSync({ run: () => staleImm.load(), throttleMs: SLOW_MIRROR_MS, startFresh: true })
@@ -2948,6 +2958,23 @@
     userRevsetSubmit('')
   }
 
+  // Completion sources. Empty until focused: none of this is worth recomputing
+  // on every log refresh.
+  const NO_SOURCES: RevsetSources = { aliases: [], bookmarks: [], tags: [], remotes: [], workspaces: [], revisions: [] }
+  let revsetSources = $derived.by<RevsetSources>(() => {
+    if (!revsetFocused) return NO_SOURCES
+    return {
+      ...revsetSymbols.value,
+      bookmarks: bookmarksPanel.value.map(b => ({ name: b.name, local: !!b.local, remotes: (b.remotes ?? []).map(r => r.remote) })),
+      remotes: allRemotes,
+      workspaces: workspaceList.map(w => w.name),
+      // A divergent or hidden change ID doesn't resolve on its own.
+      revisions: revisions
+        .filter(r => !r.commit.divergent && !r.commit.hidden)
+        .map(r => ({ id: r.commit.change_id, description: r.description.split('\n')[0] })),
+    }
+  })
+
   // --- Revset help popover ---
   let revsetHelpOpen = $state(false)
   let revsetHelpPopoverEl: HTMLElement | undefined = $state(undefined)
@@ -2955,6 +2982,14 @@
   function applyRevsetExample(revset: string) {
     revsetHelpOpen = false
     userRevsetSubmit(revset)
+  }
+
+  /** Put a function or alias from the help list into the filter bar. */
+  function insertRevset(declaration: string) {
+    revsetHelpOpen = false
+    const name = declaration.replace(/\(.*$|(?<=:)\w+$/, '')
+    if (!declaration.endsWith(')')) void revsetInputRef?.insert(name)
+    else void revsetInputRef?.insert(`${name}()`, name.length + (declaration.endsWith('()') ? 2 : 1))
   }
 
   // Click-outside + Escape close for the help popover.
@@ -3248,7 +3283,7 @@
         break
       case 'r': e.preventDefault(); userRefresh(); break
       case 'b': e.preventDefault(); openBookmarkModal(); break
-      case '/': e.preventDefault(); revsetInputEl?.focus(); break
+      case '/': e.preventDefault(); revsetInputRef?.focus(); break
       case ']': e.preventDefault(); diffPanelRef?.stepHunk(1); break
       case '[': e.preventDefault(); diffPanelRef?.stepHunk(-1); break
       case '}': e.preventDefault(); if (diffPanelRef?.stepAnnotation(1) === false) setMessage({ kind: 'warning', text: 'No annotations on this revision' }); break
@@ -3659,24 +3694,15 @@
                control back up; extracted to eliminate the ownership inversion. -->
           <div class="revset-filter-bar">
             <span class="revset-icon">$</span>
-            <input
-              bind:this={revsetInputEl}
+            <RevsetInput
+              bind:this={revsetInputRef}
               value={revsetDraft}
-              oninput={(e: Event) => { revsetDraft = (e.target as HTMLInputElement).value }}
-              class="revset-input"
-              type="text"
               placeholder={configuredLogRevset || "revset filter (press / to focus)"}
-              onkeydown={(e: KeyboardEvent) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault()
-                  userRevsetSubmit(revsetDraft)
-                  revsetInputEl?.blur()
-                } else if (e.key === 'Escape') {
-                  e.preventDefault()
-                  clearRevsetFilter()
-                  revsetInputEl?.blur()
-                }
-              }}
+              sources={revsetSources}
+              oninput={(v) => { revsetDraft = v }}
+              onsubmit={userRevsetSubmit}
+              onclear={clearRevsetFilter}
+              onfocuschange={(f) => { revsetFocused = f }}
             />
             {#if revsetDraft || revsetFilter}
               <button class="revset-clear" onclick={clearRevsetFilter} title="Clear filter (Escape)">x</button>
@@ -3693,6 +3719,19 @@
                 <p class="help-examples">
                   Common: {@render ex('mine()')} · {@render ex('trunk()..@')} · {@render ex('ancestors(@, 20)')}
                 </p>
+                <details class="help-functions">
+                  <summary>All functions and aliases</summary>
+                  <div class="help-fn-list">
+                    {#snippet helpFn(name: string, doc: string)}
+                      <button class="help-fn" title="Insert into the filter" onclick={() => insertRevset(name)}>
+                        <span class="help-fn-sig">{name}</span> <span class="help-fn-doc">{doc}</span>
+                      </button>
+                    {/snippet}
+                    {#each REVSET_FUNCTIONS as f (f.name)}{@render helpFn(`${f.name}(${f.sig})`, f.doc)}{/each}
+                    {#each revsetSymbols.value.aliases as a (a.name)}{@render helpFn(a.name, aliasDoc(a))}{/each}
+                  </div>
+                </details>
+                <p>Suggestions appear as you type; <kbd>↓</kbd> or <kbd>Ctrl</kbd>+<kbd>Space</kbd> lists everything. <a href="https://docs.jj-vcs.dev/latest/revsets/" target="_blank" rel="noopener">Revset reference ↗</a></p>
               </div>
             {/if}
           </div>
@@ -4206,27 +4245,6 @@
     flex-shrink: 0;
   }
 
-  .revset-input {
-    flex: 1;
-    background: var(--base);
-    color: var(--text);
-    border: 1px solid var(--surface1);
-    border-radius: 3px;
-    padding: 3px 6px;
-    font-family: inherit;
-    font-size: var(--fs-md);
-    outline: none;
-    transition: border-color var(--anim-duration) var(--anim-ease);
-  }
-
-  .revset-input:focus {
-    border-color: var(--amber);
-  }
-
-  .revset-input::placeholder {
-    color: var(--surface1);
-  }
-
   .preset-chips {
     display: flex;
     gap: 4px;
@@ -4299,6 +4317,8 @@
     font-size: var(--fs-md);
     line-height: 1.5;
   }
+  .revset-help-popover { max-height: 75vh; overflow-y: auto; }
+  .revset-help-popover a { color: var(--amber); }
   .revset-help-popover p { margin: 0 0 8px; }
   .revset-help-popover p:last-child { margin: 0; }
   .revset-help-popover :is(code, kbd, .help-ex) {
@@ -4328,6 +4348,24 @@
     border: 1px solid var(--surface1);
     padding: 0 3px;
   }
+  .help-functions { margin-bottom: 8px; }
+  .help-functions summary { cursor: pointer; }
+  .help-fn-list { max-height: 260px; overflow-y: auto; margin-top: 4px; border: 1px solid var(--surface0); border-radius: 3px; }
+  .help-fn {
+    display: block;
+    width: 100%;
+    padding: 2px 6px;
+    background: transparent;
+    border: none;
+    text-align: left;
+    cursor: pointer;
+    font-family: inherit;
+    font-size: var(--fs-sm);
+    color: var(--text);
+  }
+  .help-fn:hover { background: var(--bg-selected); }
+  .help-fn-sig { font-family: var(--font-mono); }
+  .help-fn-doc { color: var(--text-faint); }
   .help-examples { color: var(--subtext0); font-size: var(--fs-sm); }
 
   .panel-divider {

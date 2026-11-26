@@ -10,7 +10,7 @@
 // — they get a recorded no-op resolve.
 
 import type {
-  LogEntry, FileChange, InfoResponse, WorkspacesResponse, Alias, PullRequest,
+  LogEntry, FileChange, InfoResponse, WorkspacesResponse, Alias, PullRequest, RevsetSymbols,
   Bookmark, GraphLine, MutationResult, NavigatePayload, EvologEntry,
 } from '../lib/api'
 
@@ -20,6 +20,7 @@ export interface Fixtures {
   workspaces: WorkspacesResponse
   aliases: Alias[]
   pullRequests: PullRequest[]
+  revsetSymbols: RevsetSymbols
   bookmarks: Bookmark[]
   remotes: string[]
   githubRepo: string
@@ -97,6 +98,7 @@ export function defaultFixtures(): Fixtures {
     workspaces: { current: 'default', workspaces: [{ name: 'default', change_id: 'cwc', commit_id: 'kwc' }] },
     aliases: [],
     pullRequests: [],
+    revsetSymbols: { aliases: [], tags: [] },
     bookmarks: [],
     remotes: ['origin'],
     githubRepo: '',
@@ -187,6 +189,7 @@ export const mockApi = new Proxy({} as Record<string, (...args: unknown[]) => Pr
         case 'info': return Promise.resolve(_fixtures.info)
         case 'workspaces': return Promise.resolve(_fixtures.workspaces)
         case 'aliases': return Promise.resolve(_fixtures.aliases)
+        case 'revsetSymbols': return Promise.resolve(_fixtures.revsetSymbols)
         case 'pullRequests': return Promise.resolve(_fixtures.pullRequests)
         case 'bookmarks': return Promise.resolve(_fixtures.bookmarks)
         case 'remotes': return Promise.resolve({ remotes: _fixtures.remotes, github_repo: _fixtures.githubRepo,

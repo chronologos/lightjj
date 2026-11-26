@@ -73,6 +73,8 @@ func TestBuilders_AcceptedByInstalledJJ(t *testing.T) {
 		"DebugSnapshot":          {DebugSnapshot()},
 		"OpLog":                  {OpLog(5)},
 		"ConfigListAliases":      {ConfigListAliases()},
+		"ConfigRevsetAliases":    {ConfigRevsetAliases()},
+		"TagList":                {TagList()},
 		"ConfigGet":              {ConfigGet("ui.color")},
 		"FileShow":               {FileShow("@", file, true)},
 		"ResolveApply":           {ResolveApply("@", os.DevNull, os.DevNull, file)},

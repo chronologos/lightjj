@@ -2874,6 +2874,26 @@ func TestHandleAliases_NoAliases(t *testing.T) {
 	assert.Len(t, aliases, 0)
 }
 
+func TestHandleRevsetSymbols(t *testing.T) {
+	get := func(setup func(*testutil.MockRunner)) string {
+		runner := testutil.NewMockRunner(t)
+		setup(runner)
+		defer runner.Verify()
+		w := httptest.NewRecorder()
+		newTestServer(runner).Mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/revset-symbols", nil))
+		assert.Equal(t, http.StatusOK, w.Code)
+		return w.Body.String()
+	}
+	assert.JSONEq(t, `{"aliases":[{"name":"HEAD","definition":"@-"}],"tags":["v1"]}`, get(func(r *testutil.MockRunner) {
+		r.Expect(jj.ConfigRevsetAliases()).SetOutput([]byte(`{"key":"revset-aliases.HEAD","value":"@-"}` + "\n"))
+		r.Expect(jj.TagList()).SetOutput([]byte("\"v1\"\n"))
+	}))
+	assert.JSONEq(t, `{"aliases":[],"tags":["v1"]}`, get(func(r *testutil.MockRunner) {
+		r.Expect(jj.ConfigRevsetAliases()).SetError(errors.New("x"))
+		r.Expect(jj.TagList()).SetOutput([]byte("\"v1\"\n"))
+	}))
+}
+
 func TestHandleRunAlias(t *testing.T) {
 	// Aliases stream like git push/fetch (they can wrap slow network ops):
 	// NDJSON `{"line":...}` frames terminated by `{"done":true,...}`.

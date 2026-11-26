@@ -45,3 +45,29 @@ func TestParseAliases_None(t *testing.T) {
 	assert.Equal(t, []Alias{}, ParseAliases("Warning: No matching config key for aliases\n"))
 	assert.Equal(t, []Alias{}, ParseAliases(`{"key":"aliases.","value":["x"]}`+"\n"+`{"key":"aliases.\"x","value":["x"]}`+"\n"+`{"key":"ui.color","value":["x"]}`))
 }
+
+// Recorded from jj 0.47.
+func TestParseRevsetAliases(t *testing.T) {
+	assert.Equal(t, []RevsetAlias{
+		{Name: "trunk()", Definition: "main@origin"},
+		{Name: "builtin_immutable_heads()", Definition: "trunk() | tags()"},
+		{Name: "user(x)", Definition: "author(x) | committer(x)"},
+		{Name: "HEAD", Definition: "@-", Doc: "parent"},
+		{Name: "grep:x", Definition: "description(regex:x)"},
+	}, ParseRevsetAliases(`{"key":"revset-aliases.\"trunk()\"","value":"main@origin"}
+{"key":"revset-aliases.\"builtin_immutable_heads()\"","value":"trunk() | tags()\n"}
+{"key":"revset-aliases.\"user(x)\"","value":"author(x) | committer(x)"}
+{"key":"revset-aliases.HEAD.definition","value":"@-"}
+{"key":"revset-aliases.HEAD.doc","value":"parent"}
+{"key":"revset-aliases.'grep:x'","value":"description(regex:x)"}
+{"key":"revset-aliases.bad","value":["not","a","string"]}
+{"key":"aliases.l","value":"log"}
+Warning: something
+`))
+	assert.Equal(t, []RevsetAlias{}, ParseRevsetAliases(""))
+}
+
+func TestParseTagNames(t *testing.T) {
+	assert.Equal(t, []string{"v1.0", "a\"b"}, ParseTagNames("\"v1.0\"\nWarning: x\n\"a\\\"b\"\n"))
+	assert.Equal(t, []string{}, ParseTagNames(""))
+}

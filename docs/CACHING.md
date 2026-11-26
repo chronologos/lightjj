@@ -212,6 +212,7 @@ policy lives in the syncs).
 | `workspacesSync` | `workspaces` | eager |
 | `oplogSync` / `bookmarksSync` | panel loaders | eager, `enabled:` panel-open predicates (op-id staleness while open); panel-open itself calls `refresh()` explicitly so the gate can't defer the first paint |
 | `prsSync` / `aliasesSync` / `remotesSync` | mirror loaders | throttled 60s (per-resource timestamps) |
+| `revsetSymbolsSync` | `revsetSymbols.load()` | throttled 60s; enabled while the revset filter is focused or its help is open. `bookmarksSync` is also enabled while it is focused |
 | `staleImmSync` | `staleImm` | throttled 60s + `startFresh` (the scan never runs at mount) |
 
 **The evolog has NO op-sync** — it is *selection-scoped* per-revision data (the

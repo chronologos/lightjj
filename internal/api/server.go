@@ -277,6 +277,7 @@ func (s *Server) routes() {
 	reg("POST /api/bookmark/set-to-remote", s.bookmarkRemoteMutation(jj.BookmarkSetToRemote))
 
 	reg("GET /api/aliases", s.handleAliases)
+	reg("GET /api/revset-symbols", s.handleRevsetSymbols)
 	reg("POST /api/alias", s.handleRunAlias)
 
 	reg("GET /api/pull-requests", s.handlePullRequests)
