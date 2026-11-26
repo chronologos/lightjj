@@ -46,7 +46,7 @@
   let previousFocus: HTMLElement | null = null
   const data = createLoader(
     () => Promise.all([api.bookmarks({ local: true }), api.remotes()]),
-    [[], { remotes: [], github_repo: '' }] as [Bookmark[], RemotesResponse],
+    [[], { remotes: [], github_repo: '', forge: '', repo_url: '' }] as [Bookmark[], RemotesResponse],
   )
   let bookmarks = $derived(data.value[0])
   let remotes = $derived(data.value[1].remotes)

@@ -189,7 +189,8 @@ export const mockApi = new Proxy({} as Record<string, (...args: unknown[]) => Pr
         case 'aliases': return Promise.resolve(_fixtures.aliases)
         case 'pullRequests': return Promise.resolve(_fixtures.pullRequests)
         case 'bookmarks': return Promise.resolve(_fixtures.bookmarks)
-        case 'remotes': return Promise.resolve({ remotes: _fixtures.remotes, github_repo: _fixtures.githubRepo })
+        case 'remotes': return Promise.resolve({ remotes: _fixtures.remotes, github_repo: _fixtures.githubRepo,
+          forge: _fixtures.githubRepo && 'github', repo_url: _fixtures.githubRepo && `https://github.com/${_fixtures.githubRepo}` })
         case 'revision': return Promise.resolve()
         case 'diff': return Promise.resolve({ diff: _fixtures.diffs[a0!] ?? '' })
         case 'files': return Promise.resolve(_fixtures.files[a0!] ?? [])

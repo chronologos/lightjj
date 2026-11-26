@@ -340,9 +340,9 @@ describe('App.svelte interactions', () => {
     const f = defaultFixtures()
     f.revisions[1].bookmarks = [{ name: 'them/b' }]
     setFixtures({ revisions: f.revisions, pullRequests: [
-      { bookmark: 'me/a', url: 'https://github.com/o/r/pull/1', number: 1, is_draft: false, mine: true },
-      { bookmark: 'them/b', url: 'https://github.com/o/r/pull/2', number: 2, is_draft: false, mine: false, author: 'bob' },
-      { bookmark: 'them/c', url: 'https://github.com/o/r/pull/3', number: 3, is_draft: true, mine: false },
+      { forge: 'github', bookmark: 'me/a', url: 'https://github.com/o/r/pull/1', number: 1, is_draft: false, mine: true },
+      { forge: 'github', bookmark: 'them/b', url: 'https://github.com/o/r/pull/2', number: 2, is_draft: false, mine: false, author: 'bob' },
+      { forge: 'github', bookmark: 'them/c', url: 'https://github.com/o/r/pull/3', number: 3, is_draft: true, mine: false },
     ] })
     await mountApp()
     await waitFor(() => qs('.preset-chip .chip-count') !== null)

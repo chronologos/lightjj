@@ -1453,7 +1453,7 @@ func TestHandleRemotes(t *testing.T) {
 	srv.Mux.ServeHTTP(w, req)
 
 	assert.Equal(t, http.StatusOK, w.Code)
-	assert.JSONEq(t, `{"remotes":["origin"],"github_repo":"test/repo"}`, w.Body.String())
+	assert.JSONEq(t, `{"remotes":["origin"],"github_repo":"test/repo","forge":"github","repo_url":"https://github.com/test/repo"}`, w.Body.String())
 }
 
 func TestHandleGitFetch_ValidFlags(t *testing.T) {
@@ -3004,7 +3004,7 @@ func TestGithubRepoFromURL(t *testing.T) {
 	}
 }
 
-func TestGHRepo(t *testing.T) {
+func TestForgeRepo_GitHub(t *testing.T) {
 	for remotes, want := range map[string]string{
 		// upstream wins over origin (fork workflow)
 		"origin https://github.com/myfork/repo.git\nupstream https://github.com/canonical/repo.git\n": "canonical/repo",
@@ -3015,7 +3015,7 @@ func TestGHRepo(t *testing.T) {
 		"origin git@internal:/path\n": "",
 		"":                              "",
 	} {
-		assert.Equal(t, want, newTestServer(testutil.NewMockRunner(t)).ghRepo([]byte(remotes)), remotes)
+		assert.Equal(t, want, newTestServer(testutil.NewMockRunner(t)).forgeRepo([]byte(remotes)).path, remotes)
 	}
 }
 
@@ -3036,7 +3036,7 @@ func TestHandleRemotes_GitFallback(t *testing.T) {
 	colocated := []string{"git", "-C", "/repo", "remote", "-v"}
 	native := []string{"git", "--git-dir", "/repo/.jj/repo/store/git", "remote", "-v"}
 	out := []byte("origin\tgit@github.com:a/b.git (fetch)\norigin\tgit@github.com:a/b.git (push)\n")
-	want := `{"remotes":["origin"],"github_repo":"a/b"}` // git's fetch+push lines deduped
+	want := `{"remotes":["origin"],"github_repo":"a/b","forge":"github","repo_url":"https://github.com/a/b"}` // git's fetch+push lines deduped
 
 	w := get(t, func(r *testutil.MockRunner) { r.Expect(colocated).SetOutput(out) }, "/repo")
 	assert.JSONEq(t, want, w.Body.String())
@@ -3061,6 +3061,8 @@ func prTestServer(t *testing.T, runner *testutil.MockRunner, remoteURL string) *
 	return newTestServer(runner)
 }
 
+var ghTestRepo = forgeRepo{forgeGitHub, "github.com", "org/repo"}
+
 func TestHandlePullRequests(t *testing.T) {
 	// @me shape: the user's own two PRs.
 	mineJSON := `[{"headRefName":"alice/feature-x","url":"https://github.com/org/repo/pull/123","number":123,"isDraft":false},{"headRefName":"alice/wip","url":"https://github.com/org/repo/pull/42","number":42,"isDraft":true}]`
@@ -3070,8 +3072,8 @@ func TestHandlePullRequests(t *testing.T) {
 	othersJSON := `[{"headRefName":"alice/feature-x","url":"https://github.com/org/repo/pull/123","number":123,"isDraft":false},{"headRefName":"bob/refactor","url":"https://github.com/org/repo/pull/7","number":7,"isDraft":false,"isCrossRepository":false,"author":{"login":"bob"}},{"headRefName":"main","url":"https://github.com/org/repo/pull/99","number":99,"isDraft":false,"isCrossRepository":true}]`
 
 	runner := testutil.NewMockRunner(t)
-	runner.Expect(ghPRListArgs("org/repo", true)).SetOutput([]byte(mineJSON))
-	runner.Expect(ghPRListArgs("org/repo", false)).SetOutput([]byte(othersJSON))
+	runner.Expect(prListArgs(ghTestRepo, true)).SetOutput([]byte(mineJSON))
+	runner.Expect(prListArgs(ghTestRepo, false)).SetOutput([]byte(othersJSON))
 	defer runner.Verify()
 	srv := prTestServer(t, runner, "git@github.com:org/repo.git")
 
@@ -3083,48 +3085,46 @@ func TestHandlePullRequests(t *testing.T) {
 	var prs []PullRequest
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&prs))
 	require.Len(t, prs, 3)
-	assert.Equal(t, PullRequest{Bookmark: "alice/feature-x", URL: "https://github.com/org/repo/pull/123", Number: 123, Mine: true}, prs[0])
-	assert.Equal(t, PullRequest{Bookmark: "alice/wip", URL: "https://github.com/org/repo/pull/42", Number: 42, IsDraft: true, Mine: true}, prs[1])
-	assert.Equal(t, PullRequest{Bookmark: "bob/refactor", URL: "https://github.com/org/repo/pull/7", Number: 7, Author: "bob"}, prs[2])
+	assert.Equal(t, PullRequest{Forge: "github", Bookmark: "alice/feature-x", URL: "https://github.com/org/repo/pull/123", Number: 123, Mine: true}, prs[0])
+	assert.Equal(t, PullRequest{Forge: "github", Bookmark: "alice/wip", URL: "https://github.com/org/repo/pull/42", Number: 42, IsDraft: true, Mine: true}, prs[1])
+	assert.Equal(t, PullRequest{Forge: "github", Bookmark: "bob/refactor", URL: "https://github.com/org/repo/pull/7", Number: 7, Author: "bob"}, prs[2])
 }
 
 func TestMergePRLists(t *testing.T) {
-	gh := func(n int, head, url string, cross bool, login string) ghPR {
-		g := ghPR{Number: n, HeadRefName: head, URL: url, IsCrossRepository: cross}
-		g.Author.Login = login
-		return g
+	gh := func(n int, head, url string, cross bool, login string) listedPR {
+		return listedPR{PullRequest{Forge: "github", Number: n, Bookmark: head, URL: url, Author: login}, cross}
 	}
 	const u = "https://github.com/o/r/pull/"
 	t.Run("both nil → empty slice, not nil (JSON [])", func(t *testing.T) {
-		got := mergePRLists(nil, nil)
+		got := mergePRLists(ghTestRepo.urlPrefix(), nil, nil)
 		require.NotNil(t, got)
 		assert.Empty(t, got)
 	})
 	t.Run("mine first, dedupe by number, others' cross-repo dropped, own cross-repo kept", func(t *testing.T) {
-		mine := []ghPR{gh(1, "me/a", u+"1", true, "me")} // own fork PR — kept
-		others := []ghPR{
+		mine := []listedPR{gh(1, "me/a", u+"1", true, "me")} // own fork PR — kept
+		others := []listedPR{
 			gh(1, "me/a", u+"1", true, "me"),      // dup
 			gh(2, "bob/b", u+"2", false, "bob"),   // kept, mine=false
 			gh(3, "main", u+"3", true, "mallory"), // stranger's fork PR — dropped
 		}
-		got := mergePRLists(mine, others)
+		got := mergePRLists(ghTestRepo.urlPrefix(), mine, others)
 		require.Len(t, got, 2)
-		assert.Equal(t, PullRequest{Bookmark: "me/a", URL: u + "1", Number: 1, Mine: true, Author: "me"}, got[0])
-		assert.Equal(t, PullRequest{Bookmark: "bob/b", URL: u + "2", Number: 2, Author: "bob"}, got[1])
+		assert.Equal(t, PullRequest{Forge: "github", Bookmark: "me/a", URL: u + "1", Number: 1, Mine: true, Author: "me"}, got[0])
+		assert.Equal(t, PullRequest{Forge: "github", Bookmark: "bob/b", URL: u + "2", Number: 2, Author: "bob"}, got[1])
 	})
 	t.Run("non-GitHub URL dropped at the trust boundary", func(t *testing.T) {
-		got := mergePRLists(
-			[]ghPR{gh(1, "me/a", "javascript:alert(1)", false, "me")},
-			[]ghPR{gh(2, "bob/b", "http://evil.example/2", false, "bob")},
+		got := mergePRLists(ghTestRepo.urlPrefix(),
+			[]listedPR{gh(1, "me/a", "javascript:alert(1)", false, "me")},
+			[]listedPR{gh(2, "bob/b", "http://evil.example/2", false, "bob")},
 		)
 		assert.Empty(t, got)
 	})
 }
 
-func TestGhPRListArgs(t *testing.T) {
-	mine := ghPRListArgs("o/r", true)
+func TestPRListArgs(t *testing.T) {
+	mine := prListArgs(forgeRepo{forgeGitHub, "github.com", "o/r"}, true)
 	assert.Contains(t, strings.Join(mine, " "), "--author @me")
-	others := ghPRListArgs("o/r", false)
+	others := prListArgs(forgeRepo{forgeGitHub, "github.com", "o/r"}, false)
 	assert.NotContains(t, others, "--author")
 	for _, a := range [][]string{mine, others} {
 		assert.Equal(t, []string{"gh", "pr", "list", "--repo", "o/r"}, a[:5])
@@ -3136,8 +3136,8 @@ func TestGhPRListArgs(t *testing.T) {
 // degrades to own PRs only.
 func TestHandlePullRequests_OthersLegFails(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
-	runner.Expect(ghPRListArgs("org/repo", true)).SetOutput([]byte(`[{"headRefName":"alice/x","url":"https://github.com/org/repo/pull/1","number":1,"isDraft":false}]`))
-	runner.Expect(ghPRListArgs("org/repo", false)).SetError(fmt.Errorf("HTTP 502"))
+	runner.Expect(prListArgs(ghTestRepo, true)).SetOutput([]byte(`[{"headRefName":"alice/x","url":"https://github.com/org/repo/pull/1","number":1,"isDraft":false}]`))
+	runner.Expect(prListArgs(ghTestRepo, false)).SetError(fmt.Errorf("HTTP 502"))
 	defer runner.Verify()
 	srv := prTestServer(t, runner, "git@github.com:org/repo.git")
 
@@ -3153,8 +3153,8 @@ func TestHandlePullRequests_OthersLegFails(t *testing.T) {
 // mine=false (chip/revset vanish), so it failing = whole fetch failing.
 func TestHandlePullRequests_MineLegFails(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
-	runner.Expect(ghPRListArgs("org/repo", true)).SetError(fmt.Errorf("HTTP 502"))
-	runner.Expect(ghPRListArgs("org/repo", false)).SetOutput([]byte(`[{"headRefName":"alice/x","url":"https://github.com/org/repo/pull/1","number":1,"isDraft":false}]`))
+	runner.Expect(prListArgs(ghTestRepo, true)).SetError(fmt.Errorf("HTTP 502"))
+	runner.Expect(prListArgs(ghTestRepo, false)).SetOutput([]byte(`[{"headRefName":"alice/x","url":"https://github.com/org/repo/pull/1","number":1,"isDraft":false}]`))
 	defer runner.Verify()
 	srv := prTestServer(t, runner, "git@github.com:org/repo.git")
 
@@ -3169,8 +3169,8 @@ func TestHandlePullRequests_MineLegFails(t *testing.T) {
 func TestHandlePullRequests_GhError(t *testing.T) {
 	// gh not installed / not authed / wrong repo → empty list, no 500.
 	runner := testutil.NewMockRunner(t)
-	runner.Expect(ghPRListArgs("org/repo", true)).SetError(fmt.Errorf("gh: not authenticated"))
-	runner.Expect(ghPRListArgs("org/repo", false)).SetError(fmt.Errorf("gh: not authenticated"))
+	runner.Expect(prListArgs(ghTestRepo, true)).SetError(fmt.Errorf("gh: not authenticated"))
+	runner.Expect(prListArgs(ghTestRepo, false)).SetError(fmt.Errorf("gh: not authenticated"))
 	defer runner.Verify()
 	srv := prTestServer(t, runner, "https://github.com/org/repo")
 
@@ -3186,8 +3186,8 @@ func TestHandlePullRequests_GhError(t *testing.T) {
 
 func TestHandlePullRequests_InvalidJSON(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
-	runner.Expect(ghPRListArgs("org/repo", true)).SetOutput([]byte("not json"))
-	runner.Expect(ghPRListArgs("org/repo", false)).SetOutput([]byte("not json"))
+	runner.Expect(prListArgs(ghTestRepo, true)).SetOutput([]byte("not json"))
+	runner.Expect(prListArgs(ghTestRepo, false)).SetOutput([]byte("not json"))
 	defer runner.Verify()
 	srv := prTestServer(t, runner, "git@github.com:org/repo.git")
 
@@ -3201,11 +3201,11 @@ func TestHandlePullRequests_InvalidJSON(t *testing.T) {
 	assert.Empty(t, prs)
 }
 
-func TestHandlePullRequests_NonGitHubRemote(t *testing.T) {
-	// GitLab/Bitbucket/etc → silent empty response, no gh call attempted.
+func TestHandlePullRequests_UnknownForge(t *testing.T) {
+	// Bitbucket/etc → silent empty response, no CLI call attempted.
 	runner := testutil.NewMockRunner(t)
 	defer runner.Verify() // Verify catches unexpected gh call
-	srv := prTestServer(t, runner, "git@gitlab.com:org/repo.git")
+	srv := prTestServer(t, runner, "git@bitbucket.org:org/repo.git")
 
 	req := httptest.NewRequest("GET", "/api/pull-requests", nil)
 	w := httptest.NewRecorder()

@@ -69,7 +69,7 @@
   // state_referenced_locally warning; we DO want the mount-time snapshot.
   const init = untrack(() => initialState)
 
-  import { api, effectiveId, prLabel, multiRevset, computeConnectedCommitIds, getCached, prefetchRevision, onStale, onStaleWC, onPollFail, onSSEState, onNavigate, wireAutoRefresh, clearAllCaches, bookmarkPushFlags, agentBaseURL, type LogEntry, type FileChange, type OpEntry, type EvologEntry, type Workspace, type Alias, type PullRequest, type DiffTarget, type Bookmark, type MutationResult, type StaleImmutableGroup, type NavigatePayload, type TabInfo, type Expect } from './lib/api'
+  import { api, effectiveId, prLabel, prNoun, multiRevset, computeConnectedCommitIds, getCached, prefetchRevision, onStale, onStaleWC, onPollFail, onSSEState, onNavigate, wireAutoRefresh, clearAllCaches, bookmarkPushFlags, agentBaseURL, type LogEntry, type FileChange, type OpEntry, type EvologEntry, type Workspace, type Alias, type PullRequest, type DiffTarget, type Bookmark, type MutationResult, type RemotesResponse, type StaleImmutableGroup, type NavigatePayload, type TabInfo, type Expect } from './lib/api'
   import { groupTabs } from './lib/tab-groups'
   import { changeLink, findRevisionIndexByRef, isRevisionIdLike, locatorRevset } from './lib/url-intent'
   import { canCreatePR, bookmarkCreatePREligibility, prCompareUrl } from './lib/bookmark-sync'
@@ -1055,14 +1055,14 @@
   )
 
   // Local bookmarks (visible in the current log) eligible for "Create PR":
-  // pushed to a remote, no open PR (issue #32). Empty when no GitHub remote
+  // pushed to a remote, no open PR (issue #32). Empty when no known forge
   // resolved. Eligibility comes from each commit's own local/remote refs —
   // always fresh with the log, no dependency on the branches-view-gated
   // bookmarksPanel loader. Single source of truth for the Cmd+K entries and the
   // revision-badge context menu.
   let createPRBookmarks = $derived.by<Set<string>>(() => {
     const out = new Set<string>()
-    if (!githubRepo) return out
+    if (!repoUrl) return out
     for (const entry of revisions) {
       const onRemote = new Set((entry.remote_bookmarks ?? []).map(r => r.name))
       for (const b of entry.bookmarks ?? []) {
@@ -1075,7 +1075,7 @@
 
   let createPRCommands = $derived<PaletteCommand[]>(
     [...createPRBookmarks].map(name => ({
-      label: `Create PR for ${name}…`,
+      label: `Create ${prNoun(forge)} for ${name}…`,
       category: 'Bookmarks',
       action: () => createPR(name),
     })),
@@ -1134,21 +1134,22 @@
   let configuredLogRevset: string = $state('')
   // Full remote list — session-memoized in api.ts. Used by BookmarksPanel/Modal
   // for multi-remote track/untrack submenus.
-  const remotes = createLoader(() => api.remotes(), { remotes: [] as string[], github_repo: '' }, undefined, { keepValueOnError: true })
+  const remotes = createLoader(() => api.remotes(), { remotes: [], github_repo: '', forge: '', repo_url: '' } as RemotesResponse, undefined, { keepValueOnError: true })
   let allRemotes = $derived(remotes.value.remotes)
-  // '' when the repo has no recognizable GitHub remote: hides every "Create PR"
+  // '' when no remote is on a recognized forge: hides every "Create PR"
   // affordance.
-  let githubRepo = $derived(remotes.value.github_repo)
+  let forge = $derived(remotes.value.forge)
+  let repoUrl = $derived(remotes.value.repo_url)
 
-  // Open the GitHub compare page for a pushed bookmark in a new tab. Client-side
+  // Open the forge's compare page for a pushed bookmark in a new tab. Client-side
   // window.open (NOT a `gh`/xdg-open shell-out) so it opens on the user's
   // machine, not the SSH remote where jj runs (cf. open.go editor spawning).
   function createPR(bookmark: string) {
-    if (!githubRepo) {
-      setMessage({ kind: 'warning', text: 'No GitHub remote configured' })
+    if (!repoUrl) {
+      setMessage({ kind: 'warning', text: 'No GitHub or GitLab remote configured' })
       return
     }
-    window.open(prCompareUrl(githubRepo, bookmark), '_blank', 'noopener')
+    window.open(prCompareUrl(forge, repoUrl, bookmark), '_blank', 'noopener')
   }
 
   // Visually distinct, platform-stable glyphs. No flags/people/hands (vary
@@ -1663,7 +1664,7 @@
   // Right-click on a RevisionGraph bookmark badge. The component emits only the
   // bookmark name (domain object); App builds the items (CLAUDE.md "Adding a
   // context-menu surface"). Create PR… appears only for eligible (pushed,
-  // PR-less, GitHub) bookmarks — createPRBookmarks already encodes that.
+  // PR-less) bookmarks — createPRBookmarks already encodes that.
   /** "Open PR #N ↗" menu item for a bookmark with an open PR, else null. A
    *  non-badge path to the PR (the badge is a small click target). */
   function openPRItem(name: string): ContextMenuItem | null {
@@ -1676,7 +1677,7 @@
     const openPR = openPRItem(name)
     if (openPR) items.push(openPR)
     else if (createPRBookmarks.has(name)) {
-      items.push({ label: 'Create PR…', action: () => createPR(name) })
+      items.push({ label: `Create ${prNoun(forge)}…`, action: () => createPR(name) })
     }
     items.push({ label: `Copy name (${name})`, action: () => navigator.clipboard.writeText(name) })
     contextMenu = { items, x, y }
@@ -1695,7 +1696,7 @@
         action: () => jumpToBookmark(bm, jumpTarget) },
       { separator: true },
     ]
-    // "Create PR…" — only when a GitHub repo resolved AND the branch is pushed
+    // "Create PR…" — only when a forge resolved AND the branch is pushed
     // with no open PR. Hidden (not shown-disabled) otherwise: a local-only or
     // already-PR'd branch has no sensible compare URL, and the menu already
     // carries many items. Placed near the top — it's a common next-step after
@@ -1703,9 +1704,9 @@
     const openPR = openPRItem(bm.name)
     if (openPR) {
       items.push(openPR, { separator: true })
-    } else if (githubRepo && canCreatePR(bookmarkCreatePREligibility(bm, prByBookmark))) {
+    } else if (repoUrl && canCreatePR(bookmarkCreatePREligibility(bm, prByBookmark))) {
       items.push(
-        { label: 'Create PR…', action: () => createPR(bm.name) },
+        { label: `Create ${prNoun(forge)}…`, action: () => createPR(bm.name) },
         { separator: true },
       )
     }

@@ -517,9 +517,12 @@ describe('bookmarkCreatePREligibility', () => {
 
 describe('prCompareUrl', () => {
   it('builds the expand=1 compare URL', () => {
-    expect(prCompareUrl('owner/repo', 'feature')).toBe('https://github.com/owner/repo/compare/feature?expand=1')
+    expect(prCompareUrl('github', 'https://github.com/owner/repo', 'feature')).toBe('https://github.com/owner/repo/compare/feature?expand=1')
   })
   it('preserves slashes in namespaced branch names, encodes each segment', () => {
-    expect(prCompareUrl('owner/repo', 'alice/feature x')).toBe('https://github.com/owner/repo/compare/alice/feature%20x?expand=1')
+    expect(prCompareUrl('github', 'https://github.com/owner/repo', 'alice/feature x')).toBe('https://github.com/owner/repo/compare/alice/feature%20x?expand=1')
+  })
+  it('GitLab: the branch is a fully encoded query parameter', () => {
+    expect(prCompareUrl('gitlab', 'https://gitlab.com/g/sub/r', 'alice/a&b')).toBe('https://gitlab.com/g/sub/r/-/merge_requests/new?merge_request%5Bsource_branch%5D=alice%2Fa%26b')
   })
 })

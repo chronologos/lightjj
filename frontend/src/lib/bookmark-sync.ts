@@ -1,4 +1,4 @@
-import type { Bookmark, BookmarkRemote } from './api'
+import type { Bookmark, BookmarkRemote, Forge } from './api'
 
 /**
  * Classified sync state of a bookmark vs. its default tracked remote.
@@ -241,16 +241,16 @@ export function syncLabel(s: SyncState, remote: string): string {
 export interface CreatePREligibility {
   /** A local branch exists — something to open a PR *from*. */
   hasLocalRef: boolean
-  /** The branch has been pushed to a remote. Required: GitHub's
-   *  `/compare/<branch>` URL 404s for a branch that isn't on the remote. */
+  /** The branch has been pushed to a remote. Required: the forge's
+   *  compare page 404s for a branch that isn't on the remote. */
   onRemote: boolean
   /** An open PR already tracks this branch (from the `prByBookmark` map). */
   hasOpenPR: boolean
 }
 
 /** Can we offer "Create PR" for this branch? Needs a local ref that has been
- *  pushed and has no open PR yet. Callers must ALSO check that a GitHub repo
- *  resolved (empty `github_repo` from /api/remotes hides the affordance). */
+ *  pushed and has no open PR yet. Callers must ALSO check that a forge
+ *  resolved (empty `repo_url` from /api/remotes hides the affordance). */
 export function canCreatePR(e: CreatePREligibility): boolean {
   return e.hasLocalRef && e.onRemote && !e.hasOpenPR
 }
@@ -267,12 +267,16 @@ export function bookmarkCreatePREligibility(
   }
 }
 
-/** GitHub PR-compare URL for a pushed bookmark. Per-segment encoding preserves
- *  the `/` path separators in namespaced branch names (`alice/feature`) while
- *  escaping any other URL-unsafe characters git allows in ref names. */
-export function prCompareUrl(repo: string, bookmark: string): string {
+/** "New PR/MR" page for a pushed bookmark. GitHub takes the branch as a path:
+ *  per-segment encoding preserves the `/` separators in namespaced names
+ *  (`alice/feature`) while escaping any other URL-unsafe characters git allows
+ *  in ref names. GitLab takes it as a query parameter. */
+export function prCompareUrl(forge: Forge | '', repoUrl: string, bookmark: string): string {
+  if (forge === 'gitlab') {
+    return `${repoUrl}/-/merge_requests/new?merge_request%5Bsource_branch%5D=${encodeURIComponent(bookmark)}`
+  }
   const branch = bookmark.split('/').map(encodeURIComponent).join('/')
-  return `https://github.com/${repo}/compare/${branch}?expand=1`
+  return `${repoUrl}/compare/${branch}?expand=1`
 }
 
 export interface TrackOption {

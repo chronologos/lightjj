@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { api, isCached, getCached, onStale, onStaleWC, onPollFail, onTabsChanged, wireAutoRefresh, multiRevset, computeConnectedCommitIds, prefetchRevision, setActiveTab, listTabs, MAX_CACHE_SIZE, _testInternals, effectiveId, guardEffectiveIdCollisions, type LogEntry } from './api'
+import { api, isCached, getCached, onStale, onStaleWC, onPollFail, onTabsChanged, wireAutoRefresh, multiRevset, computeConnectedCommitIds, prefetchRevision, setActiveTab, listTabs, MAX_CACHE_SIZE, _testInternals, effectiveId, prLabel, guardEffectiveIdCollisions, type LogEntry } from './api'
 
 // Mock fetch globally
 const mockFetch = vi.fn()
@@ -43,7 +43,7 @@ describe('tab routing', () => {
     await api.diff('sha256abc')
     expect(_testInternals.cache.has('diff:sha256abc')).toBe(true)
 
-    mockFetch.mockResolvedValue(mockResponse({ remotes: ['origin'], github_repo: '' }))
+    mockFetch.mockResolvedValue(mockResponse({ remotes: ['origin'], github_repo: '', forge: '', repo_url: '' }))
     await api.remotes()
 
     setActiveTab('1')
@@ -51,7 +51,7 @@ describe('tab routing', () => {
     // commit_id cache survives — SHA-256 is globally unique across repos
     expect(_testInternals.cache.has('diff:sha256abc')).toBe(true)
     // per-repo memo cleared
-    mockFetch.mockResolvedValue(mockResponse({ remotes: ['upstream'], github_repo: '' }))
+    mockFetch.mockResolvedValue(mockResponse({ remotes: ['upstream'], github_repo: '', forge: '', repo_url: '' }))
     const r = await api.remotes()
     expect(r.remotes).toEqual(['upstream']) // refetched, not the tab-0 memo
     expect(mockFetch).toHaveBeenLastCalledWith('/tab/1/api/remotes', expect.anything())
@@ -375,7 +375,7 @@ describe('onStale', () => {
 
   it('op-id change drops the aliases/remotes session memos so the next call refetches', async () => {
     // Memoize remotes under op1.
-    mockFetch.mockResolvedValueOnce(mockResponse({ remotes: ['origin'], github_repo: '' }, 'op1'))
+    mockFetch.mockResolvedValueOnce(mockResponse({ remotes: ['origin'], github_repo: '', forge: '', repo_url: '' }, 'op1'))
     await api.remotes()
     await api.remotes() // memo hit
     expect(mockFetch).toHaveBeenCalledTimes(1)
@@ -701,7 +701,7 @@ describe('prefetchRevision', () => {
 
 describe('session-cached endpoints', () => {
   it('caches remotes() — second call does not fetch', async () => {
-    mockFetch.mockResolvedValue(mockResponse({ remotes: ['origin', 'upstream'], github_repo: '' }))
+    mockFetch.mockResolvedValue(mockResponse({ remotes: ['origin', 'upstream'], github_repo: '', forge: '', repo_url: '' }))
     const r1 = await api.remotes()
     const r2 = await api.remotes()
     expect(r1.remotes).toEqual(['origin', 'upstream'])
@@ -712,7 +712,7 @@ describe('session-cached endpoints', () => {
   it('retries remotes() after failure', async () => {
     mockFetch.mockRejectedValueOnce(new Error('fail'))
     await expect(api.remotes()).rejects.toThrow('fail')
-    mockFetch.mockResolvedValueOnce(mockResponse({ remotes: ['origin'], github_repo: '' }))
+    mockFetch.mockResolvedValueOnce(mockResponse({ remotes: ['origin'], github_repo: '', forge: '', repo_url: '' }))
     const r = await api.remotes()
     expect(r.remotes).toEqual(['origin'])
     expect(mockFetch).toHaveBeenCalledTimes(2)
@@ -1027,5 +1027,14 @@ describe('event stream', () => {
   it('malformed state is ignored', () => {
     FakeES.last.emit('state', '{nope')
     expect([stale, poll]).toEqual([[], []])
+  })
+})
+
+describe('prLabel', () => {
+  const pr = { bookmark: 'b', url: '', number: 12, is_draft: false, mine: true } as const
+  it('names requests the way their forge does', () => {
+    expect(prLabel({ ...pr, forge: 'github' })).toBe('PR #12')
+    expect(prLabel({ ...pr, forge: 'gitlab' })).toBe('MR !12')
+    expect(prLabel({ ...pr, forge: 'gitlab', is_draft: true, mine: false, author: 'bob' })).toBe('Draft MR !12 by bob')
   })
 })

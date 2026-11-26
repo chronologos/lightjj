@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte'
-  import { prLabel, type Bookmark, type PullRequest, type RemoteVisibility, type RemoteVisibilityEntry } from './api'
+  import { prLabel, prRef, type Bookmark, type PullRequest, type RemoteVisibility, type RemoteVisibilityEntry } from './api'
   import { classifyBookmark, syncLabel, syncLabelAction, trackOptions, compareBookmarks, bookmarkSortTs, matchBookmark, type SyncState, type SortMode, type SortEntry, type TrackOption } from './bookmark-sync'
   import { fuzzyMatch } from './fuzzy'
   import { relativeTime } from './time-format'
@@ -593,7 +593,7 @@
                    href={pr.url} target="_blank" rel="noopener"
                    onclick={(e) => e.stopPropagation()}
                    title={prLabel(pr)}>
-                  #{pr.number}
+                  {prRef(pr)}
                 </a>
               {/if}
             </span>

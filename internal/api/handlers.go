@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"log"
-	"maps"
 	"mime"
 	"net/http"
 	"os"
@@ -17,7 +15,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"unicode/utf8"
 
 	"github.com/chronologos/lightjj/internal/jj"
@@ -338,6 +335,8 @@ func (s *Server) remoteListOutput(ctx context.Context) ([]byte, error) {
 type remotesResponse struct {
 	Remotes    []string `json:"remotes"`
 	GitHubRepo string   `json:"github_repo"` // "owner/repo"; "" = no GitHub remote
+	Forge      string   `json:"forge"`       // "github" | "gitlab"; "" = no recognized forge
+	RepoURL    string   `json:"repo_url"`    // the repository's web page; "" = no recognized forge
 }
 
 func (s *Server) handleRemotes(w http.ResponseWriter, r *http.Request) {
@@ -346,10 +345,16 @@ func (s *Server) handleRemotes(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.writeJSON(w, r, http.StatusOK, remotesResponse{
-		Remotes:    jj.ParseRemoteListOutput(string(output), s.DefaultRemote),
-		GitHubRepo: s.ghRepo(output),
-	})
+	f := s.forgeRepo(output)
+	resp := remotesResponse{
+		Remotes: jj.ParseRemoteListOutput(string(output), s.DefaultRemote),
+		Forge:   f.kind,
+		RepoURL: f.url(),
+	}
+	if f.kind == forgeGitHub {
+		resp.GitHubRepo = f.path
+	}
+	s.writeJSON(w, r, http.StatusOK, resp)
 }
 
 func (s *Server) handleFileShow(w http.ResponseWriter, r *http.Request) {
@@ -1700,205 +1705,6 @@ func (s *Server) handleRunAlias(w http.ResponseWriter, r *http.Request) {
 	// network ops (fetch+rebase on a large repo) that outlive the 120s
 	// WriteTimeout a buffered runMutation response is bound to.
 	s.streamMutation(w, r, []string{req.Name})
-}
-
-// --- Pull requests ---
-
-// PullRequest maps a GitHub PR to a bookmark (branch) name.
-type PullRequest struct {
-	Bookmark string `json:"bookmark"`
-	URL      string `json:"url"`
-	Number   int    `json:"number"`
-	IsDraft  bool   `json:"is_draft"`
-	// Mine: authored by the gh-authenticated user. Aggregate UI (the "PRs"
-	// chip count + its revset, the palette entry) counts only these; per-
-	// bookmark badges and Create-PR eligibility use every entry.
-	Mine bool `json:"mine"`
-	// Author login — shown on non-mine badges ("PR #7 by bob") so a
-	// colleague's PR on a branch you have locally is visibly not yours.
-	Author string `json:"author,omitempty"`
-}
-
-// ghPRListArgs builds the gh invocation for listing open PRs. --repo lets gh
-// skip git-dir discovery, so this works from secondary workspaces (no .git/)
-// and any cwd. repo is "owner/name" — server value from ghRepo,
-// never request-derived (flows to a remote shell via SSHRunner.wrapRaw).
-//
-// Two shapes, both issued per fetch (see handlePullRequests): mine=true is
-// `--author @me` — guaranteed to include the user's own PRs even on repos with
-// thousands open, where they'd fall outside any recency window; mine=false is
-// the most-recent 100 by anyone (one GraphQL page — gh paginates at 100), so a
-// colleague's branch you have locally (reviewing, stacked on) gets its badge
-// too. isCrossRepository lets the merge drop OTHER people's fork PRs, whose
-// headRefName ("main", "fix") would false-match a same-named local bookmark.
-func ghPRListArgs(repo string, mine bool) []string {
-	args := []string{
-		"gh", "pr", "list",
-		"--repo", repo,
-		"--state", "open",
-		"--json", "headRefName,url,number,isDraft,isCrossRepository,author",
-		"--limit", "100",
-	}
-	if mine {
-		args = append(args, "--author", "@me")
-	}
-	return args
-}
-
-// ghPRList runs one ghPRListArgs shape and parses it. Errors are returned, not
-// logged — the caller decides (one shape failing shouldn't blank the other).
-func (s *Server) ghPRList(ctx context.Context, repo string, mine bool) ([]ghPR, error) {
-	out, err := s.Runner.RunRaw(ctx, ghPRListArgs(repo, mine))
-	if err != nil {
-		return nil, err
-	}
-	var prs []ghPR
-	if err := json.Unmarshal(out, &prs); err != nil {
-		return nil, fmt.Errorf("gh output not JSON: %w", err)
-	}
-	return prs, nil
-}
-
-type ghPR struct {
-	HeadRefName       string `json:"headRefName"`
-	URL               string `json:"url"`
-	Number            int    `json:"number"`
-	IsDraft           bool   `json:"isDraft"`
-	IsCrossRepository bool   `json:"isCrossRepository"`
-	Author            struct {
-		Login string `json:"login"`
-	} `json:"author"`
-}
-
-func (g ghPR) toPullRequest(mine bool) PullRequest {
-	return PullRequest{Bookmark: g.HeadRefName, URL: g.URL, Number: g.Number, IsDraft: g.IsDraft, Mine: mine, Author: g.Author.Login}
-}
-
-// ghPRURLPrefix: pr.url flows into <a href> and window.open() in the UI. gh
-// emits GitHub-canonical URLs, but in SSH mode `gh` runs on the remote host —
-// so enforce the shape at the trust boundary rather than assume it (a
-// `javascript:` URL would execute in lightjj's origin).
-const ghPRURLPrefix = "https://github.com/"
-
-// mergePRLists: mine first (authoritative for the user's own), then others'
-// SAME-repo PRs not already seen — the recent window usually overlaps the @me
-// set, so dedupe by number. Entries with a non-GitHub URL are dropped. Pure;
-// never nil (JSON `[]`).
-func mergePRLists(mine, others []ghPR) []PullRequest {
-	prs := make([]PullRequest, 0, len(mine)+len(others))
-	seen := make(map[int]struct{}, len(mine))
-	for _, g := range mine {
-		if !strings.HasPrefix(g.URL, ghPRURLPrefix) {
-			continue
-		}
-		seen[g.Number] = struct{}{}
-		prs = append(prs, g.toPullRequest(true))
-	}
-	for _, g := range others {
-		if _, dup := seen[g.Number]; dup || g.IsCrossRepository || !strings.HasPrefix(g.URL, ghPRURLPrefix) {
-			continue
-		}
-		prs = append(prs, g.toPullRequest(false))
-	}
-	return prs
-}
-
-// githubRepoFromURL extracts "owner/repo" from a GitHub remote URL.
-// Handles https, ssh (git@github.com:...), ssh with host alias
-// (git@github.com-personal:...), and ssh:// scheme. Returns "" if the URL
-// isn't a recognizable GitHub remote — caller treats that as "no PR badges".
-func githubRepoFromURL(url string) string {
-	const host = "github.com"
-	idx := strings.Index(url, host)
-	if idx < 0 {
-		return ""
-	}
-	// Boundary check: "github.com" must start the URL or follow '@' (ssh)
-	// or '/' (https). Prevents matching "notgithub.com".
-	if idx > 0 && url[idx-1] != '@' && url[idx-1] != '/' {
-		return ""
-	}
-	rest := url[idx+len(host):]
-	// SSH host alias: github.com-foo — skip -foo to reach the ':' or '/'.
-	if after, ok := strings.CutPrefix(rest, "-"); ok {
-		i := strings.IndexAny(after, ":/")
-		if i < 0 {
-			return ""
-		}
-		rest = after[i:]
-	}
-	if len(rest) == 0 || (rest[0] != ':' && rest[0] != '/') {
-		return ""
-	}
-	// Reject port-like suffix (github.com:443/...). SSH paths always
-	// start with a letter (owner name); ports always start with a digit.
-	if rest[0] == ':' && len(rest) > 1 && rest[1] >= '0' && rest[1] <= '9' {
-		return ""
-	}
-	rest = strings.TrimSuffix(rest[1:], ".git")
-	rest = strings.TrimSuffix(rest, "/")
-	// Must be exactly "owner/repo" — anything else is ambiguous.
-	if rest == "" || strings.Count(rest, "/") != 1 {
-		return ""
-	}
-	return rest
-}
-
-// ghRepo picks "owner/repo" for PR queries and compare URLs out of a remote
-// listing; "" = no GitHub remote.
-//
-// Remote priority: upstream > DefaultRemote > any GitHub remote. Fork
-// workflows put PRs in upstream (origin=fork, upstream=canonical); the gh
-// CLI's headRefName matching works across forks as long as --repo points at
-// the canonical repo.
-func (s *Server) ghRepo(remoteList []byte) string {
-	urls := jj.ParseRemoteURLs(string(remoteList))
-	names := append([]string{"upstream", s.DefaultRemote}, slices.Sorted(maps.Keys(urls))...)
-	for _, name := range names {
-		if repo := githubRepoFromURL(urls[name]); repo != "" {
-			return repo
-		}
-	}
-	return ""
-}
-
-func (s *Server) handlePullRequests(w http.ResponseWriter, r *http.Request) {
-	empty := []PullRequest{}
-
-	remoteList, err := s.remoteListOutput(r.Context())
-	if err != nil {
-		log.Printf("pull-requests: %v", err)
-	}
-	repo := s.ghRepo(remoteList)
-	if err != nil || repo == "" {
-		// No GitHub remote → no PR badges. Silent — non-GitHub repos and
-		// remotes-without-a-default are normal, not an error worth logging.
-		s.writeJSON(w, r, http.StatusOK, empty)
-		return
-	}
-
-	// Both shapes concurrently — each is a ~0.5–1s network round trip and the
-	// endpoint is already throttled + op-id-driven client-side.
-	var mine, others []ghPR
-	var mineErr, othersErr error
-	var wg sync.WaitGroup
-	wg.Go(func() { mine, mineErr = s.ghPRList(r.Context(), repo, true) })
-	wg.Go(func() { others, othersErr = s.ghPRList(r.Context(), repo, false) })
-	wg.Wait()
-	if mineErr != nil {
-		// The @me leg is authoritative: without it we can't tell the user's
-		// own PRs from colleagues', and serving `others` alone would flip
-		// every own PR to mine=false (PRs chip/revset vanish). Treat as the
-		// whole fetch failing — same silent empty as gh-not-installed.
-		log.Printf("pull-requests: gh failed (badges disabled): %v", mineErr)
-		s.writeJSON(w, r, http.StatusOK, empty)
-		return
-	}
-	if othersErr != nil {
-		// Bonus leg only — degrade to the user's own PRs.
-		log.Printf("pull-requests: gh (all-authors leg) failed, showing own PRs only: %v", othersErr)
-	}
-	s.writeJSON(w, r, http.StatusOK, mergePRLists(mine, others))
 }
 
 // --- File write handler ---

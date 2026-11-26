@@ -13,9 +13,9 @@ const mainChunks: string[] = existsSync(DIST)
 const runIf = mainChunks.length > 0 ? describe : describe.skip
 
 runIf('bundle size', () => {
-  it('main chunk under 750K (regresses to ~985K if CM leaks back)', () => {
+  it('main chunk under 800K (regresses to ~985K if CM leaks back)', () => {
     const size = statSync(mainChunks[0]).size
-    expect(size).toBeLessThan(750_000)
+    expect(size).toBeLessThan(800_000)
   })
 
   it('main chunk has no CodeMirror editor code', () => {

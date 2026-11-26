@@ -791,9 +791,15 @@ let _info: Promise<InfoResponse> | undefined
 
 export interface RemotesResponse {
   remotes: string[]
-  /** "owner/repo" of the GitHub remote; '' = none (hides every Create-PR affordance). */
+  /** "owner/repo" of the GitHub remote; '' = none. */
   github_repo: string
+  /** Which forge hosts the repo; '' = none recognized (hides Create-PR). */
+  forge: Forge | ''
+  /** The repository's web page on that forge, '' = none. */
+  repo_url: string
 }
+
+export type Forge = 'github' | 'gitlab'
 
 export interface InfoResponse {
   hostname: string
@@ -886,23 +892,30 @@ export interface Alias {
 }
 
 export interface PullRequest {
+  forge: Forge
   bookmark: string
   url: string
   number: number
   is_draft: boolean
-  /** Authored by the gh-authenticated user. Aggregates ("PRs" chip count +
+  /** Authored by the gh/glab-authenticated user. Aggregates ("PRs" chip count +
    *  revset, palette entry) count only these; per-bookmark badges and
    *  Create-PR eligibility use every entry (a colleague's open PR on a branch
    *  you have locally still badges, and still suppresses "Create PR…"). */
   mine: boolean
-  /** GitHub login of the author; surfaced on non-mine badges ("by bob"). */
+  /** Forge login of the author; surfaced on non-mine badges ("by bob"). */
   author?: string
 }
 
-/** Tooltip/label prefix for a PR: "Draft PR #7 by bob" / "PR #12". Non-mine
+/** What the forge calls it. */
+export const prNoun = (forge: Forge | '') => forge === 'gitlab' ? 'MR' : 'PR'
+
+/** "#12" (GitHub) / "!12" (GitLab). */
+export const prRef = (pr: PullRequest) => `${pr.forge === 'gitlab' ? '!' : '#'}${pr.number}`
+
+/** Tooltip/label prefix for a PR: "Draft PR #7 by bob" / "MR !12". Non-mine
  *  PRs name their author so a colleague's badge is visibly not yours. */
 export function prLabel(pr: PullRequest): string {
-  return `${pr.is_draft ? 'Draft ' : ''}PR #${pr.number}${!pr.mine && pr.author ? ` by ${pr.author}` : ''}`
+  return `${pr.is_draft ? 'Draft ' : ''}${prNoun(pr.forge)} ${prRef(pr)}${!pr.mine && pr.author ? ` by ${pr.author}` : ''}`
 }
 
 export interface SymbolHit {

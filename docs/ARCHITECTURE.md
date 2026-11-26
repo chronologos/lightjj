@@ -120,7 +120,7 @@ flowchart TD
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| GET | `/api/remotes` | Git remotes + the GitHub `owner/repo` (empty if none) for PR-compare URLs |
+| GET | `/api/remotes` | Git remotes + the forge (`github`/`gitlab`) and web URL of the repo (empty if none) for PR/MR-compare URLs |
 | POST | `/api/git/push` | `jj git push` (streamed; flag-whitelisted) |
 | POST | `/api/git/fetch` | `jj git fetch` (streamed; flag-whitelisted) |
 
@@ -199,7 +199,7 @@ Tab routes are host-level (registered by `TabManager` in `tabs.go`, not in `rout
 | GET | `/api/info` | Hostname, repo path, mode, default remote, jj version + whether it is below the supported floor (`jj_too_old`, `min_jj_version`) |
 | GET | `/api/aliases` | User-configured jj aliases |
 | POST | `/api/alias` | Run a configured alias (validated against config; streamed output) |
-| GET | `/api/pull-requests` | Open PR info per bookmark via `gh` (own `@me` set ∪ recent same-repo PRs; `mine` flag) |
+| GET | `/api/pull-requests` | Open PR/MR info per bookmark via `gh` or `glab` (own `@me` set ∪ recent same-repo PRs; `mine` flag) |
 | GET | `/api/symbol` | rg-backed symbol definition lookup |
 
 **Agent & automation**
