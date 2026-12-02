@@ -22,6 +22,7 @@ import { api, FILE_LEVEL, type Annotation, type AnnotationSeverity, type DiffSid
 import { parseDiffContent, expandTabs } from './diff-parser'
 import { fromAnnotation, isReviewedReview, type PlacedReview, type Resolution } from './review'
 import { createReviewMutations } from './review-mutations.svelte'
+import { newId } from './uuid'
 
 /** A file-level annotation that exists purely as a "viewed" checkbox state —
  *  green severity, no comment body. Excluded from export + chip bar (it's
@@ -420,7 +421,7 @@ export function createAnnotationStore(): AnnotationStore {
 
   async function add(opts: Parameters<AnnotationStore['add']>[0]) {
     const ann: Annotation = {
-      id: crypto.randomUUID(),
+      id: newId(),
       ...opts,
       createdAt: Date.now(),
       status: 'open',
@@ -479,7 +480,7 @@ export function createAnnotationStore(): AnnotationStore {
         const stale = existing
         const staleIds = new Set(stale.map(m => m.id))
         const ann: Annotation = {
-          id: crypto.randomUUID(), ...ctx, filePath,
+          id: newId(), ...ctx, filePath,
           lineNum: FILE_LEVEL, lineContent: '', comment: '', severity: 'reviewed',
           createdAt: Date.now(), status: 'open',
         }
