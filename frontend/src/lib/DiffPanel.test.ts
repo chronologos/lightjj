@@ -31,7 +31,7 @@ vi.mock('./api', async (importOriginal) => {
 import DiffPanel from './DiffPanel.svelte'
 import { EditorView } from '@codemirror/view'
 import { createUnsaved, UNSAVED_KEY } from './unsaved'
-import { api, diffTargetKey, type DiffTarget, type FileChange } from './api'
+import { api, diffTargetKey, type Annotation, type DiffTarget, type FileChange } from './api'
 import { clearDiffCaches, derivedCache } from './diff-cache'
 import { createCommentVisibility } from './comment-visibility.svelte'
 
@@ -920,6 +920,44 @@ describe('DiffPanel', () => {
       await fireEvent.click(check())
       await settle()
       expect(file().querySelector('.diff-line')).toBeNull()
+    })
+
+    it('a rewrite (new commit_id, same change) unchecks, reopens and badges the file — once', async () => {
+      // Stateful fake backend: what was saved comes back on the next load.
+      const stored: Annotation[] = []
+      ;(api.annotations.list as Mock).mockImplementation(async () => [...stored])
+      ;(api.annotations.save as Mock).mockImplementation(async (a: Annotation) => { stored.push(a); return a })
+
+      const { container, rerender } = render(DiffPanel, { props: props({ diffTarget: target('co-1', 'ch-X') }) })
+      await settle()
+      const file = () => container.querySelector('[data-file-path="a.go"]')!
+      const check = () => file().querySelector('.reviewed-check') as HTMLButtonElement
+      const badge = () => file().querySelector('.review-stale')
+
+      await fireEvent.click(check())
+      await settle()
+      expect(check().getAttribute('aria-pressed')).toBe('true')
+      expect(file().querySelector('.diff-line')).toBeNull() // collapsed by the check
+      expect(badge()).toBeNull()
+
+      // Squash: same change, new commit_id.
+      await rerender(props({ diffTarget: target('co-2', 'ch-X') }))
+      await settle()
+      expect(check().getAttribute('aria-pressed')).toBe('false')
+      expect(badge()).not.toBeNull()
+      expect(file().querySelector('.diff-line')).not.toBeNull() // shown again
+
+      // The user may collapse it again; it stays collapsed (reopen is once per marker).
+      await fireEvent.click(file().querySelector('.diff-file-header')!)
+      await settle()
+      expect(file().querySelector('.diff-line')).toBeNull()
+
+      // Re-review replaces the marker; the badge goes away.
+      await fireEvent.click(check())
+      await settle()
+      expect(check().getAttribute('aria-pressed')).toBe('true')
+      expect(badge()).toBeNull()
+      expect(api.annotations.remove).toHaveBeenCalledWith('ch-X', stored[0].id)
     })
   })
 

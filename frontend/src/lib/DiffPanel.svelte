@@ -27,7 +27,7 @@
   import FileSelectionPanel from './FileSelectionPanel.svelte'
   import type { ContextMenuItem, ContextMenuHandler } from './ContextMenu.svelte'
   import AnnotationBubble from './AnnotationBubble.svelte'
-  import { createAnnotationStore, exportMarkdown, exportJSON, isReviewedMarker } from './annotations.svelte'
+  import { createAnnotationStore, exportMarkdown, exportJSON, isReviewedMarker, isCurrentReviewMarker, type ReviewState } from './annotations.svelte'
   import { FILE_LEVEL, type Annotation, type AnnotationSeverity } from './api'
   import { anchorText, isReviewedReview, SEVERITY_VAR, type PlacedReview, type Severity } from './review'
   import type { CommentMode, CommentVisibility } from './comment-visibility.svelte'
@@ -809,7 +809,14 @@
   let renderFiles = $derived(conflictFiles.length > 0 ? [...parsedDiff, ...conflictFiles] : parsedDiff)
   // Intersect with current diff so a file marked-reviewed-then-removed
   // doesn't push N > M (annotations persist per changeId across rewrites).
-  let reviewedCount = $derived(renderFiles.filter(f => annotations.isReviewed(f.filePath)).length)
+  // Stale markers (reviewed at an earlier commit_id) don't count.
+  let reviewedCount = $derived.by(() => {
+    if (diffTarget?.kind !== 'single') return 0
+    const at = diffTarget
+    return renderFiles.filter(f => annotations.reviewState(f.filePath, at) === 'reviewed').length
+  })
+  const reviewStateOf = (path: string): ReviewState =>
+    diffTarget?.kind === 'single' ? annotations.reviewState(path, diffTarget) : 'none'
 
   // Dedup key — prevents refetch when loadLog → diff.set writes a fresh
   // diffTarget object with the same commitId inside. NOT a validity key
@@ -1263,6 +1270,26 @@
     if (saved) {
       for (const path of saved.collapsed) userCollapsed.add(path)
       for (const path of saved.expanded) userExpanded.add(path)
+    }
+  })
+
+  // A reviewed file was collapsed through userCollapsed, which is keyed by
+  // change_id and so survives the rewrite that made its marker stale. Drop
+  // that collapse ONCE per stale marker (by marker id) so the file shows again
+  // — once, so the user can still collapse it afterwards. Declared AFTER the
+  // reset effect: on a revisit that effect restores userCollapsed from the
+  // cache first, and this one must see (and undo) the restored entry.
+  // Auto-collapse still applies: a huge file comes back collapsed, same as
+  // uncheck never surprise-expands one.
+  const staleUncollapsed = new Set<string>()
+  $effect(() => {
+    if (diffTarget?.kind !== 'single') return
+    const { changeId, commitId } = diffTarget
+    if (annotations.loadedChangeId !== changeId) return
+    for (const a of annotations.list) {
+      if (!isReviewedMarker(a) || isCurrentReviewMarker(a, commitId) || staleUncollapsed.has(a.id)) continue
+      staleUncollapsed.add(a.id)
+      untrack(() => userCollapsed.delete(a.filePath))
     }
   })
 
@@ -2010,6 +2037,7 @@
             onreviewdelete={(id) => annotations.remove(id)}
             onannotationclick={diffTarget?.kind === 'single' ? (ln, content, e, ed, side) => handleAnnotationClick(filePath, ln, content, e, ed, side) : undefined}
             onreviewedtoggle={diffTarget?.kind === 'single' ? toggleReviewed : undefined}
+            reviewState={reviewStateOf(filePath)}
           />
           {#if comparePickerPath === filePath && diffTarget?.kind === 'single'}
             <FileComparePicker

@@ -22,6 +22,7 @@ import { api, FILE_LEVEL, type Annotation, type AnnotationSeverity, type DiffSid
 import { parseDiffContent, expandTabs } from './diff-parser'
 import { fromAnnotation, isReviewedReview, type PlacedReview, type Resolution } from './review'
 import { createReviewMutations } from './review-mutations.svelte'
+import { newId } from './uuid'
 
 /** A file-level annotation that exists purely as a "viewed" checkbox state —
  *  green severity, no comment body. Excluded from export + chip bar (it's
@@ -32,6 +33,18 @@ import { createReviewMutations } from './review-mutations.svelte'
  *  definition of the sentinel; this just projects Annotation through
  *  fromAnnotation so wire-shape call sites (exports, setReviewed) can use it. */
 export const isReviewedMarker = (a: Annotation) => isReviewedReview(fromAnnotation(a))
+
+/** A reviewed marker counts only for the exact commit it was set on: ANY
+ *  rewrite (squash, rebase, describe, a working-copy snapshot) means the file
+ *  needs another look. Staleness is DERIVED, never written — the marker stays
+ *  stored, so `jj undo` back to that commit_id brings the check back. A marker
+ *  without a baseline can't prove what was reviewed → stale. */
+export const isCurrentReviewMarker = (a: Annotation, commitId: string): boolean =>
+  !!a.createdAtCommitId && a.createdAtCommitId === commitId
+
+/** Per-file checkbox state. 'stale' = reviewed at an earlier commit_id of
+ *  this change (unchecked, shown with a "changed since review" badge). */
+export type ReviewState = 'none' | 'reviewed' | 'stale'
 
 const FUZZY_WINDOW = 5 // ±lines to search for content match
 const NO_ANN: readonly PlacedReview[] = [] // shared empty result for forLine misses
@@ -203,10 +216,16 @@ interface AnnotationStore {
   forLine(filePath: string, lineNum: number, side?: DiffSide): readonly PlacedReview[]
   /** File-level annotations (lineNum=0). */
   forFile(filePath: string): readonly PlacedReview[]
-  /** Whether the file has a "reviewed" marker (the viewed-checkbox state). */
-  isReviewed(filePath: string): boolean
+  /** The viewed-checkbox state of a file AT the displayed revision. Pass the
+   *  displayed target, not the loaded one: after a rewrite the diff shows the
+   *  new commit_id before load() lands, and the check must drop immediately.
+   *  'stale' requires the loaded set to belong to `at.changeId` (otherwise the
+   *  previous change's markers would leak in as badges). */
+  reviewState(filePath: string, at: { changeId: string; commitId: string }): ReviewState
   /** Toggle the reviewed marker for a file. Resolves true if state changed,
-   *  false if dropped (in-flight, wrong changeId, or already at target). */
+   *  false if dropped (in-flight, wrong changeId, or already at target).
+   *  Checking a 'stale' file replaces its old marker(s) with one at
+   *  ctx.createdAtCommitId; unchecking a 'stale' file is a no-op. */
   setReviewed(filePath: string, reviewed: boolean, ctx: { changeId: string; createdAtCommitId: string }): Promise<boolean>
   /** Load annotations for changeId. If commitId differs from any
    *  createdAtCommitId, re-anchors via diffRange. Pass the current revision's
@@ -273,13 +292,27 @@ export function createAnnotationStore(): AnnotationStore {
     return m
   })
 
-  // filePath → has-reviewed-marker. Backs isReviewed() O(1) lookup for the
-  // per-file checkbox + DiffPanel's reviewedCount intersection.
-  let reviewedFiles = $derived.by(() => {
-    const s = new Set<string>()
-    for (const a of list) if (isReviewedMarker(a)) s.add(a.filePath)
-    return s
+  // filePath → that file's reviewed markers. Backs reviewState()'s per-file
+  // lookup (checkbox per DiffFileView + DiffPanel's reviewedCount).
+  let reviewMarkers = $derived.by(() => {
+    const m = new Map<string, Annotation[]>()
+    for (const a of list) {
+      if (!isReviewedMarker(a)) continue
+      const arr = m.get(a.filePath)
+      if (arr) arr.push(a)
+      else m.set(a.filePath, [a])
+    }
+    return m
   })
+
+  function reviewState(filePath: string, at: { changeId: string; commitId: string }): ReviewState {
+    const markers = reviewMarkers.get(filePath)
+    if (!markers) return 'none'
+    // A commit_id belongs to exactly one change, so 'reviewed' can't leak
+    // across changes; 'stale' can, hence the loadedChangeId gate.
+    if (markers.some(a => isCurrentReviewMarker(a, at.commitId))) return 'reviewed'
+    return loadedChangeId === at.changeId ? 'stale' : 'none'
+  }
 
   // Shared concurrency policy (review-mutations.svelte.ts): optimistic
   // mutations + generation counter + busy bookkeeping. The gen invalidates
@@ -388,7 +421,7 @@ export function createAnnotationStore(): AnnotationStore {
 
   async function add(opts: Parameters<AnnotationStore['add']>[0]) {
     const ann: Annotation = {
-      id: crypto.randomUUID(),
+      id: newId(),
       ...opts,
       createdAt: Date.now(),
       status: 'open',
@@ -437,21 +470,37 @@ export function createAnnotationStore(): AnnotationStore {
 
   async function setReviewed(filePath: string, reviewed: boolean, ctx: { changeId: string; createdAtCommitId: string }): Promise<boolean> {
     if (reviewBusy.has(filePath) || ctx.changeId !== loadedChangeId) return false
-    const existing = list.filter(a => a.filePath === filePath && isReviewedMarker(a))
-    if (reviewed === existing.length > 0) return false
+    const existing = reviewMarkers.get(filePath) ?? []
+    const current = existing.some(a => isCurrentReviewMarker(a, ctx.createdAtCommitId))
+    if (reviewed === current) return false
     reviewBusy.add(filePath)
     try {
       if (reviewed) {
+        // Re-review of a stale file: the new marker supersedes the old ones.
+        const stale = existing
+        const staleIds = new Set(stale.map(m => m.id))
         const ann: Annotation = {
-          id: crypto.randomUUID(), ...ctx, filePath,
+          id: newId(), ...ctx, filePath,
           lineNum: FILE_LEVEL, lineContent: '', comment: '', severity: 'reviewed',
           createdAt: Date.now(), status: 'open',
         }
         await mutations.run({
-          apply: () => { list = [...list, ann] },
-          persist: () => api.annotations.save(ann),
-          // Surgical: removing the phantom marker by id is always safe.
-          rollback: () => { list = list.filter(a => a.id !== ann.id) },
+          apply: () => { list = [...list.filter(a => !staleIds.has(a.id)), ann] },
+          persist: async () => {
+            await api.annotations.save(ann)
+            // Best effort: a leftover stale marker is harmless (the current one
+            // wins in reviewState, and uncheck removes them all), so a failed
+            // cleanup must not roll back a check that did persist.
+            for (const m of stale) {
+              try { await api.annotations.remove(ctx.changeId, m.id) } catch { /* harmless leftover */ }
+            }
+          },
+          // Surgical: drop the phantom marker by id; restore the stale ones
+          // only while still on their change (same rule as uncheck below).
+          rollback: () => {
+            list = list.filter(a => a.id !== ann.id)
+            if (stale.length > 0 && ctx.changeId === loadedChangeId) list = [...list, ...stale]
+          },
         })
       } else {
         const ids = new Set(existing.map(m => m.id))
@@ -497,7 +546,7 @@ export function createAnnotationStore(): AnnotationStore {
     forLine: (filePath, lineNum, side = 'new') =>
       lineNum === FILE_LEVEL ? NO_ANN : byLine.get(lineKey(filePath, side, lineNum)) ?? NO_ANN,
     forFile: (filePath) => byLine.get(lineKey(filePath, 'new', FILE_LEVEL)) ?? NO_ANN,
-    isReviewed: (filePath) => reviewedFiles.has(filePath),
+    reviewState,
     load, add, update, resolveAs, remove, clear, setReviewed,
   }
 }
