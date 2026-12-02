@@ -5,6 +5,7 @@
   import { api, FILE_LEVEL, FILE_TYPE_LABELS, IMAGE_RE, type FileChange, type DiffSide } from './api'
   import { anchorText, isReviewedReview, SEVERITY_RANK, type PlacedReview, type Resolution } from './review'
   import type { CommentVisibility } from './comment-visibility.svelte'
+  import type { ReviewState } from './annotations.svelte'
   import { findConflicts } from './conflict-parser'
   import { hunkKey, fileSelectionState, type SelectionState } from './hunk-apply'
   import type { SearchMatch } from './DiffPanel.svelte'
@@ -114,6 +115,10 @@
     /** Toggle the file's "reviewed" marker (GitHub-style viewed checkbox).
      *  undefined = checkbox hidden (multi-rev mode). */
     onreviewedtoggle?: (filePath: string, next: boolean) => void
+    /** The file's viewed-checkbox state at the displayed revision (DiffPanel
+     *  derives it from the annotation store). 'stale' = reviewed at an earlier
+     *  commit_id: unchecked + "changed since review" badge. */
+    reviewState?: ReviewState
     /** Hunk-level review. When non-null: hunk headers grow checkboxes,
      *  rejected hunks dim to 0.4 (the dimming IS the preview — dimmed =
      *  what moves to the child commit), cursor hunk gets amber ring +
@@ -140,7 +145,7 @@
     lines: { lineNum: number | null, content: string, side?: DiffSide }[]
   }
 
-  let { file, fileStats, isCollapsed, bodyDeferred = false, isExpanded, gapMap, splitView, highlightedLines, wordDiffs, ontoggle, onexpand, onmerge, onresolveconflict, searchMatches = [], currentMatchIdx = 0, editing = false, editContent, editBusy = false, onedit, onpreview, previewContent, previewRevision, imageRevision, imageBaseRevision, imageBaseNote, ondiscard, onsavefile, oncanceledit, onlinecontext, oncontextmenu, onopenfile, onfilehistory, onopendoc, oncompare, annotationsForLine, annotationsForFile, annotationCount = 0, docCommentCount = 0, vis, onreviewresolve, onreviewdelete, composer, draftLine, onannotationclick, onreviewedtoggle, hunkReview = null, symbolHover }: Props = $props()
+  let { file, fileStats, isCollapsed, bodyDeferred = false, isExpanded, gapMap, splitView, highlightedLines, wordDiffs, ontoggle, onexpand, onmerge, onresolveconflict, searchMatches = [], currentMatchIdx = 0, editing = false, editContent, editBusy = false, onedit, onpreview, previewContent, previewRevision, imageRevision, imageBaseRevision, imageBaseNote, ondiscard, onsavefile, oncanceledit, onlinecontext, oncontextmenu, onopenfile, onfilehistory, onopendoc, oncompare, annotationsForLine, annotationsForFile, annotationCount = 0, docCommentCount = 0, vis, onreviewresolve, onreviewdelete, composer, draftLine, onannotationclick, onreviewedtoggle, reviewState = 'none', hunkReview = null, symbolHover }: Props = $props()
 
   const lang = $derived(detectLanguage(file.filePath))
   function handleSymbolMove(e: PointerEvent) {
@@ -197,7 +202,9 @@
   // File-level annotations (lineNum=0). The reviewed MARKER (severity=reviewed
   // + empty body) is the checkbox state; everything else renders inline below.
   let fileAnns = $derived(annotationsForFile?.(filePath) ?? [])
-  let reviewed = $derived(fileAnns.some(isReviewedReview))
+  // The marker itself is filtered out of fileNotes; whether it still counts
+  // (same commit_id) is decided by the store — see isCurrentReviewMarker.
+  let reviewed = $derived(reviewState === 'reviewed')
   let fileNotes = $derived(fileAnns.filter(r => !isReviewedReview(r)))
 
   function reviewsAt(annOld: number | null, annNew: number | null): readonly PlacedReview[] {
@@ -781,6 +788,9 @@
       >{fileNotes.length > 1 ? fileNotes.length : ''}</button>
     {/if}
     {#if onreviewedtoggle && !hunkReview}
+      {#if reviewState === 'stale'}
+        <span class="review-stale" title="You marked this file as reviewed on an earlier version of this change — it was rewritten since">changed since review</span>
+      {/if}
       <button
         class="reviewed-check"
         class:is-reviewed={reviewed}
@@ -1384,6 +1394,17 @@
   .reviewed-check.is-reviewed {
     border-color: var(--green);
     background: color-mix(in srgb, var(--green) 20%, transparent);
+  }
+
+  .review-stale {
+    flex-shrink: 0;
+    padding: 0 5px;
+    border: 1px solid color-mix(in srgb, var(--amber) 50%, transparent);
+    border-radius: 3px;
+    color: var(--amber);
+    font-size: var(--fs-2xs);
+    line-height: 14px;
+    white-space: nowrap;
   }
 
   .file-reviewed .diff-file-header {
