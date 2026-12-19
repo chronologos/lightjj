@@ -527,7 +527,9 @@
   // Add-comment bubble state. AnnotationBubble is annotation-coupled (severity
   // select, lineContext, Annotation type) so doc-mode uses a small dedicated
   // input. {x,y} are viewport coords (DocView emits view.coordsAtPos result).
-  let docCommentDraft = $state<{ from: number; to: number; x: number; y: number } | null>(null)
+  // The range it comments on lives in the session (`commentRange`), which maps
+  // it through edits and drops it on reload.
+  let docCommentDraft = $state<{ x: number; y: number } | null>(null)
   let docCommentDraftBody = $state('')
   let docCommentDraftEl: HTMLTextAreaElement | undefined = $state()
   $effect(() => {
@@ -538,11 +540,13 @@
   // document for its session, the comment box for each opening. A registration
   // that outlived its buffer kept the registry's "the user agreed to discard"
   // mark, so after one accepted prompt every later session closed unasked.
+  let docUnsaved: UnsavedHandle | null = null
   $effect(() => {
     const s = docSession
     if (!s) return
     const h = unsaved.register({ label: () => docFilePath ?? 'the document', lostOn: 'view', dirty: () => s.dirty })
-    return () => h.dispose()
+    docUnsaved = h
+    return () => { h.dispose(); if (docUnsaved === h) docUnsaved = null }
   })
   let docCommentUnsaved: UnsavedHandle | null = null
   $effect(() => {
@@ -562,8 +566,9 @@
 
   function submitDocComment() {
     const body = docCommentDraftBody.trim()
-    if (!body || !docCommentDraft || !docSession) return
-    void docSession.addComment(docCommentDraft.from, docCommentDraft.to, body)
+    const range = docSession?.commentRange
+    if (!body || !docCommentDraft || !docSession || !range) return
+    void docSession.addComment(range.from, range.to, body)
     docCommentDraft = null
   }
 
@@ -593,6 +598,10 @@
 
   async function handleDocReload() {
     if (!docSession) return
+    // Reloading replaces the document: its unsaved edits go, and so does the
+    // comment box, whose range points into the old text.
+    if (!unsaved.confirmDiscardOf([docUnsaved, docCommentUnsaved])) return
+    docCommentDraft = null
     await docSession.reload()
     docStale = false
   }
@@ -3149,8 +3158,14 @@
           if (conflictQueueRef?.handleKeydown(e)) { e.preventDefault(); return true }
           return false
         },
-        // One Escape closes one layer: an open comment box before doc mode.
-        docEscape: () => { if (docCommentDraft) cancelDocComment(); else closeDocView(); e.preventDefault() },
+        // One Escape closes one layer: an open comment box, then the agent
+        // hint, then doc mode.
+        docEscape: () => {
+          if (docCommentDraft) cancelDocComment()
+          else if (docAgentPopover) docAgentPopover = false
+          else closeDocView()
+          e.preventDefault()
+        },
         docKeys: () => {
           if (e.key === '}' || e.key === '{') {
             e.preventDefault()
@@ -4032,7 +4047,8 @@
                     onsave={handleDocCommit}
                     onaddcomment={(from, to, x, y) => {
                       if (!cancelDocComment()) return
-                      docCommentDraft = { from, to, x, y }
+                      docSession?.setCommentRange(from, to)
+                      docCommentDraft = { x, y }
                       docCommentDraftBody = ''
                     }}
                   />
@@ -4072,7 +4088,8 @@
                 ></textarea>
                 <div class="doc-comment-bubble-actions">
                   <button class="btn" onclick={cancelDocComment}>Cancel</button>
-                  <button class="btn btn-primary" disabled={!docCommentDraftBody.trim()} onclick={submitDocComment}>Add</button>
+                  {#if !docSession.commentRange}<span class="placeholder-text">The selected text was deleted.</span>{/if}
+                  <button class="btn btn-primary" disabled={!docCommentDraftBody.trim() || !docSession.commentRange} onclick={submitDocComment}>Add</button>
                 </div>
               </div>
             {/if}

@@ -34,10 +34,17 @@ export interface Unsaved {
   any(leave: Leave): boolean
   /** True when `leave` may proceed: nothing to lose, or the user agreed. */
   confirmDiscard(leave: Leave): boolean
+  /** True when dropping exactly these buffers may proceed, for an action that
+   *  destroys some buffers but leaves the view (doc mode's Reload from disk).
+   *  One prompt names the dirty ones. Like a handle's own confirmDiscard it
+   *  leaves no "agreed" mark: the caller drops or resets them at once, and a
+   *  buffer that lives on asks again next time. */
+  confirmDiscardOf(handles: readonly (UnsavedHandle | null)[]): boolean
 }
 
 export function createUnsaved(opts: { onRelease?: () => void } = {}): Unsaved {
   const sources = new Map<UnsavedSource, { discarded: boolean }>()
+  const sourceOf = new WeakMap<UnsavedHandle, UnsavedSource>()
   const atRisk = (leave: Leave) => [...sources].filter(([s, st]) =>
     !st.discarded && RANK[s.lostOn] <= RANK[leave] && s.dirty())
   const ask = (labels: string[]) => confirm(`Discard unsaved changes to ${labels.join(', ')}?`)
@@ -46,11 +53,13 @@ export function createUnsaved(opts: { onRelease?: () => void } = {}): Unsaved {
     register(s) {
       const st = { discarded: false }
       sources.set(s, st)
-      return {
+      const h: UnsavedHandle = {
         touch() { st.discarded = false },
         confirmDiscard: () => st.discarded || !s.dirty() || ask([s.label()]),
         dispose() { if (sources.delete(s)) opts.onRelease?.() },
       }
+      sourceOf.set(h, s)
+      return h
     },
     any: (leave) => atRisk(leave).length > 0,
     confirmDiscard(leave) {
@@ -60,6 +69,14 @@ export function createUnsaved(opts: { onRelease?: () => void } = {}): Unsaved {
       // Agreed to: the action that follows may take a moment to unmount them.
       for (const [, st] of lost) st.discarded = true
       return true
+    },
+    confirmDiscardOf(handles) {
+      const lost = handles.flatMap((h) => {
+        const s = h && sourceOf.get(h)
+        const st = s && sources.get(s)
+        return s && st && !st.discarded && s.dirty() ? [s] : []
+      })
+      return lost.length === 0 || ask(lost.map((s) => s.label()))
     },
   }
 }
