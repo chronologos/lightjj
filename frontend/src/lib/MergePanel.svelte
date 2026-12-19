@@ -59,6 +59,7 @@
   import type { MergeSides } from './conflict-extract'
   import { registerUnsaved } from './unsaved'
   import { withEol } from './eol'
+  import { isChord } from './keyboard-gate'
 
   interface Props {
     sides: MergeSides
@@ -408,6 +409,9 @@
       if (e.key === 's') { e.preventDefault(); save(); return }
       return
     }
+    // Alt chords pass too (Windows/Linux Alt+B arrives as 'b' and would take
+    // both sides). Option-typed [ ] (German Mac Option+5/6) aren't chords.
+    if (isChord(e)) return
     if (e.key === 'Escape') { tryCancel(); e.stopPropagation(); return }
     // Block nav. [/] are valid source chars — only hijack when focus is NOT in
     // the editable center pane. Toolbar nav buttons work regardless of focus.

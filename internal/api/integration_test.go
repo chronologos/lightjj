@@ -2015,6 +2015,63 @@ func TestIntegration_FileWritePreconditions(t *testing.T) {
 	})
 }
 
+// describe/commit base_commit_id against real jj: a description changed outside
+// while the editor was open is refused; a rewrite that kept it is not.
+func TestIntegration_DescriptionBase(t *testing.T) {
+	setup := func(t *testing.T) (*Server, string, func(...string) string, string) {
+		r, jjExec := jjTestRepo(t)
+		jjExec("describe", "-m", "opened with")
+		id, ok := jj.ParseIdentity(jjExec(jj.Identity("@")...))
+		require.True(t, ok)
+		return NewServer(r, ""), r.RepoDir, jjExec, id.CommitId
+	}
+	desc := func(jjExec func(...string) string) string {
+		return strings.TrimSpace(jjExec("log", "--no-graph", "-r", "@", "-T", "description", "--ignore-working-copy"))
+	}
+	code := func(w *httptest.ResponseRecorder) string {
+		var m map[string]string
+		_ = json.Unmarshal(w.Body.Bytes(), &m)
+		return m["code"]
+	}
+	for _, write := range []struct {
+		name string
+		post func(*testing.T, *Server, string) *httptest.ResponseRecorder
+	}{
+		{"describe", func(t *testing.T, srv *Server, base string) *httptest.ResponseRecorder {
+			return apiPost(t, srv, "/api/describe", describeRequest{Revision: "@", Description: "mine", BaseCommitId: base})
+		}},
+		{"commit", func(t *testing.T, srv *Server, base string) *httptest.ResponseRecorder {
+			return apiPost(t, srv, "/api/commit", commitRequest{Message: "mine", BaseCommitId: base})
+		}},
+	} {
+		t.Run(write.name+": described outside meanwhile is refused and kept", func(t *testing.T) {
+			srv, _, jjExec, base := setup(t)
+			jjExec("describe", "-m", "written outside")
+			w := write.post(t, srv, base)
+			assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+			assert.Equal(t, codeContentChanged, code(w))
+			assert.Equal(t, "written outside", desc(jjExec))
+		})
+		t.Run(write.name+": files changed meanwhile (base now hidden) still writes", func(t *testing.T) {
+			srv, dir, jjExec, base := setup(t)
+			writeFile(t, dir, "f.txt", "edited\n")
+			jjExec("util", "snapshot")
+			w := write.post(t, srv, base)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			if write.name == "describe" {
+				assert.Equal(t, "mine", desc(jjExec))
+			} else {
+				assert.Equal(t, "mine", strings.TrimSpace(jjExec("log", "--no-graph", "-r", "@-", "-T", "description", "--ignore-working-copy")))
+			}
+		})
+		t.Run(write.name+": no base, no check", func(t *testing.T) {
+			srv, _, jjExec, _ := setup(t)
+			jjExec("describe", "-m", "written outside")
+			assert.Equal(t, http.StatusOK, write.post(t, srv, "").Code)
+		})
+	}
+}
+
 func TestIntegration_ExpectHeader(t *testing.T) {
 	post := func(srv *Server, expect string, files ...string) *httptest.ResponseRecorder {
 		body, _ := json.Marshal(splitRequest{Revision: "@", Files: files})
