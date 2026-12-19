@@ -91,6 +91,18 @@ describe('createListCursor — key routing', () => {
     expect(onMove).not.toHaveBeenCalled()
   })
 
+  // j/k are letters. Cmd+K must open the palette without also moving the
+  // list; Windows/Linux Alt+J arrives as 'j'. Arrows keep their modifiers.
+  it.each([
+    ['k', { metaKey: true }], ['j', { ctrlKey: true }], ['j', { altKey: true }], ['K', { altKey: true }],
+  ])('chord %s %o is not navigation', (k, mods) => {
+    const c = mkCursor({ initialIndex: 1 })
+    const e = key(k, mods)
+    expect(c.handleKey(e)).toBe(false)
+    expect(e.defaultPrevented).toBe(false)
+    expect(c.index).toBe(1)
+  })
+
   it('unhandled keys return false without preventDefault', () => {
     const c = mkCursor()
     const e = key('d')

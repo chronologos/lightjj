@@ -20,6 +20,7 @@
 
 import { untrack } from 'svelte'
 import { scrollIdxIntoView } from './scroll-into-view'
+import { isChord } from './keyboard-gate'
 
 export interface ListCursorOptions {
   /** Live row count — a getter so the cursor tracks filtered/derived lists. */
@@ -127,7 +128,9 @@ export function createListCursor(opts: ListCursorOptions): ListCursor {
     switch (e.key) {
       case 'ArrowDown':
       case 'j':
-        if (e.key === 'j' && inputFocused()) return false
+        // j/k are letters: a chord (Cmd+K = palette, Ctrl+J, Alt+J) falls
+        // through untouched. Arrows navigate with or without modifiers.
+        if (e.key === 'j' && (isChord(e) || inputFocused())) return false
         e.preventDefault()
         opts.onNav?.()
         if (inputFocused()) opts.onLeaveInput?.()
@@ -135,7 +138,7 @@ export function createListCursor(opts: ListCursorOptions): ListCursor {
         return true
       case 'ArrowUp':
       case 'k':
-        if (e.key === 'k' && inputFocused()) return false
+        if (e.key === 'k' && (isChord(e) || inputFocused())) return false
         e.preventDefault()
         opts.onNav?.()
         moveBy(-1)

@@ -666,6 +666,17 @@ describe('MergePanel — block navigation', () => {
     expect(navPos(container)).toBe(expected)
   })
 
+  // German Mac layout types [ and ] with Option+5/6: altKey is set, but the
+  // key is the symbol, not a chord.
+  it('Option-typed ] and [ still navigate', async () => {
+    const { container } = render(MergePanel, { props: threeBlocks() })
+    const panel = container.querySelector('.merge-panel')!
+    await fireEvent.keyDown(panel, { key: ']', altKey: true })
+    expect(navPos(container)).toBe('2 of 3')
+    await fireEvent.keyDown(panel, { key: '[', altKey: true })
+    expect(navPos(container)).toBe('1 of 3')
+  })
+
   it('[/] inside center pane do NOT navigate (valid source chars)', async () => {
     const { container } = render(MergePanel, { props: threeBlocks() })
     const center = container.querySelector('.merge-center')!
@@ -933,6 +944,21 @@ describe('MergePanel — takeBoth', () => {
     await fireEvent.keyDown(center, { key: 'b' })
     await fireEvent.click(container.querySelector('.btn-success')!)
     // Still theirs (seeded) — b was swallowed as editing, not takeBoth.
+    expect(onsave).toHaveBeenCalledWith('A\nimport Y\nC')
+  })
+
+  // Windows/Linux Alt+B arrives as key 'b' (Firefox's Bookmarks menu key):
+  // a chord must not edit the merge result. Alt+H (Help menu) must not cycle.
+  it('Alt+B does not take both; Alt+H does not cycle panes', async () => {
+    const onsave = vi.fn()
+    const { container } = render(MergePanel, { props: { ...props({ onsave }), sides: dueling } })
+    const panel = container.querySelector('.merge-panel')!
+    await fireEvent.keyDown(panel, { key: 'b', altKey: true })
+    await fireEvent.keyDown(panel, { key: 'h', altKey: true })
+    expect(container.querySelector('.merge-hidden')).toBeNull()
+    await fireEvent.keyDown(panel, { key: 'h' })
+    expect(container.querySelector('.merge-hidden')).not.toBeNull()
+    await fireEvent.click(container.querySelector('.btn-success')!)
     expect(onsave).toHaveBeenCalledWith('A\nimport Y\nC')
   })
 
