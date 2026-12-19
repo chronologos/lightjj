@@ -72,7 +72,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           # The pnpm version is pinned once, in frontend/package.json's
           # "packageManager" (Dependabot reads it too).
