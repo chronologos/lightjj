@@ -194,13 +194,16 @@ const VIEWS: ReadonlyArray<readonly [string, string]> = [
 //
 // Doc mode's comment box (select a word → 💬 Comment) closes on Escape before
 // doc mode does, focused or not (it asks first if a comment was typed). The
-// review-comment bubble needs no entry: it is a role="dialog".
+// review-comment bubble needs no entry: it is a role="dialog". Neither does
+// the command palette, but its submenus (Theme… ›) are a layer inside it:
+// Escape there goes back to the full list, same dialog, same empty input.
 //
 // Still unmodelled: MergePanel ignores Escape while a save is in flight, a
 // correct Escape that this list would see as changing nothing.
 const POPUPS: ReadonlyArray<readonly [string, string]> = [
   ["revset help", ".revset-help-popover"],
   ["doc comment box", ".doc-comment-bubble"],
+  ["palette submenu", ".palette-crumb"],
   ["review jump list", ".rj-dropdown"],
   ["bookmark picker", ".bm-set-modal"],
   // The description/commit editor (`e`/`c`, Describe). App's escape stack
