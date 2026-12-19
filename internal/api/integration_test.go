@@ -436,6 +436,31 @@ func TestIntegrationWorkspaces(t *testing.T) {
 	assert.True(t, hasDefault, "default workspace should exist")
 }
 
+// "New workspace" (no revision) starts the new workspace on the current @'s
+// parents, as jj did by default before 0.48. jj 0.48 changed its default to the
+// closest immutable ancestor of @, which in this remote-less repo is root, so
+// this fails there unless lightjj passes the revision itself.
+func TestIntegrationWorkspaceAddStartsOnWorkingCopyParents(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	writeFile(t, r.RepoDir, "a.txt", "a")
+	jjExec("describe", "-m", "commit A")
+	jjExec("new")
+
+	srv := NewServer(r, r.RepoDir) // local fs: the handler derives a sibling dir
+	w := apiPost(t, srv, "/api/workspace/add", map[string]any{"name": "second"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	parents := func(rev string) string {
+		return jjExec("log", "--ignore-working-copy", "--no-graph", "-r", rev,
+			"-T", `self.parents().map(|c| c.commit_id()).join(",")`)
+	}
+	assert.Equal(t, parents("@"), parents("second@"),
+		"new workspace should start on the same parents as the current @")
+	assert.FileExists(t, filepath.Join(filepath.Dir(r.RepoDir), filepath.Base(r.RepoDir)+"-second", "a.txt"))
+}
+
 func TestIntegrationRemotes(t *testing.T) {
 	r, _ := jjTestRepo(t)
 	t.Parallel()
@@ -757,6 +782,34 @@ func TestIntegrationBookmarkMove(t *testing.T) {
 		strings.HasPrefix(b.CommitId, commitB.Commit.CommitId),
 		"bookmark should point to commit B (got %s, want prefix of %s)",
 		b.CommitId, commitB.Commit.CommitId)
+}
+
+// Enter in the bookmark modal is an unconditional move: backwards and sideways
+// too. jj up to 0.47 refuses that without --allow-backwards; jj 0.48+ allows it
+// with a warning and treats the flag as a no-op. Same result on every version.
+func TestIntegrationBookmarkMoveBackwards(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	writeFile(t, r.RepoDir, "a.txt", "a")
+	jjExec("describe", "-m", "commit A")
+	jjExec("new", "-m", "commit B")
+	jjExec("bookmark", "set", "movable", "-r", "@")
+
+	srv := NewServer(r, "")
+	commitA := findRow(t, getLogRows(t, srv, ""), "commit A")
+
+	w := apiPost(t, srv, "/api/bookmark/move", map[string]any{
+		"revision": commitA.Commit.ChangeId,
+		"name":     "movable",
+	})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	b := findBookmark(t, getBookmarks(t, srv), "movable")
+	assert.True(t, strings.HasPrefix(commitA.Commit.CommitId, b.CommitId) ||
+		strings.HasPrefix(b.CommitId, commitA.Commit.CommitId),
+		"bookmark should point to commit A (got %s, want prefix of %s)",
+		b.CommitId, commitA.Commit.CommitId)
 }
 
 func TestIntegrationBookmarkForget(t *testing.T) {
