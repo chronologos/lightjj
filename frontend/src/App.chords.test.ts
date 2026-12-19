@@ -27,7 +27,7 @@ import { APP_VERSION } from './lib/version'
 
 // On document.body, as a real keypress with nothing focused: App's isInInput
 // needs an HTMLElement target, and the event bubbles to <svelte:window>.
-const press = (key: string, mods: { altKey?: boolean; shiftKey?: boolean } = {}) =>
+const press = (key: string, mods: { altKey?: boolean; ctrlKey?: boolean; shiftKey?: boolean } = {}) =>
   fireEvent.keyDown(document.body, { key, ...mods })
 const alt = (key: string) => press(key, { altKey: true })
 
@@ -140,5 +140,66 @@ describe('Option-typed symbols still reach their bindings', () => {
     await mountApp()
     await alt('}')
     await waitFor(() => qs('.message-text')?.textContent === 'No annotations on this revision')
+  })
+})
+
+// Windows implements AltGr as Ctrl+Alt, but while the physical AltGr key is
+// held on a layout that has one, Chrome and Firefox report every keydown
+// with ctrlKey/altKey cleared and getModifierState('AltGraph') set; a key
+// with no AltGr character arrives as its plain value (see isChord). Pressing
+// AltGr itself sends a synthesized ControlLeft keydown, then AltRight as key
+// 'AltGraph'. Replay that whole sequence: the modifier keydowns do nothing,
+// an AltGr-typed symbol lands, and AltGr + a letter stays a chord.
+describe('Windows AltGr: typed symbols land, letters chord', () => {
+  const altGr = async (key: string, code: string) => {
+    await fireEvent.keyDown(document.body, { key: 'Control', code: 'ControlLeft', ctrlKey: true })
+    await fireEvent.keyDown(document.body, { key: 'AltGraph', code: 'AltRight', modifierAltGraph: true } as KeyboardEventInit)
+    await fireEvent.keyDown(document.body, { key, code, modifierAltGraph: true } as KeyboardEventInit)
+    await fireEvent.keyUp(document.body, { key, code, modifierAltGraph: true } as KeyboardEventInit)
+    await fireEvent.keyUp(document.body, { key: 'AltGraph', code: 'AltRight', modifierAltGraph: true } as KeyboardEventInit)
+    await fireEvent.keyUp(document.body, { key: 'Control', code: 'ControlLeft' })
+  }
+
+  it("AltGr+Q (German '@') jumps to the working copy", async () => {
+    await mountApp()
+    await press('j')
+    await waitFor(() => selectedEntry() === '1')
+    await altGr('@', 'KeyQ')
+    await waitFor(() => selectedEntry() === '0')
+  })
+
+  it("AltGr+< (German '|') toggles split view, once", async () => {
+    await mountApp()
+    const before = config.splitView
+    await altGr('|', 'IntlBackslash')
+    expect(config.splitView).toBe(!before)
+  })
+
+  it("AltGr+9 (German '}') steps annotations", async () => {
+    await mountApp()
+    await altGr('}', 'Digit9')
+    await waitFor(() => qs('.message-text')?.textContent === 'No annotations on this revision')
+  })
+
+  // The physical AltGr key on a layout that has one (German) is different:
+  // while it is held, Chrome and Firefox report AltGraph and never Ctrl/Alt,
+  // whether or not the key types anything (Chromium events_win_utils.cc
+  // GetModifiersFromKeyState; Firefox KeyboardLayout.cpp
+  // ModifierKeyState::Update). AltGr+P types nothing on German, so it arrives
+  // as a bare 'p' with only AltGraph set — it must not push.
+  it('physical AltGr+P (German, types nothing) does not push', async () => {
+    await mountApp()
+    await altGr('p', 'KeyP')
+    await settle()
+    expect(count('gitPush')).toBe(0)
+  })
+
+  // Left Ctrl + left Alt that types nothing keeps both flags: a real chord,
+  // dropped like any other (Ctrl+Alt+P on a US layout must not run P's binding).
+  it('a real Ctrl+Alt+P is dropped', async () => {
+    await mountApp()
+    await press('p', { ctrlKey: true, altKey: true })
+    await settle()
+    expect(count('gitPush')).toBe(0)
   })
 })
