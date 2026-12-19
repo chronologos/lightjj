@@ -430,6 +430,12 @@ func TestTabClose_Unknown(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, w.Code)
 }
 
+// idleFireWait bounds the wait for an idle timer that SHOULD fire. It only
+// has to beat "never fires"; a tight bound (it was 100ms for a 10ms timer)
+// fails whenever the test binary is starved for that long, which happened
+// under go test ./... load.
+const idleFireWait = 5 * time.Second
+
 func TestTabManager_IdleShutdown_NoBrowserEverConnects(t *testing.T) {
 	// Arm-at-start: timer should fire even if no browser ever connects.
 	// Old code only armed in decSub() — a browser that never connected meant
@@ -438,7 +444,7 @@ func TestTabManager_IdleShutdown_NoBrowserEverConnects(t *testing.T) {
 	tm.SetIdleShutdown(10 * time.Millisecond)
 	select {
 	case <-tm.ShutdownCh:
-	case <-time.After(100 * time.Millisecond):
+	case <-time.After(idleFireWait):
 		t.Fatal("no shutdown — timer should arm at SetIdleShutdown, not wait for first decSub")
 	}
 }
@@ -482,7 +488,7 @@ func TestTabManager_IdleShutdown_CrossTab(t *testing.T) {
 	assert.Equal(t, 0, tm.totalSubs)
 	select {
 	case <-tm.ShutdownCh:
-	case <-time.After(100 * time.Millisecond):
+	case <-time.After(idleFireWait):
 		t.Fatal("ShutdownCh not closed after idle timeout")
 	}
 }
