@@ -17,6 +17,8 @@
 # Put the jj you want on PATH first (CI's e2e uses v0.40.0); the lightjj
 # binary must already be built (see run.sh's prereqs).
 #
+# Use a new or scratch results-dir: each run replaces <results-dir>/<run>.
+#
 # Output: <results-dir>/results.txt has one line per run
 #   <run> <clean|VIOLATION: names|NO TRACE> actions=<n> secs=<s>
 # and <results-dir>/<run>/ keeps the trace. Screenshots are kept only for
@@ -39,7 +41,7 @@ RESULTS="$(cd "$RESULTS" && pwd)"
 : > "$RESULTS/results.txt"
 
 one_run() {
-  local k=$1 fix="$FIXTURES/run$1" out="$RESULTS/$1" start rc status actions
+  local k=$1 fix="$FIXTURES/run$1" out="$RESULTS/$1" start rc status actions names
   start=$(date +%s)
   FIXTURE="$fix" PORT=$((BASE_PORT + k)) OUT="$out" DURATION="$DURATION" SPEC="$SPEC" \
     BOMBADIL_FLAGS="${BOMBADIL_FLAGS:---no-sandbox}" \
@@ -52,7 +54,8 @@ one_run() {
   fi
   case $rc in
     0) status=clean; rm -rf "$out/screenshots" ;;
-    1) status="VIOLATION: $(jq -r 'select(.violations != []) | .violations[].name' "$out/trace.jsonl" 2>/dev/null | sort -u | tr '\n' ' ')" ;;
+    1) names=$(jq -r 'select(.violations != []) | .violations[].name' "$out/trace.jsonl" 2>/dev/null | sort -u | tr '\n' ' ')
+       status="VIOLATION: ${names:-(none named, run.sh failed: see $k.log)}" ;;
     *) status="NO TRACE (run.sh exit $rc)" ;;
   esac
   echo "$k $status actions=$actions secs=$(( $(date +%s) - start ))" >> "$RESULTS/results.txt"

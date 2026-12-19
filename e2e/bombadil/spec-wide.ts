@@ -117,8 +117,10 @@ export const dblRows = actions(() =>
   rowCenters.current.map((point, i) => ({ DoubleClick: { name: `dbl-${i}`, point, delayMillis: 20 } }))
 );
 
-// Dismiss weighted up: warnings and errors stay until ✕, and with a pool this
-// wide messageBarDismissable's 15 s window otherwise expires on chance alone.
+// These weights apply only INSIDE this generator. Bombadil 0.6 picks among all
+// exported generators equally (~19 here, every sub-generator included), so
+// each is drawn about 1 time in 19 whatever its weight, and this list only
+// tilts that one extra branch. See the README's "Action weights".
 export const lightjjActions = weighted([
   [30, escapeKeys],
   [25, navKeys],

@@ -37,22 +37,27 @@ OUT="${OUT:-$HERE/out}"
 SPEC="${SPEC:-spec.ts}"
 case "$SPEC" in /*) ;; *) SPEC="$HERE/$SPEC" ;; esac
 
+# --- isolated home ---------------------------------------------------------
+# fixture.sh's jj and the lightjj server run with their own HOME *and*
+# XDG_CONFIG_HOME: lightjj (os.UserConfigDir) and jj both prefer
+# XDG_CONFIG_HOME when it is set, so HOME alone left a developer's real
+# lightjj state.json (open tabs → this fixture), config.json (the fuzzer's
+# theme toggle) and jj's per-repo entries to be written on every run.
+# Set per command, not exported: bombadil keeps the real HOME (browser cache).
+# The home sits BESIDE the repo, never inside it: inside, every file written
+# there was snapshotted into the fixture's working-copy commit.
+FIXTURE_HOME="$FIXTURE-home"
+rm -rf "$FIXTURE_HOME"
+mkdir -p "$FIXTURE_HOME/.config"
+
 # --- fixture -------------------------------------------------------------
-"$HERE/fixture.sh" "$FIXTURE"
+HOME="$FIXTURE_HOME" XDG_CONFIG_HOME="$FIXTURE_HOME/.config" "$HERE/fixture.sh" "$FIXTURE"
 
 # --- server --------------------------------------------------------------
 # --no-watch + --snapshot-interval 0: no background refresh/snapshots to
-# race Bombadil's timing. HOME override: lightjj reads os.UserConfigDir()
-# for tab persistence + annotations; without isolation the user's real
-# open tabs leak into the fixture's tab list. The home sits BESIDE the repo,
-# never inside it: inside, every file lightjj and jj write there (config.json,
-# state.json, annotations, jj's per-repo metadata) was snapshotted into the
-# fixture's working-copy commit: @ (the row selected at mount) showed
-# lightjj's own files instead of the fixture's, and grew more mid-run.
-FIXTURE_HOME="$FIXTURE-home"
-rm -rf "$FIXTURE_HOME"
-mkdir -p "$FIXTURE_HOME"
-HOME="$FIXTURE_HOME" "$ROOT/lightjj" \
+# race Bombadil's timing.
+# Inline env, not a wrapper function: SERVER_PID must be lightjj's own PID.
+HOME="$FIXTURE_HOME" XDG_CONFIG_HOME="$FIXTURE_HOME/.config" "$ROOT/lightjj" \
   -R "$FIXTURE" \
   --addr "localhost:$PORT" \
   --no-browser \

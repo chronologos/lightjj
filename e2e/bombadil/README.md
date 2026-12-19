@@ -33,6 +33,12 @@ LANES=3 RUNS=12 DURATION=300 SPEC=spec-wide.ts ./soak.sh /tmp/soak-wide
 - `results.txt` lists one line per run. Each run stops at its first violation and keeps its trace and screenshots. Replay one with the `--reproduce` command at the end of `<run>.log`.
 - To fuzz another jj version, put it first on `PATH`.
 
+## Action weights
+
+Bombadil uses every property **and every action generator** that the top-level spec exports, and picks among the generators equally. Both specs export each sub-generator (`escapeKeys`, `navKeys`, `clickRows`, …) as well as the `weighted([...])` `lightjjActions`. So each sub-generator is drawn about once per N actions (N = the number of exported generators: 13 in `spec.ts`, about 19 in `spec-wide.ts`), and the weights only shape the one `lightjjActions` branch. The traces confirm it: in a wide run, viewport changes (weight 1) were 16 of 298 actions.
+
+Making the weights real means exporting only `lightjjActions`, for example by moving the sub-generators into a module the specs import but don't re-export. That changes the mix CI's 60-second run draws from: Escape would be drawn far more often, while `s` (split), input clicks and Enter would be drawn far less. So it needs its own check that the known traps (for example #53 reverted) are still caught. It hasn't been done.
+
 ## Triage
 
 A violation is a counterexample, but not always a product bug. Before fixing anything, look at the screenshots of the states around it (`jq -r '.state.screenshot' <run>/trace.jsonl`) and decide which of these it is:
