@@ -20,6 +20,16 @@ until out=$(nix build --no-link .# 2>&1); do
   got=$(sed -nE '\#got:[[:space:]]+sha256-#{s#.*got:[[:space:]]+(sha256-[A-Za-z0-9+/=]+).*#\1#p;q;}' <<<"$out")
   if [ -z "$spec" ] || [ -z "$got" ] || ! grep -qF "$spec" flake.nix || [ "$fixes" -ge 2 ]; then
     printf '%s\n' "$out" | tail -50
+    # nix's error keeps only the last 25 lines of the failed build, which
+    # usually cuts off the name of a failing test. Print the whole log.
+    drv=$(sed -nE 's#.*nix log (/nix/store/[^[:space:]]+\.drv).*#\1#p' <<<"$out" | head -n 1)
+    if [ -n "$drv" ]; then
+      log=$(nix log "$drv" 2>&1) || true
+      grep -E -- '--- FAIL|^FAIL|^panic:' <<<"$log" || true
+      echo "::group::Full build log of $drv"
+      printf '%s\n' "$log"
+      echo "::endgroup::"
+    fi
     echo "::error::nix build failed for a reason other than a stale hash in flake.nix"
     exit 1
   fi
