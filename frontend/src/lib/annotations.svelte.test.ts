@@ -687,6 +687,8 @@ describe('file-level annotations + reviewed markers', () => {
     lineContent: 'x', comment: 'c', severity: 'suggestion',
     createdAt: 0, createdAtCommitId: 'abc', status: 'open', ...over,
   })
+  // The displayed revision every load('xyz', 'abc') below corresponds to.
+  const AT = { changeId: 'xyz', commitId: 'abc' }
 
   it('isReviewedMarker: lineNum=0 + reviewed + empty comment only', () => {
     expect(isReviewedMarker(mk({ lineNum: FILE_LEVEL, severity: 'reviewed', comment: '' }))).toBe(true)
@@ -719,9 +721,9 @@ describe('file-level annotations + reviewed markers', () => {
 
     expect(store.forFile('a.go').map(a => a.id)).toEqual(['r1', 'n1'])
     expect(store.forFile('c.go')).toEqual([])
-    expect(store.isReviewed('a.go')).toBe(true)
-    expect(store.isReviewed('b.go')).toBe(true)
-    expect(store.isReviewed('c.go')).toBe(false)
+    expect(store.reviewState('a.go', AT)).toBe('reviewed')
+    expect(store.reviewState('b.go', AT)).toBe('reviewed')
+    expect(store.reviewState('c.go', AT)).toBe('none')
   })
 
   it('setReviewed(true) adds marker; (false) removes; idempotent', async () => {
@@ -731,7 +733,7 @@ describe('file-level annotations + reviewed markers', () => {
     const ctx = { changeId: 'xyz', createdAtCommitId: 'abc' }
 
     await store.setReviewed('a.go', true, ctx)
-    expect(store.isReviewed('a.go')).toBe(true)
+    expect(store.reviewState('a.go', AT)).toBe('reviewed')
     expect(mockSave).toHaveBeenCalledWith(expect.objectContaining({
       filePath: 'a.go', lineNum: FILE_LEVEL, severity: 'reviewed', comment: '',
     }))
@@ -741,7 +743,7 @@ describe('file-level annotations + reviewed markers', () => {
     expect(mockSave).not.toHaveBeenCalled()
 
     await store.setReviewed('a.go', false, ctx)
-    expect(store.isReviewed('a.go')).toBe(false)
+    expect(store.reviewState('a.go', AT)).not.toBe('reviewed')
     expect(mockDelete).toHaveBeenCalledTimes(1)
   })
 
@@ -796,11 +798,11 @@ describe('file-level annotations + reviewed markers', () => {
     mockDelete.mockResolvedValue(undefined)
     const store = createAnnotationStore()
     await store.load('xyz', 'abc')
-    expect(store.isReviewed('a.go')).toBe(true)
+    expect(store.reviewState('a.go', AT)).toBe('reviewed')
 
     await store.setReviewed('a.go', false, { changeId: 'xyz', createdAtCommitId: 'abc' })
     expect(mockDelete).toHaveBeenCalledTimes(2)
-    expect(store.isReviewed('a.go')).toBe(false)
+    expect(store.reviewState('a.go', AT)).not.toBe('reviewed')
   })
 
   it('setReviewed: rejects → reviewBusy cleared (next attempt not perma-dropped)', async () => {
@@ -811,7 +813,7 @@ describe('file-level annotations + reviewed markers', () => {
     const ctx = { changeId: 'xyz', createdAtCommitId: 'abc' }
 
     await expect(store.setReviewed('a.go', true, ctx)).rejects.toThrow('net')
-    expect(store.isReviewed('a.go')).toBe(false) // rolled back
+    expect(store.reviewState('a.go', AT)).not.toBe('reviewed') // rolled back
 
     mockSave.mockImplementationOnce(async (a: Annotation) => a)
     expect(await store.setReviewed('a.go', true, ctx)).toBe(true) // not stuck
@@ -837,12 +839,12 @@ describe('file-level annotations + reviewed markers', () => {
     const pA = store.setReviewed('a.go', true, ctx)
     const pB = store.setReviewed('b.go', true, ctx)
     // Optimistic: both already in list before any save resolves
-    expect(store.isReviewed('a.go')).toBe(true)
-    expect(store.isReviewed('b.go')).toBe(true)
+    expect(store.reviewState('a.go', AT)).toBe('reviewed')
+    expect(store.reviewState('b.go', AT)).toBe('reviewed')
     resB(mk({})); resA(mk({}))
     await pA; await pB
-    expect(store.isReviewed('a.go')).toBe(true) // NOT dropped by B's completion
-    expect(store.isReviewed('b.go')).toBe(true)
+    expect(store.reviewState('a.go', AT)).toBe('reviewed') // NOT dropped by B's completion
+    expect(store.reviewState('b.go', AT)).toBe('reviewed')
   })
 
   it('setReviewed: concurrent calls for same path → second is dropped', async () => {
@@ -858,5 +860,91 @@ describe('file-level annotations + reviewed markers', () => {
     resolve(mk({ id: 'x' }))
     await p1; await p2
     expect(mockSave).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('reviewed markers go stale on any rewrite (commit_id change)', () => {
+  beforeEach(() => {
+    mockAnnotations.mockReset()
+    mockSave.mockReset()
+    mockDelete.mockReset()
+    mockSave.mockImplementation(async (a: Annotation) => a)
+    mockDelete.mockResolvedValue(undefined)
+  })
+
+  const marker = (over: Partial<Annotation>): Annotation => ({
+    id: 'm', changeId: 'xyz', filePath: 'a.go', lineNum: FILE_LEVEL,
+    lineContent: '', comment: '', severity: 'reviewed',
+    createdAt: 0, createdAtCommitId: 'c1', status: 'open', ...over,
+  })
+
+  it('reviewState is relative to the DISPLAYED commit_id, not the loaded one', async () => {
+    mockAnnotations.mockResolvedValue([marker({})])
+    const store = createAnnotationStore()
+    await store.load('xyz', 'c1')
+    expect(store.reviewState('a.go', { changeId: 'xyz', commitId: 'c1' })).toBe('reviewed')
+    // Squash rewrote the change: the diff shows c2 before load() re-runs —
+    // the check must drop right away.
+    expect(store.reviewState('a.go', { changeId: 'xyz', commitId: 'c2' })).toBe('stale')
+    // jj undo back to c1 → the stored marker counts again.
+    expect(store.reviewState('a.go', { changeId: 'xyz', commitId: 'c1' })).toBe('reviewed')
+    expect(store.reviewState('b.go', { changeId: 'xyz', commitId: 'c2' })).toBe('none')
+  })
+
+  it('stale never leaks into another change (loaded set belongs to the previous one)', async () => {
+    mockAnnotations.mockResolvedValue([marker({})])
+    const store = createAnnotationStore()
+    await store.load('xyz', 'c1')
+    expect(store.reviewState('a.go', { changeId: 'other', commitId: 'o1' })).toBe('none')
+  })
+
+  it('a marker without a baseline commit_id is stale', async () => {
+    mockAnnotations.mockResolvedValue([marker({ createdAtCommitId: '' })])
+    const store = createAnnotationStore()
+    await store.load('xyz', 'c1')
+    expect(store.reviewState('a.go', { changeId: 'xyz', commitId: 'c1' })).toBe('stale')
+  })
+
+  it('checking a stale file replaces the old marker', async () => {
+    mockAnnotations.mockResolvedValue([marker({ id: 'old' })])
+    const store = createAnnotationStore()
+    await store.load('xyz', 'c2')
+    const at = { changeId: 'xyz', commitId: 'c2' }
+
+    expect(await store.setReviewed('a.go', true, { changeId: 'xyz', createdAtCommitId: 'c2' })).toBe(true)
+    expect(store.reviewState('a.go', at)).toBe('reviewed')
+    expect(mockSave).toHaveBeenCalledWith(expect.objectContaining({ createdAtCommitId: 'c2', severity: 'reviewed' }))
+    expect(mockDelete).toHaveBeenCalledWith('xyz', 'old')
+    expect(store.list.map(a => a.id)).not.toContain('old')
+  })
+
+  it('a failed cleanup of the old marker keeps the new check', async () => {
+    mockAnnotations.mockResolvedValue([marker({ id: 'old' })])
+    mockDelete.mockRejectedValue(new Error('net'))
+    const store = createAnnotationStore()
+    await store.load('xyz', 'c2')
+
+    expect(await store.setReviewed('a.go', true, { changeId: 'xyz', createdAtCommitId: 'c2' })).toBe(true)
+    expect(store.reviewState('a.go', { changeId: 'xyz', commitId: 'c2' })).toBe('reviewed')
+  })
+
+  it('a failed save restores the stale marker', async () => {
+    mockAnnotations.mockResolvedValue([marker({ id: 'old' })])
+    mockSave.mockRejectedValueOnce(new Error('net'))
+    const store = createAnnotationStore()
+    await store.load('xyz', 'c2')
+
+    await expect(store.setReviewed('a.go', true, { changeId: 'xyz', createdAtCommitId: 'c2' })).rejects.toThrow('net')
+    expect(store.reviewState('a.go', { changeId: 'xyz', commitId: 'c2' })).toBe('stale')
+    expect(mockDelete).not.toHaveBeenCalled()
+  })
+
+  it('unchecking a stale file is a no-op (it already shows unchecked)', async () => {
+    mockAnnotations.mockResolvedValue([marker({ id: 'old' })])
+    const store = createAnnotationStore()
+    await store.load('xyz', 'c2')
+
+    expect(await store.setReviewed('a.go', false, { changeId: 'xyz', createdAtCommitId: 'c2' })).toBe(false)
+    expect(mockDelete).not.toHaveBeenCalled()
   })
 })

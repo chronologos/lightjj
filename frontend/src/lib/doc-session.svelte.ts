@@ -23,6 +23,7 @@ import { apiErrorCode } from './api-error'
 import { api as sharedApi, type DocComment, type FileWriteGuard } from './api'
 import { bindTab } from './tab-scope'
 import { detectEol, notUtf8Message, withEol } from './eol'
+import { newId } from './uuid'
 
 /** Session-local placement for one comment id (not persisted). */
 type Placement = { from?: number; to?: number; orphaned: boolean }
@@ -266,7 +267,7 @@ export function createDocSession(
     const tm = buildTextMap(doc)
     const anchor = captureAnchor(tm.text, tm.toText(from), tm.toText(to))
     const c: DocComment = {
-      id: crypto.randomUUID(),
+      id: newId(),
       filePath,
       parentId,
       anchor,
