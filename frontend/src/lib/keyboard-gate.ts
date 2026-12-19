@@ -21,8 +21,9 @@ export type ActiveView = 'log' | 'branches' | 'merge' | 'doc'
  *  letter or digit is that character. Alt + an ASCII letter or digit is a
  *  chord: Option never types one (Option+F is `ƒ`, Option+U a dead key),
  *  while on Windows and Linux Alt leaves the key alone — Alt+P arrives as
- *  `p` and would push. Alt + a named key (Enter, ArrowLeft, Dead) is a
- *  chord too; no layout types those.
+ *  `p` and would push. Alt+Space is a chord for the same reason (Option+
+ *  Space types a no-break space, never ' '). Alt + a named key (Enter,
+ *  ArrowLeft, Dead) is a chord too; no layout types those.
  *
  *  Known gap: on Windows/Linux, Alt+`[` arrives as `[` and still steps a
  *  hunk — indistinguishable from Option-typed `[` without sniffing the
@@ -31,7 +32,7 @@ export type ActiveView = 'log' | 'branches' | 'merge' | 'doc'
 export function isChord(e: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' | 'altKey'>): boolean {
   if (e.ctrlKey || e.metaKey) return true
   if (!e.altKey) return false
-  const typedSymbol = [...e.key].length === 1 && !/^[a-z0-9]$/i.test(e.key)
+  const typedSymbol = [...e.key].length === 1 && !/^[a-z0-9 ]$/i.test(e.key)
   return !typedSymbol
 }
 

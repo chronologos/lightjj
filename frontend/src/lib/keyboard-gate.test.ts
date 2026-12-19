@@ -199,6 +199,8 @@ describe('isChord', () => {
     // Alt + a named key: no layout types these.
     ['Enter', { altKey: true }, true], ['ArrowLeft', { altKey: true }, true],
     ['Escape', { altKey: true }, true], ['Dead', { altKey: true }, true],
+    // Alt+Space: Option+Space types a no-break space, so ' ' with Alt is a chord.
+    [' ', { altKey: true }, true], [' ', {}, false], ['\u00a0', { altKey: true }, false],
     // Alt + a symbol: Option-typed on macOS (German Option+L, Option+5..9).
     ['@', { altKey: true }, false], ['[', { altKey: true }, false], [']', { altKey: true }, false],
     ['{', { altKey: true }, false], ['}', { altKey: true }, false], ['|', { altKey: true }, false],

@@ -177,6 +177,9 @@
     // Nav (j/k/arrows), Enter, Escape, '/' route through the cursor factory.
     if (cursor.handleKey(e)) return
     if (inputFocused) return
+    // No chords for h/l or the hotkeys: they bubble for global shortcuts
+    // like Cmd+K.
+    if (isChord(e)) return
     switch (e.key) {
       case 'ArrowLeft':
       case 'h':
@@ -187,9 +190,7 @@
         if (remotes.length > 1) { e.preventDefault(); cycleRemote(1) }
         return
       default: {
-        // Single-char hotkey — fires immediately. No modifier keys (they bubble
-        // for global shortcuts like Cmd+K).
-        if (isChord(e)) break
+        // Single-char hotkey — fires immediately.
         const op = hotkeyMap.get(e.key)
         if (op) {
           e.preventDefault()

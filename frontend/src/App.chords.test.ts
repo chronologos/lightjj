@@ -83,6 +83,14 @@ describe('Alt + letter is a chord, not the letter', () => {
     expect(config.theme).toBe('light')
   })
 
+  it('log view: Alt+Space does not check the revision', async () => {
+    await mountApp()
+    await alt(' ')
+    expect(qs('.graph-row.checked')).toBeNull()
+    await press(' ')
+    await waitFor(() => qs('.graph-row[data-entry="0"].checked') !== null)
+  })
+
   it('log view: Alt+Shift+R does not enter rebase mode', async () => {
     await mountApp()
     await press('R', { altKey: true, shiftKey: true })
