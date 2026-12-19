@@ -214,26 +214,54 @@ describe('isChord', () => {
   ] as const)('%s %o → %s', (key, mods, want) => {
     expect(k(key, mods)).toBe(want)
   })
+
+  // AltGraph (Windows AltGr, Linux ISO_Level3_Shift) follows the Alt rule.
+  const ag = (key: string) => isChord({
+    key, ctrlKey: false, metaKey: false, altKey: false,
+    getModifierState: (m: string) => m === 'AltGraph',
+  })
+  it.each([
+    // German AltGr+Q/8/9/<, AltGr+E: the typed symbol, not a chord.
+    ['@', false], ['[', false], ['}', false], ['|', false], ['€', false], ['ł', false],
+    // Physical AltGr + a key that types nothing arrives as the bare key.
+    ['p', true], ['P', true], ['4', true], [' ', true], ['Enter', true], ['Dead', true],
+  ] as const)('AltGraph + %s → %s', (key, want) => {
+    expect(ag(key)).toBe(want)
+  })
 })
 
 // CLAUDE.md: chords go through isChord, never a re-spelled
 // `e.ctrlKey || e.metaKey || e.altKey` (#99's bookmark guards were written
 // that way while isChord was in review, and drifted from it).
 describe('no re-spelled chord checks', () => {
-  // Three modifier flags OR-ed together, in any order, on any event name.
-  const respelled = /\w+\.(?:ctrlKey|metaKey|altKey)\s*\|\|\s*\w+\.(?:ctrlKey|metaKey|altKey)\s*\|\|\s*\w+\.(?:ctrlKey|metaKey|altKey)/
+  // Ctrl, ⌘ and Alt OR-ed together (any order, any event name), or the
+  // negated AND form. Not a negated first flag (`!e.ctrlKey || e.metaKey ||
+  // e.altKey || e.shiftKey` is App's "Ctrl alone" check), and not a fourth
+  // `|| shiftKey` ("any modifier", a different question).
+  const F = String.raw`\w+\.(?:ctrlKey|metaKey|altKey)`
+  const respelled = [
+    new RegExp(String.raw`(?<![!\w.])${F}\s*\|\|\s*${F}\s*\|\|\s*${F}(?!\s*\|\|\s*\w+\.shiftKey)`),
+    new RegExp(String.raw`!${F}\s*&&\s*!${F}\s*&&\s*!${F}(?!\s*&&\s*!\w+\.shiftKey)`),
+  ]
+  const isRespelled = (src: string) => respelled.some(r => r.test(src))
   const sources = readdirSync('src', { recursive: true })
     .filter(f => /\.(svelte|ts)$/.test(f) && !/\.test\.ts$/.test(f))
 
-  it('the pattern catches the spelling it bans, and only that', () => {
-    expect(respelled.test('if (e.ctrlKey || e.metaKey || e.altKey) return')).toBe(true)
-    expect(respelled.test('if (ev.altKey || ev.ctrlKey || ev.metaKey) return')).toBe(true)
-    expect(respelled.test('if (e.metaKey || e.ctrlKey) return')).toBe(false)
+  it.each([
+    ['if (e.ctrlKey || e.metaKey || e.altKey) return', true],
+    ['if (ev.altKey || ev.ctrlKey || ev.metaKey) return', true],
+    ['if (!e.ctrlKey && !e.metaKey && !e.altKey) act()', true],
+    ['if (e.metaKey || e.ctrlKey) return', false],
+    ['if (!e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return false', false],
+    ['if (!e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return false', false],
+    ['if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return', false],
+  ] as const)('pattern: %s → %s', (src, want) => {
+    expect(isRespelled(src)).toBe(want)
   })
 
   it('no source re-spells isChord', () => {
     expect(sources).toContain('App.svelte')
-    const offenders = sources.filter(f => respelled.test(readFileSync(`src/${f}`, 'utf8')))
+    const offenders = sources.filter(f => isRespelled(readFileSync(`src/${f}`, 'utf8')))
     expect(offenders).toEqual([])
   })
 })
