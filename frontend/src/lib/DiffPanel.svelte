@@ -485,9 +485,8 @@
     lineContext: { filePath: string; lineNum: number; side: DiffSide; lineContent: string; changeId: string; createdAtCommitId: string } | null
     draft?: { comment: string; severity: AnnotationSeverity }
   }
-  let annBubble = $state<AnnotationBubbleState>({
-    open: false, x: 0, y: 0, editing: null, lineContext: null,
-  })
+  const CLOSED_BUBBLE: AnnotationBubbleState = { open: false, x: 0, y: 0, editing: null, lineContext: null }
+  let annBubble = $state<AnnotationBubbleState>({ ...CLOSED_BUBBLE })
   function fileShowsSplit(path: string): boolean {
     return showsSplit({
       splitView: hunkReview ? false : splitView,
@@ -545,6 +544,17 @@
     return () => { h.dispose(); if (annUnsaved === h) annUnsaved = null }
   })
   const confirmCloseAnnotation = () => annUnsaved?.confirmDiscard() ?? true
+
+  /** ⧉ Merge takes over .panel-content, unmounting the inline composer with the
+   *  file editors — but annBubble outlived it, so cancelling Merge brought back a
+   *  draft the user had just agreed to discard (startMerge asks 'selection',
+   *  which covers the comment). The comment closes with the editors Merge
+   *  clears. Only when Merge opened: declined, failed and the raw-editor
+   *  fallback leave the diff, and the composer, in place. */
+  async function startMerge(path: string) {
+    await fileActions.startMerge(path)
+    if (fileActions.mergingPath === path) annBubble = { ...CLOSED_BUBBLE }
+  }
 
   // The mounted composer, inline or popup (one at a time); nulled on unmount.
   let commentBubble: AnnotationBubble | undefined = $state()
@@ -1298,7 +1308,7 @@
     annNavIdx = -1
     annNavId = null
     annListOpen = false
-    annBubble = { open: false, x: 0, y: 0, editing: null, lineContext: null }
+    annBubble = { ...CLOSED_BUBBLE }
     symbolHover.clear()
     if (searchOpen) { searchQuery = ''; currentMatchIdx = 0 }
 
@@ -2039,7 +2049,7 @@
             imageRevision={previewCommitId}
             imageBaseRevision={imageBase.rev}
             imageBaseNote={imageBase.note}
-            onmerge={canMutateFiles ? fileActions.startMerge : undefined}
+            onmerge={canMutateFiles ? startMerge : undefined}
             onresolveconflict={canMutateFiles ? fileActions.quickResolve : undefined}
             ondiscard={canMutateFiles && !conflictOnly ? fileActions.discardFile : undefined}
             onsavefile={fileActions.saveFile}
