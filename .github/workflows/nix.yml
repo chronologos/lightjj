@@ -52,7 +52,7 @@ jobs:
         if: failure() && github.event_name != 'pull_request'
         run: |
           grep -qs 'hash mismatch in fixed-output derivation' "$RUNNER_TEMP/build.log" || exit 0
-          msg="flake.nix's dependency hashes are stale for this commit. If it changed go.mod, go.sum, frontend/pnpm-lock.yaml, frontend/package.json or flake.lock, the Update Nix hashes workflow is committing new hashes now and then re-runs this check on its commit; that run is the result that counts. Otherwise, run Update Nix hashes by hand."
+          msg="flake.nix's dependency hashes are stale for this commit. After a change to go.mod, go.sum, frontend/pnpm-lock.yaml, frontend/package.json or flake.lock, the Update Nix hashes workflow commits new hashes and then runs this check again on its commit; that later run is the result that counts. If none follows, run Update Nix hashes by hand."
           echo "::error title=Stale Nix hashes (expected after a dependency merge)::$msg"
           echo "$msg" >> "$GITHUB_STEP_SUMMARY"
 

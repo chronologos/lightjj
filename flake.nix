@@ -72,7 +72,7 @@
             pname = "lightjj";
             inherit version src;
 
-            vendorHash = "sha256-MB96yW6R4/8L38/+FbmqlpBDcXTzZE9GPipdBwME4Jw=";
+            vendorHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
             env.CGO_ENABLED = "0";
 
