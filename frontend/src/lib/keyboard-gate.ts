@@ -25,10 +25,21 @@ export type ActiveView = 'log' | 'branches' | 'merge' | 'doc'
  *  Space types a no-break space, never ' '). Alt + a named key (Enter,
  *  ArrowLeft, Dead) is a chord too; no layout types those.
  *
+ *  AltGr needs no case. Windows implements it as Ctrl+Alt, but when that
+ *  types a character (German AltGr+Q = `@`, AltGr+8 = `[`) Chrome 67+ and
+ *  Firefox 63+ clear ctrlKey and altKey on the event and report
+ *  getModifierState('AltGraph') instead (UI Events; Chromium
+ *  platform_key_map_win.cc ReplaceControlAndAltWithAltGraph; Mozilla bug
+ *  900750). The symbol arrives modifier-free, like a plain key. Ctrl+Alt
+ *  that types nothing (any key on a US layout) keeps both flags: a chord.
+ *  (Where Ctrl+Alt+key does type a character, Windows itself can't tell it
+ *  from AltGr, so German Ctrl+Alt+Q is `@` too.)
+ *  Don't add a ctrlKey && altKey "AltGr" exception — that only lets real
+ *  Ctrl+Alt chords through.
+ *
  *  Known gap: on Windows/Linux, Alt+`[` arrives as `[` and still steps a
  *  hunk — indistinguishable from Option-typed `[` without sniffing the
- *  platform, and harmless. Windows AltGr arrives as Ctrl+Alt, so it chords
- *  through ctrlKey (AltGr-typed `@` doesn't reach App, before or after). */
+ *  platform, and harmless. */
 export function isChord(e: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' | 'altKey'>): boolean {
   if (e.ctrlKey || e.metaKey) return true
   if (!e.altKey) return false

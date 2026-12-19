@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest'
+import { readdirSync, readFileSync } from 'node:fs'
 import { routeKeydown, isChord, type GateCtx, type GateHandlers } from './keyboard-gate'
 
 // Spy-handler harness: each handler records its name when called. `handled`
@@ -194,6 +195,10 @@ describe('isChord', () => {
     // Ctrl and ⌘ always are, whatever the key.
     ['p', { ctrlKey: true }, true], ['k', { metaKey: true }, true], ['[', { metaKey: true }, true],
     ['Enter', { ctrlKey: true }, true],
+    // Ctrl+Alt that types nothing (Ctrl+Alt+[ on a US layout) keeps both
+    // flags: a chord. AltGr-typed symbols arrive with neither — see the
+    // Windows AltGr tests in App.chords.test.ts.
+    ['[', { ctrlKey: true, altKey: true }, true], ['@', { ctrlKey: true, altKey: true }, true],
     // Alt + an ASCII letter or digit: Windows/Linux Alt+P arrives as 'p'.
     ['p', { altKey: true }, true], ['U', { altKey: true }, true], ['4', { altKey: true }, true],
     // Alt + a named key: no layout types these.
@@ -208,5 +213,27 @@ describe('isChord', () => {
     ['ƒ', { altKey: true }, false], ['π', { altKey: true }, false],
   ] as const)('%s %o → %s', (key, mods, want) => {
     expect(k(key, mods)).toBe(want)
+  })
+})
+
+// CLAUDE.md: chords go through isChord, never a re-spelled
+// `e.ctrlKey || e.metaKey || e.altKey` (#99's bookmark guards were written
+// that way while isChord was in review, and drifted from it).
+describe('no re-spelled chord checks', () => {
+  // Three modifier flags OR-ed together, in any order, on any event name.
+  const respelled = /\w+\.(?:ctrlKey|metaKey|altKey)\s*\|\|\s*\w+\.(?:ctrlKey|metaKey|altKey)\s*\|\|\s*\w+\.(?:ctrlKey|metaKey|altKey)/
+  const sources = readdirSync('src', { recursive: true })
+    .filter(f => /\.(svelte|ts)$/.test(f) && !/\.test\.ts$/.test(f))
+
+  it('the pattern catches the spelling it bans, and only that', () => {
+    expect(respelled.test('if (e.ctrlKey || e.metaKey || e.altKey) return')).toBe(true)
+    expect(respelled.test('if (ev.altKey || ev.ctrlKey || ev.metaKey) return')).toBe(true)
+    expect(respelled.test('if (e.metaKey || e.ctrlKey) return')).toBe(false)
+  })
+
+  it('no source re-spells isChord', () => {
+    expect(sources).toContain('App.svelte')
+    const offenders = sources.filter(f => respelled.test(readFileSync(`src/${f}`, 'utf8')))
+    expect(offenders).toEqual([])
   })
 })
