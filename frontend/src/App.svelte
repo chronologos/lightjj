@@ -80,7 +80,7 @@
   import { withRenameSources } from './lib/diff-parser'
   import { apiErrorCode } from './lib/api-error'
   import { notUtf8Message } from './lib/eol'
-  import { createUnsaved, provideUnsaved } from './lib/unsaved'
+  import { createUnsaved, provideUnsaved, type UnsavedHandle } from './lib/unsaved'
   import { hunkKey, fileSelectionState, planHunkSpec, resolvePlan, normalizeFileType } from './lib/hunk-apply'
   import type { PaletteCommand } from './lib/CommandPalette.svelte'
   import StatusBar from './lib/StatusBar.svelte'
@@ -241,7 +241,6 @@
   function cancelDescEdit() {
     if (descUnsaved.confirmDiscard()) descEdit = null
   }
-  unsaved.register({ label: () => docFilePath ?? 'the document', lostOn: 'view', dirty: () => docSession?.dirty ?? false })
   $effect(() => {
     const onUnload = (e: BeforeUnloadEvent) => { if (unsaved.any('tab')) e.preventDefault() }
     addEventListener('beforeunload', onUnload)
@@ -533,6 +532,32 @@
   $effect(() => {
     if (docCommentDraft) tick().then(() => docCommentDraftEl?.focus())
   })
+
+  // Doc mode's two edit buffers register for as long as each exists: the
+  // document for its session, the comment box for each opening. A registration
+  // that outlived its buffer kept the registry's "the user agreed to discard"
+  // mark, so after one accepted prompt every later session closed unasked.
+  $effect(() => {
+    const s = docSession
+    if (!s) return
+    const h = unsaved.register({ label: () => docFilePath ?? 'the document', lostOn: 'view', dirty: () => s.dirty })
+    return () => h.dispose()
+  })
+  let docCommentUnsaved: UnsavedHandle | null = null
+  $effect(() => {
+    if (!docCommentDraft) return
+    const h = unsaved.register({ label: () => 'the doc comment', lostOn: 'view', dirty: () => docCommentDraftBody.trim() !== '' })
+    docCommentUnsaved = h
+    return () => { h.dispose(); if (docCommentUnsaved === h) docCommentUnsaved = null }
+  })
+  /** Every way out of the comment box short of Add (Cancel, Escape in it or
+   *  elsewhere in doc mode, a new selection's 💬 Comment) asks before dropping
+   *  typed text. False = kept. */
+  function cancelDocComment(): boolean {
+    if (docCommentUnsaved && !docCommentUnsaved.confirmDiscard()) return false
+    docCommentDraft = null
+    return true
+  }
 
   function submitDocComment() {
     const body = docCommentDraftBody.trim()
@@ -3107,7 +3132,8 @@
           if (conflictQueueRef?.handleKeydown(e)) { e.preventDefault(); return true }
           return false
         },
-        docEscape: () => { closeDocView(); e.preventDefault() },
+        // One Escape closes one layer: an open comment box before doc mode.
+        docEscape: () => { if (docCommentDraft) cancelDocComment(); else closeDocView(); e.preventDefault() },
         docKeys: () => {
           if (e.key === '}' || e.key === '{') {
             e.preventDefault()
@@ -3988,6 +4014,7 @@
                     focusedComment={docFocusedComment}
                     onsave={handleDocCommit}
                     onaddcomment={(from, to, x, y) => {
+                      if (!cancelDocComment()) return
                       docCommentDraft = { from, to, x, y }
                       docCommentDraftBody = ''
                     }}
@@ -4022,12 +4049,12 @@
                   placeholder="Comment… (⌘Enter to add)"
                   onkeydown={(e) => {
                     e.stopPropagation()
-                    if (e.key === 'Escape') { docCommentDraft = null }
+                    if (e.key === 'Escape') cancelDocComment()
                     else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); submitDocComment() }
                   }}
                 ></textarea>
                 <div class="doc-comment-bubble-actions">
-                  <button class="btn" onclick={() => docCommentDraft = null}>Cancel</button>
+                  <button class="btn" onclick={cancelDocComment}>Cancel</button>
                   <button class="btn btn-primary" disabled={!docCommentDraftBody.trim()} onclick={submitDocComment}>Add</button>
                 </div>
               </div>

@@ -18,7 +18,7 @@
   import { createDiffDerivation } from './diff-derivation.svelte'
   import { createLoader } from './loader.svelte'
   import { createFileActions } from './file-actions.svelte'
-  import { useUnsaved } from './unsaved'
+  import { useUnsaved, type UnsavedHandle } from './unsaved'
   import DiffFileView, { type DiffLineInfo } from './DiffFileView.svelte'
   import SearchResults from './SearchResults.svelte'
   import SplitToggle from './SplitToggle.svelte'
@@ -515,8 +515,28 @@
     })
   })
 
+  // An open review comment is an edit buffer (CLAUDE.md "Unsaved work"),
+  // registered for each opening: moving to another revision resets annBubble,
+  // so selectRevision asks first, and closing it releases a log refresh that
+  // was held for it. Typed text that differs from what it opened with counts.
+  let annUnsaved: UnsavedHandle | null = null
+  $effect(() => {
+    if (!annBubble.open || !unsaved) return
+    const opened = annBubble.editing?.comment ?? ''
+    const h = unsaved.register({
+      label: () => 'the review comment',
+      lostOn: 'selection',
+      dirty: () => annBubble.open && (annBubble.draft?.comment ?? opened).trim() !== opened.trim(),
+    })
+    annUnsaved = h
+    return () => { h.dispose(); if (annUnsaved === h) annUnsaved = null }
+  })
+  const confirmCloseAnnotation = () => annUnsaved?.confirmDiscard() ?? true
+
   function openAnnotationBubble(filePath: string, lineNum: number, lineContent: string, x: number, y: number, editingId?: string, side: DiffSide = 'new') {
     if (diffTarget?.kind !== 'single') return
+    // Opening another composer replaces this one's text.
+    if (!confirmCloseAnnotation()) return
     // forLine/forFile now return PlacedReview[]; resolve to the underlying
     // Annotation by id so saveAnnotation/resolveAnnotation can spread it.
     // File-level default skips the reviewed-marker so "Add file comment"
@@ -2065,6 +2085,7 @@
     onresolve={annBubble.editing ? resolveAnnotation : undefined}
     ondelete={annBubble.editing ? () => annotations.remove(annBubble.editing!.id) : undefined}
     onclose={() => { annBubble.editing = null; annBubble.lineContext = null }}
+    confirmClose={confirmCloseAnnotation}
   />
 {/snippet}
 
@@ -2080,6 +2101,7 @@
     onresolve={annBubble.editing ? resolveAnnotation : undefined}
     ondelete={annBubble.editing ? () => annotations.remove(annBubble.editing!.id) : undefined}
     onclose={() => { annBubble.editing = null; annBubble.lineContext = null }}
+    confirmClose={confirmCloseAnnotation}
   />
 {/if}
 
