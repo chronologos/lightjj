@@ -182,8 +182,8 @@ const VIEWS: ReadonlyArray<readonly [string, string]> = [
 // diffMatchesCursor on them): the revset help and the review jump list close
 // on Escape from a document listener wherever focus is; the bookmark picker
 // (`B` set-bookmark, `/` destination in a mode; no role="dialog") closes on
-// it too. No current action opens any of them. They're listed so that a
-// generator which does can't flag a correct Escape as a trap.
+// it too. No action in THIS spec opens any of them. They're listed so that a
+// generator which does (spec-wide.ts) can't flag a correct Escape as a trap.
 //
 // Still unmodelled, for whoever widens the action pool: DiffPanel's search
 // bar takes Escape only from its own input (the focused-field layer below),
@@ -196,6 +196,10 @@ const POPUPS: ReadonlyArray<readonly [string, string]> = [
   ["revset help", ".revset-help-popover"],
   ["review jump list", ".rj-dropdown"],
   ["bookmark picker", ".bm-set-modal"],
+  // The description/commit editor (`e`/`c`, Describe). App's escape stack
+  // closes it on an unfocused Escape (asking first if a draft was typed).
+  // Reached only by spec-wide.ts, which presses `e`/`c` and clicks buttons.
+  ["description editor", ".desc-editor"],
 ];
 
 // Everything open that Escape is supposed to back out of, one entry per

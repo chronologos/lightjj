@@ -5,6 +5,9 @@
 #   ./run.sh              # 60s headless run, exit on first violation
 #   HEADED=1 ./run.sh     # visible browser (watch the chaos)
 #   DURATION=300 ./run.sh # longer run
+#   SPEC=spec-wide.ts OUT=/tmp/o PORT=4001 FIXTURE=/tmp/fx1 ./run.sh
+#                         # another spec / output dir / port / fixture
+#                         # (what soak.sh uses to run several at once)
 #
 # Output lands in ./out/ — trace.jsonl has every state + any violations.
 # Grep for trouble:
@@ -30,7 +33,9 @@ esac
 FIXTURE="${FIXTURE:-/tmp/lightjj-bombadil-fixture}"
 PORT="${PORT:-3456}"
 DURATION="${DURATION:-60}"
-OUT="$HERE/out"
+OUT="${OUT:-$HERE/out}"
+SPEC="${SPEC:-spec.ts}"
+case "$SPEC" in /*) ;; *) SPEC="$HERE/$SPEC" ;; esac
 
 # --- fixture -------------------------------------------------------------
 "$HERE/fixture.sh" "$FIXTURE"
@@ -94,7 +99,7 @@ HEADLESS_FLAG="--headless"
 # is passed through BOMBADIL_FLAGS.
 bombadil browser test \
   "http://localhost:$PORT" \
-  "$HERE/spec.ts" \
+  "$SPEC" \
   --output-path "$OUT" \
   --output-path-overwrite \
   --time-limit "${DURATION}s" \
