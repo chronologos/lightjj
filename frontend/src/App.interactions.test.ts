@@ -1508,6 +1508,73 @@ describe('App Escape closes one layer', () => {
     await waitFor(() => qs('.divergence-panel') === null)
   })
 
+  // Each dialog below closes itself on Escape only while it holds focus, and
+  // the keyboard gate swallows every key while one is open. Focus leaves a
+  // dialog easily (Tab, a click on its body), and then Escape reached nothing:
+  // the keyboard stayed dead until a click on the backdrop.
+  async function blurThenEscape() {
+    ;(document.activeElement as HTMLElement | null)?.blur()
+    await press('Escape')
+  }
+  async function runPaletteCommand(label: string) {
+    await fireEvent.keyDown(document.body, { key: 'k', metaKey: true })
+    await waitFor(() => qs('.palette') !== null)
+    const input = qs('.palette-input') as HTMLInputElement
+    input.value = label
+    await fireEvent.input(input)
+    await waitFor(() => qs('.palette-item') !== null)
+    await fireEvent.keyDown(input, { key: 'Enter' })
+    await waitFor(() => qs('.palette') === null)
+  }
+
+  it('Escape closes the command palette after focus has left it, and not the rebase beneath', async () => {
+    await mountApp()
+    await dismissWelcome()
+    await press('R')
+    await waitFor(() => qs('.statusbar.rebase-active') !== null)
+    await fireEvent.keyDown(document.body, { key: 'k', metaKey: true })
+    await waitFor(() => qs('.palette') !== null)
+    await blurThenEscape()
+    await waitFor(() => qs('.palette') === null)
+    expect(qs('.statusbar.rebase-active')).not.toBeNull() // one Escape, one layer
+    await press('Escape')
+    await waitFor(() => qs('.statusbar.rebase-active') === null)
+    expect(writes()).toEqual([])
+  })
+
+  for (const [name, key] of [['git', 'g'], ['bookmark', 'b'], ['set-bookmark', 'B']] as const) {
+    it(`Escape closes the ${name} dialog after focus has left it`, async () => {
+      await mountApp()
+      await dismissWelcome()
+      await waitFor(() => qs('.detail-change-id') !== null)
+      await press(key)
+      await waitFor(() => qs('.modal-backdrop') !== null)
+      await sleep(10) // the dialog focuses itself after a tick
+      await blurThenEscape()
+      await waitFor(() => qs('.modal-backdrop') === null)
+      expect(writes()).toEqual([])
+    })
+  }
+
+  it('Escape closes the config editor after focus has left it', async () => {
+    await mountApp()
+    await dismissWelcome()
+    await runPaletteCommand('Edit config (JSON)')
+    await waitFor(() => qs('.modal-backdrop') !== null)
+    await sleep(10)
+    await blurThenEscape()
+    await waitFor(() => qs('.modal-backdrop') === null)
+  })
+
+  it('Escape closes the welcome dialog after focus has left it', async () => {
+    await mountApp()
+    await dismissWelcome()
+    await runPaletteCommand('Show welcome / keyboard shortcuts')
+    await waitFor(() => qs('.welcome-modal') !== null)
+    await blurThenEscape()
+    await waitFor(() => qs('.welcome-modal') === null)
+  })
+
   it('Escape closes a context menu that has lost focus, and nothing beneath it', async () => {
     await mountApp()
     await dismissWelcome()
