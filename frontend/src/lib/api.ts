@@ -714,7 +714,9 @@ function inFlight<T>(url: string, start: () => Promise<T>): Promise<T> {
   const key = tabScoped(url)
   const running = pending.get(key)
   if (running) return running as Promise<T>
-  const p = start().finally(() => pending.delete(key))
+  // Delete only our own entry: after a reset (tests) a newer request for the
+  // same URL may hold the key by the time this one settles.
+  const p: Promise<T> = start().finally(() => { if (pending.get(key) === p) pending.delete(key) })
   pending.set(key, p)
   return p
 }
@@ -1440,6 +1442,7 @@ export const _testInternals = {
   get refreshQueued() { return refreshQueued },
   set refreshQueued(v: boolean) { refreshQueued = v },
   resetSessionCaches: clearSessionMemos,
+  get pending() { return pending },
   get basePath() { return getActiveBase() },
   set basePath(v: string) { setActiveBase(v) },
 }

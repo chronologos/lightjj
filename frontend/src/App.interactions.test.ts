@@ -34,6 +34,8 @@ import type { LogEntry } from './lib/api'
 import { waitFor } from './testutil/wait-for'
 import { EditorView } from '@codemirror/view'
 import { ApiError } from './lib/api-error'
+import { config } from './lib/config.svelte'
+import { APP_VERSION } from './lib/version'
 
 // Dispatch on body, not window: event.target must be an HTMLElement for
 // App's isInInput(t) (calls t.closest). The event bubbles to window so
@@ -55,6 +57,11 @@ async function mountApp() {
 beforeEach(() => {
   resetMockApi()
   cleanup()
+  // A tutorialVersion older than this build makes the first App mount in the
+  // module open the welcome modal, which takes every key. Only whichever test
+  // ran first saw it: alone, or first in a shuffled order, a test's keys did
+  // nothing and it timed out.
+  config.tutorialVersion = APP_VERSION
 })
 
 // Fixture with one divergent change (two rows of cmid), for DivergencePanel.
@@ -1384,12 +1391,6 @@ describe('App Escape closes one layer', () => {
   const row = (i: number) => qs(`.graph-row.node-row[data-entry="${i}"]`)!
   const writes = () => calls.filter(c => ['describe', 'commit', 'bookmarkSet', 'rebase', 'squash', 'split', 'abandon'].includes(c.method))
   const escapeOnFocused = () => fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' })
-  // The first-run welcome modal shows until dismissed once per test module.
-  async function dismissWelcome() {
-    await sleep(120)
-    const btn = qs('.welcome-dismiss') as HTMLElement | null
-    if (btn) { await fireEvent.click(btn); await waitFor(() => qs('.welcome-modal') === null) }
-  }
   async function checkWorkingCopy() {
     await press(' ')
     await waitFor(() => qs('.graph-row[data-entry="0"].checked') !== null)
@@ -1397,7 +1398,6 @@ describe('App Escape closes one layer', () => {
 
   it('Escape on the focused divergence panel closes it and leaves the rebase beneath', async () => {
     await mountDivergent()
-    await dismissWelcome()
     await press('R')
     await waitFor(() => qs('.statusbar.rebase-active') !== null)
     await fireEvent.click(row(1).querySelector('.alert-badge-click')!)
@@ -1412,7 +1412,6 @@ describe('App Escape closes one layer', () => {
 
   it('Escape on the focused oplog drawer closes it and keeps the checked revisions', async () => {
     await mountApp()
-    await dismissWelcome()
     await checkWorkingCopy()
     await press('4')
     await waitFor(() => qs('.oplog-content') !== null)
@@ -1424,7 +1423,6 @@ describe('App Escape closes one layer', () => {
 
   it('Escape closes the revset help popover and keeps the checked revisions', async () => {
     await mountApp()
-    await dismissWelcome()
     await checkWorkingCopy()
     await fireEvent.click(qs('.revset-help')!)
     await waitFor(() => qs('.revset-help-popover') !== null)
@@ -1436,7 +1434,6 @@ describe('App Escape closes one layer', () => {
 
   it('with the revset help open beneath the file-tree overlay, Escape closes the overlay first', async () => {
     await mountApp()
-    await dismissWelcome()
     await fireEvent.click(qs('.revset-help')!)
     await waitFor(() => qs('.revset-help-popover') !== null)
     await sleep(10)
@@ -1461,7 +1458,6 @@ describe('App Escape closes one layer', () => {
 
   it('with the revset help open, 3 then one Escape leaves the merge view', async () => {
     await mountApp()
-    await dismissWelcome()
     await openRevsetHelp()
     await press('3')
     await waitFor(() => qs('.merge-mode-layout') !== null)
@@ -1476,7 +1472,6 @@ describe('App Escape closes one layer', () => {
     const promptSpy = vi.spyOn(window, 'prompt').mockReturnValue('README.md')
     try {
       await mountApp()
-      await dismissWelcome()
       await openRevsetHelp()
       await fireEvent.keyDown(document.body, { key: 'k', metaKey: true })
       await waitFor(() => qs('.palette') !== null)
@@ -1496,7 +1491,6 @@ describe('App Escape closes one layer', () => {
 
   it('with the revset help open beside an unfocused divergence panel, Escape closes the help first', async () => {
     await mountDivergent()
-    await dismissWelcome()
     await fireEvent.click(row(1).querySelector('.alert-badge-click')!)
     await waitFor(() => qs('.divergence-panel') !== null)
     await openRevsetHelp()
@@ -1529,7 +1523,6 @@ describe('App Escape closes one layer', () => {
 
   it('Escape closes the command palette after focus has left it, and not the rebase beneath', async () => {
     await mountApp()
-    await dismissWelcome()
     await press('R')
     await waitFor(() => qs('.statusbar.rebase-active') !== null)
     await fireEvent.keyDown(document.body, { key: 'k', metaKey: true })
@@ -1545,7 +1538,6 @@ describe('App Escape closes one layer', () => {
   for (const [name, key] of [['git', 'g'], ['bookmark', 'b'], ['set-bookmark', 'B']] as const) {
     it(`Escape closes the ${name} dialog after focus has left it`, async () => {
       await mountApp()
-      await dismissWelcome()
       await waitFor(() => qs('.detail-change-id') !== null)
       await press(key)
       await waitFor(() => qs('.modal-backdrop') !== null)
@@ -1558,7 +1550,6 @@ describe('App Escape closes one layer', () => {
 
   it('Escape closes the config editor after focus has left it', async () => {
     await mountApp()
-    await dismissWelcome()
     await runPaletteCommand('Edit config (JSON)')
     await waitFor(() => qs('.modal-backdrop') !== null)
     await sleep(10)
@@ -1568,7 +1559,6 @@ describe('App Escape closes one layer', () => {
 
   it('Escape closes the welcome dialog after focus has left it', async () => {
     await mountApp()
-    await dismissWelcome()
     await runPaletteCommand('Show welcome / keyboard shortcuts')
     await waitFor(() => qs('.welcome-modal') !== null)
     await blurThenEscape()
@@ -1577,7 +1567,6 @@ describe('App Escape closes one layer', () => {
 
   it('Escape closes a context menu that has lost focus, and nothing beneath it', async () => {
     await mountApp()
-    await dismissWelcome()
     await checkWorkingCopy()
     await fireEvent.contextMenu(row(1))
     await waitFor(() => document.activeElement === qs('.ctx-menu'))
