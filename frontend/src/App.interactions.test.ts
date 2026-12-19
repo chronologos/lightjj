@@ -1450,6 +1450,64 @@ describe('App Escape closes one layer', () => {
     await waitFor(() => qs('.revset-help-popover') === null)
   })
 
+  // The merge and doc views hide the filter bar. A popover left open there
+  // used to keep its document listener, which took the Escape meant to leave
+  // the view — and closed something nobody could see.
+  async function openRevsetHelp() {
+    await fireEvent.click(qs('.revset-help')!)
+    await waitFor(() => qs('.revset-help-popover') !== null)
+    await sleep(10) // the popover's listeners attach on the next macrotask
+  }
+
+  it('with the revset help open, 3 then one Escape leaves the merge view', async () => {
+    await mountApp()
+    await dismissWelcome()
+    await openRevsetHelp()
+    await press('3')
+    await waitFor(() => qs('.merge-mode-layout') !== null)
+    await press('Escape')
+    await waitFor(() => qs('.merge-mode-layout') === null)
+    // Back in the log: the help went away with the view switch, like a click on the tab.
+    expect(qs('.revset-help')).not.toBeNull()
+    expect(qs('.revset-help-popover')).toBeNull()
+  })
+
+  it('with the revset help open, the doc view from the palette leaves with one Escape', async () => {
+    const promptSpy = vi.spyOn(window, 'prompt').mockReturnValue('README.md')
+    try {
+      await mountApp()
+      await dismissWelcome()
+      await openRevsetHelp()
+      await fireEvent.keyDown(document.body, { key: 'k', metaKey: true })
+      await waitFor(() => qs('.palette') !== null)
+      const input = qs('.palette-input') as HTMLInputElement
+      input.value = 'Open file as document'
+      await fireEvent.input(input)
+      await waitFor(() => qs('.palette-item') !== null)
+      await fireEvent.keyDown(input, { key: 'Enter' }) // a click would close the help itself
+      await waitFor(() => qs('.palette') === null && qs('.revset-help') === null)
+      await press('Escape')
+      await waitFor(() => qs('.revset-help') !== null)
+      expect(qs('.revset-help-popover')).toBeNull()
+    } finally {
+      promptSpy.mockRestore()
+    }
+  })
+
+  it('with the revset help open beside an unfocused divergence panel, Escape closes the help first', async () => {
+    await mountDivergent()
+    await dismissWelcome()
+    await fireEvent.click(row(1).querySelector('.alert-badge-click')!)
+    await waitFor(() => qs('.divergence-panel') !== null)
+    await openRevsetHelp()
+    ;(document.activeElement as HTMLElement | null)?.blur()
+    await press('Escape')
+    await waitFor(() => qs('.revset-help-popover') === null)
+    expect(qs('.divergence-panel')).not.toBeNull() // one Escape, one layer
+    await press('Escape')
+    await waitFor(() => qs('.divergence-panel') === null)
+  })
+
   it('Escape closes a context menu that has lost focus, and nothing beneath it', async () => {
     await mountApp()
     await dismissWelcome()

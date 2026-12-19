@@ -586,6 +586,10 @@
   function leaveView(): boolean {
     if (!unsaved.confirmDiscard('view')) return false
     if (activeView === 'doc') closeDocSession()
+    // A click on a view tab already closes the filter bar's help popover
+    // (click-outside); a keyboard switch (2/3, palette) does the same, so the
+    // merge/doc view never leaves it open-but-hidden.
+    revsetHelpOpen = false
     return true
   }
 
@@ -2996,16 +3000,20 @@
   }
 
   // Click-outside + Escape close for the help popover. Escape only when no
-  // focused layer took it first and no modal/overlay sits above the toolbar,
-  // and marked handled so the window router (routeKeydown) doesn't close the
-  // layer beneath as well. This document listener runs BEFORE that router, so
-  // without the anyModalOpen check it would steal the Escape meant for a
-  // keyboard-opened overlay (F, file history) drawn over it.
+  // focused layer took it first, no modal/overlay is drawn above the toolbar,
+  // and the popover is actually on screen; marked handled so the window router
+  // (routeKeydown) doesn't close the layer beneath as well. This document
+  // listener runs BEFORE that router, so without those checks it would steal
+  // the Escape meant for a keyboard-opened overlay (F, file history) drawn over
+  // it, or — with the popover hidden by the merge/doc view — the Escape that
+  // leaves that view. otherModalOpen, not anyModalOpen: the divergence panel
+  // sits beside the toolbar, not over it, so a focused panel takes its own
+  // Escape first and an unfocused one comes after the popover.
   $effect(() => {
     if (!revsetHelpOpen) return
     const close = (e: Event) => {
       if (e instanceof KeyboardEvent) {
-        if (e.key !== 'Escape' || e.defaultPrevented || anyModalOpen) return
+        if (e.key !== 'Escape' || e.defaultPrevented || otherModalOpen || !revsetHelpPopoverEl) return
         e.preventDefault()
       }
       if (e instanceof MouseEvent && revsetHelpPopoverEl?.contains(e.target as Node)) return
