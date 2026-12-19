@@ -108,6 +108,12 @@ export function createDocSession(
   // serialize(parse(md)) when it differs from md — caller can diff against the
   // file to show what the first commitBack will rewrite. Null = byte-identical.
   let normalizationDiff = $state<string | null>(null)
+  // The range a comment is being written for (App's comment box). Kept valid
+  // like a placement: mapped through every edit, and dropped when import_
+  // replaces the document, since positions in the old text mean nothing in
+  // the new one. Without this the box kept the positions it opened with, and
+  // Add anchored the comment to whatever text had moved under them.
+  let commentRange = $state<{ from: number; to: number } | null>(null)
 
   // Read-model projection (review.ts PlacedReview) — what DocView and
   // DocCommentRail render. Missing placement (shouldn't happen — import_ and
@@ -151,6 +157,7 @@ export function createDocSession(
     baseCommitId = commitId
     version = 0
     committedVersion = 0
+    commentRange = null
     // Mixed endings can't be kept; the normalization notice says what will change.
     const detected = detectEol(content)
     eol = detected === 'mixed' ? '\n' : detected
@@ -206,6 +213,12 @@ export function createDocSession(
           ? [id, p]
           : [id, { ...p, from: tr.mapping.map(p.from), to: tr.mapping.map(p.to, -1) }],
       ))
+      if (commentRange) {
+        const from = tr.mapping.map(commentRange.from)
+        const to = tr.mapping.map(commentRange.to, -1)
+        // The selected text was deleted: nothing left to anchor to.
+        commentRange = from < to ? { from, to } : null
+      }
     }
   }
 
@@ -337,6 +350,8 @@ export function createDocSession(
     get busy() { return importLoader.loading },
     get baseCommitId() { return baseCommitId },
     get normalizationDiff() { return normalizationDiff },
+    get commentRange() { return commentRange },
+    setCommentRange(from: number, to: number) { commentRange = { from, to } },
     import_,
     refreshComments,
     onTransaction,
