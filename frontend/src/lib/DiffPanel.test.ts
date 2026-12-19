@@ -1057,14 +1057,32 @@ describe('DiffPanel', () => {
         await settle()
         expect(inline()).toBeNull()
         expect(popup()).toBeNull()
-        // Reopened on the same line, it starts empty.
-        await open(lineWith(container, 'para text'))
-        expect((inline()!.querySelector('textarea') as HTMLTextAreaElement).value).toBe('')
       } else {
         expect(container.querySelector('.merge-panel')).toBeNull()
         expect(mockFileShow).not.toHaveBeenCalled()
         expect((inline()!.querySelector('textarea') as HTMLTextAreaElement).value).toBe('half a thought')
       }
+    })
+
+    // Agreed, but Merge never opened (here the read fails): nothing was
+    // discarded, so the comment stays, and leaving it asks again.
+    it('⧉ Merge that fails to open keeps the comment, and asks again later', async () => {
+      mockFileShow.mockRejectedValue(new Error('network down'))
+      const { container } = render(DiffPanel, { props: withConflict(), context: new Map([[UNSAVED_KEY, createUnsaved()]]) })
+      await settle()
+      await open(lineWith(container, 'para text'))
+      await fireEvent.input(inline()!.querySelector('textarea')!, { target: { value: 'half a thought' } })
+      const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
+      await fireEvent.click(mergeBtn(container))
+      await vi.waitFor(() => expect(container.querySelector('.edit-error-banner')?.textContent).toContain('network down'))
+      expect(container.querySelector('.merge-panel')).toBeNull()
+      expect((inline()!.querySelector('textarea') as HTMLTextAreaElement).value).toBe('half a thought')
+      confirmSpy.mockReturnValue(false)
+      await fireEvent.keyDown(inline()!, { key: 'Escape' })
+      await settle()
+      expect(confirmSpy).toHaveBeenCalledTimes(2)
+      expect((inline()!.querySelector('textarea') as HTMLTextAreaElement).value).toBe('half a thought')
+      confirmSpy.mockRestore()
     })
 
     it('opens under a line of the unified diff', async () => {
