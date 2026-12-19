@@ -23,8 +23,8 @@ jobs:
         include:
           - jj: v0.40.0
             sha256: 5c8979f46873e052f59bdd9535636dca6e6f9f70571b73f6d63c3b92acfaa037
-          - jj: v0.47.1
-            sha256: d4b657f622ee50929c8916466dfa3d6a6c17a0a32b50e7b2c793707ec9ebcad7
+          - jj: v0.48.0
+            sha256: 8b9f6a597d9c06a6e12cc4462438ce0b19c8bf493344423f8d66a099601ffd2e
     steps:
       - uses: actions/checkout@v4
 
@@ -73,4 +73,7 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
+      # bundle.test.ts guards the main chunk's size and skips when there is no
+      # build output, so build first or that guard never runs.
+      - run: pnpm run build
       - run: pnpm test
