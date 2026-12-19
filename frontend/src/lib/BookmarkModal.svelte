@@ -6,6 +6,7 @@
   import { recentActions } from './recent-actions.svelte'
   import { createConfirmGate } from './confirm-gate.svelte'
   import { createListCursor } from './list-cursor.svelte'
+  import { isChord } from './keyboard-gate'
   import { trackOptions, type TrackOption } from './bookmark-sync'
 
   export interface BookmarkOp {
@@ -165,7 +166,7 @@
     // bookmark the page), never to the single-letter actions below: ⌘A used
     // to advance the bookmark and a second ⌘D to delete it. Like any other
     // unhandled key, a chord disarms a pending confirmation.
-    if (e.ctrlKey || e.metaKey || e.altKey) { disarm(); return }
+    if (isChord(e)) { disarm(); return }
 
     const bm = selected
 

@@ -25,20 +25,43 @@ export type ActiveView = 'log' | 'branches' | 'merge' | 'doc'
  *  Space types a no-break space, never ' '). Alt + a named key (Enter,
  *  ArrowLeft, Dead) is a chord too; no layout types those.
  *
+ *  AltGraph (`getModifierState('AltGraph')`) gets the same rule as Alt:
+ *  AltGraph + one character that isn't an ASCII letter, digit or space is
+ *  that character; AltGraph + a letter, digit, Space or named key is a
+ *  chord. Windows implements AltGr as Ctrl+Alt, but browsers report it as
+ *  AltGraph with ctrlKey and altKey CLEARED, in two cases:
+ *  - every key while the physical AltGr (right Alt) is held on a layout
+ *    that has AltGr, whether or not the key types anything; a key with no
+ *    AltGr character falls back to its plain value (Chromium
+ *    events_win_utils.cc GetModifiersFromKeyState + platform_key_map_win.cc
+ *    DomKeyFromKeyboardCodeImpl; Firefox KeyboardLayout.cpp
+ *    ModifierKeyState::Update, bug 1596916);
+ *  - left Ctrl + left Alt + a key that types a character on the layout
+ *    (Chromium ReplaceControlAndAltWithAltGraph; Firefox bug 900750).
+ *  So German AltGr+Q arrives as `@` + AltGraph (the symbol: reaches `@`),
+ *  and German AltGr+P, which types nothing, as `p` + AltGraph (a chord:
+ *  without this it would push). Linux AltGr (ISO_Level3_Shift) reports
+ *  AltGraph too. Left Ctrl + left Alt + a key that types nothing (any key
+ *  on a US layout) keeps both flags: a chord via ctrlKey. Never add a
+ *  ctrlKey && altKey "AltGr" exception — it only lets real Ctrl+Alt chords
+ *  through. Cost, as with Alt: a layout whose AltGr layer types an ASCII
+ *  letter or digit can't use that key's binding with AltGr (fails safe).
+ *
  *  Known gap: on Windows/Linux, Alt+`[` arrives as `[` and still steps a
  *  hunk — indistinguishable from Option-typed `[` without sniffing the
- *  platform, and harmless. Windows AltGr arrives as Ctrl+Alt, so it chords
- *  through ctrlKey (AltGr-typed `@` doesn't reach App, before or after). */
-export function isChord(e: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' | 'altKey'>): boolean {
+ *  platform, and harmless. */
+export function isChord(
+  e: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' | 'altKey'> & Partial<Pick<KeyboardEvent, 'getModifierState'>>,
+): boolean {
   if (e.ctrlKey || e.metaKey) return true
-  if (!e.altKey) return false
+  if (!e.altKey && !e.getModifierState?.('AltGraph')) return false
   const typedSymbol = [...e.key].length === 1 && !/^[a-z0-9 ]$/i.test(e.key)
   return !typedSymbol
 }
 
 export interface GateCtx {
   key: string
-  /** isChord(e) — Ctrl/⌘, or Alt that didn't type a symbol. */
+  /** isChord(e) — Ctrl/⌘, or Alt/AltGraph that didn't type a symbol. */
   hasModifier: boolean
   inInput: boolean
   /** e.defaultPrevented at dispatch time — element-level onkeydown may have

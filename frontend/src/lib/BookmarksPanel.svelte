@@ -6,6 +6,7 @@
   import { relativeTime } from './time-format'
   import { createConfirmGate } from './confirm-gate.svelte'
   import { createListCursor } from './list-cursor.svelte'
+  import { isChord } from './keyboard-gate'
   import type { BookmarkOp } from './BookmarkModal.svelte'
 
   /** Gates for context-menu items — same source of truth as the d/f/t keys.
@@ -358,7 +359,7 @@
     // Chords belong to the browser and App (⌘F find, Ctrl+D/E diff scroll),
     // never to the single-letter actions below: a second Ctrl+D used to
     // delete the bookmark. Like any other unhandled key, a chord disarms.
-    if (e.ctrlKey || e.metaKey || e.altKey) { confirm.disarm(); return }
+    if (isChord(e)) { confirm.disarm(); return }
 
     const row = selected
 

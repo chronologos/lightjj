@@ -625,6 +625,16 @@ describe('MergePanel — keyboard swallowing', () => {
     expect(onsave).toHaveBeenCalledWith('A\nTHEIRS\nC', expect.any(Function))
   })
 
+  it('Ctrl+S outside CM6 saves too; Alt+S is a chord that does not', () => {
+    const onsave = vi.fn()
+    const { container } = render(MergePanel, { props: props({ onsave }) })
+    const panel = container.querySelector('.merge-panel')!
+    panel.dispatchEvent(new KeyboardEvent('keydown', { key: 's', altKey: true, bubbles: true }))
+    expect(onsave).not.toHaveBeenCalled()
+    panel.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true }))
+    expect(onsave).toHaveBeenCalledTimes(1)
+  })
+
   it('Escape at panel level fires oncancel (fallback when not in CM6)', () => {
     const oncancel = vi.fn()
     const { container } = render(MergePanel, { props: props({ oncancel }) })
@@ -699,6 +709,21 @@ describe('MergePanel — block navigation', () => {
     await fireEvent.keyDown(panel, { key: '[', altKey: true })
     expect(navPos(container)).toBe('1 of 3')
   })
+
+  // Windows AltGr+9/8 (German): the browser clears ctrlKey/altKey on the
+  // character's keydown and sets AltGraph — the symbol, not a chord. A real
+  // Ctrl+Alt+] (US layout, types nothing) keeps both flags and passes.
+  it('AltGr-typed ] and [ navigate; Ctrl+Alt+] does not', async () => {
+    const { container } = render(MergePanel, { props: threeBlocks() })
+    const panel = container.querySelector('.merge-panel')!
+    await fireEvent.keyDown(panel, { key: ']', modifierAltGraph: true } as KeyboardEventInit)
+    expect(navPos(container)).toBe('2 of 3')
+    await fireEvent.keyDown(panel, { key: '[', modifierAltGraph: true } as KeyboardEventInit)
+    expect(navPos(container)).toBe('1 of 3')
+    await fireEvent.keyDown(panel, { key: ']', ctrlKey: true, altKey: true })
+    expect(navPos(container)).toBe('1 of 3')
+  })
+
 
   it('[/] inside center pane do NOT navigate (valid source chars)', async () => {
     const { container } = render(MergePanel, { props: threeBlocks() })
