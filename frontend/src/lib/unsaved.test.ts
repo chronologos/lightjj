@@ -46,6 +46,21 @@ describe('createUnsaved', () => {
     expect(u.any('selection')).toBe(true)
   })
 
+  it('a handle asks about its own buffer only, and only when dirty', () => {
+    const u = createUnsaved()
+    u.register(src('file', 'selection'))
+    const desc = u.register(src('the description', 'tab'))
+    const clean = u.register(src('clean', 'tab', false))
+    const c = answer(false)
+    expect(clean.confirmDiscard()).toBe(true)
+    expect(c).not.toHaveBeenCalled()
+    expect(desc.confirmDiscard()).toBe(false)
+    expect(c).toHaveBeenCalledWith('Discard unsaved changes to the description?')
+    c.mockReturnValue(true)
+    expect(desc.confirmDiscard()).toBe(true)
+    expect(u.any('selection')).toBe(true) // the others are untouched
+  })
+
   it('dispose unregisters once and reports the release', () => {
     const onRelease = vi.fn()
     const u = createUnsaved({ onRelease })

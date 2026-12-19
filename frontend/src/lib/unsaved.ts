@@ -22,6 +22,9 @@ export interface UnsavedSource {
 export interface UnsavedHandle {
   /** The buffer changed again — a previously accepted discard no longer covers it. */
   touch(): void
+  /** True when discarding THIS buffer alone may proceed (its Cancel): clean, or
+   *  the user agreed. Same prompt as the registry's. */
+  confirmDiscard(): boolean
   dispose(): void
 }
 
@@ -37,6 +40,7 @@ export function createUnsaved(opts: { onRelease?: () => void } = {}): Unsaved {
   const sources = new Map<UnsavedSource, { discarded: boolean }>()
   const atRisk = (leave: Leave) => [...sources].filter(([s, st]) =>
     !st.discarded && RANK[s.lostOn] <= RANK[leave] && s.dirty())
+  const ask = (labels: string[]) => confirm(`Discard unsaved changes to ${labels.join(', ')}?`)
 
   return {
     register(s) {
@@ -44,6 +48,7 @@ export function createUnsaved(opts: { onRelease?: () => void } = {}): Unsaved {
       sources.set(s, st)
       return {
         touch() { st.discarded = false },
+        confirmDiscard: () => st.discarded || !s.dirty() || ask([s.label()]),
         dispose() { if (sources.delete(s)) opts.onRelease?.() },
       }
     },
@@ -51,7 +56,7 @@ export function createUnsaved(opts: { onRelease?: () => void } = {}): Unsaved {
     confirmDiscard(leave) {
       const lost = atRisk(leave)
       if (lost.length === 0) return true
-      if (!confirm(`Discard unsaved changes to ${lost.map(([s]) => s.label()).join(', ')}?`)) return false
+      if (!ask(lost.map(([s]) => s.label()))) return false
       // Agreed to: the action that follows may take a moment to unmount them.
       for (const [, st] of lost) st.discarded = true
       return true
@@ -65,7 +70,7 @@ export const provideUnsaved = (u: Unsaved) => setContext(UNSAVED_KEY, u)
 /** Register the calling component's buffer until it unmounts. No-op handle when no
  *  registry is provided (isolated component tests). */
 export function registerUnsaved(s: UnsavedSource): UnsavedHandle {
-  const handle = getContext<Unsaved | undefined>(UNSAVED_KEY)?.register(s) ?? { touch() {}, dispose() {} }
+  const handle = getContext<Unsaved | undefined>(UNSAVED_KEY)?.register(s) ?? { touch() {}, confirmDiscard: () => true, dispose() {} }
   onDestroy(() => handle.dispose())
   return handle
 }

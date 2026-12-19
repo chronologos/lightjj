@@ -235,7 +235,12 @@
     queueMicrotask(() => { if (!destroyed && activeView === 'log') void logSync.refresh() })
   } })
   provideUnsaved(unsaved)
-  unsaved.register({ label: () => 'the description', lostOn: 'tab', dirty: () => descEditDirty() })
+  const descUnsaved = unsaved.register({ label: () => 'the description', lostOn: 'tab', dirty: () => descEditDirty() })
+  /** Every way out of the description editor (Cancel, Escape in it, Escape
+   *  from elsewhere) asks before dropping a typed draft. */
+  function cancelDescEdit() {
+    if (descUnsaved.confirmDiscard()) descEdit = null
+  }
   unsaved.register({ label: () => docFilePath ?? 'the document', lostOn: 'view', dirty: () => docSession?.dirty ?? false })
   $effect(() => {
     const onUnload = (e: BeforeUnloadEvent) => { if (unsaved.any('tab')) e.preventDefault() }
@@ -3255,7 +3260,7 @@
   // inline modes (handled in handleInlineCommit) > description editor >
   // checked revisions > message-expand > message > nothing.
   function handleEscapeStack(): void {
-    if (descEditVisible) descEdit = null
+    if (descEditVisible) cancelDescEdit()
     // Oplog/Evolog are bottom DRAWERS opened by 4/5 (or O/E). Their own panels
     // close on Escape only while focused; opening via the shortcut leaves focus
     // on the graph, so an App-level Escape fallback is needed — otherwise a
@@ -4082,7 +4087,7 @@
                 {prByBookmark}
                 onstartdescribe={startDescriptionEdit}
                 ondescribe={descEdit?.kind === 'commit' ? executeCommit : handleDescribe}
-                oncanceldescribe={() => { descEdit = null }}
+                oncanceldescribe={cancelDescEdit}
                 ondraftchange={(v) => { if (descEdit) descEdit.draft = v }}
                 onbookmarkclick={openBookmarkModal}
                 onresolveDivergence={() => { if (selectedRevision) divergence.enter(selectedRevision.commit.change_id) }}
