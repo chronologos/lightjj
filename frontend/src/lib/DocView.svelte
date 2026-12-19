@@ -42,6 +42,12 @@
       'Enter': splitListItem(docSchema.nodes.list_item),
       'Tab': sinkListItem(docSchema.nodes.list_item),
       'Shift-Tab': liftListItem(docSchema.nodes.list_item),
+      // Escape leaves the editor, like Escape in any text field: the next one
+      // reaches App's doc handler, which closes doc mode (asking first if the
+      // document is dirty). Returning true marks the key handled, so App's
+      // router doesn't act on this Escape too. Without it, focus in the
+      // editor made Escape do nothing at all.
+      'Escape': (_state, _dispatch, view) => { view?.dom.blur(); return true },
     }),
     keymap(baseKeymap),
     // Markdown-ish typing: `# `, `> `, `- `, `1. `, ``` at line start convert
