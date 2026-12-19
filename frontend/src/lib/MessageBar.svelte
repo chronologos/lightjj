@@ -8,6 +8,13 @@
     action?: { label: string; onClick: () => void }
   }
 
+  /** How long a success message stays before clearing itself. Errors and
+   *  warnings stay until dismissed or replaced. Every host of a MessageBar
+   *  (App's setMessage, AppShell's setShellMessage) applies it: a success
+   *  that never clears sits on top of the other host's bar at the same fixed
+   *  position and hides its errors. */
+  export const SUCCESS_CLEAR_MS = 3000
+
   /** Unknown → error Message. Shared coercion for catch blocks. */
   export const errorMessage = (e: unknown): Message =>
     ({ kind: 'error', text: e instanceof Error ? e.message : String(e) })
