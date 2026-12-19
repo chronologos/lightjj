@@ -43,6 +43,8 @@ frontend/src/testutil/ — mock-api, wait-for
 
 **Frontend**: CodeMirror/Lezer (editor core, one author), `marked`+`dompurify` (markdown+XSS — don't hand-roll sanitization), `beautiful-mermaid` (lazy-loaded, opt-in), `jsonc-parser` (lazy-loaded, ~30KB gzip — only used by ConfigModal save path), `prosemirror-*` (9 packages, one author, lazy-loaded via doc-mode `await import` — ~31KB gzip), `fast-check` (dev-only, 1 transitive — property tests for data-loss paths). Versions pinned exact (no `^`). **`typescript` stays on 6.x** (`pnpm outdated` will nag about 7): svelte-check cannot run against a lone TypeScript 7 install — it needs TS 6 + TS 7 side by side under an npm alias plus `--tsgo`, which is two compilers for one type-check. Vite/vitest don't use `typescript` at all (oxc/esbuild transpile), so nothing else cares. Revisit when svelte-check supports TS 7 alone. `pnpm.onlyBuiltDependencies: ["esbuild"]` allowlists the ONE package permitted to run install scripts — everything else is blocked. Run `pnpm audit` before shipping a dep bump.
 
+**Tooling**: pnpm is pinned once, in `frontend/package.json`'s `packageManager` — CI (`pnpm/action-setup` reads it) and Dependabot both run that version, and pnpm switches to it locally. Keep it on the major that `flake.nix` uses (`pnpm_10`): pnpm 11 writes `patchedDependencies` in a lockfile shape pnpm 10 rejects under `--frozen-lockfile`. Dependabot (`.github/dependabot.yml`) opens one weekly PR per ecosystem for minor+patch and one per major. Never hand-edit the `flake.nix` hashes: `update-nix-hashes.yml` regenerates them on main after a dependency change, and the Nix check on PRs builds with regenerated hashes.
+
 ## Code Conventions
 
 ### Go backend

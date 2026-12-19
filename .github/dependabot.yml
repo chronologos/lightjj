@@ -1,0 +1,55 @@
+# Version updates, weekly. Minor and patch updates are grouped into one pull
+# request per ecosystem; each major update gets a pull request of its own
+# (anything a group doesn't match is updated individually). Security updates
+# are unaffected by groups and cooldown and keep arriving as soon as an
+# advisory is published.
+#
+# cooldown: a release must be 3 days old before Dependabot proposes it, so a
+# hijacked release has time to be caught and yanked first.
+#
+# Not covered: e2e/bombadil/package.json has no lockfile, and its
+# @antithesishq/bombadil version must match BOMBADIL_VERSION in e2e.yml, so
+# it's bumped by hand together with the workflow.
+version: 2
+updates:
+  - package-ecosystem: npm # pnpm: Dependabot runs the pnpm pinned in "packageManager"
+    directory: /frontend
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 3
+    groups:
+      frontend:
+        update-types: [minor, patch]
+    ignore:
+      # Stays on 6.x until svelte-check supports TypeScript 7 alone (CLAUDE.md).
+      - dependency-name: typescript
+        update-types: [version-update:semver-major]
+
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 3
+    groups:
+      go:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 3
+    groups:
+      actions:
+        update-types: [minor, patch]
+
+  # flake.lock's nixpkgs pin (a git revision, so there are no majors).
+  - package-ecosystem: nix
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 3
