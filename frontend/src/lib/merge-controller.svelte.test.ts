@@ -198,6 +198,32 @@ describe('save()', () => {
     expect(reload).toHaveBeenCalled()
   })
 
+  // The panel marks its text clean on `written`; the reload that follows must
+  // not find it unsaved (it held the diff on the @ that `jj edit` abandoned and
+  // replaced the moved-@ warning with "your unsaved edits are kept").
+  it('reports the landed write before the post-save reload', async () => {
+    mockApi.mergeResolve.mockRejectedValueOnce(
+      new Error('501: merge-resolve requires local mode'),
+    )
+    const order: string[] = []
+    reload.mockImplementationOnce(async () => { order.push('reload') })
+    const mc = createMergeController(deps)
+    mc.selectFile(item('a.go', 'aaa'))
+    await flush()
+    expect(await mc.save('fixed', () => order.push('written'))).toBe(true)
+    expect(order).toEqual(['written', 'reload'])
+  })
+
+  it('a failed write is never reported as written', async () => {
+    mockApi.fileWrite.mockRejectedValueOnce(new Error('boom'))
+    const written = vi.fn()
+    const mc = createMergeController(deps)
+    mc.selectFile(item('a.go', 'zzz'))
+    await flush()
+    expect(await mc.save('fixed', written)).toBe(false)
+    expect(written).not.toHaveBeenCalled()
+  })
+
   it('non-@ SSH 501 + superseding selectFile during save → fallback does NOT move @ (stale)', async () => {
     // The isStale hook (shared gen) gates the fallback's jj edit — the point
     // of no return. A nav during the failed mergeResolve await must not let

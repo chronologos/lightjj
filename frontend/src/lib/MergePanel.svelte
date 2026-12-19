@@ -65,8 +65,10 @@
     filePath: string
     busy?: boolean     // save in progress — disable buttons
     error?: string     // saveMerge error — shown in toolbar (bug_027: not visible behind {#if mergeSides})
-    /** Resolves true when the content was written. */
-    onsave: (content: string) => Promise<boolean>
+    /** Resolves true when the content was written. A save that refreshes
+     *  before resolving calls `written` once the content has landed, so the
+     *  refresh doesn't see the saved text as unsaved work. */
+    onsave: (content: string, written: () => void) => Promise<boolean>
     oncancel: () => void
   }
   let { sides, filePath, busy = false, error = '', onsave, oncancel }: Props = $props()
@@ -366,7 +368,8 @@
     if (!centerView || busy) return
     const doc = centerView.state.doc
     // Only what was written is clean — keystrokes during the save aren't.
-    if (await onsave(withEol(doc.toString(), sides.eol)) && centerView?.state.doc.eq(doc)) dirty = false
+    const written = () => { if (centerView?.state.doc.eq(doc)) dirty = false }
+    if (await onsave(withEol(doc.toString(), sides.eol), written)) written()
   }
 
   function tryCancel() {
