@@ -14,6 +14,7 @@ function harness(handled: Partial<Record<keyof GateHandlers, boolean>> = {}) {
     diffScroll: spy('diffScroll'),
     delegateFileHistory: spy('delegateFileHistory'),
     inlineNav: spy('inlineNav'),
+    modalEscape: spy('modalEscape'),
     delegateBranches: spy('delegateBranches'),
     mergeEscape: spy('mergeEscape'),
     delegateConflictQueue: spy('delegateConflictQueue'),
@@ -64,7 +65,11 @@ describe('routeKeydown — gate priority', () => {
     ['j behind modal → swallowed', { anyModalOpen: true }, ['globalOverrides', 'diffScroll']],
     // Enter on a Files-overlay row must not run the rebase pending behind it.
     ['Enter behind modal in inline mode → never commits', { key: 'Enter', anyModalOpen: true, inlineMode: true }, ['globalOverrides', 'diffScroll']],
-    ['Escape behind modal in inline mode → never cancels the mode', { key: 'Escape', anyModalOpen: true, inlineMode: true }, ['globalOverrides', 'diffScroll']],
+    // Escape the modal's own focused handler didn't take goes to modalEscape
+    // (closes an unfocused panel) — and still never cancels the mode beneath.
+    ['Escape behind modal in inline mode → modalEscape, never cancels the mode', { key: 'Escape', anyModalOpen: true, inlineMode: true }, ['globalOverrides', 'diffScroll', 'modalEscape']],
+    ['Escape behind modal → modalEscape', { key: 'Escape', anyModalOpen: true }, ['globalOverrides', 'diffScroll', 'modalEscape']],
+    ['Escape a focused modal already handled → swallowed', { key: 'Escape', anyModalOpen: true, defaultPrevented: true }, ['globalOverrides', 'diffScroll']],
     ['j in branches with defaultPrevented → swallowed', { activeView: 'branches', defaultPrevented: true }, PRE_MOD],
     ['j in merge with defaultPrevented → swallowed', { activeView: 'merge', defaultPrevented: true }, PRE_MOD],
   ])('%s', (_, over, expected) => {

@@ -33,6 +33,10 @@ export interface GateHandlers {
   diffScroll(): boolean
   delegateFileHistory(): boolean
   inlineNav(): void
+  /** Escape behind a modal whose own handler didn't take it (it isn't
+   *  focused). Closes a panel that doesn't hold focus, so the swallow gate
+   *  below can't leave the keyboard dead. */
+  modalEscape(): void
   /** Delegate to branches-panel key handler; return true if consumed. Unlike
    *  the other delegates, BookmarksPanel signals via e.preventDefault() not a
    *  return value (it's dual-wired as element onkeydown). */
@@ -54,6 +58,8 @@ export interface GateHandlers {
 //     But never behind a modal/overlay: Enter there means "open this item",
 //     and must not run the rebase the user left pending underneath.
 //   - hasModifier AFTER globalOverrides: Cmd+C etc. pass through to browser.
+//   - modalEscape at the modal swallow gate: a modal's own focused handler
+//     takes Escape first (defaultPrevented); this catches the unfocused case.
 //   - inlineNav swallows EVERYTHING: no normal-mode keys leak into modes.
 export function routeKeydown(c: GateCtx, h: GateHandlers): void {
   if (h.globalOverrides()) return
@@ -62,7 +68,10 @@ export function routeKeydown(c: GateCtx, h: GateHandlers): void {
   if (h.diffScroll()) return
   if (c.hasModifier) return
   if (c.fileHistoryOpen && h.delegateFileHistory()) return
-  if (c.anyModalOpen) return
+  if (c.anyModalOpen) {
+    if (c.key === 'Escape' && !c.defaultPrevented) h.modalEscape()
+    return
+  }
   if (c.inlineMode) return h.inlineNav()
   if (c.activeView === 'branches') {
     if (c.defaultPrevented) return

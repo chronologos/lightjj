@@ -648,7 +648,10 @@
   // The panel renders only in the log view; counting it as open elsewhere gates
   // the keyboard and op-sync behind something the user can't see or close.
   let divergenceOpen = $derived(divergence.active && activeView === 'log')
-  let anyModalOpen = $derived(paletteOpen || bookmarkModalOpen || bookmarkInputOpen || gitModalOpen || configModalOpen || !!contextMenu || divergenceOpen || welcomeOpen || !!fileHistoryPath || !!fileTree)
+  // Every modal but the divergence panel — modalEscape closes the panel only
+  // when nothing sits on top of it.
+  let otherModalOpen = $derived(paletteOpen || bookmarkModalOpen || bookmarkInputOpen || gitModalOpen || configModalOpen || !!contextMenu || welcomeOpen || !!fileHistoryPath || !!fileTree)
+  let anyModalOpen = $derived(otherModalOpen || divergenceOpen)
   let inlineMode = $derived(rebase.active || squash.active || split.active || megamerge.active)
   // Which mode (if any). `inlineMode` answers "is ANY mode active?" for
   // toolbar gates; `activeInlineMode.diffFollows` answers the per-mode
@@ -3044,6 +3047,14 @@
           return false
         },
         inlineNav: () => handleInlineNav(e),
+        // DivergencePanel closes on its own Escape only while focused, and the
+        // modal gate swallows every key while it's open — so once focus has
+        // left it (revset input, a row click in an inline mode) Escape must
+        // still close it. Only when it's the sole modal: a dialog on top owns
+        // Escape, and closing the panel beneath it would skip a layer.
+        modalEscape: () => {
+          if (divergenceOpen && !otherModalOpen) { e.preventDefault(); divergence.cancel() }
+        },
         // Branches panel is focus-independent: delegate via bind:this ref
         // (not element onkeydown, which silently breaks when focus drifts to
         // toolbar → d/f/t fall through to global → t=theme-toggle). Panel's
