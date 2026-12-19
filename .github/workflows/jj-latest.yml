@@ -31,6 +31,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       # No cache: this job would share test.yml's cache key and, finishing
       # first, could save a cache without the unit-test build under it.
@@ -45,7 +47,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           latest="$(gh api repos/jj-vcs/jj/releases/latest --jq .tag_name)"
-          pinned="$(sed -nE 's/^ *- jj: (v[0-9.]+)$/\1/p' .github/workflows/test.yml | tail -n 1)"
+          pinned="$(sed -nE 's/^[[:space:]]*- jj: (v[0-9.]+)[[:space:]]*$/\1/p' .github/workflows/test.yml | tail -n 1)"
           if [ -z "$latest" ] || [ -z "$pinned" ]; then
             echo "::error::Could not read jj's latest release ('$latest') or test.yml's newest entry ('$pinned')"
             exit 1
@@ -61,8 +63,9 @@ jobs:
           echo "jj's latest release is $latest; test.yml's newest entry is $pinned." >> "$GITHUB_STEP_SUMMARY"
 
       # Unlike test.yml, no pinned digest: this job exists to try a release
-      # nobody has pinned yet. It holds a read-only token and no secrets, so a
-      # tampered asset reaches nothing (e2e.yml downloads the same way).
+      # nobody has pinned yet. The job holds a read-only token and no secrets,
+      # but code it runs could still write an Actions cache entry that later
+      # runs on main restore, so release.yml's signed build restores no cache.
       - name: Install jj
         env:
           JJ: ${{ steps.jj.outputs.latest }}
@@ -71,8 +74,8 @@ jobs:
             | sudo tar xz -C /usr/local/bin ./jj
           jj --version
 
-      # Only the integration tests run jj; -count=1 so no cached result from
-      # another jj can stand in for this one.
+      # Only the integration tests run jj. -count=1 never replays a cached
+      # result (none exists today without a cache, but it keeps it that way).
       - run: go test -count=1 -tags integration ./internal/...
 
       - name: Report a newer jj that passes

@@ -49,10 +49,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # No Actions cache in the build that gets signed. Any job on main can
+      # write a cache entry that a later run there restores, including jobs
+      # that execute an unpinned binary (jj-latest.yml, e2e.yml on dispatch),
+      # so a restored Go build cache or pnpm store could carry code into a
+      # signed, attested release. Releases are rare; build from scratch.
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
 
       - uses: pnpm/action-setup@v6
         with:
@@ -63,8 +68,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
-          cache-dependency-path: frontend/pnpm-lock.yaml
 
       - name: Build frontend
         working-directory: frontend
