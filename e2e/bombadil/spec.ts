@@ -3,9 +3,9 @@
 // Run via ./run.sh (creates fixture repo, starts server, invokes bombadil).
 //
 // Property design: each `always`/`eventually` encodes a class of bug the
-// unit-test suite has historically missed — trap states (noModalTraps),
+// unit-test suite has historically missed — trap states (escapeUnwindsLayers),
 // layout regressions (rowsAlwaysEighteen), stale-state glitches
-// (selectedIndexValid). Bombadil finds these by random action sequences
+// (selectedIndexInBounds). Bombadil finds these by random action sequences
 // the hand-written tests never tried.
 
 // Bombadil 0.6.x module layout: the LTL operators live at the package root;
@@ -25,18 +25,30 @@ export * from "@antithesishq/bombadil/browser/defaults/properties";
 // re-reads after every action + DOM mutation.
 // -------------------------------------------------------------------------
 
-// Modal/panel overlays. `.panel` alone is too broad (DiffPanel,
-// RevisionGraph are permanent .panel elements); the overlays we care about
-// are dialogs + the slide-in/drawer panels + full-screen takeovers that
-// sit above (or replace) the log view. `.doc-view` is the ProseMirror
+// Modal/panel overlays, as [label, selector]. `.panel` alone is too broad
+// (DiffPanel, RevisionGraph are permanent .panel elements); the overlays we
+// care about are dialogs + the slide-in/drawer panels + full-screen takeovers
+// that sit above (or replace) the log view. `.doc-view` is the ProseMirror
 // doc-mode editor (Escape closes it via App's `docEscape`); `.sym-card` is
 // the ⌘+hover symbol-peek card (position:fixed, z-index:80 — a stuck one
-// is a trap exactly like a modal). noModalTraps covers all of these.
+// is a trap exactly like a modal). `.welcome-modal` is the first-run welcome
+// screen (no role="dialog"; it takes Escape before anything beneath it). The
+// label names the layer in
+// escapeLayers' snapshots, so a violation says what was left open.
+const OVERLAYS: ReadonlyArray<readonly [string, string]> = [
+  ["dialog", '[role="dialog"]'],
+  ["divergence", ".divergence-panel"],
+  ["evolog", ".evolog-panel"],
+  ["oplog", ".oplog-panel"],
+  ["file-history", ".fh-root"],
+  ["menu", ".ctx-menu"],
+  ["doc", ".doc-view"],
+  ["symbol-peek", ".sym-card"],
+  ["welcome", ".welcome-modal"],
+];
+
 const modalOpen = extract((s) =>
-  s.document.querySelector(
-    '[role="dialog"], .divergence-panel, .evolog-panel, .oplog-panel, ' +
-    '.fh-root, .ctx-menu, .doc-view, .sym-card'
-  ) !== null
+  s.document.querySelector(OVERLAYS.map(([, sel]) => sel).join(", ")) !== null
 );
 
 // Selected revision index via data-entry attr. `.graph-row` appears once
@@ -136,7 +148,8 @@ const tabCount = extract((s) => s.document.querySelectorAll(".tab").length);
 // badges, diff lines) is right-click-only, and Bombadil cannot right-click
 // (antithesishq/bombadil#251). So a rendered `.ctx-menu` here is proof the
 // LEFT-click `◇N` icon opened the workspace menu — the trace evidence the run
-// asserts. (It's also an arm of modalOpen → noModalTraps guarantees it closes.)
+// asserts. (It's also a layer in escapeLayers → escapeUnwindsLayers checks
+// that Escape closes it.)
 const wsMenuOpen = extract((s) => {
   const menu = s.document.querySelector(".ctx-menu");
   if (!menu) return false;
@@ -155,6 +168,49 @@ const focusInInput = extract((s) => {
     a.tagName === "INPUT" || a.tagName === "TEXTAREA" ||
     (a as HTMLElement).isContentEditable
   );
+});
+
+// Views that Escape leaves for the log view: BookmarksPanel closes on Escape,
+// the merge view exits on it (App's mergeEscape). Not overlays: modalOpen
+// would wrongly gate diffMatchesCursor on them.
+const VIEWS: ReadonlyArray<readonly [string, string]> = [
+  ["branches view", ".bp-root"],
+  ["merge view", ".merge-mode-layout"],
+];
+
+// Everything open that Escape is supposed to back out of, one entry per
+// layer, sorted: each overlay and non-log view, any text typed into a filter
+// inside one (BookmarkModal's and BookmarksPanel's first Escape clears the
+// query), the inline mode, the revset completion popup (RevsetInput's first
+// Escape closes only that), and a focused text field with its text (Escape
+// blurs it). escapeUnwindsLayers compares this list across one Escape.
+const escapeLayers = extract((s) => {
+  const d = s.document;
+  const layers: string[] = [];
+  for (const [name, sel] of [...OVERLAYS, ...VIEWS]) {
+    d.querySelectorAll(sel).forEach((el) => {
+      layers.push(name);
+      el.querySelectorAll('input[type="text"], input:not([type])').forEach((input) => {
+        const v = (input as HTMLInputElement).value;
+        if (v) layers.push(`${name} filter: ${v}`);
+      });
+    });
+  }
+  const mode = d.querySelector(".mode-badge")?.textContent?.trim();
+  if (mode) layers.push(`mode: ${mode}`);
+  if (d.querySelector(".revset-suggestions")) layers.push("revset suggestions");
+  const a = d.activeElement as HTMLElement | null;
+  if (a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA" || a.isContentEditable)) {
+    const text = "value" in a ? ` "${(a as HTMLInputElement).value}"` : "";
+    layers.push(`focus: ${a.tagName.toLowerCase()}.${a.classList[0] ?? ""}${text}`);
+  }
+  return layers.sort();
+});
+
+// The action that produced this state was Escape.
+const escapePressed = extract((s) => {
+  const a = s.lastAction;
+  return typeof a === "object" && a !== null && "PressKey" in a && a.PressKey.code === 27;
 });
 
 // -------------------------------------------------------------------------
@@ -178,19 +234,37 @@ export const appMounts = eventually(() =>
   revisionCount.current > 0
 ).within(5, "seconds");
 
-// If a modal/drawer opens, random key-mashing (including Escape, weighted
-// high below) eventually closes it. Catches: DivergencePanel Escape dead
-// zone (v1.4.2 fix), focus-trap bugs where Escape fires but the wrong
-// element has focus, and any future panel that forgets its onclose path.
+// Escape always backs out of something. Whenever a layer is open (a modal,
+// drawer, menu, view, inline mode, completion popup or focused text field),
+// the state right after an Escape must have a different layer list. A trap
+// is an Escape that leaves every layer exactly as it was. Catches: the
+// DivergencePanel Escape dead zone (v1.4.2, and again in #53: once focus left
+// the panel, the modal gate swallowed Escape and the keyboard stayed dead),
+// focus-trap bugs where Escape fires but the wrong element has focus, an
+// inline mode that can't be cancelled (a soft-lock: no j/k until exit), and
+// any future panel or view that forgets its onclose path.
 //
-// 10s is generous — a real Escape round-trips in <100ms. If 10s of random
-// actions can't close a modal, it's a trap regardless of whether Escape
-// specifically is broken.
-export const noModalTraps = always(
-  now(() => modalOpen.current).implies(
-    eventually(() => !modalOpen.current).within(10, "seconds")
-  )
-);
+// Judged per Escape, not by a wall-clock deadline. The old form ("an open
+// modal closes within 10s") failed runs with no trap in them: the fuzzer
+// reopens menus and panels faster than it draws Escape, so SOME layer was
+// always open even though every Escape closed one. Here how often Escape is
+// drawn only changes how soon a trap is found, never whether a run passes.
+//
+// "Different", not "one shorter": the list can legitimately keep its length
+// or grow. Closing a menu hands focus back to the element that opened it,
+// which can be a text field; leaving the merge or branches view shows the
+// oplog/evolog drawers again, which stay open but render only in the log
+// view. Nor does it check that Escape closes the TOP layer, or only one: an
+// Escape that also cancels the mode beneath a panel passes here.
+export const escapeUnwindsLayers = always(now(() => {
+  const before = escapeLayers.current;
+  if (before.length === 0) return true;
+  return next(() => {
+    if (!escapePressed.current) return true;
+    const after = escapeLayers.current;
+    return after.join("\n") !== before.join("\n");
+  });
+}));
 
 // Graph rows are hard-locked to 18px — the load-bearing constraint that
 // keeps gutter pipes continuous. Any inline badge/button that blows row
@@ -238,15 +312,6 @@ export const selectedIndexTransitions = always(
 export const messageBarDismissable = always(
   now(() => messageBarShown.current).implies(
     eventually(() => !messageBarShown.current).within(15, "seconds")
-  )
-);
-
-// Inline modes (rebase/squash/split) are escapable. Same trap-detection
-// shape as noModalTraps but for the mode state machine. A mode that can't
-// be cancelled is a soft-lock — the user can't j/k navigate until exit.
-export const inlineModeEscapable = always(
-  now(() => inlineModeActive.current).implies(
-    eventually(() => !inlineModeActive.current).within(10, "seconds")
   )
 );
 
@@ -341,13 +406,14 @@ export const navKeys = actions(() => [
 ]);
 
 // Escape — the trap detector. Separate generator so it can be weighted
-// independently high; if noModalTraps fails, we want to be sure Escape
-// was actually in the action pool frequently. (`q` was here originally
-// as a vim-ism — lightjj doesn't bind it, removed.)
+// independently high: escapeUnwindsLayers only judges states that an Escape
+// produced, so a pass means little unless Escape is drawn often while layers
+// are open. (`q` was here originally as a vim-ism — lightjj doesn't bind it,
+// removed.)
 export const escapeKeys = actions(() => [press(KEY.ESC)]);
 
 // Mode-entry keys. These open inline modes / modals — needed for
-// noModalTraps / inlineModeEscapable to have anything to check. Lower
+// escapeUnwindsLayers to have anything to check. Lower
 // weight than nav: we want to enter modes occasionally, not constantly.
 //
 // Deliberately excluded: Enter (executes the mode — mutates fixture),
@@ -360,7 +426,7 @@ export const escapeKeys = actions(() => [press(KEY.ESC)]);
 // keyCode with no shift/modifier, and a letter keyCode emits the lowercase char
 // (verified: 0.6.1 logs "Pressing m (code: 77)"). So keyCode 82/83 dispatch
 // `r`/`s`, NOT `R`/`S`: `r` is REFRESH and `s` is SPLIT (an inline mode — this
-// is what actually exercises inlineModeEscapable), while lightjj's `R` (rebase)
+// is what actually exercises escapeUnwindsLayers), while lightjj's `R` (rebase)
 // and `S` (squash) are uppercase and CANNOT be driven by 0.6.1 — the same
 // hard limit that blocks megamerge's `M` (see megamergeKeys below). `b` opens
 // the bookmark modal (lowercase, reachable).
@@ -438,7 +504,7 @@ export const clickRows = clicks("row", rowCenters);
 const dismissCenters = centers(".dismiss, .welcome-dismiss");
 export const clickDismiss = clicks("dismiss", dismissCenters);
 
-// Panel-entry buttons — the reachability layer for noModalTraps on
+// Panel-entry buttons — the reachability layer for escapeUnwindsLayers on
 // DivergencePanel. `.alert-badge-click` is the per-row "Resolve divergence"
 // button (RevisionGraph; only renders on divergent rows — the fixture has
 // one). Clicking it opens DivergencePanel directly: v1.25.0 moved the
@@ -455,7 +521,7 @@ export const clickTriggers = clicks("trigger", triggerCenters);
 // action vocabulary. The button renders only on a mutable single-revision
 // target, so the generator returns [] when it's absent. Clicking it enters the
 // mode; Space (navKeys) toggles a parent, Enter (commitKeys) executes, Escape
-// (escapeKeys) cancels — exercising megamergeBadgeCoherent / inlineModeEscapable
+// (escapeKeys) cancels — exercising megamergeBadgeCoherent / escapeUnwindsLayers
 // non-vacuously. Weighted a bit higher than clickTriggers so the mode is reached
 // with reasonable density.
 const editParentsCenters = centers(".edit-parents-btn");
@@ -464,8 +530,8 @@ export const clickEditParents = clicks("editparents", editParentsCenters);
 // Not yet in the action pool: doc-mode entry (the "Doc" button in
 // DiffFileView's header has no stable test selector — just `.btn.btn-sm`)
 // and symbol-peek (⌘+hover an identifier — Bombadil's `PressKey: {code}`
-// carries no modifier flags). So modalOpen's `.doc-view` / `.sym-card` arms
-// of noModalTraps are currently only exercised if a future generator gets
+// carries no modifier flags). So the `.doc-view` / `.sym-card` layers of
+// escapeUnwindsLayers are currently only exercised if a future generator gets
 // added or Bombadil grows modifier support. The properties stay correct
 // (vacuously true until reached); the gap is reachability, not soundness.
 
@@ -482,7 +548,7 @@ export const clickInputs = clicks("input", inputCenters);
 // reachability layer for the tab-workspace surface: the fixture's second
 // workspace makes the icon render on tab 0, and a left-Click is in Bombadil's
 // vocabulary (unlike the right-click tab menu — #251). Opening it exercises
-// noModalTraps's `.ctx-menu` arm and tabCountMonotonic non-vacuously.
+// escapeUnwindsLayers's menu layer and tabCountMonotonic non-vacuously.
 const wsIconCenters = centers(".ws-tab-icon");
 export const clickWsIcon = clicks("wsicon", wsIconCenters);
 
@@ -494,8 +560,8 @@ const wsMenuItemCenters = centers(".ctx-item:not(.ctx-item-disabled)");
 export const clickWsMenuItem = clicks("wsmenu", wsMenuItemCenters);
 
 // Weighted composition. Escape is weighted highest — it's the universal
-// "get me out" key, and the trap properties depend on it being tried
-// frequently. Nav second (primary exploration). Mode entry lowest
+// "get me out" key, and the more often it lands while layers are open, the
+// sooner escapeUnwindsLayers finds a trap. Nav second (primary exploration). Mode entry lowest
 // (occasional, to create states worth escaping from).
 export const lightjjActions = weighted([
   [30, escapeKeys],

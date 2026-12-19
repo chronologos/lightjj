@@ -235,7 +235,7 @@ describe('App.svelte interactions', () => {
 
   // App-level Escape fallback closes the oplog/evolog drawers (they're opened
   // via 4/5 without focus, so the panel's own Escape handler can't fire). Guards
-  // the soft-trap the e2e noModalTraps property caught.
+  // the soft-trap the e2e noModalTraps property (now escapeUnwindsLayers) caught.
   it('Escape closes the oplog drawer opened via keyboard', async () => {
     await mountApp()
     expect(qs('.oplog-panel')).toBeNull()

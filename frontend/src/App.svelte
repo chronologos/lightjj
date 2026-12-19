@@ -3232,7 +3232,7 @@
     // close on Escape only while focused; opening via the shortcut leaves focus
     // on the graph, so an App-level Escape fallback is needed — otherwise a
     // keyboard-opened drawer can only be dismissed by re-pressing its toggle
-    // (a soft trap; caught by the e2e noModalTraps property).
+    // (a soft trap; caught by the e2e escapeUnwindsLayers property).
     else if (oplogOpen || evologOpen) { oplogOpen = false; evologOpen = false }
     else if (checkedRevisions.size > 0) clearChecksAndReload()
     else if (messageExpanded) messageExpanded = false
