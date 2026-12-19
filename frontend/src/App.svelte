@@ -225,7 +225,12 @@
   // Each loader owns its value, loading flag, and race-condition-safe generation
   // counter. See loader.svelte.ts for semantics. Aliases below preserve existing
   // names for backward-compatible reads throughout the component + templates.
-  const log = createLoader((revset?: string) => api.log(revset), [] as LogEntry[], showError)
+  // `landed` records where focus was when the response came back, just before
+  // the loader applies it: loadLog's blur rule needs the focus the reload's own
+  // render moved, not what moved while the request was out.
+  const log = createLoader(async (revset: string | undefined, landed: { focus: Element | null }) => {
+    try { return await api.log(revset) } finally { landed.focus = document.activeElement }
+  }, [] as LogEntry[], showError)
   // The displayed diff/files/description live in revision-navigator.svelte.ts.
   const nav = createRevisionNavigator({ onError: showError, onSettled: prefetchNeighbour })
   // True while loadLog left the diff on a revision that is no longer in the graph
@@ -953,20 +958,6 @@
     if ((el?.tagName === 'INPUT' || el?.tagName === 'TEXTAREA') && !el.value) el.blur()
   }
 
-  // Key and pointer presses so far (capture phase: counted before any handler
-  // acts on them). loadLog compares it across its await to tell focus the user
-  // moved during a reload from focus that landed on an input by itself.
-  let userPresses = 0
-  $effect(() => {
-    const count = () => { userPresses++ }
-    addEventListener('keydown', count, true)
-    addEventListener('pointerdown', count, true)
-    return () => {
-      removeEventListener('keydown', count, true)
-      removeEventListener('pointerdown', count, true)
-    }
-  })
-
   // --- Alias duplicate filtering ---
   const BUILTIN_COMMANDS = new Set([
     'new', 'edit', 'abandon', 'rebase', 'squash', 'split', 'commit',
@@ -1445,16 +1436,17 @@
     const run = ++logRunGen
 
     const filter = revsetFilter
-    const focusedBefore = document.activeElement
-    const pressesBefore = userPresses
-    const ok = await log.load(filter || undefined)
+    const landed = { focus: null as Element | null }
+    const ok = await log.load(filter || undefined, landed)
     if (ok) appliedRevset = filter
-    // Only focus that LANDED on an input during the reload, with no key or
-    // pointer press to put it there. Blurring one the user was already in (an
-    // empty commit message) or moved to meanwhile (`/` opening the destination
-    // picker or the revset input, a click into a field) turns their typing into
-    // hotkeys — in a rebase, Enter then runs onto the cursor row.
-    if (document.activeElement !== focusedBefore && userPresses === pressesBefore) blurActiveInput()
+    // Only focus the reload's own re-render moved onto an empty input: from the
+    // response to here only microtasks run (among them the apply and its
+    // render), never a user event, so the user can't be the cause. Focus that moved while the request was out
+    // belongs to the user, whenever the press behind it came — `/` into the
+    // destination picker or the revset input, a click into a field, or the
+    // describe editor that `e` opens once its text arrives. Blurring it turns
+    // their typing into hotkeys (in a rebase, Enter runs onto the cursor row).
+    if (document.activeElement !== landed.focus) blurActiveInput()
     if (!ok) {
       // Superseded or errored — don't post-process stale state. One exception:
       // the ERRORED widen reload of a `?change=` locate (an ambiguous short
