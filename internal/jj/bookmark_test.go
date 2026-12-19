@@ -26,7 +26,6 @@ func bml(lines ...string) string {
 	return strings.Join(lines, "\n")
 }
 
-
 func TestParseBookmarkListOutput(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -288,4 +287,3 @@ func TestParseRemoteURLs(t *testing.T) {
 		})
 	}
 }
-

@@ -529,7 +529,7 @@ func TestTabManager_IdleShutdown_CloseOrder(t *testing.T) {
 
 	_, unsub0 := tm.tabs["0"].srv.Watcher.subscribe()
 	tm.SetIdleShutdown(50 * time.Millisecond) // totalSubs==1, arm-at-start skipped
-	unsub0() // totalSubs: 1→0, timer starts
+	unsub0()                                  // totalSubs: 1→0, timer starts
 	require.NotNil(t, tm.idleTimer)
 
 	_, unsub1 := tm.tabs["1"].srv.Watcher.subscribe() // totalSubs: 0→1, timer cancelled

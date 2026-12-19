@@ -25,4 +25,3 @@ func TestFromIDs(t *testing.T) {
 	assert.Equal(t, "abc", sel.Revisions[0].ChangeId)
 	assert.Equal(t, "def", sel.Revisions[1].ChangeId)
 }
-
