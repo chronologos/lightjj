@@ -61,7 +61,7 @@ export function isChord(
 
 export interface GateCtx {
   key: string
-  /** isChord(e) — Ctrl/⌘, or Alt that didn't type a symbol. */
+  /** isChord(e) — Ctrl/⌘, or Alt/AltGraph that didn't type a symbol. */
   hasModifier: boolean
   inInput: boolean
   /** e.defaultPrevented at dispatch time — element-level onkeydown may have

@@ -235,15 +235,20 @@ describe('isChord', () => {
 // that way while isChord was in review, and drifted from it).
 describe('no re-spelled chord checks', () => {
   // Ctrl, ⌘ and Alt OR-ed together (any order, any event name), or the
-  // negated AND form. Not a negated first flag (`!e.ctrlKey || e.metaKey ||
-  // e.altKey || e.shiftKey` is App's "Ctrl alone" check), and not a fourth
-  // `|| shiftKey` ("any modifier", a different question).
+  // negated AND form, in code (comments may quote the rule). Not a negated
+  // first flag (`!e.ctrlKey || e.metaKey || e.altKey || e.shiftKey` is App's
+  // "Ctrl alone" check), and not a Shift alongside, before or after ("any
+  // modifier", a different question).
   const F = String.raw`\w+\.(?:ctrlKey|metaKey|altKey)`
+  const S = String.raw`\w+\.shiftKey`
   const respelled = [
-    new RegExp(String.raw`(?<![!\w.])${F}\s*\|\|\s*${F}\s*\|\|\s*${F}(?!\s*\|\|\s*\w+\.shiftKey)`),
-    new RegExp(String.raw`!${F}\s*&&\s*!${F}\s*&&\s*!${F}(?!\s*&&\s*!\w+\.shiftKey)`),
+    new RegExp(String.raw`(?<![!\w.])(?<!${S}\s*\|\|\s*)${F}\s*\|\|\s*${F}\s*\|\|\s*${F}(?!\s*\|\|\s*${S})`),
+    new RegExp(String.raw`(?<!!${S}\s*&&\s*)!${F}\s*&&\s*!${F}\s*&&\s*!${F}(?!\s*&&\s*!${S})`),
   ]
-  const isRespelled = (src: string) => respelled.some(r => r.test(src))
+  // Block comments, and line comments that don't start inside a URL (`://`).
+  const stripComments = (src: string) =>
+    src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')
+  const isRespelled = (src: string) => respelled.some(r => r.test(stripComments(src)))
   const sources = readdirSync('src', { recursive: true })
     .filter(f => /\.(svelte|ts)$/.test(f) && !/\.test\.ts$/.test(f))
 
@@ -251,11 +256,17 @@ describe('no re-spelled chord checks', () => {
     ['if (e.ctrlKey || e.metaKey || e.altKey) return', true],
     ['if (ev.altKey || ev.ctrlKey || ev.metaKey) return', true],
     ['if (!e.ctrlKey && !e.metaKey && !e.altKey) act()', true],
+    ['if (e.ctrlKey ||\n      e.metaKey || e.altKey) return', true],
+    ["const u = 'https://x'; if (e.ctrlKey || e.metaKey || e.altKey) return", true],
     ['if (e.metaKey || e.ctrlKey) return', false],
     ['if (!e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return false', false],
     ['if (!e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return false', false],
     ['if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return', false],
-  ] as const)('pattern: %s → %s', (src, want) => {
+    ['if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return', false],
+    ['if (!e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) act()', false],
+    ['// never re-spell e.ctrlKey || e.metaKey || e.altKey', false],
+    ['/** never re-spell `e.ctrlKey || e.metaKey || e.altKey` */', false],
+  ] as const)('pattern: %j → %s', (src, want) => {
     expect(isRespelled(src)).toBe(want)
   })
 
