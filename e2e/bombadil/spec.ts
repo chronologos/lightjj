@@ -245,6 +245,15 @@ const escapeLayers = extract((s) => {
   return layers.sort();
 });
 
+// Escape is deliberately inert here: the merge panel ignores it while its save
+// is in flight, the same way it disables its Cancel button (MergePanel's
+// tryCancel returns while busy). Over SSH a save is slow enough for the fuzzer
+// to press Escape into it, and that is not a trap: Escape works again once the
+// save lands.
+const escapeInert = extract((s) =>
+  s.document.querySelector('.merge-panel button[title="Cancel (Esc)"]:disabled') !== null
+);
+
 // The action that produced this state was Escape.
 const escapePressed = extract((s) => {
   const a = s.lastAction;
@@ -293,10 +302,11 @@ export const appMounts = eventually(() =>
 // which can be a text field; leaving the merge or branches view shows the
 // oplog/evolog drawers again, which stay open but render only in the log
 // view. Nor does it check that Escape closes the TOP layer, or only one: an
-// Escape that also cancels the mode beneath a panel passes here.
+// Escape that also cancels the mode beneath a panel passes here. An Escape
+// pressed while the merge panel is saving is exempt (escapeInert).
 export const escapeUnwindsLayers = always(now(() => {
   const before = escapeLayers.current;
-  if (before.length === 0) return true;
+  if (before.length === 0 || escapeInert.current) return true;
   return next(() => {
     if (!escapePressed.current) return true;
     const after = escapeLayers.current;
