@@ -33,6 +33,19 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      # Formatting doesn't depend on jj, so check it on one matrix entry only.
+      # Use the gofmt of the toolchain `go` actually runs (go.mod's toolchain
+      # line), not whichever one setup-go put on PATH.
+      - name: Check gofmt
+        if: strategy.job-index == 0
+        run: |
+          unformatted="$("$(go env GOROOT)/bin/gofmt" -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "These files need gofmt -w:"
+            echo "$unformatted"
+            exit 1
+          fi
+
       # Release assets are mutable: verify the pinned digest before executing.
       - name: Install jj
         env:
