@@ -183,14 +183,14 @@ func TestApplyHunkSpec_RevertPreservesMode_Create(t *testing.T) {
 	rightDir := filepath.Join(dir, "right")
 	os.MkdirAll(leftDir, 0755)
 	os.MkdirAll(rightDir, 0755)
-	os.WriteFile(filepath.Join(leftDir, "run.sh"), []byte("#!/bin/sh\n"), 0755)
-	// $right intentionally has no run.sh — commit deleted it
-	// Both the fixture's WriteFile and the code's O_CREATE are masked by the
-	// umask, so compare against $left's actual mode, not a literal 0755.
-	leftFi, err := os.Stat(filepath.Join(leftDir, "run.sh"))
-	if err != nil {
+	leftFile := filepath.Join(leftDir, "run.sh")
+	os.WriteFile(leftFile, []byte("#!/bin/sh\n"), 0755)
+	// An unusual mode, so a hard-coded 0755 (or 0644) in the code can't
+	// pass by coinciding with the fixture. Chmod isn't masked by the umask.
+	if err := os.Chmod(leftFile, 0750); err != nil {
 		t.Fatal(err)
 	}
+	// $right intentionally has no run.sh — commit deleted it
 
 	spec := writeSpec(t, []hunkSpecFile{{Path: "run.sh", Action: "revert"}})
 	if err := applyHunkSpec(spec, leftDir, rightDir); err != nil {
@@ -201,9 +201,28 @@ func TestApplyHunkSpec_RevertPreservesMode_Create(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fi.Mode().Perm() != leftFi.Mode().Perm() {
-		t.Errorf("mode = %v, want $left's %v (O_CREATE should use $left's mode)", fi.Mode().Perm(), leftFi.Mode().Perm())
+	// O_CREATE's mode is masked by the umask; want 0750 under it.
+	if want := 0750 & umaskedPerm(t); fi.Mode().Perm() != want {
+		t.Errorf("mode = %v, want %v ($left's 0750 under the umask; O_CREATE should use $left's mode)", fi.Mode().Perm(), want)
 	}
+}
+
+// umaskedPerm returns the permission bits a file created with 0777 actually
+// gets, i.e. 0777 with the process umask cleared. Probing with a file keeps
+// the test portable (no syscall.Umask, which would also race other tests).
+func umaskedPerm(t *testing.T) os.FileMode {
+	t.Helper()
+	probe := filepath.Join(t.TempDir(), "probe")
+	f, err := os.OpenFile(probe, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0777)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	fi, err := os.Stat(probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi.Mode().Perm()
 }
 
 func TestApplyHunkSpec_SymlinkEscape(t *testing.T) {

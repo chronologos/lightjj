@@ -178,16 +178,36 @@ const VIEWS: ReadonlyArray<readonly [string, string]> = [
   ["merge view", ".merge-mode-layout"],
 ];
 
+// Popups that Escape closes but that aren't overlays (modalOpen would gate
+// diffMatchesCursor on them): the revset help and the review jump list close
+// on Escape from a document listener wherever focus is; the bookmark picker
+// (`B` set-bookmark, `/` destination in a mode; no role="dialog") closes on
+// it too. No current action opens any of them. They're listed so that a
+// generator which does can't flag a correct Escape as a trap.
+//
+// Still unmodelled, for whoever widens the action pool: DiffPanel's search
+// bar takes Escape only from its own input (the focused-field layer below),
+// and its first Escape there closes the results list (`.sr-dropdown`), not
+// the bar; BookmarkModal's and BookmarksPanel's armed delete/forget/untrack
+// confirm (d/f/t, kept out of the pool on purpose) is disarmed by the first
+// Escape; MergePanel ignores Escape while a save is in flight. Each of these
+// is a correct Escape that this list would see as changing nothing.
+const POPUPS: ReadonlyArray<readonly [string, string]> = [
+  ["revset help", ".revset-help-popover"],
+  ["review jump list", ".rj-dropdown"],
+  ["bookmark picker", ".bm-set-modal"],
+];
+
 // Everything open that Escape is supposed to back out of, one entry per
-// layer, sorted: each overlay and non-log view, any text typed into a filter
-// inside one (BookmarkModal's and BookmarksPanel's first Escape clears the
-// query), the inline mode, the revset completion popup (RevsetInput's first
+// layer, sorted: each overlay, popup and non-log view, any text typed into a
+// filter inside one (BookmarkModal's and BookmarksPanel's first Escape clears
+// the query), the inline mode, the revset completion popup (RevsetInput's first
 // Escape closes only that), and a focused text field with its text (Escape
 // blurs it). escapeUnwindsLayers compares this list across one Escape.
 const escapeLayers = extract((s) => {
   const d = s.document;
   const layers: string[] = [];
-  for (const [name, sel] of [...OVERLAYS, ...VIEWS]) {
+  for (const [name, sel] of [...OVERLAYS, ...POPUPS, ...VIEWS]) {
     d.querySelectorAll(sel).forEach((el) => {
       layers.push(name);
       el.querySelectorAll('input[type="text"], input:not([type])').forEach((input) => {
