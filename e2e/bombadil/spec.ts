@@ -12,7 +12,7 @@
 // the browser-typed extract/actions/weighted (State/Action-aware) and the
 // default browser properties moved under `@antithesishq/bombadil/browser`.
 import { always, eventually, next, now } from "@antithesishq/bombadil";
-import { extract, actions, weighted } from "@antithesishq/bombadil/browser";
+import { extract, actions, weighted, getFingerprint } from "@antithesishq/bombadil/browser";
 
 // Default PROPERTIES only — noHttpErrorCodes, noUncaughtExceptions,
 // noUnhandledPromiseRejections, noConsoleErrors. NOT /browser/defaults/actions:
@@ -185,13 +185,15 @@ const VIEWS: ReadonlyArray<readonly [string, string]> = [
 // it too. No action in THIS spec opens any of them. They're listed so that a
 // generator which does (spec-wide.ts) can't flag a correct Escape as a trap.
 //
-// Still unmodelled, for whoever widens the action pool: DiffPanel's search
-// bar takes Escape only from its own input (the focused-field layer below),
-// and its first Escape there closes the results list (`.sr-dropdown`), not
-// the bar; BookmarkModal's and BookmarksPanel's armed delete/forget/untrack
-// confirm (d/f/t, kept out of the pool on purpose) is disarmed by the first
-// Escape; MergePanel ignores Escape while a save is in flight. Each of these
-// is a correct Escape that this list would see as changing nothing.
+// BookmarkModal's and BookmarksPanel's armed delete/forget/untrack confirm
+// (`d`/`f`/`t` once: "d again to delete … · Esc to cancel") is a layer too:
+// the first Escape disarms it. DiffPanel's search results list
+// (`.sr-dropdown`) is one only while its input has focus (escapeLayers
+// below): Escape there closes the list, not the bar, and the bar takes
+// Escape only from its own input.
+//
+// Still unmodelled: MergePanel ignores Escape while a save is in flight, a
+// correct Escape that this list would see as changing nothing.
 const POPUPS: ReadonlyArray<readonly [string, string]> = [
   ["revset help", ".revset-help-popover"],
   ["review jump list", ".rj-dropdown"],
@@ -200,6 +202,7 @@ const POPUPS: ReadonlyArray<readonly [string, string]> = [
   // closes it on an unfocused Escape (asking first if a draft was typed).
   // Reached only by spec-wide.ts, which presses `e`/`c` and clicks buttons.
   ["description editor", ".desc-editor"],
+  ["armed confirm", ".bm-confirm, .bp-confirm"],
 ];
 
 // Everything open that Escape is supposed to back out of, one entry per
@@ -223,6 +226,9 @@ const escapeLayers = extract((s) => {
   const mode = d.querySelector(".mode-badge")?.textContent?.trim();
   if (mode) layers.push(`mode: ${mode}`);
   if (d.querySelector(".revset-suggestions")) layers.push("revset suggestions");
+  if (d.querySelector(".sr-dropdown") && d.activeElement?.classList.contains("search-input")) {
+    layers.push("search results");
+  }
   const a = d.activeElement as HTMLElement | null;
   if (a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA" || a.isContentEditable)) {
     const text = "value" in a ? ` "${(a as HTMLInputElement).value}"` : "";
@@ -484,7 +490,7 @@ export const modeKeys = actions(() => [
 // dispatches real key events, or which grows modifier support, would drive the
 // `M` shortcut with no spec change) but is currently a no-op for mode entry.
 export const megamergeKeys = actions(() => [
-  { TypeText: { text: "M", delayMillis: 10 } } as const,
+  { PressKey: { code: 77, shift: true } } as const,
 ]);
 
 // Enter — executes the active inline mode (megamerge → rebase the parent set;
@@ -497,28 +503,34 @@ export const megamergeKeys = actions(() => [
 // MessageBar — messageBarDismissable already guards that path.
 export const commitKeys = actions(() => [press(KEY.ENTER)]);
 
-// Selector → array of center points for visible (width>0) elements.
-// Capped at 20 — virtualized lists can be arbitrarily long and we only
-// need "somewhere to click", not every row.
+// Selector → click targets (center point + element fingerprint) for visible
+// elements whose center is inside the viewport (Bombadil 0.9 rejects a
+// negative coordinate, and ends the run on it: a graph row scrolled above the
+// panel has one). Capped at 20 — virtualized lists can be arbitrarily long
+// and we only need "somewhere to click", not every row. 0.9's Click takes the
+// element's fingerprint (it names the action in the trace and lets shrinking
+// and replay match the same element again); getFingerprint runs in the page,
+// so it has to be called here, inside the extractor.
 const centers = (selector: string) => extract((s) =>
   Array.from(s.document.querySelectorAll(selector))
-    .slice(0, 20)
     .map((el) => {
       const r = (el as HTMLElement).getBoundingClientRect();
-      return r.width > 0
-        ? { x: r.left + r.width / 2, y: r.top + r.height / 2 }
+      const x = r.left + r.width / 2, y = r.top + r.height / 2;
+      return r.width > 0 && r.height > 0 && x >= 0 && y >= 0 && x < s.window.innerWidth && y < s.window.innerHeight
+        ? { fingerprint: getFingerprint(el), point: { x, y } }
         : null;
     })
-    .filter((p): p is { x: number; y: number } => p !== null)
+    .filter((t) => t !== null)
+    .slice(0, 20)
 );
 type Centers = ReturnType<typeof centers>;
-const clicks = (name: string, cs: Centers) => actions(() =>
-  cs.current.map((point, i) => ({ Click: { name: `${name}-${i}`, point } }))
+const clicks = (cs: Centers) => actions(() =>
+  cs.current.map(({ fingerprint, point }) => ({ Click: { fingerprint, point } }))
 );
 
 // Revision rows — exercises mouse selection + onselect → selectRevision.
 const rowCenters = centers(".graph-row[data-entry]");
-export const clickRows = clicks("row", rowCenters);
+export const clickRows = clicks(rowCenters);
 
 // Dismiss buttons — welcome modal, message bar ✕. Keeps the explorer from
 // getting stuck behind a first-run welcome screen. Panel close buttons
@@ -526,7 +538,7 @@ export const clickRows = clicks("row", rowCenters);
 // test *keyboard* closure. At weight 30 Escape gets ~3× the attempts of
 // any click, so keyboard is the primary close path under test.
 const dismissCenters = centers(".dismiss, .welcome-dismiss");
-export const clickDismiss = clicks("dismiss", dismissCenters);
+export const clickDismiss = clicks(dismissCenters);
 
 // Panel-entry buttons — the reachability layer for escapeUnwindsLayers on
 // DivergencePanel. `.alert-badge-click` is the per-row "Resolve divergence"
@@ -537,7 +549,7 @@ export const clickDismiss = clicks("dismiss", dismissCenters);
 // `.alert-badge` (no `-click`) is a display-only conflict label `<span>`,
 // deliberately excluded — clicking it does nothing, just wastes budget.
 const triggerCenters = centers(".alert-badge-click");
-export const clickTriggers = clicks("trigger", triggerCenters);
+export const clickTriggers = clicks(triggerCenters);
 
 // "Edit parents" button (RevisionHeader) — the mouse-driven megamerge entry.
 // This is what makes megamerge REACHABLE by Bombadil: the mode's `M` shortcut
@@ -549,15 +561,13 @@ export const clickTriggers = clicks("trigger", triggerCenters);
 // non-vacuously. Weighted a bit higher than clickTriggers so the mode is reached
 // with reasonable density.
 const editParentsCenters = centers(".edit-parents-btn");
-export const clickEditParents = clicks("editparents", editParentsCenters);
+export const clickEditParents = clicks(editParentsCenters);
 
-// Not yet in the action pool: doc-mode entry (the "Doc" button in
-// DiffFileView's header has no stable test selector — just `.btn.btn-sm`)
-// and symbol-peek (⌘+hover an identifier — Bombadil's `PressKey: {code}`
-// carries no modifier flags). So the `.doc-view` / `.sym-card` layers of
-// escapeUnwindsLayers are currently only exercised if a future generator gets
-// added or Bombadil grows modifier support. The properties stay correct
-// (vacuously true until reached); the gap is reachability, not soundness.
+// Not in THIS action pool: doc mode (the "Open as document" button) and the
+// symbol peek (Ctrl+pointer over an identifier). spec-wide.ts reaches both
+// (bombadil 0.9's PressKey takes modifiers, and a custom action sends the
+// Ctrl+pointermove), so the `.doc-view` / `.sym-card` layers of
+// escapeUnwindsLayers are exercised in soaks, not in CI's 60 s run.
 
 // Text inputs — reachability for focusEscapable. Without this the property
 // is vacuous (no action focuses an input). .revset-input is the v1.12.1
@@ -566,7 +576,7 @@ export const clickEditParents = clicks("editparents", editParentsCenters);
 // input focus occasionally, not type into it (keypresses while focused
 // type chars into the field, harmless but wastes action budget).
 const inputCenters = centers('.revset-input, .modal-input, input[type="text"]');
-export const clickInputs = clicks("input", inputCenters);
+export const clickInputs = clicks(inputCenters);
 
 // `◇N` workspace icon (left-click) → opens the tab workspace menu. This is the
 // reachability layer for the tab-workspace surface: the fixture's second
@@ -574,14 +584,14 @@ export const clickInputs = clicks("input", inputCenters);
 // vocabulary (unlike the right-click tab menu — #251). Opening it exercises
 // escapeUnwindsLayers's menu layer and tabCountMonotonic non-vacuously.
 const wsIconCenters = centers(".ws-tab-icon");
-export const clickWsIcon = clicks("wsicon", wsIconCenters);
+export const clickWsIcon = clicks(wsIconCenters);
 
 // Workspace-menu items. `.ctx-item` is ONLY ever the workspace menu here (all
 // other ctx-menus are right-click-only → unreachable), so this drives the menu's
 // actions: switch to / open a workspace (tab churn), Add (prompt — auto-accepted
 // empty → no-op), Update all (idempotent update-stale). Disabled items excluded.
 const wsMenuItemCenters = centers(".ctx-item:not(.ctx-item-disabled)");
-export const clickWsMenuItem = clicks("wsmenu", wsMenuItemCenters);
+export const clickWsMenuItem = clicks(wsMenuItemCenters);
 
 // Weighted composition. Escape is weighted highest — it's the universal
 // "get me out" key, and the more often it lands while layers are open, the

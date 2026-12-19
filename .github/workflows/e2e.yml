@@ -10,14 +10,17 @@ on:
 
 # Bombadil property-based UI fuzzing — see e2e/bombadil/spec.ts for the LTL
 # properties. Exit-on-violation means a single counterexample fails the job;
-# trace + screenshots are uploaded as an artifact for replay.
+# trace (trace.bin for --reproduce, trace.jsonl to read) + screenshots are
+# uploaded as an artifact for replay.
 jobs:
   bombadil:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
       JJ_VERSION: v0.40.0
-      BOMBADIL_VERSION: v0.6.1
+      # 0.9 is the floor: the specs use PressKey modifiers, fingerprinted
+      # clicks and binary traces (see e2e/bombadil/run.sh).
+      BOMBADIL_VERSION: v0.9.0
     steps:
       - uses: actions/checkout@v7
 
