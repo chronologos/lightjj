@@ -1,5 +1,6 @@
 // Leaving doc mode with unsaved edits. Separate file: it swaps the ProseMirror
-// session for a stub, which must not leak into App.interactions.test.ts.
+// session and DocView for stubs, which must not leak into
+// App.interactions.test.ts.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, fireEvent, cleanup } from '@testing-library/svelte'
 
@@ -16,9 +17,11 @@ vi.mock('./lib/doc-session.svelte', () => ({
       doc: null, comments: [], openComments: [], orphanedComments: [], saving: false, error: '', busy: false,
       normalizationDiff: null, baseCommitId: '', get dirty() { return doc.dirty },
       import_: async () => {}, refreshComments: async () => {}, commitBack: async () => 'ok', overwrite: async () => {}, reload: async () => {},
+      addComment: async () => {},
     }
   },
 }))
+vi.mock('./lib/DocView.svelte', async () => ({ default: (await import('./testutil/DocViewStub.svelte')).default }))
 vi.stubGlobal('fetch', async () => new Response(null, { status: 204 }))
 
 import App from './App.svelte'
@@ -100,5 +103,85 @@ describe('leaving doc mode', () => {
     expect(confirmSpy).not.toHaveBeenCalled()
     expect(component.confirmLeaveTab()).toBe(false)
     expect(inDoc()).toBe(true)
+  })
+})
+
+describe('doc mode guards outlive a discard', () => {
+  it('after one accepted prompt, the next session\'s edits still ask', async () => {
+    await openDoc()
+    confirmSpy.mockReturnValue(true as never)
+    await press('1')
+    await waitFor(() => !inDoc())
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+
+    confirmSpy.mockReturnValue(false as never)
+    await waitFor(() => button('.diff-file', 'Doc') !== undefined)
+    await fireEvent.click(button('.diff-file', 'Doc')!)
+    await waitFor(inDoc)
+    expect(doc.sessions).toBe(2)
+    await press('Escape')
+    await sleep(40)
+    expect(confirmSpy).toHaveBeenCalledTimes(2)
+    expect(inDoc()).toBe(true)
+  })
+})
+
+describe('doc comment box', () => {
+  const box = () => qs('.doc-comment-bubble textarea') as HTMLTextAreaElement | null
+  async function openComment(text = 'reword this') {
+    doc.dirty = false // only the comment is at stake
+    const r = await openDoc()
+    await waitFor(() => qs('.doc-add-comment') !== null)
+    await fireEvent.click(qs('.doc-add-comment')!)
+    await waitFor(() => box() !== null)
+    if (text) { box()!.value = text; await fireEvent.input(box()!) }
+    return r
+  }
+
+  const closes: [string, () => unknown][] = [
+    ['Escape in it', () => fireEvent.keyDown(box()!, { key: 'Escape' })],
+    ['Cancel', () => fireEvent.click(button('.doc-comment-bubble', 'Cancel')!)],
+    ['Escape elsewhere', () => press('Escape')],
+    ['💬 Comment on a new selection', () => fireEvent.click(qs('.doc-add-comment')!)],
+  ]
+  const leaves: [string, () => unknown][] = [
+    ['1', () => press('1')],
+    ['× button', () => fireEvent.click(qs('.doc-mode-header .close-btn')!)],
+  ]
+
+  it.each([...closes, ...leaves])('%s: declining keeps the typed comment', async (_, act) => {
+    await openComment()
+    await act()
+    await sleep(40)
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    expect(confirmSpy).toHaveBeenCalledWith('Discard unsaved changes to the doc comment?')
+    expect(box()?.value).toBe('reword this')
+    expect(inDoc()).toBe(true)
+  })
+
+  it.each(closes)('%s: accepting closes the box and stays in the document', async (_, act) => {
+    await openComment()
+    confirmSpy.mockReturnValue(true as never)
+    await act()
+    await sleep(40)
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    expect(inDoc()).toBe(true)
+    const replaced = qs('.doc-comment-bubble') !== null // a new selection opens a fresh, empty box
+    expect(replaced ? box()!.value : null).toBe(replaced ? '' : null)
+  })
+
+  it.each([...closes, ...leaves])('%s: an empty box closes without asking', async (_, act) => {
+    await openComment('')
+    await act()
+    await sleep(40)
+    expect(confirmSpy).not.toHaveBeenCalled()
+  })
+
+  it('Add posts the comment without asking', async () => {
+    await openComment()
+    await fireEvent.click(button('.doc-comment-bubble', 'Add')!)
+    await sleep(40)
+    expect(confirmSpy).not.toHaveBeenCalled()
+    expect(box()).toBeNull()
   })
 })
