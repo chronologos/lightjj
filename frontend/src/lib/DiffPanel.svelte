@@ -1706,6 +1706,17 @@
     requestAnimationFrame(() => searchInputEl?.focus())
   }
 
+  /** App's Escape fallback (closeDiffLayer): the results list closes on
+   *  Escape from the search input, but a click on a result moves focus to its
+   *  row, and nothing else would close it. Closes only the list, like the
+   *  input's first Escape; the bar stays for ↑/↓ and closes from its input.
+   *  False unless the list is rendered. */
+  export function closeSearchList(): boolean {
+    if (!searchOpen || !searchListOpen || searchMatches.length === 0) return false
+    searchListOpen = false
+    return true
+  }
+
   function closeSearch() {
     searchOpen = false
     searchQuery = ''

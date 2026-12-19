@@ -3152,6 +3152,11 @@
       },
       {
         globalOverrides: () => handleGlobalOverrides(e),
+        diffLayerEscape: () => {
+          if (!closeDiffLayer()) return false
+          e.preventDefault()
+          return true
+        },
         inlineCommit: () => handleInlineCommit(e, target),
         diffScroll: () => handleDiffScroll(e),
         delegateFileHistory: () => {
@@ -3337,24 +3342,35 @@
     return false
   }
 
+  // Escape for the layers drawn in the diff panel, topmost first. Each closes
+  // itself on Escape only while it holds focus, and a click on a graph row or
+  // the diff moves focus out, so App closes the one that lost it. They sit
+  // above an inline mode and above handleEscapeStack's drawers and checks
+  // (routeKeydown's diffLayerEscape runs before both). The description editor
+  // and the review comment ask first when text was typed. Every check here is
+  // false unless its layer is rendered (DiffPanel is mounted only in the log
+  // view), so a flag that outlives its markup never takes an Escape.
+  function closeDiffLayer(): boolean {
+    if (descEditVisible) { cancelDescEdit(); return true }
+    if (!diffPanelRef) return false
+    return diffPanelRef.closeCommentComposer()
+      // The compare picker (file header → Compare to…).
+      || diffPanelRef.closeComparePicker()
+      // Ctrl/⌘+F's results list: a click on a result moves focus to the row.
+      || diffPanelRef.closeSearchList()
+  }
+
   // Escape backs out of the most-nested thing. Priority stack:
-  // inline modes (handled in handleInlineCommit) > description editor >
-  // review comment > compare picker > oplog/evolog drawers > checked revisions >
-  // message-expand > message > nothing.
+  // diff-panel layers (closeDiffLayer, via routeKeydown's diffLayerEscape) >
+  // inline modes (handleInlineCommit) > oplog/evolog drawers >
+  // checked revisions > message-expand > message > nothing.
   function handleEscapeStack(): void {
-    if (descEditVisible) cancelDescEdit()
-    // A review comment closes on Escape only while focused; a click on a row
-    // or the diff moves focus out. It asks first when text was typed.
-    else if (diffPanelRef?.closeCommentComposer()) return
-    // The compare picker (file header → Compare to…) closes on Escape only
-    // while focused; a click elsewhere in the diff moves focus out of it.
-    else if (diffPanelRef?.closeComparePicker()) return
     // Oplog/Evolog are bottom DRAWERS opened by 4/5 (or O/E). Their own panels
     // close on Escape only while focused; opening via the shortcut leaves focus
     // on the graph, so an App-level Escape fallback is needed — otherwise a
     // keyboard-opened drawer can only be dismissed by re-pressing its toggle
     // (a soft trap; caught by the e2e escapeUnwindsLayers property).
-    else if (oplogOpen || evologOpen) { oplogOpen = false; evologOpen = false }
+    if (oplogOpen || evologOpen) { oplogOpen = false; evologOpen = false }
     else if (checkedRevisions.size > 0) clearChecksAndReload()
     else if (messageExpanded) messageExpanded = false
     else if (message) dismissMessage()

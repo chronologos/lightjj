@@ -185,10 +185,14 @@ const VIEWS: ReadonlyArray<readonly [string, string]> = [
 // it too. No action in THIS spec opens any of them. They're listed so that a
 // generator which does (spec-wide.ts) can't flag a correct Escape as a trap.
 //
+// The diff panel's layers close on an unfocused Escape too, through App's
+// closeDiffLayer, ahead of an inline mode or drawer: the search results list
+// (`.sr-dropdown`, also the first Escape in the search input), a review
+// comment (`.annotation-bubble`) and the compare picker (`.fcp-root`).
+//
 // Still unmodelled, for whoever widens the action pool: DiffPanel's search
-// bar takes Escape only from its own input (the focused-field layer below),
-// and its first Escape there closes the results list (`.sr-dropdown`), not
-// the bar; BookmarkModal's and BookmarksPanel's armed delete/forget/untrack
+// bar itself takes Escape only from its own input (the focused-field layer
+// below); BookmarkModal's and BookmarksPanel's armed delete/forget/untrack
 // confirm (d/f/t, kept out of the pool on purpose) is disarmed by the first
 // Escape; MergePanel ignores Escape while a save is in flight. Each of these
 // is a correct Escape that this list would see as changing nothing.
@@ -200,6 +204,9 @@ const POPUPS: ReadonlyArray<readonly [string, string]> = [
   // closes it on an unfocused Escape (asking first if a draft was typed).
   // Reached only by spec-wide.ts, which presses `e`/`c` and clicks buttons.
   ["description editor", ".desc-editor"],
+  ["search results", ".sr-dropdown"],
+  ["review comment", ".annotation-bubble"],
+  ["compare picker", ".fcp-root"],
 ];
 
 // Everything open that Escape is supposed to back out of, one entry per
