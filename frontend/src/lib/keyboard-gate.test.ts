@@ -245,9 +245,12 @@ describe('no re-spelled chord checks', () => {
     new RegExp(String.raw`(?<![!\w.])(?<!${S}\s*\|\|\s*)${F}\s*\|\|\s*${F}\s*\|\|\s*${F}(?!\s*\|\|\s*${S})`),
     new RegExp(String.raw`(?<!!${S}\s*&&\s*)!${F}\s*&&\s*!${F}\s*&&\s*!${F}(?!\s*&&\s*!${S})`),
   ]
-  // Block comments, and line comments that don't start inside a URL (`://`).
+  // Block comments, and line comments that don't start inside a URL (`://`),
+  // in ONE pass so whichever opens first wins: a `/*` inside a `//` comment
+  // (`// @lezer/*`) must not start a block that swallows code up to the next
+  // `*/`. Strings aren't parsed — fine for a tripwire.
   const stripComments = (src: string) =>
-    src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')
+    src.replace(/\/\*[\s\S]*?\*\/|(^|[^:])\/\/.*$/gm, (_m, p: string | undefined) => p ?? '')
   const isRespelled = (src: string) => respelled.some(r => r.test(stripComments(src)))
   const sources = readdirSync('src', { recursive: true })
     .filter(f => /\.(svelte|ts)$/.test(f) && !/\.test\.ts$/.test(f))
@@ -266,6 +269,8 @@ describe('no re-spelled chord checks', () => {
     ['if (!e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) act()', false],
     ['// never re-spell e.ctrlKey || e.metaKey || e.altKey', false],
     ['/** never re-spell `e.ctrlKey || e.metaKey || e.altKey` */', false],
+    // A `/*` inside a line comment opens no block: the code after it is scanned.
+    ['// @lezer/* packages\nif (e.ctrlKey || e.metaKey || e.altKey) return\n/* x */', true],
   ] as const)('pattern: %j → %s', (src, want) => {
     expect(isRespelled(src)).toBe(want)
   })
