@@ -209,6 +209,7 @@ export const mockApi = new Proxy({} as Record<string, (...args: unknown[]) => Pr
         case 'staleImmutable': return Promise.resolve([])
         case 'evolog': return _evologHandler ? _evologHandler(a0!) : Promise.resolve([])
         case 'oplog': return Promise.resolve([])
+        case 'fileHistory': return Promise.resolve([])
         default: return Promise.resolve(okMutation)
       }
       }

@@ -3284,9 +3284,13 @@
 
   // Escape backs out of the most-nested thing. Priority stack:
   // inline modes (handled in handleInlineCommit) > description editor >
-  // checked revisions > message-expand > message > nothing.
+  // compare picker > oplog/evolog drawers > checked revisions >
+  // message-expand > message > nothing.
   function handleEscapeStack(): void {
     if (descEditVisible) cancelDescEdit()
+    // The compare picker (file header → Compare to…) closes on Escape only
+    // while focused; a click elsewhere in the diff moves focus out of it.
+    else if (diffPanelRef?.closeComparePicker()) return
     // Oplog/Evolog are bottom DRAWERS opened by 4/5 (or O/E). Their own panels
     // close on Escape only while focused; opening via the shortcut leaves focus
     // on the graph, so an App-level Escape fallback is needed — otherwise a

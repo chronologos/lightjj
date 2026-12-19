@@ -34,7 +34,7 @@
     if (e.metaKey || e.ctrlKey || e.altKey) return // App's router filters these for the panel path; we self-handle
     if (railRef?.handleKeydown(e)) { e.preventDefault(); e.stopPropagation(); return }
     if (e.key === '|') { splitView = !splitView; e.preventDefault(); e.stopPropagation(); return }
-    if (e.key === 'Escape') { onclose(); e.stopPropagation() }
+    if (e.key === 'Escape') { onclose(); e.preventDefault(); e.stopPropagation() }
   }
 
   let selected = $derived(revisions[selectedIndex])

@@ -265,6 +265,17 @@
   function toggleCompare(p: string) {
     comparePickerPath = comparePickerPath === p ? null : p
   }
+  /** App's Escape fallback (handleEscapeStack): the picker closes itself on
+   *  Escape only while it holds focus, so after a click elsewhere in the diff
+   *  nothing else would. False when no picker is drawn — the path outlives
+   *  its file when a refresh drops it, and must not take that Escape. */
+  export function closeComparePicker(): boolean {
+    const p = comparePickerPath
+    if (p === null || diffTarget?.kind !== 'single' || diffHidden
+      || !renderFiles.some(f => f.filePath === p)) return false
+    comparePickerPath = null
+    return true
+  }
 
   // Which revision's content the Preview button renders — gates whether
   // onpreview is offered. Multi-select previews the NEWEST checked commit
