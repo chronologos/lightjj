@@ -4,7 +4,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, fireEvent, cleanup } from '@testing-library/svelte'
 
-const doc = vi.hoisted(() => ({ dirty: true, sessions: 0 }))
+const doc = vi.hoisted(() => ({
+  dirty: true, sessions: 0, commit: 'ok' as 'ok' | 'stale', reloads: 0,
+  ranges: [] as [number, number][], added: [] as [number, number, string][],
+}))
 vi.mock('./lib/api', async (orig) => {
   const real = await orig<typeof import('./lib/api')>()
   const m = await import('./testutil/mock-api')
@@ -16,8 +19,12 @@ vi.mock('./lib/doc-session.svelte', () => ({
     return {
       doc: null, comments: [], openComments: [], orphanedComments: [], saving: false, error: '', busy: false,
       normalizationDiff: null, baseCommitId: '', get dirty() { return doc.dirty },
-      import_: async () => {}, refreshComments: async () => {}, commitBack: async () => 'ok', overwrite: async () => {}, reload: async () => {},
-      addComment: async () => {},
+      import_: async () => {}, refreshComments: async () => {}, commitBack: async () => doc.commit, overwrite: async () => {},
+      reload: async () => { doc.reloads++ },
+      // Not reactive, so a fixed range: the real session maps it through edits.
+      commentRange: { from: 5, to: 9 },
+      setCommentRange: (from: number, to: number) => { doc.ranges.push([from, to]) },
+      addComment: async (from: number, to: number, body: string) => { doc.added.push([from, to, body]) },
     }
   },
 }))
@@ -38,7 +45,7 @@ const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 let confirmSpy: ReturnType<typeof vi.spyOn>
 beforeEach(async () => {
   resetMockApi(); cleanup()
-  doc.dirty = true; doc.sessions = 0
+  doc.dirty = true; doc.sessions = 0; doc.commit = 'ok'; doc.reloads = 0; doc.ranges = []; doc.added = []
   confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false) as never
 })
 afterEach(() => confirmSpy.mockRestore())
@@ -183,5 +190,110 @@ describe('doc comment box', () => {
     await sleep(40)
     expect(confirmSpy).not.toHaveBeenCalled()
     expect(box()).toBeNull()
+  })
+
+  it('Add anchors to the session\'s range, which follows edits, not the one the box opened with', async () => {
+    await openComment()
+    expect(doc.ranges).toEqual([[1, 3]]) // what DocViewStub's selection reported
+    await fireEvent.click(button('.doc-comment-bubble', 'Add')!)
+    await sleep(40)
+    expect(doc.added).toEqual([[5, 9, 'reword this']])
+  })
+})
+
+// "Reload from disk" (the banner after a save found the file changed on disk)
+// replaces the document: its unsaved edits, and the comment box, whose range
+// points into the old text. It used to do both without asking.
+describe('Reload from disk', () => {
+  const box = () => qs('.doc-comment-bubble textarea') as HTMLTextAreaElement | null
+  async function openStale(comment?: string) {
+    await openDoc()
+    doc.commit = 'stale'
+    await fireEvent.click(button('.doc-mode-header', 'Save')!)
+    await waitFor(() => button('.doc-banner', 'Reload from disk') !== undefined)
+    if (comment !== undefined) {
+      await fireEvent.click(qs('.doc-add-comment')!)
+      await waitFor(() => box() !== null)
+      box()!.value = comment; await fireEvent.input(box()!)
+    }
+  }
+  const reload = () => fireEvent.click(button('.doc-banner', 'Reload from disk')!)
+
+  it('declining keeps the edits, the typed comment and the banner', async () => {
+    await openStale('reword this')
+    await reload()
+    await sleep(40)
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    expect(confirmSpy).toHaveBeenCalledWith('Discard unsaved changes to d.md, the doc comment?')
+    expect(doc.reloads).toBe(0)
+    expect(box()?.value).toBe('reword this')
+    expect(button('.doc-banner', 'Reload from disk')).toBeDefined()
+  })
+
+  it('accepting reloads and closes the comment box', async () => {
+    await openStale('reword this')
+    confirmSpy.mockReturnValue(true as never)
+    await reload()
+    await waitFor(() => doc.reloads === 1)
+    await sleep(40)
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    expect(box()).toBeNull()
+    expect(button('.doc-banner', 'Reload from disk')).toBeUndefined()
+    expect(inDoc()).toBe(true)
+  })
+
+  it('accepting leaves the document guarded: its next edits still ask on leaving', async () => {
+    await openStale()
+    confirmSpy.mockReturnValue(true as never)
+    await reload()
+    await waitFor(() => doc.reloads === 1)
+    confirmSpy.mockReturnValue(false as never)
+    await press('Escape')
+    await sleep(40)
+    expect(confirmSpy).toHaveBeenCalledTimes(2)
+    expect(inDoc()).toBe(true)
+  })
+
+  it('with nothing unsaved, reloads without asking and closes an empty box', async () => {
+    await openStale('')
+    doc.dirty = false
+    await reload()
+    await waitFor(() => doc.reloads === 1)
+    await sleep(40)
+    expect(confirmSpy).not.toHaveBeenCalled()
+    expect(box()).toBeNull()
+  })
+})
+
+// One Escape closes one layer: the agent hint before doc mode.
+describe('agent hint', () => {
+  const hint = () => qs('.doc-agent-popover')
+  it('Escape closes the hint and stays in the document; the next one leaves', async () => {
+    await openDoc()
+    doc.dirty = false
+    await fireEvent.click(button('.doc-mode-header', 'Agent hint')!)
+    expect(hint()).not.toBeNull()
+    await press('Escape')
+    await sleep(40)
+    expect(hint()).toBeNull()
+    expect(inDoc()).toBe(true)
+    await press('Escape')
+    await waitFor(() => !inDoc())
+  })
+
+  it('an open comment box closes first, then the hint', async () => {
+    await openDoc()
+    doc.dirty = false
+    await fireEvent.click(button('.doc-mode-header', 'Agent hint')!)
+    await fireEvent.click(qs('.doc-add-comment')!)
+    await waitFor(() => qs('.doc-comment-bubble') !== null)
+    await press('Escape')
+    await sleep(40)
+    expect(qs('.doc-comment-bubble')).toBeNull()
+    expect(hint()).not.toBeNull()
+    await press('Escape')
+    await sleep(40)
+    expect(hint()).toBeNull()
+    expect(inDoc()).toBe(true)
   })
 })

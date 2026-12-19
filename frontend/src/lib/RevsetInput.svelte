@@ -126,10 +126,13 @@
   }
 </script>
 
+<!-- Suggest only while focused: with nothing focused, the browser's own undo
+     (Ctrl/Cmd+Z) edits the input last typed in, and a popup opened then had
+     nothing to close it — Escape and blur both act on the focused input. -->
 <input
   bind:this={inputEl}
   {value}
-  oninput={(e) => { oninput(e.currentTarget.value); suggest() }}
+  oninput={(e) => { oninput(e.currentTarget.value); if (document.activeElement === e.currentTarget) suggest() }}
   class="revset-input"
   type="text"
   autocomplete="off"

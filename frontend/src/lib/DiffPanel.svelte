@@ -265,6 +265,19 @@
   function toggleCompare(p: string) {
     comparePickerPath = comparePickerPath === p ? null : p
   }
+  // Set while a picker is mounted, nulled when it unmounts (Svelte's bind:this).
+  let comparePicker: FileComparePicker | undefined = $state()
+  /** App's Escape fallback (handleEscapeStack): the picker closes itself on
+   *  Escape only while it holds focus, so after a click elsewhere in the diff
+   *  nothing else would. False unless a picker is mounted: the path outlives
+   *  the markup whenever another branch replaces the diff (⧉ Merge, the
+   *  loading spinner, a refresh that drops the file), and must not take that
+   *  Escape. */
+  export function closeComparePicker(): boolean {
+    if (!comparePicker) return false
+    comparePickerPath = null
+    return true
+  }
 
   // Which revision's content the Preview button renders — gates whether
   // onpreview is offered. Multi-select previews the NEWEST checked commit
@@ -1934,7 +1947,7 @@
     </div>
   {/if}
   <div class="panel-content" bind:this={panelContentEl} onscrollcapture={() => symbolHover.clear()}>
-    <SymbolHover hover={symbolHover} />
+    <SymbolHover hover={symbolHover} {covered} />
     {#if fileActions.mergeSides && fileActions.mergingPath}
       <!-- {#key} enforces fresh-mount per file — MergePanel's $effect has no
            centerView guard and relies on this for props-never-change-mid-mount. -->
@@ -2038,6 +2051,7 @@
           />
           {#if comparePickerPath === filePath && diffTarget?.kind === 'single'}
             <FileComparePicker
+              bind:this={comparePicker}
               path={filePath}
               against={diffTarget.commitId}
               onclose={() => comparePickerPath = null}

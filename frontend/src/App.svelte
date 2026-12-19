@@ -101,7 +101,7 @@
   import { executeKeepPlan, splitIdentity, squashDivergent, abandonMutable, type DivergenceActionResult } from './lib/divergence-actions'
   import { createRebaseMode, createSquashMode, createSplitMode, createMegamergeMode, createDivergenceMode, createFileSelection, targetModeLabel, type ModeKind } from './lib/modes.svelte'
   import { planRecoverAll, recoverAllMessage } from './lib/workspace-recovery'
-  import { routeKeydown, type ActiveView } from './lib/keyboard-gate'
+  import { routeKeydown, isChord, type ActiveView } from './lib/keyboard-gate'
   import { computeSlide, type SlideDir } from './lib/slide'
   import { createLoader } from './lib/loader.svelte'
   import { createOpSync, type OpSyncOptions } from './lib/op-sync.svelte'
@@ -175,7 +175,10 @@
   // targetId, and the editor is visible only while that revision is selected — so
   // no refresh, filter or agent navigate can re-bind a draft to another revision.
   // A dirty draft survives navigation (it reappears when you come back).
-  interface DescEdit { kind: 'describe' | 'commit'; targetId: string; prefill: string; draft: string; focus: boolean; hiddenNoted?: boolean }
+  // baseCommitId: the commit the prefill was read from, sent with the save so
+  // a description changed outside meanwhile is refused instead of overwritten.
+  // Cleared by that refusal: the next save overwrites (FileEditor's rule).
+  interface DescEdit { kind: 'describe' | 'commit'; targetId: string; prefill: string; draft: string; focus: boolean; hiddenNoted?: boolean; baseCommitId?: string }
   let descEdit = $state<DescEdit | null>(null)
   const descEditDirty = () => descEdit !== null && descEdit.draft !== descEdit.prefill
 
@@ -526,7 +529,9 @@
   // Add-comment bubble state. AnnotationBubble is annotation-coupled (severity
   // select, lineContext, Annotation type) so doc-mode uses a small dedicated
   // input. {x,y} are viewport coords (DocView emits view.coordsAtPos result).
-  let docCommentDraft = $state<{ from: number; to: number; x: number; y: number } | null>(null)
+  // The range it comments on lives in the session (`commentRange`), which maps
+  // it through edits and drops it on reload.
+  let docCommentDraft = $state<{ x: number; y: number } | null>(null)
   let docCommentDraftBody = $state('')
   let docCommentDraftEl: HTMLTextAreaElement | undefined = $state()
   $effect(() => {
@@ -537,11 +542,13 @@
   // document for its session, the comment box for each opening. A registration
   // that outlived its buffer kept the registry's "the user agreed to discard"
   // mark, so after one accepted prompt every later session closed unasked.
+  let docUnsaved: UnsavedHandle | null = null
   $effect(() => {
     const s = docSession
     if (!s) return
     const h = unsaved.register({ label: () => docFilePath ?? 'the document', lostOn: 'view', dirty: () => s.dirty })
-    return () => h.dispose()
+    docUnsaved = h
+    return () => { h.dispose(); if (docUnsaved === h) docUnsaved = null }
   })
   let docCommentUnsaved: UnsavedHandle | null = null
   $effect(() => {
@@ -561,8 +568,9 @@
 
   function submitDocComment() {
     const body = docCommentDraftBody.trim()
-    if (!body || !docCommentDraft || !docSession) return
-    void docSession.addComment(docCommentDraft.from, docCommentDraft.to, body)
+    const range = docSession?.commentRange
+    if (!body || !docCommentDraft || !docSession || !range) return
+    void docSession.addComment(range.from, range.to, body)
     docCommentDraft = null
   }
 
@@ -592,6 +600,10 @@
 
   async function handleDocReload() {
     if (!docSession) return
+    // Reloading replaces the document: its unsaved edits go, and so does the
+    // comment box, whose range points into the old text.
+    if (!unsaved.confirmDiscardOf([docUnsaved, docCommentUnsaved])) return
+    docCommentDraft = null
     await docSession.reload()
     docStale = false
   }
@@ -2128,13 +2140,24 @@
     runMutation(() => api.newRevision(revs), msg, { after: clearChecks })
   }
 
+  /** A save refused because the description changed outside since the editor
+   *  opened (409 content_changed): keep the draft and say so; the next save
+   *  overwrites. True when handled. */
+  function descriptionChangedOutside(e: unknown, targetId: string, notDone: string): boolean {
+    if (apiErrorCode(e) !== 'content_changed' || descEdit?.targetId !== targetId) return false
+    descEdit.baseCommitId = undefined
+    const msg = e instanceof Error ? e.message : String(e)
+    setMessage({ kind: 'warning', text: `${notDone} — ${msg}. Your text is still here; save again to overwrite it (the other version stays in jj evolog).` })
+    return true
+  }
+
   async function handleDescribe() {
     if (!descEdit) return
-    const { targetId, draft } = descEdit
+    const { targetId, draft, baseCommitId } = descEdit
     const cid = selectedRevision?.commit.commit_id
     return withMutation(async () => {
       try {
-        const result = await api.describe(targetId, draft)
+        const result = await api.describe(targetId, draft, baseCommitId)
         setMessage(mutationMessage(`Updated description for ${targetId.slice(0, 8)}`, result))
         // Only poke the loader if selection unchanged — otherwise we'd write
         // the old revision's draft into the new selection's description loader.
@@ -2146,8 +2169,13 @@
           else descEdit.prefill = draft
         }
         await logSync.refresh()
+        // Still open (keystrokes landed during the save): its base is now the
+        // rewritten commit, whose description is the one just saved.
+        if (descEdit?.targetId === targetId) {
+          descEdit.baseCommitId = revisions.find(r => effectiveId(r.commit) === targetId)?.commit.commit_id
+        }
       } catch (e) {
-        showError(e)
+        if (!descriptionChangedOutside(e, targetId, 'Not saved')) showError(e)
       }
     })
   }
@@ -2181,7 +2209,7 @@
     if (descEdit && descEdit.targetId !== targetId && descEditDirty()) {
       setMessage({ kind: 'warning', text: `Discarded unsaved description draft for ${descEdit.targetId.slice(0, 8)}`, details: descEdit.draft })
     }
-    descEdit = { kind, targetId, prefill, draft: prefill, focus: true }
+    descEdit = { kind, targetId, prefill, draft: prefill, focus: true, baseCommitId: row.commit.commit_id }
     focusDescEditor()
   }
 
@@ -2210,7 +2238,7 @@
 
   async function executeCommit() {
     if (!descEdit) return
-    const { targetId, draft } = descEdit
+    const { targetId, draft, baseCommitId } = descEdit
     // @ moved while the editor was open (CLI `jj edit`, agent): committing now
     // would commit a different change with this message.
     if (!workingCopyEntry || effectiveId(workingCopyEntry.commit) !== targetId) {
@@ -2219,12 +2247,12 @@
     }
     return withMutation(async () => {
       try {
-        const result = await api.commit(draft)
+        const result = await api.commit(draft, baseCommitId)
         setMessage(mutationMessage('Committed working copy', result))
         if (descEdit?.targetId === targetId) descEdit = null
         await logSync.refresh()
       } catch (e) {
-        showError(e)
+        if (!descriptionChangedOutside(e, targetId, 'Not committed')) showError(e)
       }
     })
   }
@@ -3097,7 +3125,7 @@
     routeKeydown(
       {
         key: e.key,
-        hasModifier: e.metaKey || e.ctrlKey,
+        hasModifier: isChord(e),
         inInput: isInInput(target),
         defaultPrevented: e.defaultPrevented,
         fileHistoryOpen: !!fileHistoryPath || !!fileTree, // the overlay-delegate slot
@@ -3132,8 +3160,14 @@
           if (conflictQueueRef?.handleKeydown(e)) { e.preventDefault(); return true }
           return false
         },
-        // One Escape closes one layer: an open comment box before doc mode.
-        docEscape: () => { if (docCommentDraft) cancelDocComment(); else closeDocView(); e.preventDefault() },
+        // One Escape closes one layer: an open comment box, then the agent
+        // hint, then doc mode.
+        docEscape: () => {
+          if (docCommentDraft) cancelDocComment()
+          else if (docAgentPopover) docAgentPopover = false
+          else closeDocView()
+          e.preventDefault()
+        },
         docKeys: () => {
           if (e.key === '}' || e.key === '{') {
             e.preventDefault()
@@ -3286,9 +3320,13 @@
 
   // Escape backs out of the most-nested thing. Priority stack:
   // inline modes (handled in handleInlineCommit) > description editor >
-  // checked revisions > message-expand > message > nothing.
+  // compare picker > oplog/evolog drawers > checked revisions >
+  // message-expand > message > nothing.
   function handleEscapeStack(): void {
     if (descEditVisible) cancelDescEdit()
+    // The compare picker (file header → Compare to…) closes on Escape only
+    // while focused; a click elsewhere in the diff moves focus out of it.
+    else if (diffPanelRef?.closeComparePicker()) return
     // Oplog/Evolog are bottom DRAWERS opened by 4/5 (or O/E). Their own panels
     // close on Escape only while focused; opening via the shortcut leaves focus
     // on the graph, so an App-level Escape fallback is needed — otherwise a
@@ -4015,7 +4053,8 @@
                     onsave={handleDocCommit}
                     onaddcomment={(from, to, x, y) => {
                       if (!cancelDocComment()) return
-                      docCommentDraft = { from, to, x, y }
+                      docSession?.setCommentRange(from, to)
+                      docCommentDraft = { x, y }
                       docCommentDraftBody = ''
                     }}
                   />
@@ -4055,7 +4094,8 @@
                 ></textarea>
                 <div class="doc-comment-bubble-actions">
                   <button class="btn" onclick={cancelDocComment}>Cancel</button>
-                  <button class="btn btn-primary" disabled={!docCommentDraftBody.trim()} onclick={submitDocComment}>Add</button>
+                  {#if !docSession.commentRange}<span class="placeholder-text">The selected text was deleted.</span>{/if}
+                  <button class="btn btn-primary" disabled={!docCommentDraftBody.trim() || !docSession.commentRange} onclick={submitDocComment}>Add</button>
                 </div>
               </div>
             {/if}
