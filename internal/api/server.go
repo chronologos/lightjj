@@ -259,9 +259,9 @@ func (s *Server) routes() {
 	// tab); rename has no guard — it acts on the current workspace only.
 	reg("POST /api/workspace/forget", s.workspaceNameMutation(jj.WorkspaceForget, s.forgetOpenTabGuard))
 	reg("POST /api/workspace/rename", s.workspaceNameMutation(jj.WorkspaceRename, nil))
-	reg("POST /api/workspace/update-stale", s.handleWorkspaceUpdateStale)             // clearStale side effect (current workspace)
+	reg("POST /api/workspace/update-stale", s.handleWorkspaceUpdateStale)            // clearStale side effect (current workspace)
 	reg("POST /api/workspace/update-stale-other", s.handleWorkspaceUpdateStaleOther) // recover a sibling workspace by name (RunRaw -R path)
-	reg("POST /api/unlock-repo", s.handleUnlockRepo)                      // RunRaw, not a jj mutation
+	reg("POST /api/unlock-repo", s.handleUnlockRepo)                                 // RunRaw, not a jj mutation
 	reg("POST /api/commit", mutation(s, nil, commitRequest.build))
 	reg("POST /api/open-file", s.handleOpenFile)
 

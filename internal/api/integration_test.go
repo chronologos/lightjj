@@ -7,8 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/url"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -53,10 +53,10 @@ func jjTestRepo(t *testing.T) (*runner.LocalRunner, func(args ...string) string)
 		cmd.Dir = dir
 		// Suppress interactive prompts and ANSI output.
 		cmd.Env = append(os.Environ(),
-			"JJ_CONFIG=",          // ignore user config
-			"NO_COLOR=1",          // no ANSI codes
-			"JJ_USER=Test User",   // deterministic author
-			"JJ_EMAIL=test@test",  // deterministic email
+			"JJ_CONFIG=",         // ignore user config
+			"NO_COLOR=1",         // no ANSI codes
+			"JJ_USER=Test User",  // deterministic author
+			"JJ_EMAIL=test@test", // deterministic email
 		)
 		out, err := cmd.CombinedOutput()
 		if err != nil {

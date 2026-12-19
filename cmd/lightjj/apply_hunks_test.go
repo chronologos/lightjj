@@ -84,7 +84,7 @@ func TestApplyHunkSpec_Actions(t *testing.T) {
 		{
 			name:   "write M+some — overwrite $right with synthesized content",
 			left:   tree{"f": "a\nb\nc\n"},
-			right:  tree{"f": "a\nBB\nCC\n"}, // full change
+			right:  tree{"f": "a\nBB\nCC\n"},                                        // full change
 			action: hunkSpecFile{Path: "f", Action: "write", Content: "a\nBB\nc\n"}, // partial: BB yes, CC no
 			// The Go tool doesn't look at $left for `write` — content is
 			// pre-synthesized by applyHunks() in TS. $left is there for `revert`.
@@ -107,7 +107,7 @@ func TestApplyHunkSpec_Actions(t *testing.T) {
 			wantRight: "resurrected\n",
 		},
 		{
-			name: "delete A+none — don't add: $right has it, $left doesn't",
+			name:       "delete A+none — don't add: $right has it, $left doesn't",
 			left:       tree{"f": ""}, // absent — file is NEW
 			right:      tree{"f": "brand-new\n"},
 			action:     hunkSpecFile{Path: "f", Action: "delete"},

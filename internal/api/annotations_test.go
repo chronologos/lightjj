@@ -278,9 +278,9 @@ func TestAnnotationsPath_CharsetBoundary(t *testing.T) {
 	// commit_ids (hex) should also work — they're [0-9a-f].
 	// Regex should accept both, reject everything else.
 	valid := []string{
-		"abc", "xyz123", "zzzzzzzzzzzz",     // change_id style
-		"deadbeef", "0123456789abcdef",      // commit_id style
-		"a",                                  // min length
+		"abc", "xyz123", "zzzzzzzzzzzz", // change_id style
+		"deadbeef", "0123456789abcdef", // commit_id style
+		"a", // min length
 		"a123456789012345678901234567890123456789012345678901234567890123", // 64 chars (max)
 	}
 	for _, id := range valid {
@@ -295,14 +295,14 @@ func TestAnnotationsPath_CharsetBoundary(t *testing.T) {
 	}
 
 	invalid := []string{
-		"",                       // empty
-		"ABC",                    // uppercase
-		"abc-def",                // hyphen
-		"abc.json",               // extension embedded
-		"../etc/passwd",          // traversal
-		"abc/def",                // separator
-		"abc\x00def",             // null byte
-		"abc def",                // space
+		"",              // empty
+		"ABC",           // uppercase
+		"abc-def",       // hyphen
+		"abc.json",      // extension embedded
+		"../etc/passwd", // traversal
+		"abc/def",       // separator
+		"abc\x00def",    // null byte
+		"abc def",       // space
 		"a123456789012345678901234567890123456789012345678901234567890123x", // 65 chars
 	}
 	for _, id := range invalid {
