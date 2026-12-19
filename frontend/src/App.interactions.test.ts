@@ -1290,6 +1290,53 @@ describe('App unsaved edits', () => {
     expect(text()).toBe('MINE')
   })
 
+  // The description editor's cancel paths: the Cancel button, Escape in its
+  // textarea, and an Escape pressed with focus elsewhere (App's escape stack).
+  // The last one used to drop a typed draft silently — found by the E2E fuzz,
+  // with focus on the graph and the oplog drawer open beneath.
+  describe('description draft', () => {
+    const ta = () => qs('.desc-editor textarea') as HTMLTextAreaElement | null
+    async function openDraft(draft = 'my message') {
+      await mountApp()
+      await press('e')
+      await waitFor(() => ta() !== null)
+      if (draft !== '') {
+        ta()!.value = draft
+        await fireEvent.input(ta()!)
+      }
+    }
+    const cancelButton = () => [...document.querySelectorAll('.desc-editor button')].find(b => b.textContent?.trim() === 'Cancel')!
+    const cancels: [string, () => Promise<unknown>][] = [
+      ['Escape with focus elsewhere', async () => { ta()!.blur(); await press('Escape') }],
+      ['Escape in the textarea', () => fireEvent.keyDown(ta()!, { key: 'Escape' })],
+      ['the Cancel button', () => fireEvent.click(cancelButton())],
+    ]
+
+    it.each(cancels)('%s: declining keeps the editor and its draft', async (_, cancel) => {
+      await openDraft()
+      await cancel()
+      await sleep(30)
+      expect(confirmSpy).toHaveBeenCalledTimes(1)
+      expect(confirmSpy).toHaveBeenCalledWith('Discard unsaved changes to the description?')
+      expect(ta()?.value).toBe('my message')
+    })
+
+    it.each(cancels)('%s: accepting closes the editor', async (_, cancel) => {
+      confirmSpy.mockReturnValue(true as never)
+      await openDraft()
+      await cancel()
+      await waitFor(() => ta() === null)
+      expect(confirmSpy).toHaveBeenCalledTimes(1)
+    })
+
+    it.each(cancels)('%s: an untouched draft closes without asking', async (_, cancel) => {
+      await openDraft('')
+      await cancel()
+      await waitFor(() => ta() === null)
+      expect(confirmSpy).not.toHaveBeenCalled()
+    })
+  })
+
   it('a saved editor does not prompt afterwards', async () => {
     await openEditor()
     await fireEvent.click([...document.querySelectorAll('.diff-file button')].find(b => b.textContent?.trim() === 'Save')!)
