@@ -1337,6 +1337,72 @@ describe('App unsaved edits', () => {
     })
   })
 
+  // The review-comment composer (Alt+click a diff line). Its text used to go
+  // with no question on Escape, ×, j or a row click — found by the E2E fuzz.
+  describe('review comment', () => {
+    const TWO = 'diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -1,2 +1,2 @@\n-a\n-c\n+bee\n+dee\n'
+    const bubble = () => qs('.annotation-bubble') as HTMLElement | null
+    const ta = () => (bubble()?.querySelector('textarea') ?? null) as HTMLTextAreaElement | null
+    const cancelButton = () => [...bubble()!.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Cancel')!
+    const line = (t: string) => [...document.querySelectorAll('.diff-line')].find(l => l.textContent?.includes(t))!
+    async function openComposer(typed = 'half a thought') {
+      const f = defaultFixtures()
+      setFixtures({ diffs: { ...f.diffs, kwc: TWO }, files: { ...f.files, kwc: [mkFileChange({ path: 'x.ts' })] } })
+      await mountApp()
+      await waitFor(() => qs('.diff-line') !== null && line('bee') !== undefined)
+      await fireEvent.click(line('bee'), { altKey: true })
+      await waitFor(() => ta() !== null)
+      if (typed !== '') await fireEvent.input(ta()!, { target: { value: typed } })
+    }
+    const exits: [string, () => Promise<unknown>][] = [
+      ['j', () => press('j')],
+      ['row click', () => fireEvent.click(row(1))],
+      ['Escape in it', () => fireEvent.keyDown(ta()!, { key: 'Escape' })],
+      ['the × button', () => fireEvent.click(bubble()!.querySelector('.close-btn')!)],
+      ['the Cancel button', () => fireEvent.click(cancelButton())],
+      ['a comment on another line', () => fireEvent.click(line('dee'), { altKey: true })],
+    ]
+
+    it.each(exits)('%s: declining keeps the comment and the selection', async (_, exit) => {
+      await openComposer()
+      await exit()
+      await sleep(60)
+      expect(confirmSpy).toHaveBeenCalledTimes(1)
+      expect(confirmSpy).toHaveBeenCalledWith('Discard unsaved changes to the review comment?')
+      expect(ta()?.value).toBe('half a thought')
+      expect(selectedEntry()).toBe('0')
+    })
+
+    it.each(exits)('%s: an empty composer goes without asking', async (_, exit) => {
+      await openComposer('')
+      await exit()
+      await sleep(60)
+      expect(confirmSpy).not.toHaveBeenCalled()
+    })
+
+    it('accepting j moves on and drops the comment', async () => {
+      confirmSpy.mockReturnValue(true as never)
+      await openComposer()
+      await press('j')
+      await waitFor(() => selectedEntry() === '1')
+      await waitFor(() => ta() === null) // once revision 1's diff replaces the panel
+      // and the next opening starts clean: nothing left registered as dirty
+      confirmSpy.mockClear()
+      await fireEvent.click(row(0))
+      await waitFor(() => selectedEntry() === '0')
+      expect(confirmSpy).not.toHaveBeenCalled()
+    })
+
+    it('saving it asks nothing', async () => {
+      await openComposer()
+      await fireEvent.keyDown(ta()!, { key: 'Enter', ctrlKey: true })
+      await waitFor(() => ta() === null)
+      await fireEvent.click(row(1))
+      await waitFor(() => selectedEntry() === '1')
+      expect(confirmSpy).not.toHaveBeenCalled()
+    })
+  })
+
   it('a saved editor does not prompt afterwards', async () => {
     await openEditor()
     await fireEvent.click([...document.querySelectorAll('.diff-file button')].find(b => b.textContent?.trim() === 'Save')!)

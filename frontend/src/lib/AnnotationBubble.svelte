@@ -20,9 +20,12 @@
     onresolve?: () => void
     ondelete?: () => void
     onclose: () => void
+    /** Asked before a close that would drop typed text (Escape, ×, Cancel, a click
+     *  outside); false keeps the composer open. */
+    confirmClose?: () => boolean
   }
 
-  let { open = $bindable(false), inline = false, x = 0, y = 0, editing, lineContext, draft = $bindable(), onsave, onresolve, ondelete, onclose }: Props = $props()
+  let { open = $bindable(false), inline = false, x = 0, y = 0, editing, lineContext, draft = $bindable(), onsave, onresolve, ondelete, onclose, confirmClose }: Props = $props()
 
   let comment = $state('')
   let severity = $state<AnnotationSeverity>('suggestion')
@@ -77,11 +80,17 @@
     onclose()
   }
 
+  /** Close without saving: Escape, ×, Cancel, or a click outside the popup. */
+  function cancel() {
+    if (confirmClose && !confirmClose()) return
+    open = false
+    onclose()
+  }
+
   function handleKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') {
       e.preventDefault()
-      open = false
-      onclose()
+      cancel()
     } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
       e.preventDefault()
       handleSubmit()
@@ -92,7 +101,7 @@
 {#if open}
   {#if !inline}
     <!-- svelte-ignore a11y_click_events_have_key_events -->
-    <div class="bubble-backdrop" onclick={() => { open = false; onclose() }} role="presentation"></div>
+    <div class="bubble-backdrop" onclick={cancel} role="presentation"></div>
   {/if}
   <div
     bind:this={bubbleEl}
@@ -113,7 +122,7 @@
       {#if lineContext}
         <span class="bubble-context">{contextLabel}</span>
       {/if}
-      <button class="close-btn" onclick={() => { open = false; onclose() }} aria-label="Close">×</button>
+      <button class="close-btn" onclick={cancel} aria-label="Close">×</button>
     </div>
     <textarea
       bind:this={textareaEl}
@@ -129,7 +138,7 @@
       {#if editing && onresolve && editing.status !== 'resolved'}
         <button class="btn bubble-resolve" onclick={() => { onresolve(); open = false; onclose() }} title="Mark as resolved — hides from open list, kept for history">✓ Resolve</button>
       {/if}
-      <button class="btn" onclick={() => { open = false; onclose() }}>Cancel</button>
+      <button class="btn" onclick={cancel}>Cancel</button>
       <button class="btn btn-primary" onclick={handleSubmit} disabled={!comment.trim()}>Save</button>
     </div>
   </div>
