@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { EditorState } from '@codemirror/state'
 import { EditorView } from '@codemirror/view'
 import { javascript } from '@codemirror/lang-javascript'
+import { forceParsing } from '@codemirror/language'
 import { detectIndent, getCmLanguage, cmHighlight, cmTheme } from './cm-shared'
 import { THEMES } from './themes'
 
@@ -121,6 +122,11 @@ describe('editor syntax highlighting is theme-driven (tok-* classes)', () => {
       state: EditorState.create({ doc, extensions: [javascript({ typescript: true }), cmHighlight, cmTheme] }),
       parent,
     })
+    // CodeMirror parses for at most 20ms when the state is created and
+    // finishes in the background. On a busy machine the first parse stopped
+    // after `const key`, so the string and comment had no tok-* span yet.
+    // Finish the parse (and redraw) before reading the DOM.
+    expect(forceParsing(view, view.state.doc.length, 5000)).toBe(true)
     return view
   }
   const tokenClasses = (v: EditorView) =>
