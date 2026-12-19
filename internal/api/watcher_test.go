@@ -642,10 +642,21 @@ type scriptedRunner struct {
 		err error
 	}
 	calls atomic.Int32
+	// When hold is non-nil, call number holdAt waits until hold is closed.
+	// A test that must SEE an intermediate state closes it after next()
+	// shows that state: a coalesced state-changed mark read late returns the
+	// latest state, and under load the loop can be several steps further
+	// on, so the intermediate state is never observed (TestSSHPollLoop_…
+	// failed with "no state change" that way).
+	hold   chan struct{}
+	holdAt int
 }
 
 func (r *scriptedRunner) Run(_ context.Context, args []string) ([]byte, error) {
 	n := int(r.calls.Add(1)) - 1
+	if r.hold != nil && n == r.holdAt {
+		<-r.hold
+	}
 	if n >= len(r.steps) {
 		n = len(r.steps) - 1
 	}
@@ -661,7 +672,7 @@ func TestSSHPollLoop_StaleInterludeDoesNotLeavePollFailedStuck(t *testing.T) {
 	// poll-fail unconditionally.
 	// Sequence: 5 generic errors (→ pollfail broadcast) → 1 stale-WC
 	// (counter zeroed) → successful poll (must clear pollFailed).
-	r := &scriptedRunner{steps: []struct {
+	r := &scriptedRunner{hold: make(chan struct{}), holdAt: 5, steps: []struct {
 		out string
 		err error
 	}{
@@ -680,11 +691,11 @@ func TestSSHPollLoop_StaleInterludeDoesNotLeavePollFailedStuck(t *testing.T) {
 	done := make(chan struct{})
 	go func() { w.sshPollLoop(3 * time.Millisecond); close(done) }()
 
-	// Trouble is reported, and it doesn't outlive the recovery.
-	var failed bool
-	for !failed || w.pollError() != "" {
-		failed = next(t, w, sub).PollError != "" || failed
+	// Trouble is reported (the stale step waits until we've seen it), and
+	// it doesn't outlive the recovery.
+	for next(t, w, sub).PollError == "" {
 	}
+	close(r.hold)
 	assert.Eventually(t, func() bool { return w.state().PollError == "" && !w.state().Stale }, time.Second, time.Millisecond, "pollFailed must not remain stuck after stale interlude")
 	close(w.stop)
 	<-done
@@ -695,7 +706,7 @@ func TestSSHPollLoop_StaleInterludeDoesNotLeavePollFailedStuck(t *testing.T) {
 // streak followed by a stale-WC snapshot followed by a successful snapshot
 // must end with pollFailed=false.
 func TestSnapshotLoop_StaleInterludeDoesNotLeavePollFailedStuck(t *testing.T) {
-	r := &scriptedRunner{steps: []struct {
+	r := &scriptedRunner{hold: make(chan struct{}), holdAt: 5, steps: []struct {
 		out string
 		err error
 	}{
@@ -721,11 +732,11 @@ func TestSnapshotLoop_StaleInterludeDoesNotLeavePollFailedStuck(t *testing.T) {
 	done := make(chan struct{})
 	go func() { w.snapshotLoop(3 * time.Millisecond); close(done) }()
 
-	// Trouble is reported, and it doesn't outlive the recovery.
-	var failed bool
-	for !failed || w.pollError() != "" {
-		failed = next(t, w, sub).PollError != "" || failed
+	// Trouble is reported (the stale step waits until we've seen it), and
+	// it doesn't outlive the recovery.
+	for next(t, w, sub).PollError == "" {
 	}
+	close(r.hold)
 	assert.Eventually(t, func() bool { return w.state().PollError == "" && !w.state().Stale }, time.Second, time.Millisecond, "pollFailed must not remain stuck after stale interlude")
 	close(w.stop)
 	<-done
