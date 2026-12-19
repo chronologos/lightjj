@@ -61,7 +61,9 @@ jobs:
 
       - uses: pnpm/action-setup@v4
         with:
-          version: 10
+          # The pnpm version is pinned once, in frontend/package.json's
+          # "packageManager" (Dependabot reads it too).
+          package_json_file: frontend/package.json
 
       - uses: actions/setup-node@v4
         with:

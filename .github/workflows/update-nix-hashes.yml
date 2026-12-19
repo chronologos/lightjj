@@ -5,13 +5,17 @@ name: Update Nix hashes
 #   - vendorHash        — covers Go module downloads (go.mod / go.sum)
 #   - pnpmDeps.hash     — covers the pnpm store (frontend/pnpm-lock.yaml)
 # The maintainer's dev machines don't have nix installed, so this workflow
-# regenerates them in CI: build, parse the "hash mismatch" error nix emits
-# (specified: <old> / got: <new>), substitute, repeat until the build passes,
-# then commit the result back to main.
+# regenerates them in CI (.github/scripts/regen-nix-hashes.sh: build, parse
+# the "hash mismatch" error, substitute, repeat until the build passes), then
+# commits the result back to main.
 #
-# Note the trigger paths deliberately EXCLUDE flake.nix / flake.lock so the
-# bot's own commit can't retrigger the workflow. Dep-bump PRs will show a red
-# Nix check until they merge and this workflow fixes main — that's expected.
+# Pull requests that change dependencies (Dependabot's included) don't carry
+# the new hashes: nix.yml regenerates them in its own checkout, builds with
+# them, and passes with a warning. They land here after the merge.
+#
+# The bot's own commit can't retrigger this workflow: pushes made with
+# GITHUB_TOKEN start no workflow runs. flake.lock is in the paths because a
+# nixpkgs bump (Dependabot's nix updates) can change the fetchers' output.
 
 on:
   workflow_dispatch: # manual regen (e.g. first run after the flake lands)
@@ -22,6 +26,7 @@ on:
       - go.sum
       - frontend/pnpm-lock.yaml
       - frontend/package.json
+      - flake.lock
 
 permissions:
   contents: write
@@ -50,33 +55,7 @@ jobs:
 
       - name: Regenerate FOD hashes
         if: steps.flake.outputs.exists == 'true'
-        run: |
-          set -euo pipefail
-
-          # Two FOD hashes can be stale at once, and nix reports only the
-          # first mismatch per build (pnpmDeps fails before vendorHash because
-          # the Go derivation copies the frontend output in postPatch). Loop:
-          # each iteration fixes exactly one hash. Replacing the literal
-          # "specified" hash is unambiguous — the two pinned values are
-          # distinct real hashes, never both the same placeholder.
-          for i in 1 2 3; do
-            if out=$(nix build .# --no-link 2>&1); then
-              echo "build OK after $((i-1)) hash update(s)"
-              break
-            fi
-            # `|| true`: under set -e + pipefail, a no-match grep would kill
-            # the script before the empty-var check below can report it.
-            spec=$(grep -oP 'specified:\s+\Ksha256-[A-Za-z0-9+/=]+' <<<"$out" | head -1 || true)
-            got=$(grep -oP 'got:\s+\Ksha256-[A-Za-z0-9+/=]+' <<<"$out" | head -1 || true)
-            if [ -z "$spec" ] || [ -z "$got" ]; then
-              printf '%s\n' "$out" | tail -50
-              echo "::error::nix build failed for a reason other than a hash mismatch"
-              exit 1
-            fi
-            echo "hash drift: $spec -> $got"
-            # '#' delimiter: SRI base64 contains '/' and '+', never '#'
-            sed -i "s#${spec}#${got}#" flake.nix
-          done
+        run: .github/scripts/regen-nix-hashes.sh
 
       - name: Verify final build
         if: steps.flake.outputs.exists == 'true'

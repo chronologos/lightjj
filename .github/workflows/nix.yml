@@ -24,6 +24,20 @@ jobs:
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
 
+      # On a pull request, stale FOD hashes in flake.nix are not a failure:
+      # dependency PRs can't carry them (see update-nix-hashes.yml, which
+      # regenerates them on main after the merge). Regenerate them here, so
+      # the build below still proves the package builds and runs with the
+      # PR's dependencies. On main the committed hashes must build as-is.
+      - name: Regenerate stale hashes (pull requests only)
+        if: github.event_name == 'pull_request'
+        run: |
+          .github/scripts/regen-nix-hashes.sh
+          if ! git diff --quiet -- flake.nix; then
+            echo "::warning title=Stale Nix hashes::flake.nix hashes are out of date for this PR's dependencies. The build used regenerated hashes; update-nix-hashes.yml commits them to main after the merge."
+            { echo '### Regenerated flake.nix hashes'; echo '```diff'; git diff -- flake.nix; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Build flake package
         run: nix build --print-build-logs .#
 
