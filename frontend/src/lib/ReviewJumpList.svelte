@@ -15,9 +15,11 @@
     currentIdx: number
     onjump: (idx: number) => void
     onclose: () => void
+    /** A modal/overlay is open above — leave Escape to it. */
+    covered?: boolean
   }
 
-  let { reviews, currentIdx, onjump, onclose }: Props = $props()
+  let { reviews, currentIdx, onjump, onclose, covered = false }: Props = $props()
 
   let rootEl: HTMLDivElement | undefined = $state(undefined)
   let listEl: HTMLDivElement | undefined = $state(undefined)
@@ -42,10 +44,13 @@
   // Escape listens on document, not window: document runs after focused
   // element handlers but before App's <svelte:window> router (registered
   // first, so a window listener here would run AFTER it). An Escape a focused
-  // layer already took is left alone; one we take is marked handled so the
-  // router doesn't close the layer beneath too (keyboard-gate.ts).
+  // layer already took is left alone, and so is one while a modal/overlay is
+  // open above (`covered`): running before the router, we'd otherwise close
+  // this hidden dropdown instead of the visible overlay. One we take is
+  // marked handled so the router doesn't close the layer beneath too
+  // (keyboard-gate.ts).
   function onDocumentKey(e: KeyboardEvent) {
-    if (e.key !== 'Escape' || e.defaultPrevented) return
+    if (e.key !== 'Escape' || e.defaultPrevented || covered) return
     e.preventDefault()
     onclose()
   }

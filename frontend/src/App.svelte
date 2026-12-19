@@ -2996,13 +2996,16 @@
   }
 
   // Click-outside + Escape close for the help popover. Escape only when no
-  // focused layer took it first, and marked handled so the window router
-  // (routeKeydown) doesn't close the layer beneath as well.
+  // focused layer took it first and no modal/overlay sits above the toolbar,
+  // and marked handled so the window router (routeKeydown) doesn't close the
+  // layer beneath as well. This document listener runs BEFORE that router, so
+  // without the anyModalOpen check it would steal the Escape meant for a
+  // keyboard-opened overlay (F, file history) drawn over it.
   $effect(() => {
     if (!revsetHelpOpen) return
     const close = (e: Event) => {
       if (e instanceof KeyboardEvent) {
-        if (e.key !== 'Escape' || e.defaultPrevented) return
+        if (e.key !== 'Escape' || e.defaultPrevented || anyModalOpen) return
         e.preventDefault()
       }
       if (e instanceof MouseEvent && revsetHelpPopoverEl?.contains(e.target as Node)) return
@@ -4039,6 +4042,7 @@
             onopenfile={editorConfigured ? handleOpenFile : undefined}
             onfilehistory={openFileHistory}
             onopendoc={switchToDocView}
+            covered={anyModalOpen}
           >
             {#snippet header()}
               <!-- {#key} resets RevisionHeader local state (descExpanded) on nav.

@@ -15,10 +15,10 @@ describe('ReviewJumpList Escape', () => {
     cleanup()
   })
 
-  function mount() {
+  function mount(covered = false) {
     window.addEventListener('keydown', appRouter) // like App's <svelte:window>, registered before the dropdown
     const onclose = vi.fn()
-    render(ReviewJumpList, { props: { reviews: [], currentIdx: -1, onjump: vi.fn(), onclose } })
+    render(ReviewJumpList, { props: { reviews: [], currentIdx: -1, onjump: vi.fn(), onclose, covered } })
     return onclose
   }
 
@@ -37,5 +37,15 @@ describe('ReviewJumpList Escape', () => {
     await fireEvent.keyDown(focused, { key: 'Escape' })
     focused.remove()
     expect(onclose).not.toHaveBeenCalled()
+  })
+
+  // A keyboard-opened overlay (file tree, file history) drawn over the diff
+  // owns the Escape: this listener runs before App's router, so taking it
+  // here would close the hidden dropdown and leave the visible overlay.
+  it('leaves Escape to a modal or overlay open above it', async () => {
+    const onclose = mount(true)
+    await fireEvent.keyDown(document.body, { key: 'Escape' })
+    expect(onclose).not.toHaveBeenCalled()
+    expect(seen).toEqual([false])
   })
 })

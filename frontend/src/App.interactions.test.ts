@@ -1434,6 +1434,22 @@ describe('App Escape closes one layer', () => {
     expect(qs('.graph-row[data-entry="0"].checked')).not.toBeNull()
   })
 
+  it('with the revset help open beneath the file-tree overlay, Escape closes the overlay first', async () => {
+    await mountApp()
+    await dismissWelcome()
+    await fireEvent.click(qs('.revset-help')!)
+    await waitFor(() => qs('.revset-help-popover') !== null)
+    await sleep(10)
+    await waitFor(() => qs('.detail-change-id') !== null)
+    await press('F')
+    await waitFor(() => qs('.ft-root') !== null)
+    await press('Escape')
+    await waitFor(() => qs('.ft-root') === null)
+    expect(qs('.revset-help-popover')).not.toBeNull() // one Escape, one layer
+    await press('Escape')
+    await waitFor(() => qs('.revset-help-popover') === null)
+  })
+
   it('Escape closes a context menu that has lost focus, and nothing beneath it', async () => {
     await mountApp()
     await dismissWelcome()
