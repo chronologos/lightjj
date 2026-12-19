@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 // @ts-ignore — @types/node not installed; vitest runs in Node so these resolve at runtime
-import { statSync, readFileSync, existsSync } from 'node:fs'
+import { statSync, readFileSync, existsSync, readdirSync } from 'node:fs'
 
 // Startup-bundle regression guard: the CodeMirror editor (and anything else
 // lazy) must stay out of the JS the browser loads before first paint.
@@ -14,11 +14,26 @@ import { statSync, readFileSync, existsSync } from 'node:fs'
 // preloaded chunk went unseen — statically importing FileEditor.svelte from
 // main.ts put @codemirror/view in a separate 252K chunk and passed the old test.
 //
-// Skipped when there is no build output (dev mode / fresh clone). Run
-// `pnpm run build` first to exercise it. CI's frontend job does not build
-// before `pnpm test` yet, so in CI this guard is skipped until it does.
+// Skipped when there is no build output (dev mode / fresh clone); run
+// `pnpm run build` first to exercise it locally. CI's frontend job builds
+// before `pnpm test`, so in CI it always runs.
 const DIST = '../cmd/lightjj/frontend-dist'
 const INDEX = `${DIST}/index.html`
+
+// Strings only CodeMirror's editor (@codemirror/view) puts in a bundle. Both
+// are string literals, which minifiers leave alone:
+// - 'cm-scroller': the class EditorView's constructor gives its scroll
+//   container, and a selector in its base theme. Part of CodeMirror's public
+//   styling API (every theme targets it), so it is the stable one. App code
+//   may only use it in lazily-loaded files (cm-shared.ts's theme does).
+// - 'EditorView': the class itself is renamed by the minifier; the word
+//   survives only in two error messages ("Calls to EditorView.update are not
+//   allowed while an update is in progress", and the same for setState).
+// A leak is any startup chunk containing either. The positive control below
+// requires one built chunk to contain both, so a CodeMirror release that
+// drops either fails this test loudly instead of making the guard blind.
+const EDITOR_MARKERS = ['cm-scroller', 'EditorView']
+const hasMarker = (src: string, m: string) => new RegExp(`\\b${m}\\b`).test(src)
 const runIf = existsSync(INDEX) ? describe : describe.skip
 
 function startupScripts(): string[] {
@@ -54,11 +69,25 @@ runIf('startup bundle', () => {
     expect(total).toBeLessThan(900_000)
   })
 
+  it('the editor markers still identify CodeMirror\'s editor chunk', () => {
+    // If this fails after a CodeMirror upgrade, find strings that are again
+    // in the editor chunk (dist-*.js holding @codemirror/view) and in no
+    // startup chunk, and update EDITOR_MARKERS.
+    const chunks = readdirSync(`${DIST}/assets`).filter((n: string) => n.endsWith('.js'))
+    const editor = chunks.filter((n: string) => {
+      const src = readFileSync(`${DIST}/assets/${n}`, 'utf-8')
+      return EDITOR_MARKERS.every(m => hasMarker(src, m))
+    })
+    expect(editor.length, `no chunk contains all of ${EDITOR_MARKERS.join(', ')}`).toBeGreaterThan(0)
+  })
+
   it('startup JS has no CodeMirror editor code', () => {
-    // EditorView is a class name that survives minification as property access.
     // Assert on the offending file names: matching against the source would
     // print hundreds of KB of minified JS on failure.
-    const leaked = files.filter(f => /\bEditorView\b/.test(readFileSync(f, 'utf-8')))
+    const leaked = files.flatMap(f => {
+      const src = readFileSync(f, 'utf-8')
+      return EDITOR_MARKERS.filter(m => hasMarker(src, m)).map(m => `${f}: ${m}`)
+    })
     expect(leaked).toEqual([])
   })
 })
