@@ -1,3 +1,4 @@
+# test only: touch flake.nix so the hash workflow's paths filter fires
 {
   description = "Fast browser UI for Jujutsu version control";
 
