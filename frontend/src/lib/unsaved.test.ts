@@ -61,6 +61,30 @@ describe('createUnsaved', () => {
     expect(u.any('selection')).toBe(true) // the others are untouched
   })
 
+  it('confirmDiscardOf asks once about exactly the named dirty buffers, and marks nothing', () => {
+    const u = createUnsaved()
+    const other = u.register(src('file', 'selection'))
+    const doc = u.register(src('README.md', 'view'))
+    const box = u.register(src('the doc comment', 'view'))
+    const clean = u.register(src('clean', 'view', false))
+    const c = answer(false)
+    expect(u.confirmDiscardOf([doc, null, clean, box])).toBe(false)
+    expect(c).toHaveBeenCalledTimes(1)
+    expect(c).toHaveBeenCalledWith('Discard unsaved changes to README.md, the doc comment?')
+    c.mockReturnValue(true)
+    expect(u.confirmDiscardOf([doc, box])).toBe(true)
+    // No sticky mark: the document lives on after a reload, so its next edits
+    // must still be guarded; and buffers it didn't name were never at stake.
+    expect(u.confirmDiscardOf([doc])).toBe(true)
+    expect(c).toHaveBeenCalledTimes(3)
+    expect(u.any('view')).toBe(true)
+    c.mockClear()
+    expect(u.confirmDiscardOf([clean, null])).toBe(true)
+    other.dispose(); doc.dispose(); box.dispose()
+    expect(u.confirmDiscardOf([doc, box])).toBe(true) // disposed: nothing left to lose
+    expect(c).not.toHaveBeenCalled()
+  })
+
   it('dispose unregisters once and reports the release', () => {
     const onRelease = vi.fn()
     const u = createUnsaved({ onRelease })

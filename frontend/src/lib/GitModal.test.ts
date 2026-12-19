@@ -343,6 +343,22 @@ describe('GitModal', () => {
       expect(onexecute).not.toHaveBeenCalled()
     })
 
+    // Windows/Linux Alt+L arrives as key 'l'. h/l sat before the chord check.
+    it('Alt+L does not cycle the remote; plain l does', async () => {
+      mockBookmarks.mockResolvedValue([])
+      mockRemotes.mockResolvedValue({ remotes: ['origin', 'upstream'], github_repo: '', forge: '', repo_url: '' })
+      const { container } = render(GitModal, { props: defaultProps() })
+      const cmds = await waitForCmds(container)
+      const target = 'git ' + 'push --remote '
+      expect(cmds).toContain(target + 'origin')
+      const modal = container.querySelector('.modal')!
+      await fireEvent.keyDown(modal, { key: 'l', altKey: true })
+      expect((await waitForCmds(container))).toContain(target + 'origin')
+      await fireEvent.keyDown(modal, { key: 'l' })
+      await waitFor(() => expect(Array.from(container.querySelectorAll('.git-cmd')).map(c => c.textContent?.trim()))
+        .toContain(target + 'upstream'))
+    })
+
     it('Escape closes', async () => {
       mockBookmarks.mockResolvedValue([])
       mockRemotes.mockResolvedValue({ remotes: ['origin'], github_repo: '', forge: '', repo_url: '' })

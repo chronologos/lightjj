@@ -3,6 +3,7 @@
   import { FILE_TYPE_LABELS, type FileChange } from './api'
   import type { ContextMenuHandler } from './ContextMenu.svelte'
   import { createListCursor } from './list-cursor.svelte'
+  import { isChord } from './keyboard-gate'
 
   interface Props {
     /** Drives title + count-suffix labels. All three modes use identical
@@ -64,6 +65,9 @@
   // global keydown handler which executes/cancels the inline mode.
   function handleKeydown(e: KeyboardEvent) {
     if (cursor.handleKey(e)) return
+    // A chord isn't a/n/Space: Alt+A must not check every file (Enter would
+    // then squash them all). Cmd/Ctrl+A go to the browser; the All button stays.
+    if (isChord(e)) return
     switch (e.key) {
       case ' ':
         e.preventDefault()

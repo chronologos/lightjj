@@ -10,8 +10,35 @@
 
 export type ActiveView = 'log' | 'branches' | 'merge' | 'doc'
 
+/** Is this keydown a chord (Ctrl/⌘/Alt + key) rather than a plain key? A
+ *  chord must never run a single-key binding. The one rule for every
+ *  keyboard surface — call this, don't re-spell `e.ctrlKey || e.metaKey …`.
+ *
+ *  Ctrl and ⌘ always chord. Alt chords unless it TYPED a symbol: macOS
+ *  layouts type punctuation with Option (German Option+L = `@`, Option+5/6
+ *  = `[` `]`, Option+7 = `|`, Option+8/9 = `{` `}`), and those keys must
+ *  still reach their bindings. So Alt + one character that isn't an ASCII
+ *  letter or digit is that character. Alt + an ASCII letter or digit is a
+ *  chord: Option never types one (Option+F is `ƒ`, Option+U a dead key),
+ *  while on Windows and Linux Alt leaves the key alone — Alt+P arrives as
+ *  `p` and would push. Alt+Space is a chord for the same reason (Option+
+ *  Space types a no-break space, never ' '). Alt + a named key (Enter,
+ *  ArrowLeft, Dead) is a chord too; no layout types those.
+ *
+ *  Known gap: on Windows/Linux, Alt+`[` arrives as `[` and still steps a
+ *  hunk — indistinguishable from Option-typed `[` without sniffing the
+ *  platform, and harmless. Windows AltGr arrives as Ctrl+Alt, so it chords
+ *  through ctrlKey (AltGr-typed `@` doesn't reach App, before or after). */
+export function isChord(e: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' | 'altKey'>): boolean {
+  if (e.ctrlKey || e.metaKey) return true
+  if (!e.altKey) return false
+  const typedSymbol = [...e.key].length === 1 && !/^[a-z0-9 ]$/i.test(e.key)
+  return !typedSymbol
+}
+
 export interface GateCtx {
   key: string
+  /** isChord(e) — Ctrl/⌘, or Alt that didn't type a symbol. */
   hasModifier: boolean
   inInput: boolean
   /** e.defaultPrevented at dispatch time — element-level onkeydown may have
