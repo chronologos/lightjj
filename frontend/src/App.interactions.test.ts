@@ -1587,6 +1587,41 @@ describe('App revset input', () => {
     await sleep(30)
     expect(document.activeElement).toBe(ta)
   })
+
+  // A reload in flight when `/` opens the rebase destination picker: the
+  // picker's input is empty when the log lands, and blurring it sent the next
+  // keys to the mode (`a` flipped it to insert-after, Enter rebased onto the
+  // cursor row instead of the destination being typed).
+  it('a reload that lands after `/` opened the destination picker leaves focus in it', async () => {
+    await mountApp()
+    let land!: () => void
+    setLogHandler(() => new Promise(r => { land = () => r(defaultFixtures().revisions) }))
+    triggerStale('op-bg3')
+    await waitFor(() => logArgs().length === 2)
+    await press('R')
+    await waitFor(() => qs('.statusbar.rebase-active') !== null)
+    await press('/')
+    const picker = () => qs('.bm-set-input') as HTMLInputElement | null
+    await waitFor(() => picker() !== null && document.activeElement === picker())
+    land()
+    await sleep(30)
+    expect(document.activeElement).toBe(picker())
+    await fireEvent.keyDown(picker()!, { key: 'Escape' })
+    await waitFor(() => picker() === null)
+    expect(qs('.statusbar.rebase-active')).not.toBeNull()
+    expect(calls.some(c => c.method === 'rebase')).toBe(false)
+  })
+
+  it('a reload still drops focus that landed on an empty input with no key or click', async () => {
+    await mountApp()
+    let land!: () => void
+    setLogHandler(() => new Promise(r => { land = () => r(defaultFixtures().revisions) }))
+    triggerStale('op-bg4')
+    await waitFor(() => logArgs().length === 2)
+    input().focus()
+    land()
+    await waitFor(() => document.activeElement !== input())
+  })
 })
 
 describe('App jj version floor', () => {
@@ -1802,6 +1837,32 @@ describe('App Escape closes one layer', () => {
       expect(writes()).toEqual([])
     })
   }
+
+  // The `/` destination picker sits over a rebase. Unfocused, its keys went to
+  // the mode: Enter rebased onto the cursor row and left the picker open for
+  // good, since only cancelling the mode closed it.
+  it('with focus out of the destination picker, Enter runs nothing and Escape closes the picker, then the rebase', async () => {
+    await mountApp()
+    await press('R')
+    await waitFor(() => qs('.statusbar.rebase-active') !== null)
+    await press('j') // the destination cursor, off the source
+    await waitFor(() => selectedEntry() === '1')
+    await press('/')
+    await waitFor(() => document.activeElement === qs('.bm-set-input'))
+    ;(document.activeElement as HTMLElement).blur()
+    await press('a')
+    await press('Enter')
+    await sleep(30)
+    expect(writes()).toEqual([])
+    expect(qs('.bm-set-input')).not.toBeNull()
+    expect(qs('.statusbar .mode-badge')?.textContent).toBe('rebase')
+    await press('Escape')
+    await waitFor(() => qs('.bm-set-input') === null)
+    expect(qs('.statusbar.rebase-active')).not.toBeNull() // one Escape, one layer
+    await press('Escape')
+    await waitFor(() => qs('.statusbar.rebase-active') === null)
+    expect(writes()).toEqual([])
+  })
 
   it('Escape closes the config editor after focus has left it', async () => {
     await mountApp()
