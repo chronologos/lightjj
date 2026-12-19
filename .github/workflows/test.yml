@@ -73,7 +73,7 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
-      # bundle.test.ts guards the main chunk's size and skips when there is no
+      # bundle.test.ts guards the startup JS (size, no editor) and skips when there is no
       # build output, so build first or that guard never runs.
       - run: pnpm run build
       - run: pnpm test
