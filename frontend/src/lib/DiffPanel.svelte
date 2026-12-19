@@ -265,14 +265,16 @@
   function toggleCompare(p: string) {
     comparePickerPath = comparePickerPath === p ? null : p
   }
+  // Set while a picker is mounted, nulled when it unmounts (Svelte's bind:this).
+  let comparePicker: FileComparePicker | undefined = $state()
   /** App's Escape fallback (handleEscapeStack): the picker closes itself on
    *  Escape only while it holds focus, so after a click elsewhere in the diff
-   *  nothing else would. False when no picker is drawn — the path outlives
-   *  its file when a refresh drops it, and must not take that Escape. */
+   *  nothing else would. False unless a picker is mounted: the path outlives
+   *  the markup whenever another branch replaces the diff (⧉ Merge, the
+   *  loading spinner, a refresh that drops the file), and must not take that
+   *  Escape. */
   export function closeComparePicker(): boolean {
-    const p = comparePickerPath
-    if (p === null || diffTarget?.kind !== 'single' || diffHidden
-      || !renderFiles.some(f => f.filePath === p)) return false
+    if (!comparePicker) return false
     comparePickerPath = null
     return true
   }
@@ -2049,6 +2051,7 @@
           />
           {#if comparePickerPath === filePath && diffTarget?.kind === 'single'}
             <FileComparePicker
+              bind:this={comparePicker}
               path={filePath}
               against={diffTarget.commitId}
               onclose={() => comparePickerPath = null}
