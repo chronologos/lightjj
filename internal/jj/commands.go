@@ -738,7 +738,9 @@ func ParseConflictList(output string) []*ConflictEntry {
 //
 // revision (optional) becomes the PARENT of the new workspace's working-copy
 // commit — `jj new <revision>` semantics, not a checkout. Empty means jj's
-// default (share the current workspace's @ parents). Used by "Add workspace
+// default, which depends on the jj version: before 0.48 the current
+// workspace's @ parents; from 0.48 the closest immutable ancestor of @
+// (`heads(::@ & immutable())`), or the user's `revsets.workspace-add`. Used by "Add workspace
 // here" on a revision context menu so the new workspace starts atop that rev.
 func WorkspaceAdd(dest, name, revision string) CommandArgs {
 	args := []string{"workspace", "add", dest}
