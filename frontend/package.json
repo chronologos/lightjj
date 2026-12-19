@@ -16,7 +16,7 @@
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "7.3.3",
-    "@testing-library/jest-dom": "7.0.1",
+    "@testing-library/jest-dom": "8.0.0",
     "@testing-library/svelte": "5.4.2",
     "@tsconfig/svelte": "5.0.9",
     "fast-check": "4.11.0",
