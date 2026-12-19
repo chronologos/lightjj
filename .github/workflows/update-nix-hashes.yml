@@ -13,9 +13,17 @@ name: Update Nix hashes
 # the new hashes: nix.yml regenerates them in its own checkout, builds with
 # them, and passes with a warning. They land here after the merge.
 #
-# The bot's own commit can't retrigger this workflow: pushes made with
-# GITHUB_TOKEN start no workflow runs. flake.lock is in the paths because a
-# nixpkgs bump (Dependabot's nix updates) can change the fetchers' output.
+# flake.lock is in the paths because a nixpkgs bump (Dependabot's nix
+# updates) can change the fetchers' output.
+#
+# Pushes made with GITHUB_TOKEN start no workflow runs, so the bot's commit
+# gets no Nix check of its own (and can't retrigger this workflow: no loop).
+# main's Nix run on the dependency merge itself fails on the stale hashes,
+# which would leave main's latest Nix result red. So after a push, a second
+# job dispatches nix.yml on the branch: workflow_dispatch (like
+# repository_dispatch) is an event a GITHUB_TOKEN call may start. That run
+# builds the branch tip, normally the bot's commit, with the committed
+# hashes, as strictly as any push to main.
 
 on:
   workflow_dispatch: # manual regen (e.g. first run after the flake lands)
@@ -28,19 +36,31 @@ on:
       - frontend/package.json
       - flake.lock
 
-permissions:
-  contents: write
+permissions: {} # granted per job below
 
+# Per branch: a pending run is replaced by a newer one in the same group, so
+# a manual run on another branch must not cancel main's queued run.
 concurrency:
-  group: update-nix-hashes
+  group: update-nix-hashes-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   update:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: write # push the regenerated hashes
+    outputs:
+      pushed: ${{ steps.push.outputs.pushed }}
     steps:
+      # The branch tip, not the pushed commit: a run queued behind another
+      # (concurrency above) must start from that run's hash commit, or both
+      # would rewrite the same lines and the second push could not rebase.
+      # It also covers any merge that landed while it waited.
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0 # history for the rebase in "Commit and push"
 
       # Allows the workflow to merge ahead of the flake itself; it becomes a
       # no-op until flake.nix exists on main.
@@ -64,6 +84,7 @@ jobs:
           ./result/bin/lightjj --version
 
       - name: Commit and push
+        id: push
         if: steps.flake.outputs.exists == 'true'
         run: |
           # nix build creates flake.lock on first run if it's missing —
@@ -77,4 +98,41 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "nix: regenerate flake hashes after dependency change"
-          git push
+          # Another merge can land while the build runs. Only this job (one at
+          # a time per branch) writes the hash lines, so a rebase onto it is
+          # clean; if that merge changed dependencies again, its own run,
+          # queued behind this one, regenerates on top.
+          for attempt in 1 2 3; do
+            if git push origin "HEAD:$GITHUB_REF_NAME"; then
+              echo "pushed=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            [ "$attempt" = 3 ] && break
+            if ! git pull --rebase origin "$GITHUB_REF_NAME"; then
+              git rebase --abort || true
+              echo "::error::the hash commit no longer rebases onto $GITHUB_REF_NAME (flake.nix changed meanwhile): run this workflow again"
+              exit 1
+            fi
+          done
+          echo "::error::could not push the regenerated hashes after 3 attempts"
+          exit 1
+
+  # Its own job, so that only this step holds actions: write, and not the
+  # steps above that build and run freshly updated dependency code.
+  recheck:
+    needs: update
+    if: needs.update.outputs.pushed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # dispatch nix.yml
+    steps:
+      - name: Run the Nix check on the bot's commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in 1 2 3; do
+            gh workflow run nix.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" && exit 0
+            sleep 10
+          done
+          exit 1
