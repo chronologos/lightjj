@@ -4,7 +4,10 @@ on:
   pull_request:
   push:
     branches: [main]
-  workflow_dispatch:
+  workflow_dispatch: # also dispatched by update-nix-hashes.yml after its commit
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -39,7 +42,19 @@ jobs:
           fi
 
       - name: Build flake package
-        run: nix build --print-build-logs .#
+        shell: bash # -o pipefail: the step fails with the build, not with tee
+        run: nix build --print-build-logs .# 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      # Outside pull requests the build above fails, as it should, when a
+      # dependency merge left the hashes stale. Say so, and where the green
+      # run comes from.
+      - name: Explain a stale-hash failure
+        if: failure() && github.event_name != 'pull_request'
+        run: |
+          grep -qs 'hash mismatch in fixed-output derivation' "$RUNNER_TEMP/build.log" || exit 0
+          msg="flake.nix's dependency hashes are stale for this commit. If it changed go.mod, go.sum, frontend/pnpm-lock.yaml, frontend/package.json or flake.lock, the Update Nix hashes workflow is committing new hashes now and then re-runs this check on its commit; that run is the result that counts. Otherwise, run Update Nix hashes by hand."
+          echo "::error title=Stale Nix hashes (expected after a dependency merge)::$msg"
+          echo "$msg" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Check version
         run: ./result/bin/lightjj --version
