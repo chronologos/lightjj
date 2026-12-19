@@ -1714,6 +1714,28 @@ describe('App Escape closes one layer', () => {
     await waitFor(() => qs('.ctx-menu') === null)
     expect(qs('.graph-row[data-entry="0"].checked')).not.toBeNull()
   })
+
+  // The compare picker (file header → Compare to…) closes itself on Escape
+  // only while it holds focus. A click elsewhere in the diff moves focus out
+  // of it, and Escape then closed nothing until its × was clicked.
+  it('Escape closes the compare picker after focus has left it, then the drawer beneath', async () => {
+    const f = defaultFixtures()
+    setFixtures({ diffs: { ...f.diffs, kwc: 'diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n' } })
+    await mountApp()
+    await press('4')
+    await waitFor(() => qs('.oplog-content') !== null)
+    await waitFor(() => qs('.diff-file-header') !== null)
+    await fireEvent.contextMenu(qs('.diff-file-header')!)
+    await waitFor(() => qs('.ctx-menu') !== null)
+    await fireEvent.click([...document.querySelectorAll('.ctx-menu button')].find(b => b.textContent?.includes('Compare to'))!)
+    await waitFor(() => document.activeElement === qs('.fcp-root'))
+    ;(document.activeElement as HTMLElement).blur()
+    await press('Escape')
+    await waitFor(() => qs('.fcp-root') === null)
+    expect(qs('.oplog-content')).not.toBeNull() // one Escape, one layer
+    await press('Escape')
+    await waitFor(() => qs('.oplog-content') === null)
+  })
 })
 
 // Over SSH, resolving a conflict that is not @ runs `jj edit` and writes the
