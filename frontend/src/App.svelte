@@ -75,7 +75,7 @@
   import { REVSET_FUNCTIONS, aliasDoc, type RevsetSources } from './lib/revset-complete'
   import { changeLink, findRevisionIndexByRef, isRevisionIdLike, locatorRevset } from './lib/url-intent'
   import { canCreatePR, bookmarkCreatePREligibility, prCompareUrl } from './lib/bookmark-sync'
-  import MessageBar, { errorMessage, type Message } from './lib/MessageBar.svelte'
+  import MessageBar, { errorMessage, SUCCESS_CLEAR_MS, type Message } from './lib/MessageBar.svelte'
   import { clearDiffCaches, parseDiffCached } from './lib/diff-cache'
   import { withRenameSources } from './lib/diff-parser'
   import { apiErrorCode } from './lib/api-error'
@@ -198,7 +198,7 @@
     message = m
     messageExpanded = false
     if (m?.kind === 'success') {
-      messageClearTimer = setTimeout(() => { if (!messageExpanded) message = null }, 3000)
+      messageClearTimer = setTimeout(() => { if (!messageExpanded) message = null }, SUCCESS_CLEAR_MS)
     }
   }
   // Mirrors isStaleWCError server-side. Mutation-failure detection: if the

@@ -2,7 +2,7 @@
   import { SvelteMap } from 'svelte/reactivity'
   import App, { type TabState } from './App.svelte'
   import TabBar from './lib/TabBar.svelte'
-  import MessageBar, { errorMessage, type Message } from './lib/MessageBar.svelte'
+  import MessageBar, { errorMessage, SUCCESS_CLEAR_MS, type Message } from './lib/MessageBar.svelte'
   import ContextMenu, { type ContextMenuItem } from './lib/ContextMenu.svelte'
   import {
     setActiveTab, listTabs, openTab, closeTab, onTabsChanged,
@@ -18,6 +18,15 @@
   let tabs: TabInfo[] = $state([])
   let activeTabId: string = $state(LAUNCH_TAB_ID)
   let shellMessage: Message | null = $state(null)
+  // Same policy as App's setMessage: a success clears itself after
+  // SUCCESS_CLEAR_MS. Both bars sit at the same fixed position, so a success
+  // left up here covered App's bar and the errors in it.
+  let shellMessageTimer: ReturnType<typeof setTimeout> | undefined
+  function setShellMessage(m: Message | null) {
+    clearTimeout(shellMessageTimer)
+    shellMessage = m
+    if (m?.kind === 'success') shellMessageTimer = setTimeout(() => { shellMessage = null }, SUCCESS_CLEAR_MS)
+  }
   let appRef: ReturnType<typeof App> | undefined = $state(undefined)
 
   // Per-tab UI state snapshots. Captured before {#key} destroys the old App
@@ -158,7 +167,7 @@
   }
 
   async function addWorkspaceForRepo(groupKey: string, tabId: string) {
-    shellMessage = null
+    setShellMessage(null)
     // eslint-disable-next-line no-alert
     const name = prompt('New workspace name (creates sibling directory <repo>-<name>):')?.trim()
     if (!name) return
@@ -168,12 +177,12 @@
       wsByRepo.set(groupKey, ws)
       const added = ws.workspaces.find(w => w.name === name)
       if (added?.path) await handleOpen(added.path)
-      else shellMessage = { kind: 'success', text: `Added workspace '${name}'` }
+      else setShellMessage({ kind: 'success', text: `Added workspace '${name}'` })
     } catch (e) { showShellError(e) }
   }
 
   async function updateAllForRepo(groupKey: string, tabId: string, cached: WorkspacesResponse) {
-    shellMessage = null
+    setShellMessage(null)
     try {
       // Refetch fresh (a mutation deserves current membership); fall back to the
       // cached snapshot if the refetch fails.
@@ -191,7 +200,7 @@
           ran++
         } catch { failed.push(w.name) }
       }
-      shellMessage = recoverAllMessage(ran, failed, skipped)
+      setShellMessage(recoverAllMessage(ran, failed, skipped))
       refetchTabs()
     } catch (e) { showShellError(e) }
   }
@@ -217,10 +226,10 @@
     return true
   }
 
-  const showShellError = (e: unknown) => shellMessage = errorMessage(e)
+  const showShellError = (e: unknown) => setShellMessage(errorMessage(e))
 
   async function handleOpen(path: string) {
-    shellMessage = null
+    setShellMessage(null)
     try {
       const tab = await openTab(path)
       // Dedup: backend returns existing tab if path resolves to a known root.
@@ -239,7 +248,7 @@
   }
 
   async function handleClose(id: string) {
-    shellMessage = null
+    setShellMessage(null)
     if (id === LAUNCH_TAB_ID) return // never offered by the UI; server would 400
     // Switch away first so App unmounts cleanly (its wireAutoRefresh cleanup
     // closes the EventSource) before the backend tears down that tab's Server.
@@ -301,5 +310,5 @@
 {/if}
 
 {#if shellMessage}
-  <MessageBar message={shellMessage} onDismiss={() => shellMessage = null} />
+  <MessageBar message={shellMessage} onDismiss={() => setShellMessage(null)} />
 {/if}
