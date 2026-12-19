@@ -1272,8 +1272,11 @@ export const api = {
   restore: (revision: string, files: string[]) =>
     post<MutationResult>('/api/restore', { revision, files }),
 
-  describe: (revision: string, description: string) =>
-    post<MutationResult>('/api/describe', { revision, description }),
+  /** baseCommitId: the commit the editor read the description from. The
+   *  write is refused (409 content_changed) if the description changed
+   *  since — outside, by the CLI or an agent. Omit it to overwrite. */
+  describe: (revision: string, description: string, baseCommitId?: string) =>
+    post<MutationResult>('/api/describe', { revision, description, base_commit_id: baseCommitId }),
 
   // destination: a single revision (rebase/squash/slide) OR an array of
   // revisions that becomes the target's whole parent set in place (megamerge
@@ -1347,7 +1350,9 @@ export const api = {
 
   unlockRepo: () => post<MutationResult>('/api/unlock-repo', {}),
 
-  commit: (message: string = '') => post<MutationResult>('/api/commit', { message }),
+  /** baseCommitId: as for describe, for @'s description. */
+  commit: (message: string = '', baseCommitId?: string) =>
+    post<MutationResult>('/api/commit', { message, base_commit_id: baseCommitId }),
 
   bookmarkSet: (revision: string, name: string) =>
     post<MutationResult>('/api/bookmark/set', { revision, name }),

@@ -90,7 +90,7 @@ flowchart TD
 | POST | `/api/edit` | Check out a revision (`jj edit`) |
 | POST | `/api/abandon` | Abandon revisions |
 | POST | `/api/metaedit-change-id` | Assign fresh change-id (divergence "split identity") |
-| POST | `/api/describe` | Set description (stdin via `RunWithInput`) |
+| POST | `/api/describe` | Set description (stdin via `RunWithInput`); optional `base_commit_id` refuses it if the description changed since (409 `content_changed`) |
 | POST | `/api/restore` | Reset listed files to parent content |
 | POST | `/api/restore-from` | Restore content from one revision into another |
 | POST | `/api/rebase` | Rebase (`-r`/`-s`/`-b` × `-d`/`--insert-after`/`--insert-before`); `destination` (single) or `destinations[]` (megamerge edit-parents — repeated `-d` per parent) |
@@ -98,7 +98,7 @@ flowchart TD
 | POST | `/api/split` | Split revision by file selection |
 | POST | `/api/split-hunks` | Hunk-level split via `jj split --tool` re-entry (local-only) |
 | POST | `/api/undo` | Undo the last operation |
-| POST | `/api/commit` | Commit working copy with a message |
+| POST | `/api/commit` | Commit working copy with a message; optional `base_commit_id` as for describe |
 | POST | `/api/snapshot` | On-demand working-copy snapshot (tab focus) |
 | POST | `/api/unlock-repo` | Remove stale `.git/index.lock` |
 

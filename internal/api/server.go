@@ -262,7 +262,7 @@ func (s *Server) routes() {
 	reg("POST /api/workspace/update-stale", s.handleWorkspaceUpdateStale)            // clearStale side effect (current workspace)
 	reg("POST /api/workspace/update-stale-other", s.handleWorkspaceUpdateStaleOther) // recover a sibling workspace by name (RunRaw -R path)
 	reg("POST /api/unlock-repo", s.handleUnlockRepo)                                 // RunRaw, not a jj mutation
-	reg("POST /api/commit", mutation(s, nil, commitRequest.build))
+	reg("POST /api/commit", s.handleCommit)                                          // base_commit_id precondition
 	reg("POST /api/open-file", s.handleOpenFile)
 
 	reg("POST /api/bookmark/set", s.bookmarkRevMutation(jj.BookmarkSet))

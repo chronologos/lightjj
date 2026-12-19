@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -123,4 +124,34 @@ func shortID(id string) string {
 		return id[:8]
 	}
 	return id
+}
+
+// checkDescriptionBase enforces describe's and commit's base_commit_id: the
+// commit the description editor read its text from. If rev's description is
+// no longer that commit's — changed outside (the CLI, an agent, another tab)
+// while the user typed — the write is refused with 409 content_changed rather
+// than replacing text the user never saw. A rewrite that kept the description
+// (a snapshot of @, a rebase) is not a conflict. Both descriptions are read
+// with the same template, so the comparison is byte-exact; reads skip the
+// snapshot (a description doesn't live in the working copy).
+func (s *Server) checkDescriptionBase(ctx context.Context, w http.ResponseWriter, rev, base string) bool {
+	if base == "" {
+		return true
+	}
+	var cur, was []byte
+	var curErr, wasErr error
+	var wg sync.WaitGroup
+	wg.Go(func() { cur, curErr = s.Runner.Run(ctx, jj.GetDescription(rev)) })
+	wg.Go(func() { was, wasErr = s.Runner.Run(ctx, jj.GetDescription(base)) })
+	wg.Wait()
+	if err := errors.Join(curErr, wasErr); err != nil {
+		s.writeError(w, http.StatusInternalServerError, err.Error())
+		return false
+	}
+	if !bytes.Equal(cur, was) {
+		s.refreshOpId() // tells the client to reload, so it sees the other text
+		s.writeConflict(w, codeContentChanged, fmt.Sprintf("the description of %s changed since you opened it", shortID(rev)))
+		return false
+	}
+	return true
 }
