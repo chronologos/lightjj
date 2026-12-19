@@ -7,9 +7,11 @@
 # cooldown: a release must be 3 days old before Dependabot proposes it, so a
 # hijacked release has time to be caught and yanked first.
 #
-# Not covered: e2e/bombadil/package.json has no lockfile, and its
-# @antithesishq/bombadil version must match BOMBADIL_VERSION in e2e.yml, so
-# it's bumped by hand together with the workflow.
+# Not covered:
+# - e2e/bombadil/package.json has no lockfile, and its @antithesishq/bombadil
+#   version must match BOMBADIL_VERSION in e2e.yml, so it's bumped by hand
+#   together with the workflow.
+# - beautiful-mermaid (ignored below) carries a local patch.
 version: 2
 updates:
   - package-ecosystem: npm # pnpm: Dependabot runs the pnpm pinned in "packageManager"
@@ -25,6 +27,14 @@ updates:
       # Stays on 6.x until svelte-check supports TypeScript 7 alone (CLAUDE.md).
       - dependency-name: typescript
         update-types: [version-update:semver-major]
+      # frontend/patches/ patches exactly beautiful-mermaid@1.1.3, and pnpm
+      # refuses to lock any other version while that patch is listed
+      # (ERR_PNPM_UNUSED_PATCH), so Dependabot could never update it alone,
+      # and inside the "frontend" group it could hold up the weekly update.
+      # Bump it by hand: regenerate the patch for the new version (or drop
+      # it if upstream fixed the bug) and update patchedDependencies in
+      # pnpm-workspace.yaml in the same change.
+      - dependency-name: beautiful-mermaid
 
   - package-ecosystem: gomod
     directory: /
