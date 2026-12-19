@@ -19,6 +19,7 @@ function setup(initial = '') {
   return {
     ...cb, input, view,
     type: async (text: string) => {
+      input.focus()
       input.value = text
       input.setSelectionRange(text.length, text.length)
       await fireEvent.input(input)
@@ -85,6 +86,19 @@ describe('RevsetInput', () => {
     expect(t.onclear).not.toHaveBeenCalled()
     await t.key('Escape')
     expect(t.onclear).toHaveBeenCalled()
+  })
+
+  // Ctrl/Cmd+Z with nothing focused makes the browser undo the last edit in
+  // this box (after Enter blurred it): an input event while it is not focused.
+  // A popup opened then had no focus to take Escape or a blur to close it.
+  it('an edit while the box is not focused does not open the popup', async () => {
+    const t = setup('trunk|main')
+    t.input.blur()
+    t.input.value = 'trunk|mai'
+    await fireEvent.input(t.input)
+    await tick()
+    expect(t.rows()).toEqual([])
+    expect(t.view.container.querySelector('.revset-suggestions')).toBeNull()
   })
 
   it('Ctrl+Space lists everything; a programmatic value never opens the popup', async () => {
