@@ -3,7 +3,7 @@ name: Nix
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, claude/nix-dispatch-test]
   workflow_dispatch: # also dispatched by update-nix-hashes.yml after its commit
 
 permissions:

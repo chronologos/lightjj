@@ -27,13 +27,14 @@ name: Update Nix hashes
 on:
   workflow_dispatch: # manual regen (e.g. first run after the flake lands)
   push:
-    branches: [main]
+    branches: [main, claude/nix-dispatch-test]
     paths:
       - go.mod
       - go.sum
       - frontend/pnpm-lock.yaml
       - frontend/package.json
       - flake.lock
+      - flake.nix # test branch only
 
 permissions:
   contents: write # push the regenerated hashes
