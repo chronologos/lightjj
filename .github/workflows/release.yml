@@ -141,7 +141,13 @@ jobs:
           name: dist
           path: dist
 
-      # Changelog: one bullet per commit, with two passes of cleanup:
+      # Changelog: one bullet per change on main's first-parent line since the
+      # previous tag. A pull request merged with a merge commit is one bullet:
+      # its title (GitHub writes it as the merge commit's body) plus "(#N)".
+      # Walking every commit instead would list each PR's branch commits and
+      # its "Merge main into …" commits too. A commit pushed straight to main is
+      # its own subject; the hash bot's "nix: regenerate flake hashes" commits
+      # are left out. Then two passes of cleanup (a trailing "(#N)" is kept):
       #   1. strip leading "vX.Y.Z: " prefix (it's already in the release header)
       #   2. truncate to first sentence boundary OR 120 chars, whichever comes
       #      first — commit subjects in this repo are paragraph-length, and
@@ -156,15 +162,33 @@ jobs:
           else
             RANGE="HEAD"
           fi
-          CHANGELOG=$(git log --pretty=format:"%s" $RANGE | awk '{
+          PR_MERGE='^Merge pull request #([0-9]+) '
+          CHANGELOG=$(git log --first-parent --format=%H $RANGE | while read -r sha; do
+            subject=$(git log -1 --format=%s "$sha")
+            case "$subject" in
+              "nix: regenerate flake hashes"*) continue ;;
+            esac
+            if [[ "$subject" =~ $PR_MERGE ]]; then
+              title=$(git log -1 --format=%b "$sha" | head -n 1)
+              if [ -n "$title" ]; then
+                subject="$title (#${BASH_REMATCH[1]})"
+              fi
+            fi
+            printf '%s\n' "$subject"
+          done | awk '{
+            suffix = ""
+            if (match($0, / \(#[0-9]+\)$/)) {
+              suffix = substr($0, RSTART)
+              $0 = substr($0, 1, RSTART - 1)
+            }
             sub(/^v[0-9]+\.[0-9]+\.[0-9]+:[ \t]*/, "")
             head = substr($0, 1, 200)
             if (match(head, /\. [A-Z(]/)) {
-              print "- " substr($0, 1, RSTART)
+              print "- " substr($0, 1, RSTART) suffix
             } else if (length($0) > 120) {
-              print "- " substr($0, 1, 117) "…"
+              print "- " substr($0, 1, 117) "…" suffix
             } else {
-              print "- " $0
+              print "- " $0 suffix
             }
           }')
           {
