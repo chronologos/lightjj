@@ -175,7 +175,10 @@
   // targetId, and the editor is visible only while that revision is selected — so
   // no refresh, filter or agent navigate can re-bind a draft to another revision.
   // A dirty draft survives navigation (it reappears when you come back).
-  interface DescEdit { kind: 'describe' | 'commit'; targetId: string; prefill: string; draft: string; focus: boolean; hiddenNoted?: boolean }
+  // baseCommitId: the commit the prefill was read from, sent with the save so
+  // a description changed outside meanwhile is refused instead of overwritten.
+  // Cleared by that refusal: the next save overwrites (FileEditor's rule).
+  interface DescEdit { kind: 'describe' | 'commit'; targetId: string; prefill: string; draft: string; focus: boolean; hiddenNoted?: boolean; baseCommitId?: string }
   let descEdit = $state<DescEdit | null>(null)
   const descEditDirty = () => descEdit !== null && descEdit.draft !== descEdit.prefill
 
@@ -2101,13 +2104,24 @@
     runMutation(() => api.newRevision(revs), msg, { after: clearChecks })
   }
 
+  /** A save refused because the description changed outside since the editor
+   *  opened (409 content_changed): keep the draft and say so; the next save
+   *  overwrites. True when handled. */
+  function descriptionChangedOutside(e: unknown, targetId: string, notDone: string): boolean {
+    if (apiErrorCode(e) !== 'content_changed' || descEdit?.targetId !== targetId) return false
+    descEdit.baseCommitId = undefined
+    const msg = e instanceof Error ? e.message : String(e)
+    setMessage({ kind: 'warning', text: `${notDone} — ${msg}. Your text is still here; save again to overwrite it (the other version stays in jj evolog).` })
+    return true
+  }
+
   async function handleDescribe() {
     if (!descEdit) return
-    const { targetId, draft } = descEdit
+    const { targetId, draft, baseCommitId } = descEdit
     const cid = selectedRevision?.commit.commit_id
     return withMutation(async () => {
       try {
-        const result = await api.describe(targetId, draft)
+        const result = await api.describe(targetId, draft, baseCommitId)
         setMessage(mutationMessage(`Updated description for ${targetId.slice(0, 8)}`, result))
         // Only poke the loader if selection unchanged — otherwise we'd write
         // the old revision's draft into the new selection's description loader.
@@ -2119,8 +2133,13 @@
           else descEdit.prefill = draft
         }
         await logSync.refresh()
+        // Still open (keystrokes landed during the save): its base is now the
+        // rewritten commit, whose description is the one just saved.
+        if (descEdit?.targetId === targetId) {
+          descEdit.baseCommitId = revisions.find(r => effectiveId(r.commit) === targetId)?.commit.commit_id
+        }
       } catch (e) {
-        showError(e)
+        if (!descriptionChangedOutside(e, targetId, 'Not saved')) showError(e)
       }
     })
   }
@@ -2154,7 +2173,7 @@
     if (descEdit && descEdit.targetId !== targetId && descEditDirty()) {
       setMessage({ kind: 'warning', text: `Discarded unsaved description draft for ${descEdit.targetId.slice(0, 8)}`, details: descEdit.draft })
     }
-    descEdit = { kind, targetId, prefill, draft: prefill, focus: true }
+    descEdit = { kind, targetId, prefill, draft: prefill, focus: true, baseCommitId: row.commit.commit_id }
     focusDescEditor()
   }
 
@@ -2183,7 +2202,7 @@
 
   async function executeCommit() {
     if (!descEdit) return
-    const { targetId, draft } = descEdit
+    const { targetId, draft, baseCommitId } = descEdit
     // @ moved while the editor was open (CLI `jj edit`, agent): committing now
     // would commit a different change with this message.
     if (!workingCopyEntry || effectiveId(workingCopyEntry.commit) !== targetId) {
@@ -2192,12 +2211,12 @@
     }
     return withMutation(async () => {
       try {
-        const result = await api.commit(draft)
+        const result = await api.commit(draft, baseCommitId)
         setMessage(mutationMessage('Committed working copy', result))
         if (descEdit?.targetId === targetId) descEdit = null
         await logSync.refresh()
       } catch (e) {
-        showError(e)
+        if (!descriptionChangedOutside(e, targetId, 'Not committed')) showError(e)
       }
     })
   }

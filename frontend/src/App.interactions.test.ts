@@ -846,7 +846,33 @@ describe('App write targets', () => {
     await type('new text')
     await save()
     await waitFor(() => writes().length === 1)
-    expect(writes()[0]).toEqual({ method: 'describe', args: ['cmid', 'new text'] })
+    expect(writes()[0]).toEqual({ method: 'describe', args: ['cmid', 'new text', 'kmid'] })
+  })
+
+  // The save carries the commit the editor read its text from, and the server
+  // refuses it (409 content_changed) when the description changed outside since
+  // (CLI, agent, another tab). Found with jj describe run while the editor was
+  // open: the outside text was overwritten without a word.
+  it.each([
+    ['describe', 'Not saved', async () => { await draftOnCmid() }, ['cmid', 'DRAFT']],
+    ['commit', 'Not committed', async () => {
+      await mountApp()
+      await press('c')
+      await waitFor(() => editor() !== null)
+      await type('DRAFT')
+    }, ['DRAFT']],
+  ] as const)('%s refused for an outside change keeps the draft; the next save overwrites', async (method, notDone, open, args) => {
+    setMutationError(method, new ApiError('the description of x changed since you opened it', 409, 'content_changed'))
+    await open()
+    const base = method === 'describe' ? 'kmid' : 'kwc'
+    await save()
+    await waitFor(() => qs('.message-text')?.textContent?.includes(notDone) === true)
+    expect(qs('.message-text')!.textContent).toContain('save again to overwrite')
+    expect(editor()!.value).toBe('DRAFT')
+    expect(writes()).toEqual([{ method, args: [...args, base] }])
+    await save()
+    await waitFor(() => writes().length === 2)
+    expect(writes()[1]).toEqual({ method, args: [...args, undefined] })
   })
 
   it("'c' off @ opens the commit editor on @, with @'s own description", async () => {
@@ -913,7 +939,7 @@ describe('App write targets', () => {
     expect(document.activeElement).not.toBe(editor()) // j/k onto it stays j/k
     await save()
     await waitFor(() => writes().length === 1)
-    expect(writes()[0]).toEqual({ method: 'describe', args: ['cmid', 'DRAFT'] })
+    expect(writes()[0]).toEqual({ method: 'describe', args: ['cmid', 'DRAFT', 'kmid'] })
   })
 
   it('agent navigate is refused while a description is being edited', async () => {

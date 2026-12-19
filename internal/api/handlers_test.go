@@ -1981,6 +1981,59 @@ func TestHandleCommit(t *testing.T) {
 	assert.Contains(t, resp["output"], "Working copy now at")
 }
 
+// base_commit_id: the commit the description editor read its text from.
+// Describe and commit refuse (409 content_changed) when the revision's
+// description is no longer that commit's — changed outside while the user typed.
+func TestHandleDescribeCommit_BaseCommitId(t *testing.T) {
+	type tc struct {
+		name, path, rev string
+		body            any
+		write           jj.CommandArgs
+		stdin           string
+	}
+	describeArgs, describeStdin := jj.SetDescription("abc", "mine")
+	cases := []tc{
+		{"describe", "/api/describe", "abc", describeRequest{Revision: "abc", Description: "mine", BaseCommitId: "c1"}, describeArgs, describeStdin},
+		{"commit", "/api/commit", "@", commitRequest{Message: "mine", BaseCommitId: "c1"}, jj.CommitWorkingCopy("mine"), ""},
+	}
+	post := func(srv *Server, path string, body any) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(body)
+		w := httptest.NewRecorder()
+		srv.Mux.ServeHTTP(w, jsonPost(path, b))
+		return w
+	}
+	for _, c := range cases {
+		t.Run(c.name+": same description (only the tree moved) writes", func(t *testing.T) {
+			runner := testutil.NewMockRunner(t)
+			runner.Expect(jj.GetDescription(c.rev)).SetOutput([]byte("theirs\n"))
+			runner.Expect(jj.GetDescription("c1")).SetOutput([]byte("theirs\n"))
+			runner.Expect(c.write).SetExpectedStdin(c.stdin).SetOutput([]byte(""))
+			defer runner.Verify()
+			w := post(newTestServer(runner), c.path, c.body)
+			assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		})
+		t.Run(c.name+": changed outside is refused, nothing written", func(t *testing.T) {
+			runner := testutil.NewMockRunner(t)
+			runner.Expect(jj.GetDescription(c.rev)).SetOutput([]byte("written outside\n"))
+			runner.Expect(jj.GetDescription("c1")).SetOutput([]byte("theirs\n"))
+			defer runner.Verify() // and the write was never expected: MockRunner fails on it
+			w := post(newTestServer(runner), c.path, c.body)
+			assert.Equal(t, http.StatusConflict, w.Code)
+			var resp map[string]string
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+			assert.Equal(t, codeContentChanged, resp["code"])
+			assert.Contains(t, resp["error"], "changed since you opened it")
+		})
+	}
+	t.Run("a base that is not a commit id is rejected", func(t *testing.T) {
+		runner := testutil.NewMockRunner(t)
+		defer runner.Verify()
+		srv := newTestServer(runner)
+		assert.Equal(t, http.StatusBadRequest, post(srv, "/api/describe", describeRequest{Revision: "abc", BaseCommitId: "all()"}).Code)
+		assert.Equal(t, http.StatusBadRequest, post(srv, "/api/commit", commitRequest{BaseCommitId: "@-"}).Code)
+	})
+}
+
 func TestHandleCommit_RunnerError(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
 	runner.Expect(jj.CommitWorkingCopy("")).SetError(errors.New("nothing to commit"))

@@ -791,10 +791,14 @@ func (q restoreRequest) build() (jj.CommandArgs, error) {
 type describeRequest struct {
 	Revision    string `json:"revision"`
 	Description string `json:"description"`
+	// BaseCommitId (optional) is the commit the editor read its text from;
+	// see checkDescriptionBase.
+	BaseCommitId string `json:"base_commit_id,omitempty"`
 }
 
 // handleDescribe stays hand-rolled: the description goes via stdin
-// (runMutationWithInput), which the mutation() factory doesn't model.
+// (runMutationWithInput), which the mutation() factory doesn't model, and
+// base_commit_id is checked against the repo first.
 func (s *Server) handleDescribe(w http.ResponseWriter, r *http.Request) {
 	var req describeRequest
 	if err := decodeBody(w, r, &req); err != nil {
@@ -803,6 +807,13 @@ func (s *Server) handleDescribe(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Revision == "" {
 		s.writeError(w, http.StatusBadRequest, "revision is required")
+		return
+	}
+	if req.BaseCommitId != "" && !expectIdRe.MatchString(req.BaseCommitId) {
+		s.writeError(w, http.StatusBadRequest, "base_commit_id must be a commit id")
+		return
+	}
+	if !s.checkDescriptionBase(r.Context(), w, req.Revision, req.BaseCommitId) {
 		return
 	}
 	args, stdin := jj.SetDescription(req.Revision, req.Description)
@@ -1367,11 +1378,28 @@ func (s *Server) handleUnlockRepo(w http.ResponseWriter, r *http.Request) {
 
 type commitRequest struct {
 	Message string `json:"message"`
+	// BaseCommitId (optional): the commit @'s description was read from for
+	// the editor; see checkDescriptionBase.
+	BaseCommitId string `json:"base_commit_id,omitempty"`
 }
 
-func (q commitRequest) build() (jj.CommandArgs, error) {
-	// No validation — an empty message is valid for `jj commit`.
-	return jj.CommitWorkingCopy(q.Message), nil
+// handleCommit is hand-rolled for base_commit_id, checked against the repo
+// before the commit. No message validation: an empty one is valid for
+// `jj commit`.
+func (s *Server) handleCommit(w http.ResponseWriter, r *http.Request) {
+	var req commitRequest
+	if err := decodeBody(w, r, &req); err != nil {
+		s.writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.BaseCommitId != "" && !expectIdRe.MatchString(req.BaseCommitId) {
+		s.writeError(w, http.StatusBadRequest, "base_commit_id must be a commit id")
+		return
+	}
+	if !s.checkDescriptionBase(r.Context(), w, "@", req.BaseCommitId) {
+		return
+	}
+	s.runMutation(w, r, jj.CommitWorkingCopy(req.Message))
 }
 
 func (s *Server) handleOpLog(w http.ResponseWriter, r *http.Request) {
