@@ -326,11 +326,12 @@ func TestDebugSnapshot(t *testing.T) {
 }
 
 func TestWorkspaceAdd(t *testing.T) {
+	// No revision → @'s parents, passed explicitly (jj 0.48 changed the default).
 	assert.Equal(t,
-		CommandArgs{"workspace", "add", "/tmp/r-feat", "--name", "feat"},
+		CommandArgs{"workspace", "add", "/tmp/r-feat", "--name", "feat", "-r", "@-"},
 		WorkspaceAdd("/tmp/r-feat", "feat", ""))
 	assert.Equal(t,
-		CommandArgs{"workspace", "add", "/tmp/r-feat"},
+		CommandArgs{"workspace", "add", "/tmp/r-feat", "-r", "@-"},
 		WorkspaceAdd("/tmp/r-feat", "", ""))
 	assert.Equal(t,
 		CommandArgs{"workspace", "add", "/tmp/r-feat", "--name", "feat", "-r", "xyz"},

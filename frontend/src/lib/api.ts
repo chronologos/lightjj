@@ -1328,7 +1328,7 @@ export const api = {
   snapshot: () => post<MutationResult>('/api/snapshot', {}),
 
   // revision (optional) becomes the new workspace's working-copy parent —
-  // `jj new <revision>` semantics. Omitted = jj default (current @ parents).
+  // `jj new <revision>` semantics. Omitted = the current @'s parents (sent as `-r @-`).
   workspaceAdd: (name: string, revision?: string) =>
     post<MutationResult>('/api/workspace/add', revision ? { name, revision } : { name }),
 

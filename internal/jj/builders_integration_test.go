@@ -82,7 +82,7 @@ func TestBuilders_AcceptedByInstalledJJ(t *testing.T) {
 		"FileLog":                {FileLog(file, 5, false), FileLog(file, 5, true)},
 		"IndexChangedPaths":      {IndexChangedPaths()},
 		"ConflictList":           {ConflictList("")},
-		"WorkspaceAdd":           {WorkspaceAdd("ws", "ws", "@")},
+		"WorkspaceAdd":           {WorkspaceAdd("ws", "ws", "@"), WorkspaceAdd("ws2", "ws2", "")},
 		"WorkspaceForget":        {WorkspaceForget("nope")},
 		"WorkspaceRename":        {WorkspaceRename("renamed")},
 		"WorkspaceUpdateStale":   {WorkspaceUpdateStale()},
