@@ -6,7 +6,8 @@
     "strict": true,
     "noEmit": true,
     "skipLibCheck": true,
+    "allowImportingTsExtensions": true,
     "lib": ["ES2022", "DOM"]
   },
-  "include": ["spec.ts"]
+  "include": ["spec.ts", "spec-wide.ts"]
 }
