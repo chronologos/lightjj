@@ -336,8 +336,10 @@
   })
 
   // The panel lives in the log view; the graph badge is clickable from branches.
+  // It takes the diff's place, unmounting every editor there, so it asks first.
   function openDivergence(changeId: string) {
-    if (activeView !== 'log') switchToLogView()
+    if (activeView !== 'log' && !goLog()) return
+    if (!unsaved.confirmDiscard('selection')) return
     divergence.enter(changeId)
   }
 
@@ -4090,7 +4092,7 @@
                 oncanceldescribe={cancelDescEdit}
                 ondraftchange={(v) => { if (descEdit) descEdit.draft = v }}
                 onbookmarkclick={openBookmarkModal}
-                onresolveDivergence={() => { if (selectedRevision) divergence.enter(selectedRevision.commit.change_id) }}
+                onresolveDivergence={() => { if (selectedRevision) openDivergence(selectedRevision.commit.change_id) }}
                 oneditparents={() => enterMegamergeMode()}
                 onbrowsefiles={openFileTree}
               />

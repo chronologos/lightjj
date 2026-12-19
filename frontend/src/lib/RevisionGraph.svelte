@@ -19,7 +19,8 @@
     mutating: boolean
     viewLabel: string | null
     lastCheckedIndex: number
-    onselect: (index: number) => void
+    /** false = not selected (the user kept unsaved edits). */
+    onselect: (index: number) => boolean | void
     ontogglecheck: (changeId: string, index: number) => void
     onrangecheck: (from: number, to: number) => void
     oncontextmenu: (changeId: string, x: number, y: number) => void
@@ -431,7 +432,7 @@
             {/if}
             {#if entry.commit.divergent}
               <button class="alert-badge alert-badge-click" title="Resolve divergence"
-                onclick={(e) => { e.stopPropagation(); onselect(line.entryIndex); onresolvedivergence(entry.commit.change_id) }}
+                onclick={(e) => { e.stopPropagation(); if (onselect(line.entryIndex) !== false) onresolvedivergence(entry.commit.change_id) }}
               >divergent</button>
             {/if}
             {#if entry.commit.conflicted}

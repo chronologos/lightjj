@@ -1337,6 +1337,80 @@ describe('App unsaved edits', () => {
     })
   })
 
+  // The divergence panel takes the diff's place, so opening it unmounts every
+  // editor there. All three ways in used to drop a dirty editor without asking.
+  describe('opening the divergence panel', () => {
+    const panel = () => qs('.divergence-panel')
+    /** Editor open on a divergent working copy: rows 0 (kwc, @) and 1 (kwc2). */
+    async function openDivergentEditor(dirty = true) {
+      const f = defaultFixtures()
+      setFixtures({
+        revisions: [
+          mkRevision({ change_id: 'cwc', commit_id: 'kwc', is_working_copy: true, divergent: true, parent_ids: ['kmid'] }),
+          mkRevision({ change_id: 'cwc', commit_id: 'kwc2', divergent: true, parent_ids: ['kmid'] }),
+          f.revisions[1], f.revisions[2]],
+        diffs: { ...f.diffs, kwc: DIFF }, files: { ...f.files, kwc: [mkFileChange({ path: 'x.ts' })] },
+      })
+      render(App)
+      await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 4)
+      await waitFor(() => [...document.querySelectorAll('.diff-file button')].some(b => b.textContent?.trim() === 'Edit'))
+      await fireEvent.click([...document.querySelectorAll('.diff-file button')].find(b => b.textContent?.trim() === 'Edit')!)
+      await waitFor(() => cm() !== null)
+      if (dirty) EditorView.findFromDOM(cm()!)!.dispatch({ changes: { from: 0, insert: 'MINE' } })
+    }
+    const ways: [string, () => Promise<unknown>][] = [
+      ['row context menu → Resolve divergence', async () => {
+        await fireEvent.contextMenu(row(0))
+        await waitFor(() => qs('.ctx-item') !== null)
+        await fireEvent.click([...document.querySelectorAll('.ctx-item')].find(b => b.textContent?.includes('Resolve divergence'))!)
+      }],
+      ['the graph badge', () => fireEvent.click(row(0).querySelector('.alert-badge-click')!)],
+      ['the header button', () => fireEvent.click(qs('button[title="Resolve divergent commit"]')!)],
+    ]
+
+    it.each(ways)('%s: declining keeps the editor, its text and the diff', async (_, open) => {
+      await openDivergentEditor()
+      const el = cm()
+      await open()
+      await sleep(60)
+      expect(confirmSpy).toHaveBeenCalledTimes(1)
+      expect(confirmSpy).toHaveBeenCalledWith('Discard unsaved changes to x.ts?')
+      expect(panel()).toBeNull()
+      expect(cm()).toBe(el)
+      expect(text()).toBe('MINE')
+      expect(selectedEntry()).toBe('0')
+    })
+
+    it.each(ways)('%s: accepting opens the panel, asking once', async (_, open) => {
+      confirmSpy.mockReturnValue(true as never)
+      await openDivergentEditor()
+      await open()
+      await waitFor(() => panel() !== null)
+      expect(cm()).toBeNull()
+      expect(confirmSpy).toHaveBeenCalledTimes(1)
+    })
+
+    it.each(ways)('%s: an untouched editor opens the panel without asking', async (_, open) => {
+      await openDivergentEditor(false)
+      await open()
+      await waitFor(() => panel() !== null)
+      expect(confirmSpy).not.toHaveBeenCalled()
+    })
+
+    // The badge selects its row first; a declined selection stops it there
+    // rather than asking a second time.
+    it("another row's badge: declining asks once and keeps everything", async () => {
+      await openDivergentEditor()
+      const el = cm()
+      await fireEvent.click(row(1).querySelector('.alert-badge-click')!)
+      await sleep(60)
+      expect(confirmSpy).toHaveBeenCalledTimes(1)
+      expect(panel()).toBeNull()
+      expect(cm()).toBe(el)
+      expect(selectedEntry()).toBe('0')
+    })
+  })
+
   it('a saved editor does not prompt afterwards', async () => {
     await openEditor()
     await fireEvent.click([...document.querySelectorAll('.diff-file button')].find(b => b.textContent?.trim() === 'Save')!)
