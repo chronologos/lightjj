@@ -103,6 +103,8 @@ export interface GateHandlers {
 
 // Ordering is load-bearing. Each gate's placement is deliberate:
 //   - globalOverrides (Cmd+K/F) BEFORE inInput: work inside text fields.
+//     Also before the modal gate, so the handler checks anyModalOpen itself
+//     (Cmd+F behind a dialog would open the diff search beneath it).
 //   - inlineCommit BEFORE inInput: FileSelectionPanel holds focus during
 //     squash/split; Enter still executes. (cm-editor sub-filter inside.)
 //     But never behind a modal/overlay: Enter there means "open this item",
