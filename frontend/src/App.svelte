@@ -3303,9 +3303,13 @@
 
   // Escape backs out of the most-nested thing. Priority stack:
   // inline modes (handled in handleInlineCommit) > description editor >
-  // checked revisions > message-expand > message > nothing.
+  // review comment > oplog/evolog drawers > checked revisions >
+  // message-expand > message > nothing.
   function handleEscapeStack(): void {
     if (descEditVisible) cancelDescEdit()
+    // A review comment closes on Escape only while focused; a click on a row
+    // or the diff moves focus out. It asks first when text was typed.
+    else if (diffPanelRef?.closeCommentComposer()) return
     // Oplog/Evolog are bottom DRAWERS opened by 4/5 (or O/E). Their own panels
     // close on Escape only while focused; opening via the shortcut leaves focus
     // on the graph, so an App-level Escape fallback is needed — otherwise a

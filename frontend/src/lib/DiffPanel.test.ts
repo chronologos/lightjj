@@ -1006,6 +1006,33 @@ describe('DiffPanel', () => {
     const bodyDiff = 'diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -0,0 +1,3 @@\n+# Title\n+\n+para text\n'
     const mdProps = (o = {}) => props({ diffContent: bodyDiff, changedFiles: [mkFile('README.md')], ...o })
 
+    // App's Escape fallback asks closeCommentComposer() whether a composer
+    // took the Escape. ⧉ Merge replaces the diff while the composer stays open
+    // in state; the answer must follow what is mounted, not the open flag.
+    it('closeCommentComposer answers only while a composer is mounted', async () => {
+      const CONFLICT = '<<<<<<< conflict 1 of 1\n%%%%%%% diff from: base\n-base\n+mine\n+++++++ side 2\ntheirs\n>>>>>>> conflict 1 of 1 ends\n'
+      const conflictDiff = 'diff --git a/c.go b/c.go\n--- a/c.go\n+++ b/c.go\n@@ -0,0 +1,7 @@\n' + CONFLICT.split('\n').slice(0, -1).map(l => '+' + l).join('\n') + '\n'
+      mockFileShow.mockResolvedValue({ content: CONFLICT })
+      const { container, component } = render(DiffPanel, { props: props({
+        diffContent: bodyDiff + conflictDiff,
+        changedFiles: [mkFile('README.md'), mkFile('c.go', { conflict: true, conflict_sides: 2 })],
+      }) })
+      await settle()
+      expect(component.closeCommentComposer()).toBe(false) // nothing open
+      await open(lineWith(container, 'para text'))
+      expect(inline()).not.toBeNull()
+      const mergeBtn = [...container.querySelectorAll('[data-file-path="c.go"] .resolve-btn')].find(b => b.textContent?.includes('Merge'))!
+      await fireEvent.click(mergeBtn)
+      await vi.waitFor(() => expect(container.querySelector('.merge-panel')).not.toBeNull())
+      expect(inline()).toBeNull()
+      expect(component.closeCommentComposer()).toBe(false)
+      await fireEvent.click(container.querySelector('.merge-panel button[title="Cancel (Esc)"]')!)
+      await vi.waitFor(() => expect(inline()).not.toBeNull())
+      expect(component.closeCommentComposer()).toBe(true) // empty: closes unasked
+      await settle()
+      expect(inline()).toBeNull()
+    })
+
     it('opens under a line of the unified diff', async () => {
       const { container } = render(DiffPanel, { props: mdProps() })
       await settle()

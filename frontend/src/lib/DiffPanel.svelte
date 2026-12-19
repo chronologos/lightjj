@@ -533,6 +533,19 @@
   })
   const confirmCloseAnnotation = () => annUnsaved?.confirmDiscard() ?? true
 
+  // The mounted composer, inline or popup (one at a time); nulled on unmount.
+  let commentBubble: AnnotationBubble | undefined = $state()
+  /** App's Escape fallback (handleEscapeStack): the composer closes itself on
+   *  Escape only while it holds focus, and a click elsewhere (a graph row, the
+   *  diff text) moves focus out. Asks first when text was typed. False unless
+   *  a composer is open AND mounted — the open flag outlives the markup while
+   *  another branch replaces the diff. */
+  export function closeCommentComposer(): boolean {
+    if (!annBubble.open || !commentBubble) return false
+    commentBubble.requestClose()
+    return true
+  }
+
   function openAnnotationBubble(filePath: string, lineNum: number, lineContent: string, x: number, y: number, editingId?: string, side: DiffSide = 'new') {
     if (diffTarget?.kind !== 'single') return
     // Opening another composer replaces this one's text.
@@ -2076,6 +2089,7 @@
 
 {#snippet annotationComposer()}
   <AnnotationBubble
+    bind:this={commentBubble}
     inline
     bind:open={annBubble.open}
     bind:draft={annBubble.draft}
@@ -2091,6 +2105,7 @@
 
 {#if !composerInline}
   <AnnotationBubble
+    bind:this={commentBubble}
     bind:open={annBubble.open}
     bind:draft={annBubble.draft}
     x={annBubble.x}

@@ -86,6 +86,9 @@
     open = false
     onclose()
   }
+  /** The host's Escape for a composer that no longer has focus: the same
+   *  cancel, so typed text is asked about first. */
+  export function requestClose() { if (open) cancel() }
 
   function handleKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') {
