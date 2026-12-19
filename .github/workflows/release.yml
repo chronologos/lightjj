@@ -118,7 +118,7 @@ jobs:
             dist/lightjj-linux-arm64
             dist/lightjj-windows-x86_64.exe
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist
           path: dist/
