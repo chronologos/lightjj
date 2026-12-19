@@ -7,6 +7,13 @@ name: govulncheck
 #
 # govulncheck fails only on vulnerabilities whose affected symbols the code
 # actually reaches; ones that are merely imported are listed in the log.
+#
+# Which files are compiled, and so which symbols are reachable, depends on
+# GOOS, GOARCH, CGO_ENABLED and build tags. The matrix scans each binary
+# release.yml ships, built the same way: -tags embed (frontend_embed.go in
+# place of the stub), CGO_ENABLED=0. The Nix flake builds linux and darwin
+# the same way (its x86_64-darwin build differs from darwin/arm64 only in
+# architecture).
 
 on:
   push:
@@ -29,6 +36,16 @@ jobs:
   govulncheck:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # Keep in step with the "Cross-compile binaries" step in release.yml.
+        include:
+          - { goos: darwin, goarch: arm64 }
+          - { goos: linux, goarch: amd64 }
+          - { goos: linux, goarch: arm64 }
+          - { goos: windows, goarch: amd64 }
+    name: govulncheck (${{ matrix.goos }}/${{ matrix.goarch }})
     steps:
       - uses: actions/checkout@v7
 
@@ -36,11 +53,26 @@ jobs:
       # tests and releases use (go.mod's toolchain line). No cache: this job
       # would share test.yml's cache key and, finishing first, save a cache
       # without the test build cache under it.
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: false
 
-      # Pinned rather than @latest; bump by hand. -show version logs the Go
-      # version scanned and the database's age.
-      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -show version ./...
+      # Pinned rather than @latest; bump by hand. Installed for the runner
+      # before GOOS/GOARCH are set: `go run` under those would build a
+      # govulncheck for the target that can't run here.
+      - run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+
+      # //go:embed all:frontend-dist needs at least one file to match, or the
+      # package fails to load (go build and go list refuse it; govulncheck
+      # v1.11.0 scans it anyway, but nothing promises that). The directory is
+      # gitignored: release.yml builds the real frontend into it. Which assets
+      # are embedded doesn't change the Go code, so a placeholder is enough.
+      - run: mkdir -p cmd/lightjj/frontend-dist && touch cmd/lightjj/frontend-dist/index.html
+
+      # -show version logs the Go version scanned and the database's age.
+      - run: govulncheck -show version -tags embed ./...
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
