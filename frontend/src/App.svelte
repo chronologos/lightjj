@@ -586,6 +586,10 @@
   function leaveView(): boolean {
     if (!unsaved.confirmDiscard('view')) return false
     if (activeView === 'doc') closeDocSession()
+    // A click on a view tab already closes the filter bar's help popover
+    // (click-outside); a keyboard switch (2/3, palette) does the same, so the
+    // merge/doc view never leaves it open-but-hidden.
+    revsetHelpOpen = false
     return true
   }
 
@@ -2995,11 +2999,23 @@
     else void revsetInputRef?.insert(`${name}()`, name.length + (declaration.endsWith('()') ? 2 : 1))
   }
 
-  // Click-outside + Escape close for the help popover.
+  // Click-outside + Escape close for the help popover. Escape only when no
+  // focused layer took it first, no modal/overlay is drawn above the toolbar,
+  // and the popover is actually on screen; marked handled so the window router
+  // (routeKeydown) doesn't close the layer beneath as well. This document
+  // listener runs BEFORE that router, so without those checks it would steal
+  // the Escape meant for a keyboard-opened overlay (F, file history) drawn over
+  // it, or — with the popover hidden by the merge/doc view — the Escape that
+  // leaves that view. otherModalOpen, not anyModalOpen: the divergence panel
+  // sits beside the toolbar, not over it, so a focused panel takes its own
+  // Escape first and an unfocused one comes after the popover.
   $effect(() => {
     if (!revsetHelpOpen) return
     const close = (e: Event) => {
-      if (e instanceof KeyboardEvent && e.key !== 'Escape') return
+      if (e instanceof KeyboardEvent) {
+        if (e.key !== 'Escape' || e.defaultPrevented || otherModalOpen || !revsetHelpPopoverEl) return
+        e.preventDefault()
+      }
       if (e instanceof MouseEvent && revsetHelpPopoverEl?.contains(e.target as Node)) return
       revsetHelpOpen = false
     }
@@ -3232,7 +3248,7 @@
     // close on Escape only while focused; opening via the shortcut leaves focus
     // on the graph, so an App-level Escape fallback is needed — otherwise a
     // keyboard-opened drawer can only be dismissed by re-pressing its toggle
-    // (a soft trap; caught by the e2e noModalTraps property).
+    // (a soft trap; caught by the e2e escapeUnwindsLayers property).
     else if (oplogOpen || evologOpen) { oplogOpen = false; evologOpen = false }
     else if (checkedRevisions.size > 0) clearChecksAndReload()
     else if (messageExpanded) messageExpanded = false
@@ -4034,6 +4050,7 @@
             onopenfile={editorConfigured ? handleOpenFile : undefined}
             onfilehistory={openFileHistory}
             onopendoc={switchToDocView}
+            covered={anyModalOpen}
           >
             {#snippet header()}
               <!-- {#key} resets RevisionHeader local state (descExpanded) on nav.
