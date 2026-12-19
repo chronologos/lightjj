@@ -2995,11 +2995,16 @@
     else void revsetInputRef?.insert(`${name}()`, name.length + (declaration.endsWith('()') ? 2 : 1))
   }
 
-  // Click-outside + Escape close for the help popover.
+  // Click-outside + Escape close for the help popover. Escape only when no
+  // focused layer took it first, and marked handled so the window router
+  // (routeKeydown) doesn't close the layer beneath as well.
   $effect(() => {
     if (!revsetHelpOpen) return
     const close = (e: Event) => {
-      if (e instanceof KeyboardEvent && e.key !== 'Escape') return
+      if (e instanceof KeyboardEvent) {
+        if (e.key !== 'Escape' || e.defaultPrevented) return
+        e.preventDefault()
+      }
       if (e instanceof MouseEvent && revsetHelpPopoverEl?.contains(e.target as Node)) return
       revsetHelpOpen = false
     }

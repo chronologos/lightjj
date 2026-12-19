@@ -34,12 +34,20 @@
     scrollIdxIntoView(listEl, i)
   })
 
-  // Dismiss on Escape and click-outside. The window listeners mount with the
+  // Dismiss on Escape and click-outside. The listeners mount with the
   // component (which itself is inside `{#if annListOpen}`), so they only run
   // while open. The toggle button carries a data-attr so its own click can
   // flip annListOpen without this handler immediately re-closing it.
-  function onWindowKey(e: KeyboardEvent) {
-    if (e.key === 'Escape') { e.stopPropagation(); onclose() }
+  //
+  // Escape listens on document, not window: document runs after focused
+  // element handlers but before App's <svelte:window> router (registered
+  // first, so a window listener here would run AFTER it). An Escape a focused
+  // layer already took is left alone; one we take is marked handled so the
+  // router doesn't close the layer beneath too (keyboard-gate.ts).
+  function onDocumentKey(e: KeyboardEvent) {
+    if (e.key !== 'Escape' || e.defaultPrevented) return
+    e.preventDefault()
+    onclose()
   }
   function onWindowPointer(e: PointerEvent) {
     const t = e.target as Element | null
@@ -49,7 +57,8 @@
   }
 </script>
 
-<svelte:window onkeydown={onWindowKey} onpointerdown={onWindowPointer} />
+<svelte:document onkeydown={onDocumentKey} />
+<svelte:window onpointerdown={onWindowPointer} />
 
 <div class="rj-dropdown" bind:this={rootEl}>
   <div class="rj-summary">

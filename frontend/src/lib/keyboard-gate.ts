@@ -58,18 +58,26 @@ export interface GateHandlers {
 //     But never behind a modal/overlay: Enter there means "open this item",
 //     and must not run the rebase the user left pending underneath.
 //   - hasModifier AFTER globalOverrides: Cmd+C etc. pass through to browser.
-//   - modalEscape at the modal swallow gate: a modal's own focused handler
-//     takes Escape first (defaultPrevented); this catches the unfocused case.
+//   - A handled Escape (defaultPrevented) stops right after globalOverrides:
+//     one Escape closes one layer. A focused layer's own handler runs before
+//     this window router and preventDefault()s the Escape it acted on; by the
+//     time we run, that layer is already closed, so every gate below would
+//     see the layer BENEATH it (inline mode, drawer, checks) and close that
+//     too. Anything that closes on Escape outside this router must
+//     preventDefault() so the router knows.
+//   - modalEscape at the modal swallow gate: the unfocused case — no layer's
+//     own handler took the Escape, so close the modal that lost focus.
 //   - inlineNav swallows EVERYTHING: no normal-mode keys leak into modes.
 export function routeKeydown(c: GateCtx, h: GateHandlers): void {
   if (h.globalOverrides()) return
+  if (c.key === 'Escape' && c.defaultPrevented) return
   if (!c.anyModalOpen && h.inlineCommit()) return
   if (c.inInput) return
   if (h.diffScroll()) return
   if (c.hasModifier) return
   if (c.fileHistoryOpen && h.delegateFileHistory()) return
   if (c.anyModalOpen) {
-    if (c.key === 'Escape' && !c.defaultPrevented) h.modalEscape()
+    if (c.key === 'Escape') h.modalEscape()
     return
   }
   if (c.inlineMode) return h.inlineNav()

@@ -1374,3 +1374,75 @@ describe('App Create PR affordance', () => {
     expect(labels.some(l => l?.includes('Create PR for feat'))).toBe(offered)
   })
 })
+
+// One Escape closes exactly the topmost layer, wherever focus is. A layer's
+// own focused handler that takes Escape marks it handled (preventDefault), and
+// App's window router must then leave the layers beneath alone; a layer that
+// has lost focus must still close.
+describe('App Escape closes one layer', () => {
+  const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
+  const row = (i: number) => qs(`.graph-row.node-row[data-entry="${i}"]`)!
+  const writes = () => calls.filter(c => ['describe', 'commit', 'bookmarkSet', 'rebase', 'squash', 'split', 'abandon'].includes(c.method))
+  const escapeOnFocused = () => fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' })
+  // The first-run welcome modal shows until dismissed once per test module.
+  async function dismissWelcome() {
+    await sleep(120)
+    const btn = qs('.welcome-dismiss') as HTMLElement | null
+    if (btn) { await fireEvent.click(btn); await waitFor(() => qs('.welcome-modal') === null) }
+  }
+  async function checkWorkingCopy() {
+    await press(' ')
+    await waitFor(() => qs('.graph-row[data-entry="0"].checked') !== null)
+  }
+
+  it('Escape on the focused divergence panel closes it and leaves the rebase beneath', async () => {
+    await mountDivergent()
+    await dismissWelcome()
+    await press('R')
+    await waitFor(() => qs('.statusbar.rebase-active') !== null)
+    await fireEvent.click(row(1).querySelector('.alert-badge-click')!)
+    await waitFor(() => document.activeElement?.classList.contains('divergence-panel') === true)
+    await escapeOnFocused()
+    await waitFor(() => qs('.divergence-panel') === null)
+    expect(qs('.statusbar.rebase-active')).not.toBeNull()
+    await press('Escape')
+    await waitFor(() => qs('.statusbar.rebase-active') === null)
+    expect(writes()).toEqual([])
+  })
+
+  it('Escape on the focused oplog drawer closes it and keeps the checked revisions', async () => {
+    await mountApp()
+    await dismissWelcome()
+    await checkWorkingCopy()
+    await press('4')
+    await waitFor(() => qs('.oplog-content') !== null)
+    ;(qs('.oplog-content') as HTMLElement).focus()
+    await escapeOnFocused()
+    await waitFor(() => qs('.oplog-panel') === null)
+    expect(qs('.graph-row[data-entry="0"].checked')).not.toBeNull()
+  })
+
+  it('Escape closes the revset help popover and keeps the checked revisions', async () => {
+    await mountApp()
+    await dismissWelcome()
+    await checkWorkingCopy()
+    await fireEvent.click(qs('.revset-help')!)
+    await waitFor(() => qs('.revset-help-popover') !== null)
+    await sleep(10) // the popover's listeners attach on the next macrotask
+    await press('Escape')
+    await waitFor(() => qs('.revset-help-popover') === null)
+    expect(qs('.graph-row[data-entry="0"].checked')).not.toBeNull()
+  })
+
+  it('Escape closes a context menu that has lost focus, and nothing beneath it', async () => {
+    await mountApp()
+    await dismissWelcome()
+    await checkWorkingCopy()
+    await fireEvent.contextMenu(row(1))
+    await waitFor(() => document.activeElement === qs('.ctx-menu'))
+    ;(document.activeElement as HTMLElement).blur()
+    await press('Escape')
+    await waitFor(() => qs('.ctx-menu') === null)
+    expect(qs('.graph-row[data-entry="0"].checked')).not.toBeNull()
+  })
+})

@@ -91,8 +91,14 @@
     return navigableIndices[((curPos + direction) % len + len) % len]
   }
 
+  // The menu owns the keyboard while it is open, wherever focus is: a
+  // capture-phase window listener runs before every element and window
+  // handler, so focus that drifted out of the menu (Tab, a script, typed
+  // text) can't leave Escape dead here or hand keys to the layer beneath.
+  // The backdrop already makes the menu topmost for the mouse; this does the
+  // same for keys.
   function handleKeydown(e: KeyboardEvent) {
-    // Stop all keys from bubbling to window handler while menu is open
+    if (!open) return
     e.stopPropagation()
     switch (e.key) {
       case 'ArrowDown':
@@ -117,6 +123,8 @@
   }
 </script>
 
+<svelte:window onkeydowncapture={handleKeydown} />
+
 {#if open}
   <div class="ctx-backdrop" onclick={close} oncontextmenu={(e) => { e.preventDefault(); close() }} role="presentation"></div>
   <div
@@ -128,7 +136,6 @@
     style:left="{adjustedX}px"
     style:top="{adjustedY}px"
     style:transform-origin="{flippedY ? 'bottom' : 'top'} {flippedX ? 'right' : 'left'}"
-    onkeydown={handleKeydown}
   >
     {#each items as item, i (i)}
       {#if item.separator}
