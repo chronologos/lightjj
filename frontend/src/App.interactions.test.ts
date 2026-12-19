@@ -1612,15 +1612,56 @@ describe('App revset input', () => {
     expect(calls.some(c => c.method === 'rebase')).toBe(false)
   })
 
-  it('a reload still drops focus that landed on an empty input with no key or click', async () => {
+  // The press (`e`) comes BEFORE the reload starts, and the editor takes focus
+  // only once the description arrives, while the reload is out. No press falls
+  // inside the reload, yet the focus is the user's: blurring the empty
+  // textarea turned what they typed next into single-key shortcuts.
+  it('a reload keeps focus that a key pressed before it moved while it was out', async () => {
     await mountApp()
+    let giveDesc!: () => void
+    setApiHandler('description', () => new Promise(r => { giveDesc = () => r({ description: '' }) }))
+    await press('e')
+    await waitFor(() => giveDesc !== undefined)
     let land!: () => void
     setLogHandler(() => new Promise(r => { land = () => r(defaultFixtures().revisions) }))
     triggerStale('op-bg4')
-    await waitFor(() => logArgs().length === 2)
-    input().focus()
+    await waitFor(() => land !== undefined)
+    giveDesc()
+    const ta = () => qs('.desc-editor textarea')
+    await waitFor(() => ta() !== null && document.activeElement === ta())
     land()
-    await waitFor(() => document.activeElement !== input())
+    await sleep(30)
+    expect(document.activeElement).toBe(ta())
+  })
+
+  // What the blur is for: a re-render that leaves focus on an input (the
+  // revset input after a mutation, 3bb369b) silently swallows every shortcut.
+  // Stand-in for such a render: the input takes focus synchronously while
+  // Svelte removes the dropped third row, inside the reload's own flush.
+  it('a reload still drops focus that its own render moved onto an empty input', async () => {
+    await mountApp()
+    const [a, b] = defaultFixtures().revisions
+    setLogHandler(() => Promise.resolve([a, b]))
+    const rows = () => document.querySelectorAll('.graph-row.node-row').length
+    const remove = Element.prototype.remove
+    let focused = false
+    const spy = vi.spyOn(Element.prototype, 'remove').mockImplementation(function (this: Element) {
+      const wasRow = this.matches('.graph-row.node-row') || this.querySelector('.graph-row.node-row') !== null
+      remove.call(this)
+      if (wasRow && !focused) {
+        focused = true
+        input().focus()
+      }
+    })
+    try {
+      triggerStale('op-bg5')
+      await waitFor(() => rows() === 2)
+      await sleep(30)
+    } finally {
+      spy.mockRestore()
+    }
+    expect(focused).toBe(true)
+    expect(document.activeElement).not.toBe(input())
   })
 })
 
