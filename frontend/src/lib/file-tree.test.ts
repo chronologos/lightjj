@@ -47,10 +47,12 @@ describe('flattenTree', () => {
   })
 
   it('omitted children (server per-dir cap) get a "more" row', () => {
-    const rows = flattenTree(new Map([['', ok([file('a')], 1234)]]), new Set())
+    const rows = flattenTree(new Map([['', ok([file('a')], 12345)]]), new Set())
     expect(rows[1]).toMatchObject({ kind: 'status' })
-    // toLocaleString() follows the runner's locale (1.234 under de_DE).
-    expect(rows[1].kind === 'status' && rows[1].text).toContain(`${(1234).toLocaleString()} more`)
+    // toLocaleString() follows the runner's locale (12.345 under de_DE). Five
+    // digits, not four: es_ES and pl_PL don't group four-digit numbers, so
+    // there 1234 would read the same with or without the formatting.
+    expect(rows[1].kind === 'status' && rows[1].text).toContain(`${(12345).toLocaleString()} more`)
   })
 
   it('a file and a sibling status row never share a key even for odd names', () => {
