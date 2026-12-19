@@ -420,7 +420,10 @@
   let bookmarkInputTarget: string | null = null
   // `/` in rebase/squash mode → type a destination (off-revset bookmark or
   // change_id) instead of j/k cursor. Submit calls executeRebase/Squash
-  // directly with the typed value; no state survives close.
+  // directly with the typed value; no state survives close. A modal like
+  // BookmarkInput (otherModalOpen, closeModals, closeUnfocusedModal): once
+  // focus leaves it, keys must not reach the mode beneath — Enter would run
+  // the mode onto the cursor row, not the destination being typed.
   let destInputOpen: boolean = $state(false)
   let gitModalOpen: boolean = $state(false)
   let configModalOpen: boolean = $state(false)
@@ -697,7 +700,7 @@
   // the keyboard and op-sync behind something the user can't see or close.
   let divergenceOpen = $derived(divergence.active && activeView === 'log')
   // Every modal but the divergence panel, which can sit beneath one of them.
-  let otherModalOpen = $derived(paletteOpen || bookmarkModalOpen || bookmarkInputOpen || gitModalOpen || configModalOpen || !!contextMenu || welcomeOpen || !!fileHistoryPath || !!fileTree)
+  let otherModalOpen = $derived(paletteOpen || bookmarkModalOpen || bookmarkInputOpen || destInputOpen || gitModalOpen || configModalOpen || !!contextMenu || welcomeOpen || !!fileHistoryPath || !!fileTree)
   let anyModalOpen = $derived(otherModalOpen || divergenceOpen)
   let inlineMode = $derived(rebase.active || squash.active || split.active || megamerge.active)
   // Which mode (if any). `inlineMode` answers "is ANY mode active?" for
@@ -706,6 +709,9 @@
   // previously read `inlineMode` and conflated these.
   let activeInlineMode = $derived(rebase.active ? rebase : squash.active ? squash : split.active ? split : megamerge.active ? megamerge : null)
   let diffFrozen = $derived(activeInlineMode ? !activeInlineMode.diffFollows : false)
+  // The destination picker belongs to the mode it types for, so whatever ends
+  // the mode closes it too, not only cancelInlineModes.
+  $effect(() => { if (!activeInlineMode) destInputOpen = false })
   let conflictCount = $derived(changedFiles.filter(f => f.conflict).length)
 
   // Mutation lock — prevents queuing ops against stale/changing state.
@@ -946,6 +952,20 @@
     const el = document.activeElement as HTMLInputElement
     if ((el?.tagName === 'INPUT' || el?.tagName === 'TEXTAREA') && !el.value) el.blur()
   }
+
+  // Key and pointer presses so far (capture phase: counted before any handler
+  // acts on them). loadLog compares it across its await to tell focus the user
+  // moved during a reload from focus that landed on an input by itself.
+  let userPresses = 0
+  $effect(() => {
+    const count = () => { userPresses++ }
+    addEventListener('keydown', count, true)
+    addEventListener('pointerdown', count, true)
+    return () => {
+      removeEventListener('keydown', count, true)
+      removeEventListener('pointerdown', count, true)
+    }
+  })
 
   // --- Alias duplicate filtering ---
   const BUILTIN_COMMANDS = new Set([
@@ -1426,11 +1446,15 @@
 
     const filter = revsetFilter
     const focusedBefore = document.activeElement
+    const pressesBefore = userPresses
     const ok = await log.load(filter || undefined)
     if (ok) appliedRevset = filter
-    // Only focus that LANDED on an input during the reload. Blurring one the user
-    // was already in (an empty commit message) turns their typing into hotkeys.
-    if (document.activeElement !== focusedBefore) blurActiveInput()
+    // Only focus that LANDED on an input during the reload, with no key or
+    // pointer press to put it there. Blurring one the user was already in (an
+    // empty commit message) or moved to meanwhile (`/` opening the destination
+    // picker or the revset input, a click into a field) turns their typing into
+    // hotkeys — in a rebase, Enter then runs onto the cursor row.
+    if (document.activeElement !== focusedBefore && userPresses === pressesBefore) blurActiveInput()
     if (!ok) {
       // Superseded or errored — don't post-process stale state. One exception:
       // the ERRORED widen reload of a `?change=` locate (an ambiguous short
@@ -2898,6 +2922,7 @@
     paletteOpen = false
     bookmarkModalOpen = false
     bookmarkInputOpen = false
+    destInputOpen = false
     gitModalOpen = false
     configModalOpen = false
     contextMenu = null
@@ -2915,7 +2940,6 @@
     fileSel.clear()
     selectedHunks.clear()
     hunkCursor = 0
-    destInputOpen = false
     // Restore focus to the revision list so j/k keys work immediately
     blurActiveInput()
   }
@@ -2934,6 +2958,7 @@
     else if (gitModalOpen) gitModalOpen = false
     else if (bookmarkModalOpen) bookmarkModalOpen = false
     else if (bookmarkInputOpen) bookmarkInputOpen = false
+    else if (destInputOpen) destInputOpen = false
     else if (welcomeOpen) dismissWelcome()
     else if (divergenceOpen && !otherModalOpen) divergence.cancel()
     else return false
