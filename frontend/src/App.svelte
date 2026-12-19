@@ -3185,7 +3185,8 @@
     )
   }
 
-  // Cmd+K / Cmd+F — fire regardless of input focus, mode, or open modals.
+  // Cmd+K fires regardless of input focus, mode, or open modals; Cmd+F
+  // regardless of input focus or mode, but never behind a modal.
   function handleGlobalOverrides(e: KeyboardEvent): boolean {
     if (!(e.metaKey || e.ctrlKey)) return false
     if (e.key === 'k') {
@@ -3195,12 +3196,13 @@
       openPalette()
       return true
     }
-    // Gate preventDefault on diffPanelRef + !overlay — otherwise branches view
-    // eats the browser's native find shortcut without opening any search UI,
-    // and file-history overlay would open DiffPanel's search BEHIND itself
-    // (bug_030 — steals focus, invisible input). Falling through to native
-    // Cmd+F lets the user search the overlay's visible diff text.
-    if (e.key === 'f' && diffPanelRef && !fileHistoryPath && !fileTree) {
+    // Gate preventDefault on diffPanelRef + !anyModalOpen — otherwise branches
+    // view eats the browser's native find shortcut without opening any search
+    // UI, and a modal or overlay (bookmark/git/config dialog, palette, file
+    // history, file tree…) would open DiffPanel's search BEHIND itself and
+    // move focus into it (bug_030): typing then leaves the dialog. Falling
+    // through to native Cmd+F lets the user search what's on screen.
+    if (e.key === 'f' && diffPanelRef && !anyModalOpen) {
       e.preventDefault()
       diffPanelRef.openSearch()
       return true
