@@ -35,6 +35,7 @@
         onsave()
       }
       if (e.key === 'Escape') {
+        e.preventDefault() // handled: document-level popups must not close too
         oncancel()
       }
     }}

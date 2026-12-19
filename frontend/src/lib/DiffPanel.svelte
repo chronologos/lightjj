@@ -92,6 +92,9 @@
     onfilehistory?: (path: string) => void
     /** Open a markdown file in document mode (ProseMirror view + range comments). */
     onopendoc?: (path: string) => void
+    /** An App modal/overlay is open above the panel — its dropdowns leave
+     *  Escape to that layer (see ReviewJumpList). */
+    covered?: boolean
   }
 
   let {
@@ -99,6 +102,7 @@
     diffLoading, diffPending = false, diffContentKey, splitView = $bindable(false), vis, header,
     fileSelectionMode, selectedFiles, ontogglefile, hunkReview = null,
     onfilesaved, onjjmutation, oncontextmenu, onopenfile, onfilehistory, onopendoc,
+    covered = false,
   }: Props = $props()
 
   // Stable string key for derivedCache + lastActiveRevId tracking.
@@ -1839,6 +1843,7 @@
         <ReviewJumpList
           reviews={navAnnotations}
           currentIdx={annNavIdx}
+          {covered}
           onjump={(i) => { jumpToAnnotation(i); annListOpen = false }}
           onclose={() => annListOpen = false}
         />
