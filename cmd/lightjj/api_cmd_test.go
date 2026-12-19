@@ -810,11 +810,11 @@ func TestRunAPISubcommandExitCodes(t *testing.T) {
 	}
 
 	t.Run("connection refused → exit 1", func(t *testing.T) {
-		// Reserve a port and close it so it's almost certainly free.
-		srv := httptest.NewServer(echoHandler(200))
-		addr := strings.TrimPrefix(srv.URL, "http://")
-		srv.Close()
-		got := runAPISubcommand([]string{"--addr", addr, "GET", "/api/x"})
+		// Port 1 is below every OS's ephemeral range, so no test server
+		// (here or in a package `go test ./...` runs alongside) can be given
+		// it. A just-closed ephemeral port can: another package's httptest
+		// server took one and answered 404, so this exited 4.
+		got := runAPISubcommand([]string{"--addr", "127.0.0.1:1", "GET", "/api/x"})
 		assert.Equal(t, 1, got)
 	})
 
