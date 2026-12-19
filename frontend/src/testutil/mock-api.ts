@@ -132,6 +132,13 @@ export function setLogHandler(h: LogHandler | null): void { _logHandler = h }
 const _mutationErrors = new Map<string, Error>()
 export function setMutationError(method: string, e: Error): void { _mutationErrors.set(method, e) }
 
+/** Answer one api method with your own function — for reads the fixtures don't
+ *  model (conflicts, fileShow) or a mutation with a side effect on later reads.
+ *  Cleared by resetMockApi. */
+type MethodHandler = (...args: unknown[]) => Promise<unknown>
+const _handlers = new Map<string, MethodHandler>()
+export function setApiHandler(method: string, h: MethodHandler): void { _handlers.set(method, h) }
+
 /** Delay one api method's response (reads included). Cleared by resetMockApi. */
 const _delays = new Map<string, number>()
 export function setApiDelay(method: string, ms: number): void { _delays.set(method, ms) }
@@ -139,6 +146,7 @@ export function setApiDelay(method: string, ms: number): void { _delays.set(meth
 export function resetMockApi(): void {
   _delays.clear()
   _mutationErrors.clear()
+  _handlers.clear()
   _fixtures = defaultFixtures()
   calls.length = 0
   _seq = 0
@@ -183,6 +191,8 @@ export const mockApi = new Proxy({} as Record<string, (...args: unknown[]) => Pr
       return delay === undefined ? respond() : new Promise(r => setTimeout(r, delay)).then(respond)
       function respond(): Promise<unknown> {
       if (_mutationErrors.has(method as string)) return Promise.reject(_mutationErrors.get(method as string))
+      const handler = _handlers.get(method as string)
+      if (handler) return handler(...args)
       const a0 = args[0] as string | undefined
       switch (method) {
         case 'log': return _logHandler ? _logHandler(a0) : Promise.resolve(_fixtures.revisions)

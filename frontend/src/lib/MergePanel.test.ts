@@ -505,12 +505,12 @@ describe('MergePanel — toolbar', () => {
     const { container } = render(MergePanel, { props: props({ onsave }) })
     await fireEvent.click(container.querySelector('.btn-success')!)
     // Center seeds with theirs → save should emit theirs content.
-    expect(onsave).toHaveBeenCalledWith('A\nTHEIRS\nC')
+    expect(onsave).toHaveBeenCalledWith('A\nTHEIRS\nC', expect.any(Function))
   })
 
   // "Unsaved" drives every discard prompt, so it must track what was WRITTEN.
   describe('unsaved state', () => {
-    async function edited(onsave: () => Promise<boolean>) {
+    async function edited(onsave: (content: string, written: () => void) => Promise<boolean>) {
       const u = createUnsaved()
       const { container, unmount } = render(MergePanel, { props: props({ onsave }), context: new Map([[UNSAVED_KEY, u]]) })
       const center = EditorView.findFromDOM(container.querySelectorAll('.cm-editor')[1] as HTMLElement)!
@@ -528,6 +528,29 @@ describe('MergePanel — toolbar', () => {
       expect(u.any('selection')).toBe(true)
       unmount()
       expect(u.any('tab')).toBe(false)
+    })
+
+    // A save that refreshes before it resolves (the merge view's reloads the
+    // log) reports the landed write first: that refresh must see it as saved.
+    it('clean as soon as the save says the text was written, while its refresh still runs', async () => {
+      let seen: boolean | undefined
+      const ctx = await edited(async (_content, written) => {
+        written()
+        seen = ctx.u.any('selection')
+        return true
+      })
+      await ctx.save()
+      expect(seen).toBe(false)
+    })
+
+    it('keystrokes before the write landed stay dirty', async () => {
+      const ctx = await edited(async (_content, written) => {
+        ctx.center.dispatch({ changes: { from: 0, insert: 'Z' } })
+        written()
+        return true
+      })
+      await ctx.save()
+      expect(ctx.u.any('selection')).toBe(true)
     })
 
     it('still dirty after a failed save', async () => {
@@ -551,7 +574,7 @@ describe('MergePanel — toolbar', () => {
     const onsave = vi.fn()
     const { container } = render(MergePanel, { props: { ...props({ onsave }), sides: { ...sides('A\nOURS\n', 'A\nTHEIRS\n'), eol: '\r\n' as const } } })
     await fireEvent.click(container.querySelector('.btn-success')!)
-    expect(onsave).toHaveBeenCalledWith('A\r\nTHEIRS\r\n')
+    expect(onsave).toHaveBeenCalledWith('A\r\nTHEIRS\r\n', expect.any(Function))
   })
 
   it('Save does NOT fire when busy', async () => {
@@ -599,7 +622,7 @@ describe('MergePanel — keyboard swallowing', () => {
     const { container } = render(MergePanel, { props: props({ onsave }) })
     const panel = container.querySelector('.merge-panel')!
     panel.dispatchEvent(new KeyboardEvent('keydown', { key: 's', metaKey: true, bubbles: true }))
-    expect(onsave).toHaveBeenCalledWith('A\nTHEIRS\nC')
+    expect(onsave).toHaveBeenCalledWith('A\nTHEIRS\nC', expect.any(Function))
   })
 
   it('Escape at panel level fires oncancel (fallback when not in CM6)', () => {
@@ -780,7 +803,7 @@ describe('MergePanel — takeAll', () => {
       .find(b => b.textContent?.toLowerCase().includes(`all ${side}`))!
     await fireEvent.click(btn)
     await fireEvent.click(container.querySelector('.btn-success')!)
-    expect(onsave).toHaveBeenCalledWith(expected)
+    expect(onsave).toHaveBeenCalledWith(expected, expect.any(Function))
   })
 
   it('takeAll flips every minimap chip to that side', async () => {
@@ -830,10 +853,10 @@ describe('MergePanel — takeAll', () => {
       .find(b => b.textContent?.includes(t))!
     await fireEvent.click(btn('All ours'))
     await fireEvent.click(container.querySelector('.btn-success')!)
-    expect(onsave).toHaveBeenLastCalledWith(ours)
+    expect(onsave).toHaveBeenLastCalledWith(ours, expect.any(Function))
     await fireEvent.click(btn('All theirs'))
     await fireEvent.click(container.querySelector('.btn-success')!)
-    expect(onsave).toHaveBeenLastCalledWith(theirs)
+    expect(onsave).toHaveBeenLastCalledWith(theirs, expect.any(Function))
   })
 
   it('per-block arrows in NON-sequential order (3rd, 1st, 2nd) still compose to ours', async () => {
@@ -850,7 +873,7 @@ describe('MergePanel — takeAll', () => {
     await fireEvent.click(arrows[0])
     await fireEvent.click(arrows[1])
     await fireEvent.click(container.querySelector('.btn-success')!)
-    expect(onsave).toHaveBeenCalledWith(s.ours)
+    expect(onsave).toHaveBeenCalledWith(s.ours, expect.any(Function))
   })
 
   it('undo of a take restores the WHOLE tracker (positions + source), so re-taking and later blocks stay exact', async () => {
@@ -899,7 +922,7 @@ describe('MergePanel — takeAll', () => {
     expect(view.state.doc.toString()).toBe('A\nD')
     await fireEvent.click(container.querySelector<HTMLButtonElement>('.merge-arrow-theirs')!)
     await fireEvent.click(container.querySelector('.btn-success')!)
-    expect(onsave).toHaveBeenLastCalledWith('A\nCCC\nD')
+    expect(onsave).toHaveBeenLastCalledWith('A\nCCC\nD', expect.any(Function))
   })
 
   it('Alt-ArrowDown / Shift-Alt-ArrowUp in the center pane do NOT move/copy lines (review MED-1: a line move would annex the shared neighbour)', async () => {
@@ -934,7 +957,7 @@ describe('MergePanel — takeBoth', () => {
     await fireEvent.keyDown(panel, { key: 'b' })
     await fireEvent.click(container.querySelector('.btn-success')!)
     // Invariant: save emits ours-line + theirs-line at the block position.
-    expect(onsave).toHaveBeenCalledWith('A\nimport X\nimport Y\nC')
+    expect(onsave).toHaveBeenCalledWith('A\nimport X\nimport Y\nC', expect.any(Function))
   })
 
   it('b key is a no-op inside center editor (valid identifier char)', async () => {
@@ -944,7 +967,7 @@ describe('MergePanel — takeBoth', () => {
     await fireEvent.keyDown(center, { key: 'b' })
     await fireEvent.click(container.querySelector('.btn-success')!)
     // Still theirs (seeded) — b was swallowed as editing, not takeBoth.
-    expect(onsave).toHaveBeenCalledWith('A\nimport Y\nC')
+    expect(onsave).toHaveBeenCalledWith('A\nimport Y\nC', expect.any(Function))
   })
 
   // Windows/Linux Alt+B arrives as key 'b' (Firefox's Bookmarks menu key):
@@ -959,7 +982,7 @@ describe('MergePanel — takeBoth', () => {
     await fireEvent.keyDown(panel, { key: 'h' })
     expect(container.querySelector('.merge-hidden')).not.toBeNull()
     await fireEvent.click(container.querySelector('.btn-success')!)
-    expect(onsave).toHaveBeenCalledWith('A\nimport Y\nC')
+    expect(onsave).toHaveBeenCalledWith('A\nimport Y\nC', expect.any(Function))
   })
 
   it('minimap chip turns both-gradient after takeBoth', async () => {
