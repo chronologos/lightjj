@@ -69,7 +69,11 @@ describe('routeKeydown — gate priority', () => {
     // (closes an unfocused panel) — and still never cancels the mode beneath.
     ['Escape behind modal in inline mode → modalEscape, never cancels the mode', { key: 'Escape', anyModalOpen: true, inlineMode: true }, ['globalOverrides', 'diffScroll', 'modalEscape']],
     ['Escape behind modal → modalEscape', { key: 'Escape', anyModalOpen: true }, ['globalOverrides', 'diffScroll', 'modalEscape']],
-    ['Escape a focused modal already handled → swallowed', { key: 'Escape', anyModalOpen: true, defaultPrevented: true }, ['globalOverrides', 'diffScroll']],
+    // An Escape a focused layer already took (DivergencePanel, Oplog/Evolog
+    // drawer) closed exactly that layer — nothing beneath may close too.
+    ['Escape a focused modal already handled → swallowed', { key: 'Escape', anyModalOpen: true, defaultPrevented: true }, ['globalOverrides']],
+    ['Escape already handled, inline mode beneath → never cancels the mode', { key: 'Escape', inlineMode: true, defaultPrevented: true }, ['globalOverrides']],
+    ['Escape already handled in log → never reaches escapeStack', { key: 'Escape', defaultPrevented: true }, ['globalOverrides']],
     ['j in branches with defaultPrevented → swallowed', { activeView: 'branches', defaultPrevented: true }, PRE_MOD],
     ['j in merge with defaultPrevented → swallowed', { activeView: 'merge', defaultPrevented: true }, PRE_MOD],
   ])('%s', (_, over, expected) => {

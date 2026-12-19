@@ -57,7 +57,7 @@ jobs:
       # (concurrency above) must start from that run's hash commit, or both
       # would rewrite the same lines and the second push could not rebase.
       # It also covers any merge that landed while it waited.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.ref }}
           fetch-depth: 0 # history for the rebase in "Commit and push"
@@ -68,7 +68,7 @@ jobs:
         id: flake
         run: echo "exists=$([ -f flake.nix ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@v32
         if: steps.flake.outputs.exists == 'true'
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}

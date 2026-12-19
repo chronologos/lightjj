@@ -19,14 +19,14 @@ jobs:
       JJ_VERSION: v0.40.0
       BOMBADIL_VERSION: v0.6.1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           # The pnpm version is pinned once, in frontend/package.json's
           # "packageManager" (Dependabot reads it too).
@@ -78,7 +78,7 @@ jobs:
 
       - name: Upload trace
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: bombadil-trace
           path: e2e/bombadil/out/

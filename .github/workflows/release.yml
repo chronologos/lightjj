@@ -12,7 +12,7 @@ jobs:
       version: ${{ steps.check.outputs.version }}
       prev_tag: ${{ steps.check.outputs.prev_tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -47,14 +47,14 @@ jobs:
       id-token: write       # OIDC token → Sigstore for keyless signing
       attestations: write   # write build provenance to the repo's attestation store
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           # The pnpm version is pinned once, in frontend/package.json's
           # "packageManager" (Dependabot reads it too).
@@ -118,7 +118,7 @@ jobs:
             dist/lightjj-linux-arm64
             dist/lightjj-windows-x86_64.exe
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist
           path: dist/
@@ -129,11 +129,11 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist
