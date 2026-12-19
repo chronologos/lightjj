@@ -271,6 +271,11 @@ func BookmarkSet(revision string, name string) CommandArgs {
 // remote": a conflicted bookmark has multiple targets that aren't in any
 // ancestry relation, and even non-conflicted overrides may move backwards.
 //
+// --allow-backwards (here and on the bookmark-move route) is required up to jj
+// 0.47 and a hidden no-op from 0.48, where set/move always allow it and print
+// "Warning: Moving bookmarks backwards or sideways" instead. jj plans to delete
+// the flag ("0.54+"); drop it when jj.MinVersion reaches 0.48 (BACKLOG.md).
+//
 // Name and remote are quoted separately: the @ between them must stay an operator,
 // and an unquoted name like `x|y` is a union of two other revisions.
 func BookmarkSetToRemote(name string, remote string) CommandArgs {
@@ -737,20 +742,29 @@ func ParseConflictList(output string) []*ConflictEntry {
 // callers see the same name in working_copies output as they typed.
 //
 // revision (optional) becomes the PARENT of the new workspace's working-copy
-// commit — `jj new <revision>` semantics, not a checkout. Empty means jj's
-// default, which depends on the jj version: before 0.48 the current
-// workspace's @ parents; from 0.48 the closest immutable ancestor of @
-// (`heads(::@ & immutable())`), or the user's `revsets.workspace-add`. Used by "Add workspace
-// here" on a revision context menu so the new workspace starts atop that rev.
+// commit — `jj new <revision>` semantics, not a checkout. Used by "Add
+// workspace here" on a revision context menu so the new workspace starts atop
+// that rev.
+//
+// Empty means the current workspace's @ parents, and is always sent as `-r @-`
+// rather than left to jj: jj 0.48 changed the implicit default to the closest
+// immutable ancestor of @ (`revsets.workspace-add`, default
+// `heads(::@ & immutable())` — usually trunk), so leaving
+// it out would make "New workspace" start somewhere different depending on the
+// installed jj. Two differences from the pre-0.48 implicit default: a merge @
+// gets its parents in revset order rather than @'s own order, and a workspace
+// with no working-copy commit now errors instead of falling back to root (as
+// jj 0.48 itself does). The cost: a user's own `revsets.workspace-add` is not
+// consulted here.
 func WorkspaceAdd(dest, name, revision string) CommandArgs {
 	args := []string{"workspace", "add", dest}
 	if name != "" {
 		args = append(args, "--name", name)
 	}
-	if revision != "" {
-		args = append(args, "-r", revision)
+	if revision == "" {
+		revision = "@-"
 	}
-	return args
+	return append(args, "-r", revision)
 }
 
 // WorkspaceForget returns args for `jj workspace forget -- <name>`.

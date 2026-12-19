@@ -1109,7 +1109,8 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 type workspaceAddRequest struct {
 	Name string `json:"name"`
 	// Revision (optional) becomes the new workspace's working-copy parent.
-	// Empty = jj default (share current @ parents). Set by "Add workspace here".
+	// Empty = the current @'s parents on every jj version (jj.WorkspaceAdd
+	// sends `-r @-`). Set by "Add workspace here".
 	Revision string `json:"revision,omitempty"`
 }
 
