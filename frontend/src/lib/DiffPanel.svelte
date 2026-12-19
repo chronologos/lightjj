@@ -1934,7 +1934,7 @@
     </div>
   {/if}
   <div class="panel-content" bind:this={panelContentEl} onscrollcapture={() => symbolHover.clear()}>
-    <SymbolHover hover={symbolHover} />
+    <SymbolHover hover={symbolHover} {covered} />
     {#if fileActions.mergeSides && fileActions.mergingPath}
       <!-- {#key} enforces fresh-mount per file — MergePanel's $effect has no
            centerView guard and relies on this for props-never-change-mid-mount. -->
