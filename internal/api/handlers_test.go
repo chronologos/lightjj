@@ -3033,7 +3033,7 @@ func TestForgeRepo_GitHub(t *testing.T) {
 		// any GitHub remote when the default isn't one; first by name
 		"origin git@internal:/path\nzz https://github.com/z/z.git\ngh https://github.com/x/y.git\n": "x/y",
 		"origin git@internal:/path\n": "",
-		"":                              "",
+		"":                            "",
 	} {
 		assert.Equal(t, want, newTestServer(testutil.NewMockRunner(t)).forgeRepo([]byte(remotes)).path, remotes)
 	}

@@ -121,7 +121,7 @@ func TestHandleConfigSet_MergePreservesUnknownKeys(t *testing.T) {
 	require.NoError(t, err)
 	var got map[string]any
 	require.NoError(t, json.Unmarshal(data, &got))
-	assert.Equal(t, "light", got["theme"])       // incoming wins
+	assert.Equal(t, "light", got["theme"])         // incoming wins
 	assert.Equal(t, float64(42), got["futureKey"]) // preserved
 }
 

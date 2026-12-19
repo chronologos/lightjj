@@ -19,7 +19,7 @@ func TestParseGraphLog_LinearHistory(t *testing.T) {
 	assert.Equal(t, "oysoxutx", rows[0].Commit.ChangeId)
 	assert.Equal(t, "20eb6a12", rows[0].Commit.CommitId)
 	assert.Equal(t, 1, rows[0].Commit.ChangePrefix) // "o" = 1 char
-	assert.Equal(t, 2, rows[0].Commit.CommitPrefix)  // "20" = 2 chars
+	assert.Equal(t, 2, rows[0].Commit.CommitPrefix) // "20" = 2 chars
 	assert.True(t, rows[0].Commit.IsWorkingCopy)
 	assert.Equal(t, "my commit", rows[0].Description)
 	assert.Equal(t, []LocalRef{{Name: "main"}}, rows[0].Bookmarks)
@@ -129,8 +129,8 @@ func TestParseGraphLog_PrefixLength(t *testing.T) {
 	require.Len(t, rows, 1)
 
 	assert.Equal(t, "xyzwvuts", rows[0].Commit.ChangeId)
-	assert.Equal(t, 2, rows[0].Commit.ChangePrefix)  // "xy" = 2
-	assert.Equal(t, 3, rows[0].Commit.CommitPrefix)   // "abc" = 3
+	assert.Equal(t, 2, rows[0].Commit.ChangePrefix) // "xy" = 2
+	assert.Equal(t, 3, rows[0].Commit.CommitPrefix) // "abc" = 3
 }
 
 func TestParseGraphLog_ImmutableAndConflict(t *testing.T) {

@@ -45,7 +45,7 @@ Release binaries are signed via [SLSA build provenance](https://slsa.dev/) (Sigs
 gh attestation verify lightjj-macos-arm64 --repo chronologos/lightjj
 ```
 
-**Building from source** (requires Go 1.25+ — older toolchains auto-fetch it via GOTOOLCHAIN — and pnpm):
+**Building from source** (requires Go 1.26+ — older toolchains auto-fetch it via GOTOOLCHAIN — and pnpm):
 
 ```bash
 git clone https://github.com/chronologos/lightjj
@@ -110,7 +110,7 @@ SSH proxy mode adds ~400ms per command (reduce to ~20ms with ControlMaster). Aut
 ## Requirements
 
 - **jj >= 0.40**
-- **Go 1.25+** — only if building from source (older toolchains auto-fetch it via GOTOOLCHAIN)
+- **Go 1.26+** — only if building from source (older toolchains auto-fetch it via GOTOOLCHAIN)
 - **gh** or **glab** (optional) — for GitHub PR or GitLab MR badges; must be authed wherever the repo lives
 
 ## Development
