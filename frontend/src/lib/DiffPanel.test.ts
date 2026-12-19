@@ -1007,31 +1007,111 @@ describe('DiffPanel', () => {
     const bodyDiff = 'diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -0,0 +1,3 @@\n+# Title\n+\n+para text\n'
     const mdProps = (o = {}) => props({ diffContent: bodyDiff, changedFiles: [mkFile('README.md')], ...o })
 
+    const CONFLICT = '<<<<<<< conflict 1 of 1\n%%%%%%% diff from: base\n-base\n+mine\n+++++++ side 2\ntheirs\n>>>>>>> conflict 1 of 1 ends\n'
+    const conflictDiff = 'diff --git a/c.go b/c.go\n--- a/c.go\n+++ b/c.go\n@@ -0,0 +1,7 @@\n' + CONFLICT.split('\n').slice(0, -1).map(l => '+' + l).join('\n') + '\n'
+    const withConflict = (o = {}) => props({
+      diffContent: bodyDiff + conflictDiff,
+      changedFiles: [mkFile('README.md'), mkFile('c.go', { conflict: true, conflict_sides: 2 })],
+      ...o,
+    })
+    const mergeBtn = (c: HTMLElement) => [...c.querySelectorAll('[data-file-path="c.go"] .resolve-btn')].find(b => b.textContent?.includes('Merge'))!
+    const cancelMerge = (c: HTMLElement) => fireEvent.click(c.querySelector('.merge-panel button[title="Cancel (Esc)"]')!)
+
     // App's Escape fallback asks closeCommentComposer() whether a composer
-    // took the Escape. ⧉ Merge replaces the diff while the composer stays open
-    // in state; the answer must follow what is mounted, not the open flag.
+    // took the Escape. While ⧉ Merge covers the diff there is none to close.
     it('closeCommentComposer answers only while a composer is mounted', async () => {
-      const CONFLICT = '<<<<<<< conflict 1 of 1\n%%%%%%% diff from: base\n-base\n+mine\n+++++++ side 2\ntheirs\n>>>>>>> conflict 1 of 1 ends\n'
-      const conflictDiff = 'diff --git a/c.go b/c.go\n--- a/c.go\n+++ b/c.go\n@@ -0,0 +1,7 @@\n' + CONFLICT.split('\n').slice(0, -1).map(l => '+' + l).join('\n') + '\n'
       mockFileShow.mockResolvedValue({ content: CONFLICT })
-      const { container, component } = render(DiffPanel, { props: props({
-        diffContent: bodyDiff + conflictDiff,
-        changedFiles: [mkFile('README.md'), mkFile('c.go', { conflict: true, conflict_sides: 2 })],
-      }) })
+      const { container, component } = render(DiffPanel, { props: withConflict() })
       await settle()
       expect(component.closeCommentComposer()).toBe(false) // nothing open
       await open(lineWith(container, 'para text'))
       expect(inline()).not.toBeNull()
-      const mergeBtn = [...container.querySelectorAll('[data-file-path="c.go"] .resolve-btn')].find(b => b.textContent?.includes('Merge'))!
-      await fireEvent.click(mergeBtn)
-      await vi.waitFor(() => expect(container.querySelector('.merge-panel')).not.toBeNull())
-      expect(inline()).toBeNull()
-      expect(component.closeCommentComposer()).toBe(false)
-      await fireEvent.click(container.querySelector('.merge-panel button[title="Cancel (Esc)"]')!)
-      await vi.waitFor(() => expect(inline()).not.toBeNull())
       expect(component.closeCommentComposer()).toBe(true) // empty: closes unasked
       await settle()
       expect(inline()).toBeNull()
+      await open(lineWith(container, 'para text'))
+      await fireEvent.click(mergeBtn(container))
+      await vi.waitFor(() => expect(container.querySelector('.merge-panel')).not.toBeNull())
+      expect(inline()).toBeNull()
+      expect(component.closeCommentComposer()).toBe(false)
+    })
+
+    // ⧉ Merge asks before it covers a typed comment (unsaved.ts 'selection').
+    // Agreed: the comment is gone for good, not just hidden until Merge closes.
+    // Declined: Merge doesn't open and the comment keeps its text.
+    it.each([true, false])('⧉ Merge over a typed comment, discard agreed=%s', async (agree) => {
+      mockFileShow.mockResolvedValue({ content: CONFLICT })
+      const { container } = render(DiffPanel, { props: withConflict(), context: new Map([[UNSAVED_KEY, createUnsaved()]]) })
+      await settle()
+      await open(lineWith(container, 'para text'))
+      await fireEvent.input(inline()!.querySelector('textarea')!, { target: { value: 'half a thought' } })
+      const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(agree)
+      await fireEvent.click(mergeBtn(container))
+      await vi.waitFor(() => expect(confirmSpy).toHaveBeenCalledExactlyOnceWith('Discard unsaved changes to the review comment?'))
+      await settle()
+      confirmSpy.mockRestore()
+      if (agree) {
+        await vi.waitFor(() => expect(container.querySelector('.merge-panel')).not.toBeNull())
+        await cancelMerge(container)
+        await vi.waitFor(() => expect(container.querySelector('.merge-panel')).toBeNull())
+        await settle()
+        expect(inline()).toBeNull()
+        expect(popup()).toBeNull()
+      } else {
+        expect(container.querySelector('.merge-panel')).toBeNull()
+        expect((inline()!.querySelector('textarea') as HTMLTextAreaElement).value).toBe('half a thought')
+      }
+    })
+
+    // The question comes once the file is read, right before Merge covers the
+    // diff: a comment typed while the read is in flight is asked about, and a
+    // "no" keeps it.
+    it.each([true, false])('a comment typed during Merge\'s read is asked about, agreed=%s', async (agree) => {
+      let resolve!: (v: { content: string }) => void
+      mockFileShow.mockReturnValue(new Promise(r => { resolve = r }))
+      const { container } = render(DiffPanel, { props: withConflict(), context: new Map([[UNSAVED_KEY, createUnsaved()]]) })
+      await settle()
+      const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(agree)
+      await fireEvent.click(mergeBtn(container)) // nothing typed yet
+      await open(lineWith(container, 'para text'))
+      await fireEvent.input(inline()!.querySelector('textarea')!, { target: { value: 'typed during read' } })
+      expect(confirmSpy).not.toHaveBeenCalled()
+      resolve({ content: CONFLICT })
+      await vi.waitFor(() => expect(confirmSpy).toHaveBeenCalledExactlyOnceWith('Discard unsaved changes to the review comment?'))
+      await settle()
+      confirmSpy.mockRestore()
+      if (agree) {
+        expect(container.querySelector('.merge-panel')).not.toBeNull()
+        await cancelMerge(container)
+        await vi.waitFor(() => expect(container.querySelector('.merge-panel')).toBeNull())
+        await settle()
+        expect(inline()).toBeNull()
+      } else {
+        expect(container.querySelector('.merge-panel')).toBeNull()
+        expect((inline()!.querySelector('textarea') as HTMLTextAreaElement).value).toBe('typed during read')
+      }
+    })
+
+    // Merge never opened (here the read fails): it asked nothing and discarded
+    // nothing, so the comment stays and leaving it still asks.
+    it('⧉ Merge that fails to open keeps the comment, and leaving it still asks', async () => {
+      mockFileShow.mockRejectedValue(new Error('network down'))
+      const { container } = render(DiffPanel, { props: withConflict(), context: new Map([[UNSAVED_KEY, createUnsaved()]]) })
+      await settle()
+      await open(lineWith(container, 'para text'))
+      await fireEvent.input(inline()!.querySelector('textarea')!, { target: { value: 'half a thought' } })
+      const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
+      await fireEvent.click(mergeBtn(container))
+      await vi.waitFor(() => expect(container.querySelector('.edit-error-banner')?.textContent).toContain('network down'))
+      expect(confirmSpy).not.toHaveBeenCalled()
+      expect(container.querySelector('.merge-panel')).toBeNull()
+      expect((inline()!.querySelector('textarea') as HTMLTextAreaElement).value).toBe('half a thought')
+      confirmSpy.mockReturnValue(false)
+      await fireEvent.keyDown(inline()!, { key: 'Escape' })
+      await settle()
+      expect(confirmSpy).toHaveBeenCalledExactlyOnceWith('Discard unsaved changes to the review comment?')
+      expect((inline()!.querySelector('textarea') as HTMLTextAreaElement).value).toBe('half a thought')
+      confirmSpy.mockRestore()
     })
 
     it('opens under a line of the unified diff', async () => {
