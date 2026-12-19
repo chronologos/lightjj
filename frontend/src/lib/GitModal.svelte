@@ -5,6 +5,7 @@
   import { fuzzyMatch } from './fuzzy'
   import { groupByWithIndex } from './group-by'
   import { createListCursor } from './list-cursor.svelte'
+  import { isChord } from './keyboard-gate'
 
   // Structured op — presentation decided in template, not here.
   // Raw command line is derived: `git ${type} ${flags.join(' ')}`
@@ -188,7 +189,7 @@
       default: {
         // Single-char hotkey — fires immediately. No modifier keys (they bubble
         // for global shortcuts like Cmd+K).
-        if (e.ctrlKey || e.metaKey || e.altKey) break
+        if (isChord(e)) break
         const op = hotkeyMap.get(e.key)
         if (op) {
           e.preventDefault()

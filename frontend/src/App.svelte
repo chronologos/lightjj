@@ -101,7 +101,7 @@
   import { executeKeepPlan, splitIdentity, squashDivergent, abandonMutable, type DivergenceActionResult } from './lib/divergence-actions'
   import { createRebaseMode, createSquashMode, createSplitMode, createMegamergeMode, createDivergenceMode, createFileSelection, targetModeLabel, type ModeKind } from './lib/modes.svelte'
   import { planRecoverAll, recoverAllMessage } from './lib/workspace-recovery'
-  import { routeKeydown, type ActiveView } from './lib/keyboard-gate'
+  import { routeKeydown, isChord, type ActiveView } from './lib/keyboard-gate'
   import { computeSlide, type SlideDir } from './lib/slide'
   import { createLoader } from './lib/loader.svelte'
   import { createOpSync, type OpSyncOptions } from './lib/op-sync.svelte'
@@ -3070,7 +3070,7 @@
     routeKeydown(
       {
         key: e.key,
-        hasModifier: e.metaKey || e.ctrlKey,
+        hasModifier: isChord(e),
         inInput: isInInput(target),
         defaultPrevented: e.defaultPrevented,
         fileHistoryOpen: !!fileHistoryPath || !!fileTree, // the overlay-delegate slot

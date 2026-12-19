@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { routeKeydown, type GateCtx, type GateHandlers } from './keyboard-gate'
+import { routeKeydown, isChord, type GateCtx, type GateHandlers } from './keyboard-gate'
 
 // Spy-handler harness: each handler records its name when called. `handled`
 // maps handler-name → return value so tests can model "X doesn't handle,
@@ -181,5 +181,30 @@ describe('routeKeydown — gate priority', () => {
       routeKeydown(ctx({ activeView: 'merge' }), h)
       expect(calls).toEqual([...PRE_MOD, 'delegateConflictQueue', 'globalKeys'])
     })
+  })
+})
+
+describe('isChord', () => {
+  const k = (key: string, m: { ctrlKey?: boolean; metaKey?: boolean; altKey?: boolean } = {}) =>
+    isChord({ key, ctrlKey: false, metaKey: false, altKey: false, ...m })
+
+  it.each([
+    // Plain keys and Shift are never chords.
+    ['p', {}, false], ['P', {}, false], ['@', {}, false], ['Enter', {}, false],
+    // Ctrl and ⌘ always are, whatever the key.
+    ['p', { ctrlKey: true }, true], ['k', { metaKey: true }, true], ['[', { metaKey: true }, true],
+    ['Enter', { ctrlKey: true }, true],
+    // Alt + an ASCII letter or digit: Windows/Linux Alt+P arrives as 'p'.
+    ['p', { altKey: true }, true], ['U', { altKey: true }, true], ['4', { altKey: true }, true],
+    // Alt + a named key: no layout types these.
+    ['Enter', { altKey: true }, true], ['ArrowLeft', { altKey: true }, true],
+    ['Escape', { altKey: true }, true], ['Dead', { altKey: true }, true],
+    // Alt + a symbol: Option-typed on macOS (German Option+L, Option+5..9).
+    ['@', { altKey: true }, false], ['[', { altKey: true }, false], [']', { altKey: true }, false],
+    ['{', { altKey: true }, false], ['}', { altKey: true }, false], ['|', { altKey: true }, false],
+    // US Option+F / Option+P: non-ASCII letters reach no binding either way.
+    ['ƒ', { altKey: true }, false], ['π', { altKey: true }, false],
+  ] as const)('%s %o → %s', (key, mods, want) => {
+    expect(k(key, mods)).toBe(want)
   })
 })
