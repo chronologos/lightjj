@@ -1047,8 +1047,8 @@ describe('DiffPanel', () => {
       await fireEvent.input(inline()!.querySelector('textarea')!, { target: { value: 'half a thought' } })
       const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(agree)
       await fireEvent.click(mergeBtn(container))
+      await vi.waitFor(() => expect(confirmSpy).toHaveBeenCalledExactlyOnceWith('Discard unsaved changes to the review comment?'))
       await settle()
-      expect(confirmSpy).toHaveBeenCalledExactlyOnceWith('Discard unsaved changes to the review comment?')
       confirmSpy.mockRestore()
       if (agree) {
         await vi.waitFor(() => expect(container.querySelector('.merge-panel')).not.toBeNull())
@@ -1059,14 +1059,42 @@ describe('DiffPanel', () => {
         expect(popup()).toBeNull()
       } else {
         expect(container.querySelector('.merge-panel')).toBeNull()
-        expect(mockFileShow).not.toHaveBeenCalled()
         expect((inline()!.querySelector('textarea') as HTMLTextAreaElement).value).toBe('half a thought')
       }
     })
 
-    // Agreed, but Merge never opened (here the read fails): nothing was
-    // discarded, so the comment stays, and leaving it asks again.
-    it('⧉ Merge that fails to open keeps the comment, and asks again later', async () => {
+    // The question comes once the file is read, right before Merge covers the
+    // diff: a comment typed while the read is in flight is asked about, and a
+    // "no" keeps it.
+    it.each([true, false])('a comment typed during Merge\'s read is asked about, agreed=%s', async (agree) => {
+      let resolve!: (v: { content: string }) => void
+      mockFileShow.mockReturnValue(new Promise(r => { resolve = r }))
+      const { container } = render(DiffPanel, { props: withConflict(), context: new Map([[UNSAVED_KEY, createUnsaved()]]) })
+      await settle()
+      const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(agree)
+      await fireEvent.click(mergeBtn(container)) // nothing typed yet
+      await open(lineWith(container, 'para text'))
+      await fireEvent.input(inline()!.querySelector('textarea')!, { target: { value: 'typed during read' } })
+      expect(confirmSpy).not.toHaveBeenCalled()
+      resolve({ content: CONFLICT })
+      await vi.waitFor(() => expect(confirmSpy).toHaveBeenCalledExactlyOnceWith('Discard unsaved changes to the review comment?'))
+      await settle()
+      confirmSpy.mockRestore()
+      if (agree) {
+        expect(container.querySelector('.merge-panel')).not.toBeNull()
+        await cancelMerge(container)
+        await vi.waitFor(() => expect(container.querySelector('.merge-panel')).toBeNull())
+        await settle()
+        expect(inline()).toBeNull()
+      } else {
+        expect(container.querySelector('.merge-panel')).toBeNull()
+        expect((inline()!.querySelector('textarea') as HTMLTextAreaElement).value).toBe('typed during read')
+      }
+    })
+
+    // Merge never opened (here the read fails): it asked nothing and discarded
+    // nothing, so the comment stays and leaving it still asks.
+    it('⧉ Merge that fails to open keeps the comment, and leaving it still asks', async () => {
       mockFileShow.mockRejectedValue(new Error('network down'))
       const { container } = render(DiffPanel, { props: withConflict(), context: new Map([[UNSAVED_KEY, createUnsaved()]]) })
       await settle()
@@ -1075,12 +1103,13 @@ describe('DiffPanel', () => {
       const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
       await fireEvent.click(mergeBtn(container))
       await vi.waitFor(() => expect(container.querySelector('.edit-error-banner')?.textContent).toContain('network down'))
+      expect(confirmSpy).not.toHaveBeenCalled()
       expect(container.querySelector('.merge-panel')).toBeNull()
       expect((inline()!.querySelector('textarea') as HTMLTextAreaElement).value).toBe('half a thought')
       confirmSpy.mockReturnValue(false)
       await fireEvent.keyDown(inline()!, { key: 'Escape' })
       await settle()
-      expect(confirmSpy).toHaveBeenCalledTimes(2)
+      expect(confirmSpy).toHaveBeenCalledExactlyOnceWith('Discard unsaved changes to the review comment?')
       expect((inline()!.querySelector('textarea') as HTMLTextAreaElement).value).toBe('half a thought')
       confirmSpy.mockRestore()
     })

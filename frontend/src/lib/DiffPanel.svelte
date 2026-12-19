@@ -549,14 +549,13 @@
    *  file editors — but annBubble outlived it, so cancelling Merge brought back a
    *  draft the user had just agreed to discard (startMerge asks 'selection',
    *  which covers the comment). The comment closes with the editors Merge
-   *  clears. Only when Merge opened: declined, failed and the raw-editor
-   *  fallback leave the diff, and the composer, in place — and then nothing was
-   *  discarded, so touch() withdraws the agreement and the next way out asks
-   *  again (the composer, unlike FileEditor, doesn't re-arm as you type). */
+   *  clears. startMerge asks in the same tick as the takeover, so the comment
+   *  closed here is the one the user was asked about. Only when Merge opened:
+   *  declined, failed and the raw-editor fallback leave the diff, and the
+   *  composer, in place. */
   async function startMerge(path: string) {
     await fileActions.startMerge(path)
     if (fileActions.mergingPath === path) annBubble = { ...CLOSED_BUBBLE }
-    else annUnsaved?.touch()
   }
 
   // The mounted composer, inline or popup (one at a time); nulled on unmount.

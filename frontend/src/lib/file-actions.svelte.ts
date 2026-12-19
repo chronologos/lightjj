@@ -53,7 +53,8 @@ export interface FileActionsDeps {
   /** DiffPanel's revealFile(): force-mount + session-expand a file so the
    *  editor/preview about to open has body DOM to land in. */
   revealFile: (path: string) => void
-  /** Ask before an action that unmounts every open editor. False = keep them. */
+  /** Ask before an action that unmounts every open editor. False = keep them.
+   *  Called synchronously right before that action, never ahead of an await. */
   confirmDiscard?: () => boolean
   /** Restore the diff panel's scrollTop (refreshPreviews' post-write restore). */
   setScrollTop: (v: number) => void
@@ -422,11 +423,14 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
   }
 
   async function startMerge(path: string) {
-    // MergePanel takes over .panel-content → all FileEditors unmount. Confirm
-    // before any await — no post-await identity-guard complexity for this.
-    if (!(deps.confirmDiscard?.() ?? true)) return
     // Pure read — opening the 3-pane editor no longer moves @; the eventual
-    // save goes through writeResolution (conflict-resolve.ts strategy).
+    // save goes through writeResolution (conflict-resolve.ts strategy). It
+    // comes BEFORE the discard question: fetchFileForEdit's identity guards
+    // drop a stale result, and asking only once Merge is sure to open means
+    // an agreement is always followed, in the same tick, by the discard —
+    // nothing typed during the read goes unasked, and a read that fails or
+    // falls back to the raw editor leaves no "agreed" mark on buffers that
+    // live on.
     const content = await fetchFileForEdit(path, 'Merge', false)
     if (content === undefined) return
     const sides = reconstructSides(content)
@@ -438,7 +442,8 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
       return
     }
     // Entering merge clears ALL in-progress file editors — MergePanel takes
-    // over .panel-content entirely. The user agreed above.
+    // over .panel-content entirely. Ask now, synchronously before the takeover.
+    if (!(deps.confirmDiscard?.() ?? true)) return
     editingFiles.clear()
     editFileContents = new Map()
     mergeSides = sides
