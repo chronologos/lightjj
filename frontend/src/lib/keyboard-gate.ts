@@ -34,8 +34,8 @@ export interface GateHandlers {
   delegateFileHistory(): boolean
   inlineNav(): void
   /** Escape behind a modal whose own handler didn't take it (it isn't
-   *  focused). Closes a panel that doesn't hold focus, so the swallow gate
-   *  below can't leave the keyboard dead. */
+   *  focused). Closes the topmost modal, so the swallow gate below can't
+   *  leave the keyboard dead. */
   modalEscape(): void
   /** Delegate to branches-panel key handler; return true if consumed. Unlike
    *  the other delegates, BookmarksPanel signals via e.preventDefault() not a
