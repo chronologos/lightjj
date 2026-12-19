@@ -24,11 +24,11 @@
 
   let { changeId, onkeep, onsplit, onsquash, onabandon, onclose }: Props = $props()
 
-  // Escape-to-close. divergence.active is in anyModalOpen so keyboard-gate
-  // swallows the key at :57 before escapeStack runs; without this handler
-  // Escape is a silent no-op. Auto-focus makes the key reachable immediately
-  // — {#key changeId} remount in App.svelte resets panelEl to undefined so
-  // this fires once per open.
+  // Escape-to-close while focused. divergence.active is in anyModalOpen so
+  // keyboard-gate swallows other keys before escapeStack runs. Auto-focus
+  // makes the key reachable immediately — {#key changeId} remount in
+  // App.svelte resets panelEl to undefined so this fires once per open. Once
+  // focus has left the panel, App's modalEscape closes it instead.
   let panelEl = $state<HTMLDivElement>()
   $effect(() => { panelEl?.focus() })
   function handleKeydown(e: KeyboardEvent) {

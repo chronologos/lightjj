@@ -57,6 +57,16 @@ beforeEach(() => {
   cleanup()
 })
 
+// Fixture with one divergent change (two rows of cmid), for DivergencePanel.
+async function mountDivergent() {
+  const f = defaultFixtures()
+  setFixtures({ revisions: [f.revisions[0],
+    mkRevision({ change_id: 'cmid', commit_id: 'kmid2', divergent: true }),
+    mkRevision({ change_id: 'cmid', commit_id: 'kmid3', divergent: true }), f.revisions[2]] })
+  render(App)
+  await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 4)
+}
+
 describe('App.svelte interactions', () => {
   it('mounts with the fixture log and selects the working copy', async () => {
     await mountApp()
@@ -949,6 +959,35 @@ describe('App write targets', () => {
     await fireEvent.click(row(1).querySelector('.alert-badge-click')!)
     await waitFor(() => qs('.divergence-panel') !== null)
     expect(qs('.bp-root')).toBeNull()
+  })
+
+  // The panel closes itself on Escape only while it holds focus, and the
+  // keyboard gate swallows every key while it is open. Once focus moved
+  // elsewhere (the revset input, a row in an inline mode), Escape reached
+  // nothing and the keyboard stayed dead until the × was clicked.
+  it('Escape closes the divergence panel after focus has left it', async () => {
+    await mountDivergent()
+    await fireEvent.click(row(1).querySelector('.alert-badge-click')!)
+    await waitFor(() => qs('.divergence-panel') !== null)
+    ;(document.activeElement as HTMLElement | null)?.blur()
+    await press('Escape')
+    await waitFor(() => qs('.divergence-panel') === null)
+  })
+
+  it('with an inline mode beneath, Escape closes the divergence panel first, then the mode', async () => {
+    await mountDivergent()
+    await sleep(120)
+    await press('R')
+    await waitFor(() => qs('.statusbar.rebase-active') !== null)
+    await fireEvent.click(row(1).querySelector('.alert-badge-click')!)
+    await waitFor(() => qs('.divergence-panel') !== null)
+    ;(document.activeElement as HTMLElement | null)?.blur()
+    await press('Escape')
+    await waitFor(() => qs('.divergence-panel') === null)
+    expect(qs('.statusbar.rebase-active')).not.toBeNull() // one Escape, one layer
+    await press('Escape')
+    await waitFor(() => qs('.statusbar.rebase-active') === null)
+    expect(writes()).toEqual([])
   })
 
   it('evolog restore targets the revision whose entries are shown, not the cursor', async () => {

@@ -748,7 +748,8 @@ func ParseConflictList(output string) []*ConflictEntry {
 //
 // Empty means the current workspace's @ parents, and is always sent as `-r @-`
 // rather than left to jj: jj 0.48 changed the implicit default to the closest
-// immutable ancestor of @ (`revsets.workspace-add`, usually trunk), so leaving
+// immutable ancestor of @ (`revsets.workspace-add`, default
+// `heads(::@ & immutable())` — usually trunk), so leaving
 // it out would make "New workspace" start somewhere different depending on the
 // installed jj. Two differences from the pre-0.48 implicit default: a merge @
 // gets its parents in revset order rather than @'s own order, and a workspace
