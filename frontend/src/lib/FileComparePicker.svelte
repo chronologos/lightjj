@@ -8,6 +8,7 @@
   import FileHistoryRail from './FileHistoryRail.svelte'
   import DiffFileView from './DiffFileView.svelte'
   import SplitToggle from './SplitToggle.svelte'
+  import { isChord } from './keyboard-gate'
 
   interface Props {
     path: string
@@ -31,10 +32,12 @@
   $effect(() => { if (rootEl) tick().then(() => rootEl?.focus()) })
 
   function handleKeydown(e: KeyboardEvent) {
-    if (e.metaKey || e.ctrlKey || e.altKey) return // App's router filters these for the panel path; we self-handle
+    // Chords pass by (bubble to App's router, which drops them too); an
+    // Option-typed `|` (German Mac Option+7) is the key, not a chord.
+    if (isChord(e)) return
     if (railRef?.handleKeydown(e)) { e.preventDefault(); e.stopPropagation(); return }
     if (e.key === '|') { splitView = !splitView; e.preventDefault(); e.stopPropagation(); return }
-    if (e.key === 'Escape') { onclose(); e.stopPropagation() }
+    if (e.key === 'Escape') { onclose(); e.preventDefault(); e.stopPropagation() }
   }
 
   let selected = $derived(revisions[selectedIndex])

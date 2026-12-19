@@ -125,6 +125,24 @@ describe('FileSelectionPanel', () => {
       expect(ontoggle).toHaveBeenCalledTimes(1)
     })
 
+    // Windows/Linux Alt+A arrives as key 'a': it must not check every file
+    // (Enter would then squash them all). Cmd/Ctrl+A go to the browser.
+    it.each([
+      ['a', { altKey: true }], ['n', { altKey: true }], [' ', { altKey: true }],
+      ['a', { metaKey: true }], ['a', { ctrlKey: true }],
+    ])('chord %j %o toggles nothing and is not consumed', async (key, mods) => {
+      const ontoggle = vi.fn()
+      const { container } = render(FileSelectionPanel, {
+        props: props({ selected: new SvelteSet(['b.go']), ontoggle }),
+      })
+      const handler = vi.fn()
+      document.addEventListener('keydown', handler)
+      await fireEvent.keyDown(list(container), { key, ...mods })
+      document.removeEventListener('keydown', handler)
+      expect(ontoggle).not.toHaveBeenCalled()
+      expect(handler.mock.calls[0][0].defaultPrevented).toBe(false)
+    })
+
     it('Enter/Escape NOT handled — bubbles to global handler', async () => {
       const { container } = render(FileSelectionPanel, { props: props() })
       const handler = vi.fn()

@@ -265,6 +265,19 @@
   function toggleCompare(p: string) {
     comparePickerPath = comparePickerPath === p ? null : p
   }
+  // Set while a picker is mounted, nulled when it unmounts (Svelte's bind:this).
+  let comparePicker: FileComparePicker | undefined = $state()
+  /** App's Escape fallback (handleEscapeStack): the picker closes itself on
+   *  Escape only while it holds focus, so after a click elsewhere in the diff
+   *  nothing else would. False unless a picker is mounted: the path outlives
+   *  the markup whenever another branch replaces the diff (⧉ Merge, the
+   *  loading spinner, a refresh that drops the file), and must not take that
+   *  Escape. */
+  export function closeComparePicker(): boolean {
+    if (!comparePicker) return false
+    comparePickerPath = null
+    return true
+  }
 
   // Which revision's content the Preview button renders — gates whether
   // onpreview is offered. Multi-select previews the NEWEST checked commit
@@ -2051,6 +2064,7 @@
           />
           {#if comparePickerPath === filePath && diffTarget?.kind === 'single'}
             <FileComparePicker
+              bind:this={comparePicker}
               path={filePath}
               against={diffTarget.commitId}
               onclose={() => comparePickerPath = null}

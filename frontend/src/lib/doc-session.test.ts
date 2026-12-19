@@ -336,6 +336,52 @@ describe('createDocSession', () => {
     expect(s.doc!.textContent).toBe('Different')
   })
 
+  // The comment box's range: it must keep pointing at the text the user
+  // selected. It used to be fixed positions held by App, so an edit above it
+  // (or a reload) made Add anchor the comment to whatever text moved there.
+  describe('commentRange', () => {
+    const posOf = (s: ReturnType<typeof createDocSession>, needle: string) => {
+      let at = -1
+      s.doc!.descendants((node, pos) => {
+        if (at < 0 && node.isText && node.text?.includes(needle)) at = pos + node.text.indexOf(needle)
+      })
+      return at
+    }
+
+    it('follows edits made before it, so Add anchors to the selected text', async () => {
+      mockApi.__setContent(MD)
+      const s = createDocSession('d.md', () => 'cid')
+      await s.import_()
+      const from = posOf(s, 'Another paragraph')
+      s.setCommentRange(from, from + 'Another paragraph'.length)
+      applyEdit(s, tr => tr.insertText('Inserted words ', posOf(s, 'This is')))
+      const r = s.commentRange!
+      expect(s.doc!.textBetween(r.from, r.to)).toBe('Another paragraph')
+      await s.addComment(r.from, r.to, 'note')
+      expect(anchorText(s.comments[0])).toBe('Another paragraph')
+    })
+
+    it('is dropped when the selected text is deleted', async () => {
+      mockApi.__setContent(MD)
+      const s = createDocSession('d.md', () => 'cid')
+      await s.import_()
+      const from = posOf(s, 'Another')
+      s.setCommentRange(from, from + 'Another'.length)
+      applyEdit(s, tr => tr.delete(from - 1, from + 'Another paragraph'.length))
+      expect(s.commentRange).toBeNull()
+    })
+
+    it('is dropped by a reload: its positions belong to the old text', async () => {
+      mockApi.__setContent(MD)
+      const s = createDocSession('d.md', () => 'cid')
+      await s.import_()
+      s.setCommentRange(1, 4)
+      mockApi.__setContent('Inserted at the top.\n\n' + MD)
+      await s.reload()
+      expect(s.commentRange).toBeNull()
+    })
+  })
+
   it('resolveComment + removeComment', async () => {
     mockApi.__setContent(MD)
     const s = createDocSession('docs/DESIGN.md', () => 'abc123')

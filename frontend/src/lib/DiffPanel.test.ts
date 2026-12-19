@@ -24,6 +24,7 @@ vi.mock('./api', async (importOriginal) => {
         clear: vi.fn(),
       },
       diffRange: vi.fn().mockResolvedValue({ diff: '' }),
+      fileHistory: vi.fn().mockResolvedValue([]),
     },
   }
 })
@@ -1404,6 +1405,48 @@ describe('DiffPanel', () => {
       await settle(); kept()
       expect(confirmSpy).not.toHaveBeenCalled()
       confirmSpy.mockRestore()
+    })
+  })
+
+  // App's Escape fallback asks closeComparePicker() whether a picker took the
+  // Escape. ⧉ Merge replaces the whole diff while the picker's path stays set,
+  // so an answer copied from the path (or the template's conditions) said yes
+  // with no picker on screen, and that Escape closed nothing visible.
+  describe('closeComparePicker — App Escape fallback', () => {
+    const CONFLICT = '<<<<<<< conflict 1 of 1\n%%%%%%% diff from: base\n-base\n+mine\n+++++++ side 2\ntheirs\n>>>>>>> conflict 1 of 1 ends\n'
+    const conflictDiff = 'diff --git a/c.go b/c.go\n--- a/c.go\n+++ b/c.go\n@@ -0,0 +1,7 @@\n' + CONFLICT.split('\n').slice(0, -1).map(l => '+' + l).join('\n') + '\n'
+
+    it('answers only while a picker is mounted, not while ⧉ Merge covers it', async () => {
+      mockFileShow.mockResolvedValue({ content: CONFLICT })
+      const oncontextmenu = vi.fn()
+      const { container, component } = render(DiffPanel, { props: props({
+        diffContent: tinyDiff('b.go') + conflictDiff,
+        changedFiles: [mkFile('b.go'), mkFile('c.go', { conflict: true, conflict_sides: 2 })],
+        oncontextmenu,
+      }) })
+      await settle()
+      expect(component.closeComparePicker()).toBe(false) // nothing open
+
+      // Right-click b.go's header → Compare to…
+      await fireEvent.contextMenu(container.querySelector('[data-file-path="b.go"] .diff-file-header')!)
+      const items = oncontextmenu.mock.calls.at(-1)![0] as { label?: string; action?: () => void }[]
+      items.find(i => i.label === 'Compare to…')!.action!()
+      await settle()
+      expect(container.querySelector('.fcp-root')).not.toBeNull()
+
+      // ⧉ Merge on c.go takes over the panel: the picker is gone from the DOM.
+      const mergeBtn = [...container.querySelectorAll('[data-file-path="c.go"] .resolve-btn')].find(b => b.textContent?.includes('Merge'))!
+      await fireEvent.click(mergeBtn)
+      await vi.waitFor(() => expect(container.querySelector('.merge-panel')).not.toBeNull())
+      expect(container.querySelector('.fcp-root')).toBeNull()
+      expect(component.closeComparePicker()).toBe(false)
+
+      // Cancel the merge: the diff and the still-open picker come back.
+      await fireEvent.click(container.querySelector('.merge-panel button[title="Cancel (Esc)"]')!)
+      await vi.waitFor(() => expect(container.querySelector('.fcp-root')).not.toBeNull())
+      expect(component.closeComparePicker()).toBe(true)
+      await settle()
+      expect(container.querySelector('.fcp-root')).toBeNull()
     })
   })
 })

@@ -59,14 +59,17 @@
   import type { MergeSides } from './conflict-extract'
   import { registerUnsaved } from './unsaved'
   import { withEol } from './eol'
+  import { isChord } from './keyboard-gate'
 
   interface Props {
     sides: MergeSides
     filePath: string
     busy?: boolean     // save in progress — disable buttons
     error?: string     // saveMerge error — shown in toolbar (bug_027: not visible behind {#if mergeSides})
-    /** Resolves true when the content was written. */
-    onsave: (content: string) => Promise<boolean>
+    /** Resolves true when the content was written. A save that refreshes
+     *  before resolving calls `written` once the content has landed, so the
+     *  refresh doesn't see the saved text as unsaved work. */
+    onsave: (content: string, written: () => void) => Promise<boolean>
     oncancel: () => void
   }
   let { sides, filePath, busy = false, error = '', onsave, oncancel }: Props = $props()
@@ -366,7 +369,8 @@
     if (!centerView || busy) return
     const doc = centerView.state.doc
     // Only what was written is clean — keystrokes during the save aren't.
-    if (await onsave(withEol(doc.toString(), sides.eol)) && centerView?.state.doc.eq(doc)) dirty = false
+    const written = () => { if (centerView?.state.doc.eq(doc)) dirty = false }
+    if (await onsave(withEol(doc.toString(), sides.eol), written)) written()
   }
 
   function tryCancel() {
@@ -408,6 +412,9 @@
       if (e.key === 's') { e.preventDefault(); save(); return }
       return
     }
+    // Alt chords pass too (Windows/Linux Alt+B arrives as 'b' and would take
+    // both sides). Option-typed [ ] (German Mac Option+5/6) aren't chords.
+    if (isChord(e)) return
     if (e.key === 'Escape') { tryCancel(); e.stopPropagation(); return }
     // Block nav. [/] are valid source chars — only hijack when focus is NOT in
     // the editable center pane. Toolbar nav buttons work regardless of focus.

@@ -6,7 +6,7 @@
 // Covers the keyboard-gate.ts ORDER invariants from the App side, not just
 // the routeKeydown unit. Bombadil stays for SSE/tab-remount/real-jj e2e.
 
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, vi, beforeAll, beforeEach, afterAll, afterEach } from 'vitest'
 import { render, fireEvent, cleanup } from '@testing-library/svelte'
 
 // Partial mock: pure helpers (effectiveId, diffTargetKey, multiRevset, etc.)
@@ -28,7 +28,7 @@ vi.stubGlobal('fetch', async () => new Response(null, { status: 204 }))
 import App from './App.svelte'
 import {
   resetMockApi, calls, triggerNavigate, triggerStale,
-  setFixtures, defaultFixtures, mkRevision, setLogHandler, setEvologHandler, setMutationError, setApiDelay, mkInfo, mkFileChange,
+  setFixtures, defaultFixtures, mkRevision, setLogHandler, setEvologHandler, setMutationError, setApiDelay, setApiHandler, mkInfo, mkFileChange,
 } from './testutil/mock-api'
 import type { LogEntry } from './lib/api'
 import { waitFor } from './testutil/wait-for'
@@ -1728,5 +1728,92 @@ describe('App Escape closes one layer', () => {
     await press('Escape')
     await waitFor(() => qs('.ctx-menu') === null)
     expect(qs('.graph-row[data-entry="0"].checked')).not.toBeNull()
+  })
+
+  // The compare picker (file header → Compare to…) closes itself on Escape
+  // only while it holds focus. A click elsewhere in the diff moves focus out
+  // of it, and Escape then closed nothing until its × was clicked.
+  it('Escape closes the compare picker after focus has left it, then the drawer beneath', async () => {
+    const f = defaultFixtures()
+    setFixtures({ diffs: { ...f.diffs, kwc: 'diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n' } })
+    await mountApp()
+    await press('4')
+    await waitFor(() => qs('.oplog-content') !== null)
+    await waitFor(() => qs('.diff-file-header') !== null)
+    await fireEvent.contextMenu(qs('.diff-file-header')!)
+    await waitFor(() => qs('.ctx-menu') !== null)
+    await fireEvent.click([...document.querySelectorAll('.ctx-menu button')].find(b => b.textContent?.includes('Compare to'))!)
+    await waitFor(() => document.activeElement === qs('.fcp-root'))
+    ;(document.activeElement as HTMLElement).blur()
+    await press('Escape')
+    await waitFor(() => qs('.fcp-root') === null)
+    expect(qs('.oplog-content')).not.toBeNull() // one Escape, one layer
+    await press('Escape')
+    await waitFor(() => qs('.oplog-content') === null)
+  })
+})
+
+// Over SSH, resolving a conflict that is not @ runs `jj edit` and writes the
+// file, and says "working copy moved" — jj also abandons the empty @ it left.
+// The refresh after the save used to see the merge panel's just-saved text as
+// unsaved work, hold the diff on that vanished @ and replace the notice with
+// "your unsaved edits are kept. Save or cancel them" (found by a fake-ssh run).
+describe('merge view over SSH', () => {
+  // The merge panel's editors stay mounted here long enough for CodeMirror's
+  // measure frame, which reads Range rects — jsdom has none.
+  const rangeProto = Range.prototype as Partial<Pick<Range, 'getClientRects' | 'getBoundingClientRect'>>
+  const own = { rects: rangeProto.getClientRects, box: rangeProto.getBoundingClientRect }
+  beforeAll(() => {
+    rangeProto.getClientRects ??= () => [] as unknown as DOMRectList
+    rangeProto.getBoundingClientRect ??= () => new DOMRect()
+  })
+  afterAll(() => {
+    if (own.rects) rangeProto.getClientRects = own.rects; else delete rangeProto.getClientRects
+    if (own.box) rangeProto.getBoundingClientRect = own.box; else delete rangeProto.getBoundingClientRect
+  })
+
+  const conflict = [
+    '<<<<<<< Conflict 1 of 1',
+    '%%%%%%% Changes from base to side #1',
+    '-base',
+    '+ours',
+    '+++++++ Contents of side #2',
+    'theirs',
+    '>>>>>>> Conflict 1 of 1 ends',
+    '',
+  ].join('\n')
+
+  it('a resolve that moved @ keeps its notice, and the saved text is not held as unsaved', async () => {
+    const f = defaultFixtures()
+    const [, mid, trunk] = f.revisions
+    let moved = false
+    // After `jj edit cmid`: the empty @ (cwc) is gone and cmid is the working copy.
+    setLogHandler(async () => moved
+      ? [{ ...mid, commit: { ...mid.commit, commit_id: 'kmid2', is_working_copy: true } }, trunk]
+      : f.revisions)
+    setApiHandler('conflicts', async () => moved ? [] : [
+      { commit_id: 'kmid', change_id: 'cmid', description: 'feature work', files: [{ path: 'a.go', sides: 2 }] },
+    ])
+    setApiHandler('fileShow', async () => ({ content: conflict }))
+    setMutationError('mergeResolve', new Error('merge-resolve requires local mode'))
+    setApiHandler('edit', async () => { moved = true; return { output: '' } })
+
+    await mountApp()
+    await press('3')
+    await waitFor(() => qs('.cq-item') !== null)
+    await fireEvent.click(qs('.cq-item')!)
+    await waitFor(() => qs('.merge-btn-ours') !== null)
+    await fireEvent.click(qs('.merge-btn-ours')!)   // an edit: the panel holds unsaved text
+    const logsBefore = calls.filter(c => c.method === 'log').length
+    await fireEvent.click(qs('.merge-panel .btn-success')!)
+    await waitFor(() => calls.some(c => c.method === 'fileWrite'))
+    await waitFor(() => calls.filter(c => c.method === 'log').length > logsBefore)
+    await new Promise(r => setTimeout(r, 20))
+    const text = qs('.message-text')?.textContent ?? ''
+    expect(text).toContain('working copy moved')
+    expect(text).not.toContain('no longer in view')
+    // The cursor follows @ onto the resolved change instead of staying on the vanished one.
+    await press('1')
+    await waitFor(() => qs('.graph-row.node-row.selected')?.textContent?.includes('feature work') === true)
   })
 })
