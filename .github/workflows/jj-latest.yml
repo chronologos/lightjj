@@ -1,0 +1,89 @@
+name: jj latest
+
+# Runs the integration suite against jj's newest release, daily, so a jj
+# release that breaks lightjj shows up here before users who upgrade jj find
+# it. test.yml pins the versions it tests (the floor and a "newest" entry), so
+# nothing there moves when jj ships; jj releases roughly monthly and has
+# changed CLI defaults and templates between releases (0.48 changed where
+# `jj workspace add` starts the new workspace). Kept out of test.yml for the
+# same reason govulncheck.yml is: an outside release should show up here, not
+# turn the Test gate red on pull requests that changed nothing.
+#
+# Green with a warning: a jj newer than test.yml's newest entry passes; bump
+# that entry (version and sha256 together). Red: that jj breaks lightjj. Fix
+# it (behaviour differences between supported versions go in the parser, with
+# the versions named; see CLAUDE.md), then bump.
+
+on:
+  schedule:
+    - cron: '41 7 * * *'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/jj-latest.yml
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # No cache: this job would share test.yml's cache key and, finishing
+      # first, could save a cache without the unit-test build under it.
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Find jj's latest release
+        id: jj
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest="$(gh api repos/jj-vcs/jj/releases/latest --jq .tag_name)"
+          pinned="$(sed -nE 's/^[[:space:]]*- jj: (v[0-9.]+)[[:space:]]*$/\1/p' .github/workflows/test.yml | tail -n 1)"
+          if [ -z "$latest" ] || [ -z "$pinned" ]; then
+            echo "::error::Could not read jj's latest release ('$latest') or test.yml's newest entry ('$pinned')"
+            exit 1
+          fi
+          newer=false
+          if [ "$latest" != "$pinned" ] &&
+             [ "$(printf '%s\n%s\n' "$pinned" "$latest" | sort -V | tail -n 1)" = "$latest" ]; then
+            newer=true
+          fi
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          echo "pinned=$pinned" >> "$GITHUB_OUTPUT"
+          echo "newer=$newer" >> "$GITHUB_OUTPUT"
+          echo "jj's latest release is $latest; test.yml's newest entry is $pinned." >> "$GITHUB_STEP_SUMMARY"
+
+      # Unlike test.yml, no pinned digest: this job exists to try a release
+      # nobody has pinned yet. The job holds a read-only token and no secrets,
+      # but code it runs could still write an Actions cache entry that later
+      # runs on main restore, so release.yml's signed build restores no cache.
+      - name: Install jj
+        env:
+          JJ: ${{ steps.jj.outputs.latest }}
+        run: |
+          curl -fsSL "https://github.com/jj-vcs/jj/releases/download/${JJ}/jj-${JJ}-x86_64-unknown-linux-musl.tar.gz" \
+            | sudo tar xz -C /usr/local/bin ./jj
+          jj --version
+
+      # Only the integration tests run jj. -count=1 never replays a cached
+      # result (none exists today without a cache, but it keeps it that way).
+      - run: go test -count=1 -tags integration ./internal/...
+
+      - name: Report a newer jj that passes
+        if: steps.jj.outputs.newer == 'true'
+        env:
+          LATEST: ${{ steps.jj.outputs.latest }}
+          PINNED: ${{ steps.jj.outputs.pinned }}
+        run: |
+          msg="jj ${LATEST} passes the integration tests; bump test.yml's newest entry from ${PINNED} (version and sha256)."
+          echo "::warning title=Newer jj passes::${msg}"
+          echo "$msg" >> "$GITHUB_STEP_SUMMARY"
