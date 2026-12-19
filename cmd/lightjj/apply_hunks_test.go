@@ -185,6 +185,12 @@ func TestApplyHunkSpec_RevertPreservesMode_Create(t *testing.T) {
 	os.MkdirAll(rightDir, 0755)
 	os.WriteFile(filepath.Join(leftDir, "run.sh"), []byte("#!/bin/sh\n"), 0755)
 	// $right intentionally has no run.sh — commit deleted it
+	// Both the fixture's WriteFile and the code's O_CREATE are masked by the
+	// umask, so compare against $left's actual mode, not a literal 0755.
+	leftFi, err := os.Stat(filepath.Join(leftDir, "run.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	spec := writeSpec(t, []hunkSpecFile{{Path: "run.sh", Action: "revert"}})
 	if err := applyHunkSpec(spec, leftDir, rightDir); err != nil {
@@ -195,8 +201,8 @@ func TestApplyHunkSpec_RevertPreservesMode_Create(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fi.Mode().Perm() != 0755 {
-		t.Errorf("mode = %v, want 0755 (O_CREATE should use $left's mode)", fi.Mode().Perm())
+	if fi.Mode().Perm() != leftFi.Mode().Perm() {
+		t.Errorf("mode = %v, want $left's %v (O_CREATE should use $left's mode)", fi.Mode().Perm(), leftFi.Mode().Perm())
 	}
 }
 
@@ -283,6 +289,7 @@ func TestApplyHunkSpec_PreservesMode(t *testing.T) {
 	os.MkdirAll(rightDir, 0755)
 	target := filepath.Join(rightDir, "script.sh")
 	os.WriteFile(target, []byte("#!/bin/sh\necho old\n"), 0755)
+	os.Chmod(target, 0755) // WriteFile's mode is masked by the umask
 
 	spec := writeSpec(t, []hunkSpecFile{{
 		Path: "script.sh", Action: "write", Content: "#!/bin/sh\necho new\n",

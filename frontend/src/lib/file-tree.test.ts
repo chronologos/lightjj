@@ -49,7 +49,8 @@ describe('flattenTree', () => {
   it('omitted children (server per-dir cap) get a "more" row', () => {
     const rows = flattenTree(new Map([['', ok([file('a')], 1234)]]), new Set())
     expect(rows[1]).toMatchObject({ kind: 'status' })
-    expect(rows[1].kind === 'status' && rows[1].text).toContain('1,234 more')
+    // toLocaleString() follows the runner's locale (1.234 under de_DE).
+    expect(rows[1].kind === 'status' && rows[1].text).toContain(`${(1234).toLocaleString()} more`)
   })
 
   it('a file and a sibling status row never share a key even for odd names', () => {

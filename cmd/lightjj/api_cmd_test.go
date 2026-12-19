@@ -38,6 +38,19 @@ func writeFakeSession(t *testing.T, dir string, s sessionInfo) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.json", s.PID)), b, 0o600))
 }
 
+// listedSessionPIDs returns the pids of the "  pid N  addr ..." lines in
+// discoverSession's zero-match error, in order.
+func listedSessionPIDs(msg string) []int {
+	pids := []int{}
+	for _, line := range strings.Split(msg, "\n") {
+		var pid int
+		if _, err := fmt.Sscanf(line, "  pid %d ", &pid); err == nil {
+			pids = append(pids, pid)
+		}
+	}
+	return pids
+}
+
 func TestValidateAddr(t *testing.T) {
 	pass := []struct{ in, wantPort string }{
 		{"127.0.0.1:8080", "8080"},
@@ -227,12 +240,18 @@ func TestDiscoverSession(t *testing.T) {
 	})
 
 	t.Run("dead pid filtered", func(t *testing.T) {
+		// The dead session would match repoA; a live one elsewhere makes the
+		// error print its "running sessions" list, so we can see exactly
+		// which pids made it through the filter. Compare listed pids, not a
+		// substring of the message: the message also holds the t.TempDir()
+		// path, whose random digits can contain anything (it once held 5001).
 		dir := t.TempDir()
 		writeFakeSession(t, dir, sessionInfo{PID: 10, Addr: "127.0.0.1:5001", RepoDir: repoA, Mode: "local"})
-		stubPidAlive(t) // all dead
+		writeFakeSession(t, dir, sessionInfo{PID: 11, Addr: "127.0.0.1:5002", RepoDir: repoC, Mode: "local"})
+		stubPidAlive(t, 11) // 10 is dead
 		_, _, err := discoverSession(dir, repoA)
-		assert.Error(t, err)
-		assert.NotContains(t, err.Error(), "5001", "dead session should not be listed")
+		require.Error(t, err, "dead session must not match")
+		assert.Equal(t, []int{11}, listedSessionPIDs(err.Error()), "dead session should not be listed")
 	})
 
 	t.Run("ssh mode filtered", func(t *testing.T) {
@@ -242,8 +261,8 @@ func TestDiscoverSession(t *testing.T) {
 		_, _, err := discoverSession(dir, repoA)
 		require.Error(t, err)
 		// SSH session should still appear in the alive list of the error.
-		assert.Contains(t, err.Error(), "127.0.0.1:5001")
-		assert.Contains(t, err.Error(), "ssh")
+		assert.Equal(t, []int{10}, listedSessionPIDs(err.Error()))
+		assert.Contains(t, err.Error(), "127.0.0.1:5001  ssh")
 	})
 
 	t.Run("bad addr filtered", func(t *testing.T) {
@@ -295,8 +314,7 @@ func TestDiscoverSession(t *testing.T) {
 		_, _, err := discoverSession(dir, repoA)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "multiple")
-		assert.Contains(t, err.Error(), "5001")
-		assert.Contains(t, err.Error(), "5002")
+		assert.ElementsMatch(t, []int{10, 11}, listedSessionPIDs(err.Error()))
 	})
 
 	t.Run("sibling no match", func(t *testing.T) {

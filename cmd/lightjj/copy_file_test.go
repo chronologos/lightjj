@@ -14,6 +14,7 @@ func TestCopyOver(t *testing.T) {
 	src, dst := filepath.Join(dir, "src"), filepath.Join(dir, "dst")
 	require.NoError(t, os.WriteFile(src, []byte("new\r\n\xff"), 0o600))
 	require.NoError(t, os.WriteFile(dst, []byte("a much longer old content"), 0o640))
+	require.NoError(t, os.Chmod(dst, 0o640)) // WriteFile's mode is masked by the umask
 	require.NoError(t, copyOver(src, dst))
 	got, err := os.ReadFile(dst)
 	require.NoError(t, err)
