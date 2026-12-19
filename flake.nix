@@ -36,7 +36,7 @@
               inherit version pnpm;
               fetcherVersion = 3;
               src = "${src}/frontend";
-              hash = "sha256-CjNheIJIDkY7KKHZjHHFdAldIlIhtteTHCnsOYfTNg0=";
+              hash = "sha256-R2jWsTGxwMx6hPGDIsReIn7ci2f1/y5qKFHezQXJzEw=";
             };
 
             nativeBuildInputs = [
@@ -71,7 +71,7 @@
             pname = "lightjj";
             inherit version src;
 
-            vendorHash = "sha256-M85G5YrM9I7Dufpqzh+e0jjGBEJz3spWsMnnCNlFOO4=";
+            vendorHash = "sha256-MB96yW6R4/8L38/+FbmqlpBDcXTzZE9GPipdBwME4Jw=";
 
             env.CGO_ENABLED = "0";
 
