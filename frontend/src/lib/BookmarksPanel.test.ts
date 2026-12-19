@@ -443,6 +443,43 @@ describe('BookmarksPanel — sort modes (issue #19)', () => {
   })
 })
 
+// Ctrl/⌘/Alt chords are the browser's and App's (⌘F find, Ctrl+D/E diff
+// scroll). With the panel focused they used to be read as bare d/f/e: a
+// second Ctrl+D deleted the bookmark.
+describe('BookmarksPanel — modifier chords are not actions', () => {
+  const withLocal = [mkBm({ name: 'feat', local: mkLocal() })]
+  const chords = ['ctrlKey', 'metaKey', 'altKey'] as const
+
+  it.each(chords)('%s with d, f, e or r fires nothing and leaves the key to the browser', async (mod) => {
+    const onexecute = vi.fn()
+    const onrefresh = vi.fn()
+    const onvisibilitychange = vi.fn()
+    render(BookmarksPanel, { props: props({ bookmarks: withLocal, onexecute, onrefresh, onvisibilitychange }) })
+    await fireEvent.keyDown(list(), { key: 'j' }) // onto the bookmark
+    for (const key of ['d', 'd', 'f', 'f', 'e', 'r']) {
+      const ev = new KeyboardEvent('keydown', { key, [mod]: true, cancelable: true, bubbles: true })
+      list().dispatchEvent(ev)
+      expect(ev.defaultPrevented).toBe(false)
+    }
+    expect(onexecute).not.toHaveBeenCalled()
+    expect(onrefresh).not.toHaveBeenCalled()
+    expect(onvisibilitychange).not.toHaveBeenCalled()
+    expect(footer()).not.toContain('again to')
+  })
+
+  it.each(chords)('%s chord disarms a pending delete', async (mod) => {
+    const onexecute = vi.fn()
+    render(BookmarksPanel, { props: props({ bookmarks: withLocal, onexecute }) })
+    await fireEvent.keyDown(list(), { key: 'j' })
+    await fireEvent.keyDown(list(), { key: 'd' })
+    expect(footer()).toContain('again to delete')
+    await fireEvent.keyDown(list(), { key: 'd', [mod]: true })
+    expect(footer()).not.toContain('again to delete')
+    await fireEvent.keyDown(list(), { key: 'd' }) // arms again, doesn't fire
+    expect(onexecute).not.toHaveBeenCalled()
+  })
+})
+
 describe('BookmarksPanel — defaultPrevented contract (App.svelte gate relies on this)', () => {
   // App.svelte's window keydown checks e.defaultPrevented to skip panel-owned
   // keys. If the panel ever stops calling preventDefault on d/f/t/r/j/k,
