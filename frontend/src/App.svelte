@@ -3318,10 +3318,13 @@
 
   // Escape backs out of the most-nested thing. Priority stack:
   // inline modes (handled in handleInlineCommit) > description editor >
-  // compare picker > oplog/evolog drawers > checked revisions >
+  // review comment > compare picker > oplog/evolog drawers > checked revisions >
   // message-expand > message > nothing.
   function handleEscapeStack(): void {
     if (descEditVisible) cancelDescEdit()
+    // A review comment closes on Escape only while focused; a click on a row
+    // or the diff moves focus out. It asks first when text was typed.
+    else if (diffPanelRef?.closeCommentComposer()) return
     // The compare picker (file header → Compare to…) closes on Escape only
     // while focused; a click elsewhere in the diff moves focus out of it.
     else if (diffPanelRef?.closeComparePicker()) return

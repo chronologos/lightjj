@@ -1384,6 +1384,7 @@ describe('App unsaved edits', () => {
       ['j', () => press('j')],
       ['row click', () => fireEvent.click(row(1))],
       ['Escape in it', () => fireEvent.keyDown(ta()!, { key: 'Escape' })],
+      ['Escape after focus left it', () => { (document.activeElement as HTMLElement | null)?.blur(); return press('Escape') }],
       ['the × button', () => fireEvent.click(bubble()!.querySelector('.close-btn')!)],
       ['the Cancel button', () => fireEvent.click(cancelButton())],
       ['a comment on another line', () => fireEvent.click(line('dee'), { altKey: true })],
@@ -1404,6 +1405,20 @@ describe('App unsaved edits', () => {
       await exit()
       await sleep(60)
       expect(confirmSpy).not.toHaveBeenCalled()
+    })
+
+    // Its own Escape works only while it has focus. After a click on a row or
+    // the diff, Escape reached nothing and the composer stayed until × or Cancel.
+    it('Escape after focus has left it closes the composer, and not the drawer beneath', async () => {
+      await openComposer('')
+      ;(document.activeElement as HTMLElement | null)?.blur()
+      await press('4')
+      await waitFor(() => qs('.oplog-content') !== null)
+      await press('Escape')
+      await waitFor(() => bubble() === null)
+      expect(qs('.oplog-content')).not.toBeNull() // one Escape, one layer
+      await press('Escape')
+      await waitFor(() => qs('.oplog-content') === null)
     })
 
     it('accepting j moves on and drops the comment', async () => {
