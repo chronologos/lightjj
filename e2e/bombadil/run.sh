@@ -39,8 +39,15 @@ OUT="$HERE/out"
 # --no-watch + --snapshot-interval 0: no background refresh/snapshots to
 # race Bombadil's timing. HOME override: lightjj reads os.UserConfigDir()
 # for tab persistence + annotations; without isolation the user's real
-# open tabs leak into the fixture's tab list.
-HOME="$FIXTURE/.home" "$ROOT/lightjj" \
+# open tabs leak into the fixture's tab list. The home sits BESIDE the repo,
+# never inside it: inside, every file lightjj and jj write there (config.json,
+# state.json, annotations, jj's per-repo metadata) was snapshotted into the
+# fixture's working-copy commit: @ (the row selected at mount) showed
+# lightjj's own files instead of the fixture's, and grew more mid-run.
+FIXTURE_HOME="$FIXTURE-home"
+rm -rf "$FIXTURE_HOME"
+mkdir -p "$FIXTURE_HOME"
+HOME="$FIXTURE_HOME" "$ROOT/lightjj" \
   -R "$FIXTURE" \
   --addr "localhost:$PORT" \
   --no-browser \
