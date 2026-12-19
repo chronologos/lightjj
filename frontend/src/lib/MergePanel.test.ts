@@ -982,7 +982,7 @@ describe('MergePanel — takeBoth', () => {
     await fireEvent.keyDown(panel, { key: 'h' })
     expect(container.querySelector('.merge-hidden')).not.toBeNull()
     await fireEvent.click(container.querySelector('.btn-success')!)
-    expect(onsave).toHaveBeenCalledWith('A\nimport Y\nC')
+    expect(onsave).toHaveBeenCalledWith('A\nimport Y\nC', expect.any(Function))
   })
 
   it('minimap chip turns both-gradient after takeBoth', async () => {
