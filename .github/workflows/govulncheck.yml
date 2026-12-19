@@ -32,12 +32,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # Same setup as test.yml, so the standard library checked is the one
-      # the tests and releases use (go.mod's toolchain line).
+      # Same Go as test.yml, so the standard library checked is the one the
+      # tests and releases use (go.mod's toolchain line). No cache: this job
+      # would share test.yml's cache key and, finishing first, save a cache
+      # without the test build cache under it.
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
 
       # Pinned rather than @latest; bump by hand. -show version logs the Go
       # version scanned and the database's age.
