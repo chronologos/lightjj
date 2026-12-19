@@ -20,6 +20,7 @@ beforeEach(() => {
   mockFetch.mockReset()
   _testInternals.lastOpId = null
   _testInternals.cache.clear()
+  _testInternals.pending.clear() // a test that leaves a request hanging must not be joined by the next
   _testInternals.staleCallbacks.clear()
   _testInternals.refreshQueued = false
   _testInternals.resetSessionCaches()
