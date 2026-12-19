@@ -498,6 +498,17 @@ describe('stampedBlocks — footnote order', () => {
 
 
 describe('wirePanzoom', () => {
+  // Read back the pan/zoom state from the svg's inline transform. jsdom
+  // re-serializes what wireSvg writes, and its spelling changed in jsdom 31
+  // ("translate(20px,15px)" → "translate(20px, 15px)", "translate(0px,0px)" →
+  // "translate(0px)" — CSS defaults an omitted ty to 0). Compare values, not
+  // spelling; anything but translate(…px) scale(…) still fails.
+  const panzoomOf = (svg: SVGSVGElement) => {
+    const m = /^translate\((-?[\d.]+)px(?:,\s*(-?[\d.]+)px)?\) scale\((-?[\d.]+)\)$/.exec(svg.style.transform)
+    if (!m) throw new Error(`unexpected transform: ${JSON.stringify(svg.style.transform)}`)
+    return { tx: Number(m[1]), ty: Number(m[2] ?? 0), s: Number(m[3]) }
+  }
+
   const mkContainer = (n = 1) => {
     const div = document.createElement('div')
     div.innerHTML = '<div class="mermaid-block"><svg></svg></div>'.repeat(n)
@@ -523,10 +534,10 @@ describe('wirePanzoom', () => {
     const svg = div.querySelector('svg')!
     block.dispatchEvent(new PointerEvent('pointerdown', { button: 0, clientX: 10, clientY: 10, pointerId: 1 }))
     block.dispatchEvent(new PointerEvent('pointermove', { clientX: 30, clientY: 25, pointerId: 1 }))
-    expect(svg.style.transform).toBe('translate(20px,15px) scale(1)')
+    expect(panzoomOf(svg)).toEqual({ tx: 20, ty: 15, s: 1 })
     block.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1 }))
     block.dispatchEvent(new PointerEvent('pointermove', { clientX: 100, clientY: 100, pointerId: 1 }))
-    expect(svg.style.transform).toBe('translate(20px,15px) scale(1)')  // released → ignored
+    expect(panzoomOf(svg)).toEqual({ tx: 20, ty: 15, s: 1 })  // released → ignored
   })
 
   it('dblclick resets transform', () => {
@@ -537,7 +548,7 @@ describe('wirePanzoom', () => {
     block.dispatchEvent(new PointerEvent('pointerdown', { button: 0, clientX: 0, clientY: 0, pointerId: 1 }))
     block.dispatchEvent(new PointerEvent('pointermove', { clientX: 50, clientY: 50, pointerId: 1 }))
     block.dispatchEvent(new MouseEvent('dblclick'))
-    expect(svg.style.transform).toBe('translate(0px,0px) scale(1)')
+    expect(panzoomOf(svg)).toEqual({ tx: 0, ty: 0, s: 1 })
   })
 
   it('cleanup removes listeners', () => {
