@@ -51,8 +51,12 @@ export interface MergeController {
    * as a warning ("working copy moved"). The @-branch compares change_id,
    * NOT commit_id (bug_040: fileWrite snapshots @ → new commit_id).
    * Returns false on error/skip so caller can leave the panel open.
+   * `written` is called as soon as the content has landed, BEFORE the
+   * post-save refresh: the panel marks its buffer clean there, so the refresh
+   * (loadLog holds the diff while editors hold unsaved text) doesn't take the
+   * just-saved text for unsaved work.
    */
-  save(content: string): Promise<boolean>
+  save(content: string, written?: () => void): Promise<boolean>
 }
 
 export interface MergeControllerDeps {
@@ -141,7 +145,7 @@ export function createMergeController(deps: MergeControllerDeps): MergeControlle
     }
   }
 
-  async function save(content: string): Promise<boolean> {
+  async function save(content: string, written?: () => void): Promise<boolean> {
     const cur = current
     if (!cur) return false
     // bug_048/051: shared gen + withMutation mutex.
@@ -181,6 +185,11 @@ export function createMergeController(deps: MergeControllerDeps): MergeControlle
             ? `Resolved ${cur.path}; working copy moved to ${cur.changeId.slice(0, 8)} (remote mode)`
             : `Working copy was moved to ${cur.changeId.slice(0, 8)} before the write failed (remote mode); the file there is still conflicted.`)
         }
+        // Landed: clean before the refresh below. Over SSH the fallback's
+        // `jj edit` abandons an empty @, so a refresh that still saw this
+        // buffer as unsaved held the diff on that vanished @ and replaced the
+        // moved-@ warning above with "your unsaved edits are kept".
+        if (outcome.ok) written?.()
         if (g !== gen) return false  // superseded — not an error (@ move reported above)
         if (!outcome.ok) {
           if (outcome.reason === 'error') deps.onError(outcome.error)

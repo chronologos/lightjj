@@ -86,4 +86,26 @@ describe('FileComparePicker', () => {
     expect(container.querySelector('.split-view')).toBeNull()
     expect(parentKeys).toHaveBeenCalledTimes(1) // bubbled, untouched
   })
+
+  // German Mac layout types `|` as Option+7: altKey is set, but the key is
+  // the symbol, not a chord (isChord). It must toggle THIS panel's split —
+  // bubbling would reach App's router and flip FileHistoryPanel's instead.
+  it("Option-typed '|' toggles split view; Alt+j still bubbles", async () => {
+    vi.useFakeTimers()
+    let r: Awaited<ReturnType<typeof mount>>
+    try {
+      r = await mount()
+      await fireEvent.keyDown(r.container.querySelector('.fcp-root')!, { key: 'j' })
+      await tick()
+      vi.advanceTimersByTime(50)
+    } finally { vi.useRealTimers() }
+    const { container, parentKeys } = r
+    await waitFor(() => container.querySelector('.diff-file') !== null)
+    parentKeys.mockClear()
+    await fireEvent.keyDown(container.querySelector('.fcp-root')!, { key: '|', altKey: true })
+    expect(container.querySelector('.split-view')).not.toBeNull()
+    expect(parentKeys).not.toHaveBeenCalled()
+    await fireEvent.keyDown(container.querySelector('.fcp-root')!, { key: 'j', altKey: true })
+    expect(parentKeys).toHaveBeenCalledTimes(1)
+  })
 })

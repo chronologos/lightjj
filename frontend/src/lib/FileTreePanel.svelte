@@ -4,6 +4,7 @@
   import { api, FILE_TYPE_LABELS, type FileChange, type FileTreeSearchResponse, type TreeEntryType } from './api'
   import { createLoader, DIFF_LOAD_DEBOUNCE_MS } from './loader.svelte'
   import { createListCursor } from './list-cursor.svelte'
+  import { isChord } from './keyboard-gate'
   import { createWindower, type VirtualItem } from './virtual.svelte'
   import {
     flattenTree, ancestorDirs, parentDir, changeMarks, contentKind, contentLines, visiblePath,
@@ -313,7 +314,7 @@
   /** Exported for App's overlay delegation (keys reach here whenever focus
    *  isn't in a text field). Returns true when consumed. */
   export function handleKeydown(e: KeyboardEvent): boolean {
-    if (e.metaKey || e.ctrlKey || e.altKey) return false
+    if (isChord(e)) return false
     if (cursor.handleKey(e)) return true
     switch (e.key) {
       case 'l': case 'ArrowRight': expandOrEnter(); return true

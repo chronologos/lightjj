@@ -483,6 +483,40 @@ describe('startMerge / saveMerge', () => {
     confirmSpy.mockRestore()
   })
 
+  // The question comes after the read, right before the takeover: a read that
+  // never opens Merge asks nothing, so no "agreed" mark outlives it on editors
+  // that stay open; and a stale read (navigated away) never asks.
+  it('asks only once Merge is about to open', async () => {
+    const confirmDiscard = vi.fn(() => true)
+    const fa = createFileActions({ ...deps, confirmDiscard })
+
+    mockApi.fileShow.mockRejectedValueOnce(new Error('network down'))
+    await fa.startMerge('a.go')
+    expect(fa.editError).toContain('Merge failed')
+
+    let resolve!: (v: { content: string }) => void
+    mockApi.fileShow.mockReturnValueOnce(new Promise(r => { resolve = r }))
+    const pending = fa.startMerge('a.go')
+    expect(confirmDiscard).not.toHaveBeenCalled() // not ahead of the read
+    liveTarget = target('co-B', 'ch-B')            // navigated away mid-read
+    resolve({ content: conflictContent })
+    await pending
+    expect(fa.mergingPath).toBeNull()
+
+    expect(confirmDiscard).not.toHaveBeenCalled()
+  })
+
+  it('raw-editor fallback asks nothing — it destroys nothing', async () => {
+    liveTarget = target('co-A', 'ch-A', { isWorkingCopy: true })
+    const confirmDiscard = vi.fn(() => true)
+    const fa = createFileActions({ ...deps, confirmDiscard })
+    mockApi.fileShow.mockResolvedValue({ content: 'no markers here' })
+    await fa.startMerge('a.go')
+    expect(fa.mergingPath).toBeNull()
+    expect(fa.editingFiles.has('a.go')).toBe(true)
+    expect(confirmDiscard).not.toHaveBeenCalled()
+  })
+
   it('saveMerge resolves via the shared strategy, closes the panel, refreshes', async () => {
     liveTarget = target('co-A', 'ch-A', { isWorkingCopy: true })
     onFileSaved = vi.fn()

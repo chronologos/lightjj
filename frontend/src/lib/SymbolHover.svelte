@@ -2,7 +2,11 @@
   import { api } from './api'
   import type { SymbolHover } from './symbol-hover.svelte'
 
-  let { hover }: { hover: SymbolHover } = $props()
+  let { hover, covered = false }: {
+    hover: SymbolHover
+    /** An App modal/overlay is open above the diff — leave Escape to it. */
+    covered?: boolean
+  } = $props()
   let openErr = $state('')
 
   const PAD = 8
@@ -26,6 +30,17 @@
     pos = { x, y: above >= PAD ? above : r.bottom + GAP }
   })
 
+  // Escape closes the card, as one layer (CLAUDE.md "One Escape closes one
+  // layer"; ReviewJumpList is the same pattern). On document: after focused
+  // elements, before App's <svelte:window> router, which the preventDefault
+  // stops from also closing the layer beneath (an inline mode, a drawer).
+  // Skipped when a focused layer took the Escape or a modal sits above.
+  function onDocumentKey(e: KeyboardEvent) {
+    if (e.key !== 'Escape' || !hover.anchor || e.defaultPrevented || covered) return
+    e.preventDefault()
+    hover.clear()
+  }
+
   async function open(file: string, line: number) {
     openErr = ''
     try {
@@ -36,6 +51,8 @@
     }
   }
 </script>
+
+<svelte:document onkeydown={onDocumentKey} />
 
 {#if hover.anchor}
   <!-- svelte-ignore a11y_no_static_element_interactions a11y_mouse_events_have_key_events -->

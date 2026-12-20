@@ -19,7 +19,9 @@ jobs:
       matrix:
         # Floor and newest supported jj. The integration suite runs every command
         # builder against the real binary, so a subcommand jj removed fails here
-        # instead of in the UI. Bump the second entry (version + digest together).
+        # instead of in the UI. Bump the second entry (version + digest together);
+        # jj-latest.yml tests jj's newest release daily and warns when this
+        # entry falls behind it. Keep the newest entry last: jj-latest.yml reads it.
         include:
           - jj: v0.40.0
             sha256: 5c8979f46873e052f59bdd9535636dca6e6f9f70571b73f6d63c3b92acfaa037

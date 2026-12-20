@@ -10,8 +10,58 @@
 
 export type ActiveView = 'log' | 'branches' | 'merge' | 'doc'
 
+/** Is this keydown a chord (Ctrl/⌘/Alt + key) rather than a plain key? A
+ *  chord must never run a single-key binding. The one rule for every
+ *  keyboard surface — call this, don't re-spell `e.ctrlKey || e.metaKey …`.
+ *
+ *  Ctrl and ⌘ always chord. Alt chords unless it TYPED a symbol: macOS
+ *  layouts type punctuation with Option (German Option+L = `@`, Option+5/6
+ *  = `[` `]`, Option+7 = `|`, Option+8/9 = `{` `}`), and those keys must
+ *  still reach their bindings. So Alt + one character that isn't an ASCII
+ *  letter or digit is that character. Alt + an ASCII letter or digit is a
+ *  chord: Option never types one (Option+F is `ƒ`, Option+U a dead key),
+ *  while on Windows and Linux Alt leaves the key alone — Alt+P arrives as
+ *  `p` and would push. Alt+Space is a chord for the same reason (Option+
+ *  Space types a no-break space, never ' '). Alt + a named key (Enter,
+ *  ArrowLeft, Dead) is a chord too; no layout types those.
+ *
+ *  AltGraph (`getModifierState('AltGraph')`) gets the same rule as Alt:
+ *  AltGraph + one character that isn't an ASCII letter, digit or space is
+ *  that character; AltGraph + a letter, digit, Space or named key is a
+ *  chord. Windows implements AltGr as Ctrl+Alt, but browsers report it as
+ *  AltGraph with ctrlKey and altKey CLEARED, in two cases:
+ *  - every key while the physical AltGr (right Alt) is held on a layout
+ *    that has AltGr, whether or not the key types anything; a key with no
+ *    AltGr character falls back to its plain value (Chromium
+ *    events_win_utils.cc GetModifiersFromKeyState + platform_key_map_win.cc
+ *    DomKeyFromKeyboardCodeImpl; Firefox KeyboardLayout.cpp
+ *    ModifierKeyState::Update, bug 1596916);
+ *  - left Ctrl + left Alt + a key that types a character on the layout
+ *    (Chromium ReplaceControlAndAltWithAltGraph; Firefox bug 900750).
+ *  So German AltGr+Q arrives as `@` + AltGraph (the symbol: reaches `@`),
+ *  and German AltGr+P, which types nothing, as `p` + AltGraph (a chord:
+ *  without this it would push). Linux AltGr (ISO_Level3_Shift) reports
+ *  AltGraph too. Left Ctrl + left Alt + a key that types nothing (any key
+ *  on a US layout) keeps both flags: a chord via ctrlKey. Never add a
+ *  ctrlKey && altKey "AltGr" exception — it only lets real Ctrl+Alt chords
+ *  through. Cost, as with Alt: a layout whose AltGr layer types an ASCII
+ *  letter or digit can't use that key's binding with AltGr (fails safe).
+ *
+ *  Known gap: on Windows/Linux, Alt+`[` arrives as `[` and still steps a
+ *  hunk — indistinguishable from Option-typed `[` without sniffing the
+ *  platform, and harmless. */
+export function isChord(
+  e: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' | 'altKey'> & Partial<Pick<KeyboardEvent, 'getModifierState'>>,
+): boolean {
+  if (e.ctrlKey || e.metaKey) return true
+  if (!e.altKey && !e.getModifierState?.('AltGraph')) return false
+  const typedSymbol = [...e.key].length === 1 && !/^[a-z0-9 ]$/i.test(e.key)
+  return !typedSymbol
+}
+
 export interface GateCtx {
   key: string
+  /** isChord(e) — Ctrl/⌘, or Alt/AltGraph that didn't type a symbol. */
   hasModifier: boolean
   inInput: boolean
   /** e.defaultPrevented at dispatch time — element-level onkeydown may have
@@ -27,6 +77,12 @@ export interface GateCtx {
  *  terminal — nothing falls through past them. */
 export interface GateHandlers {
   globalOverrides(): boolean
+  /** Escape for a layer drawn in the diff panel that has lost focus (the
+   *  description editor, a review comment, the compare picker, the search
+   *  results list): close the topmost one. BEFORE inlineCommit — those
+   *  layers sit above an inline mode, and in the log view above the escape
+   *  stack's drawers and checks. */
+  diffLayerEscape(): boolean
   inlineCommit(): boolean
   /** Ctrl+e/y/d/u diff-pane scroll. AFTER inInput (Ctrl+E is readline
    *  end-of-line in text fields), BEFORE hasModifier passthrough. */
@@ -53,6 +109,8 @@ export interface GateHandlers {
 
 // Ordering is load-bearing. Each gate's placement is deliberate:
 //   - globalOverrides (Cmd+K/F) BEFORE inInput: work inside text fields.
+//     Also before the modal gate, so the handler checks anyModalOpen itself
+//     (Cmd+F behind a dialog would open the diff search beneath it).
 //   - inlineCommit BEFORE inInput: FileSelectionPanel holds focus during
 //     squash/split; Enter still executes. (cm-editor sub-filter inside.)
 //     But never behind a modal/overlay: Enter there means "open this item",
@@ -65,12 +123,18 @@ export interface GateHandlers {
 //     see the layer BENEATH it (inline mode, drawer, checks) and close that
 //     too. Anything that closes on Escape outside this router must
 //     preventDefault() so the router knows.
+//   - diffLayerEscape BEFORE inlineCommit, never behind a modal or from a
+//     text field: a layer drawn in the diff panel that lost focus (a click
+//     on a row or the diff moves focus out of it) sits above the mode, the
+//     drawers and the checks, so the first Escape closes it, not them. A
+//     text field handles its own Escape (inInput below), as before.
 //   - modalEscape at the modal swallow gate: the unfocused case — no layer's
 //     own handler took the Escape, so close the modal that lost focus.
 //   - inlineNav swallows EVERYTHING: no normal-mode keys leak into modes.
 export function routeKeydown(c: GateCtx, h: GateHandlers): void {
   if (h.globalOverrides()) return
   if (c.key === 'Escape' && c.defaultPrevented) return
+  if (c.key === 'Escape' && !c.anyModalOpen && !c.inInput && h.diffLayerEscape()) return
   if (!c.anyModalOpen && h.inlineCommit()) return
   if (c.inInput) return
   if (h.diffScroll()) return

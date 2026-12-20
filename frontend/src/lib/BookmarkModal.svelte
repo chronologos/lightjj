@@ -6,6 +6,7 @@
   import { recentActions } from './recent-actions.svelte'
   import { createConfirmGate } from './confirm-gate.svelte'
   import { createListCursor } from './list-cursor.svelte'
+  import { isChord } from './keyboard-gate'
   import { trackOptions, type TrackOption } from './bookmark-sync'
 
   export interface BookmarkOp {
@@ -161,6 +162,11 @@
   function handleKeydown(e: KeyboardEvent) {
     // Nav (j/k/arrows), Enter, Escape, '/' route through the cursor factory.
     if (cursor.handleKey(e)) return
+    // Chords belong to the browser and App (⌘A select all, ⌘F find, ⌘D
+    // bookmark the page), never to the single-letter actions below: ⌘A used
+    // to advance the bookmark and a second ⌘D to delete it. Like any other
+    // unhandled key, a chord disarms a pending confirmation.
+    if (isChord(e)) { disarm(); return }
 
     const bm = selected
 

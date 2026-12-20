@@ -18,7 +18,7 @@
   import { createDiffDerivation } from './diff-derivation.svelte'
   import { createLoader } from './loader.svelte'
   import { createFileActions } from './file-actions.svelte'
-  import { useUnsaved } from './unsaved'
+  import { useUnsaved, type UnsavedHandle } from './unsaved'
   import DiffFileView, { type DiffLineInfo } from './DiffFileView.svelte'
   import SearchResults from './SearchResults.svelte'
   import SplitToggle from './SplitToggle.svelte'
@@ -265,6 +265,19 @@
   function toggleCompare(p: string) {
     comparePickerPath = comparePickerPath === p ? null : p
   }
+  // Set while a picker is mounted, nulled when it unmounts (Svelte's bind:this).
+  let comparePicker: FileComparePicker | undefined = $state()
+  /** App's Escape fallback (handleEscapeStack): the picker closes itself on
+   *  Escape only while it holds focus, so after a click elsewhere in the diff
+   *  nothing else would. False unless a picker is mounted: the path outlives
+   *  the markup whenever another branch replaces the diff (⧉ Merge, the
+   *  loading spinner, a refresh that drops the file), and must not take that
+   *  Escape. */
+  export function closeComparePicker(): boolean {
+    if (!comparePicker) return false
+    comparePickerPath = null
+    return true
+  }
 
   // Which revision's content the Preview button renders — gates whether
   // onpreview is offered. Multi-select previews the NEWEST checked commit
@@ -472,9 +485,8 @@
     lineContext: { filePath: string; lineNum: number; side: DiffSide; lineContent: string; changeId: string; createdAtCommitId: string } | null
     draft?: { comment: string; severity: AnnotationSeverity }
   }
-  let annBubble = $state<AnnotationBubbleState>({
-    open: false, x: 0, y: 0, editing: null, lineContext: null,
-  })
+  const CLOSED_BUBBLE: AnnotationBubbleState = { open: false, x: 0, y: 0, editing: null, lineContext: null }
+  let annBubble = $state<AnnotationBubbleState>({ ...CLOSED_BUBBLE })
   function fileShowsSplit(path: string): boolean {
     return showsSplit({
       splitView: hunkReview ? false : splitView,
@@ -515,8 +527,54 @@
     })
   })
 
+  // An open review comment is an edit buffer (CLAUDE.md "Unsaved work"),
+  // registered for each opening: moving to another revision resets annBubble,
+  // so selectRevision asks first, and closing it releases a log refresh that
+  // was held for it. Typed text that differs from what it opened with counts.
+  let annUnsaved: UnsavedHandle | null = null
+  $effect(() => {
+    if (!annBubble.open || !unsaved) return
+    const opened = annBubble.editing?.comment ?? ''
+    const h = unsaved.register({
+      label: () => 'the review comment',
+      lostOn: 'selection',
+      dirty: () => annBubble.open && (annBubble.draft?.comment ?? opened).trim() !== opened.trim(),
+    })
+    annUnsaved = h
+    return () => { h.dispose(); if (annUnsaved === h) annUnsaved = null }
+  })
+  const confirmCloseAnnotation = () => annUnsaved?.confirmDiscard() ?? true
+
+  /** ⧉ Merge takes over .panel-content, unmounting the inline composer with the
+   *  file editors — but annBubble outlived it, so cancelling Merge brought back a
+   *  draft the user had just agreed to discard (startMerge asks 'selection',
+   *  which covers the comment). The comment closes with the editors Merge
+   *  clears. startMerge asks in the same tick as the takeover, so the comment
+   *  closed here is the one the user was asked about. Only when Merge opened:
+   *  declined, failed and the raw-editor fallback leave the diff, and the
+   *  composer, in place. */
+  async function startMerge(path: string) {
+    await fileActions.startMerge(path)
+    if (fileActions.mergingPath === path) annBubble = { ...CLOSED_BUBBLE }
+  }
+
+  // The mounted composer, inline or popup (one at a time); nulled on unmount.
+  let commentBubble: AnnotationBubble | undefined = $state()
+  /** App's Escape fallback (handleEscapeStack): the composer closes itself on
+   *  Escape only while it holds focus, and a click elsewhere (a graph row, the
+   *  diff text) moves focus out. Asks first when text was typed. False unless
+   *  a composer is open AND mounted — the open flag outlives the markup while
+   *  another branch replaces the diff. */
+  export function closeCommentComposer(): boolean {
+    if (!annBubble.open || !commentBubble) return false
+    commentBubble.requestClose()
+    return true
+  }
+
   function openAnnotationBubble(filePath: string, lineNum: number, lineContent: string, x: number, y: number, editingId?: string, side: DiffSide = 'new') {
     if (diffTarget?.kind !== 'single') return
+    // Opening another composer replaces this one's text.
+    if (!confirmCloseAnnotation()) return
     // forLine/forFile now return PlacedReview[]; resolve to the underlying
     // Annotation by id so saveAnnotation/resolveAnnotation can spread it.
     // File-level default skips the reviewed-marker so "Add file comment"
@@ -1252,7 +1310,7 @@
     annNavIdx = -1
     annNavId = null
     annListOpen = false
-    annBubble = { open: false, x: 0, y: 0, editing: null, lineContext: null }
+    annBubble = { ...CLOSED_BUBBLE }
     symbolHover.clear()
     if (searchOpen) { searchQuery = ''; currentMatchIdx = 0 }
 
@@ -1648,6 +1706,17 @@
     requestAnimationFrame(() => searchInputEl?.focus())
   }
 
+  /** App's Escape fallback (closeDiffLayer): the results list closes on
+   *  Escape from the search input, but a click on a result moves focus to its
+   *  row, and nothing else would close it. Closes only the list, like the
+   *  input's first Escape; the bar stays for ↑/↓ and closes from its input.
+   *  False unless the list is rendered. */
+  export function closeSearchList(): boolean {
+    if (!searchOpen || !searchListOpen || searchMatches.length === 0) return false
+    searchListOpen = false
+    return true
+  }
+
   function closeSearch() {
     searchOpen = false
     searchQuery = ''
@@ -1914,7 +1983,7 @@
     </div>
   {/if}
   <div class="panel-content" bind:this={panelContentEl} onscrollcapture={() => symbolHover.clear()}>
-    <SymbolHover hover={symbolHover} />
+    <SymbolHover hover={symbolHover} {covered} />
     {#if fileActions.mergeSides && fileActions.mergingPath}
       <!-- {#key} enforces fresh-mount per file — MergePanel's $effect has no
            centerView guard and relies on this for props-never-change-mid-mount. -->
@@ -1993,7 +2062,7 @@
             imageRevision={previewCommitId}
             imageBaseRevision={imageBase.rev}
             imageBaseNote={imageBase.note}
-            onmerge={canMutateFiles ? fileActions.startMerge : undefined}
+            onmerge={canMutateFiles ? startMerge : undefined}
             onresolveconflict={canMutateFiles ? fileActions.quickResolve : undefined}
             ondiscard={canMutateFiles && !conflictOnly ? fileActions.discardFile : undefined}
             onsavefile={fileActions.saveFile}
@@ -2018,6 +2087,7 @@
           />
           {#if comparePickerPath === filePath && diffTarget?.kind === 'single'}
             <FileComparePicker
+              bind:this={comparePicker}
               path={filePath}
               against={diffTarget.commitId}
               onclose={() => comparePickerPath = null}
@@ -2056,6 +2126,7 @@
 
 {#snippet annotationComposer()}
   <AnnotationBubble
+    bind:this={commentBubble}
     inline
     bind:open={annBubble.open}
     bind:draft={annBubble.draft}
@@ -2065,11 +2136,13 @@
     onresolve={annBubble.editing ? resolveAnnotation : undefined}
     ondelete={annBubble.editing ? () => annotations.remove(annBubble.editing!.id) : undefined}
     onclose={() => { annBubble.editing = null; annBubble.lineContext = null }}
+    confirmClose={confirmCloseAnnotation}
   />
 {/snippet}
 
 {#if !composerInline}
   <AnnotationBubble
+    bind:this={commentBubble}
     bind:open={annBubble.open}
     bind:draft={annBubble.draft}
     x={annBubble.x}
@@ -2080,6 +2153,7 @@
     onresolve={annBubble.editing ? resolveAnnotation : undefined}
     ondelete={annBubble.editing ? () => annotations.remove(annBubble.editing!.id) : undefined}
     onclose={() => { annBubble.editing = null; annBubble.lineContext = null }}
+    confirmClose={confirmCloseAnnotation}
   />
 {/if}
 

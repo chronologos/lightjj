@@ -80,7 +80,7 @@
   import { withRenameSources } from './lib/diff-parser'
   import { apiErrorCode } from './lib/api-error'
   import { notUtf8Message } from './lib/eol'
-  import { createUnsaved, provideUnsaved } from './lib/unsaved'
+  import { createUnsaved, provideUnsaved, type UnsavedHandle } from './lib/unsaved'
   import { hunkKey, fileSelectionState, planHunkSpec, resolvePlan, normalizeFileType } from './lib/hunk-apply'
   import type { PaletteCommand } from './lib/CommandPalette.svelte'
   import StatusBar from './lib/StatusBar.svelte'
@@ -101,7 +101,7 @@
   import { executeKeepPlan, splitIdentity, squashDivergent, abandonMutable, type DivergenceActionResult } from './lib/divergence-actions'
   import { createRebaseMode, createSquashMode, createSplitMode, createMegamergeMode, createDivergenceMode, createFileSelection, targetModeLabel, type ModeKind } from './lib/modes.svelte'
   import { planRecoverAll, recoverAllMessage } from './lib/workspace-recovery'
-  import { routeKeydown, type ActiveView } from './lib/keyboard-gate'
+  import { routeKeydown, isChord, type ActiveView } from './lib/keyboard-gate'
   import { computeSlide, type SlideDir } from './lib/slide'
   import { createLoader } from './lib/loader.svelte'
   import { createOpSync, type OpSyncOptions } from './lib/op-sync.svelte'
@@ -175,7 +175,10 @@
   // targetId, and the editor is visible only while that revision is selected — so
   // no refresh, filter or agent navigate can re-bind a draft to another revision.
   // A dirty draft survives navigation (it reappears when you come back).
-  interface DescEdit { kind: 'describe' | 'commit'; targetId: string; prefill: string; draft: string; focus: boolean; hiddenNoted?: boolean }
+  // baseCommitId: the commit the prefill was read from, sent with the save so
+  // a description changed outside meanwhile is refused instead of overwritten.
+  // Cleared by that refusal: the next save overwrites (FileEditor's rule).
+  interface DescEdit { kind: 'describe' | 'commit'; targetId: string; prefill: string; draft: string; focus: boolean; hiddenNoted?: boolean; baseCommitId?: string }
   let descEdit = $state<DescEdit | null>(null)
   const descEditDirty = () => descEdit !== null && descEdit.draft !== descEdit.prefill
 
@@ -222,7 +225,12 @@
   // Each loader owns its value, loading flag, and race-condition-safe generation
   // counter. See loader.svelte.ts for semantics. Aliases below preserve existing
   // names for backward-compatible reads throughout the component + templates.
-  const log = createLoader((revset?: string) => api.log(revset), [] as LogEntry[], showError)
+  // `landed` records where focus was when the response came back, just before
+  // the loader applies it: loadLog's blur rule needs the focus the reload's own
+  // render moved, not what moved while the request was out.
+  const log = createLoader(async (revset: string | undefined, landed: { focus: Element | null }) => {
+    try { return await api.log(revset) } finally { landed.focus = document.activeElement }
+  }, [] as LogEntry[], showError)
   // The displayed diff/files/description live in revision-navigator.svelte.ts.
   const nav = createRevisionNavigator({ onError: showError, onSettled: prefetchNeighbour })
   // True while loadLog left the diff on a revision that is no longer in the graph
@@ -241,7 +249,6 @@
   function cancelDescEdit() {
     if (descUnsaved.confirmDiscard()) descEdit = null
   }
-  unsaved.register({ label: () => docFilePath ?? 'the document', lostOn: 'view', dirty: () => docSession?.dirty ?? false })
   $effect(() => {
     const onUnload = (e: BeforeUnloadEvent) => { if (unsaved.any('tab')) e.preventDefault() }
     addEventListener('beforeunload', onUnload)
@@ -336,8 +343,10 @@
   })
 
   // The panel lives in the log view; the graph badge is clickable from branches.
+  // It takes the diff's place, unmounting every editor there, so it asks first.
   function openDivergence(changeId: string) {
-    if (activeView !== 'log') switchToLogView()
+    if (activeView !== 'log' && !goLog()) return
+    if (!unsaved.confirmDiscard('selection')) return
     divergence.enter(changeId)
   }
 
@@ -416,7 +425,10 @@
   let bookmarkInputTarget: string | null = null
   // `/` in rebase/squash mode → type a destination (off-revset bookmark or
   // change_id) instead of j/k cursor. Submit calls executeRebase/Squash
-  // directly with the typed value; no state survives close.
+  // directly with the typed value; no state survives close. A modal like
+  // BookmarkInput (otherModalOpen, closeModals, closeUnfocusedModal): once
+  // focus leaves it, keys must not reach the mode beneath — Enter would run
+  // the mode onto the cursor row, not the destination being typed.
   let destInputOpen: boolean = $state(false)
   let gitModalOpen: boolean = $state(false)
   let configModalOpen: boolean = $state(false)
@@ -525,17 +537,48 @@
   // Add-comment bubble state. AnnotationBubble is annotation-coupled (severity
   // select, lineContext, Annotation type) so doc-mode uses a small dedicated
   // input. {x,y} are viewport coords (DocView emits view.coordsAtPos result).
-  let docCommentDraft = $state<{ from: number; to: number; x: number; y: number } | null>(null)
+  // The range it comments on lives in the session (`commentRange`), which maps
+  // it through edits and drops it on reload.
+  let docCommentDraft = $state<{ x: number; y: number } | null>(null)
   let docCommentDraftBody = $state('')
   let docCommentDraftEl: HTMLTextAreaElement | undefined = $state()
   $effect(() => {
     if (docCommentDraft) tick().then(() => docCommentDraftEl?.focus())
   })
 
+  // Doc mode's two edit buffers register for as long as each exists: the
+  // document for its session, the comment box for each opening. A registration
+  // that outlived its buffer kept the registry's "the user agreed to discard"
+  // mark, so after one accepted prompt every later session closed unasked.
+  let docUnsaved: UnsavedHandle | null = null
+  $effect(() => {
+    const s = docSession
+    if (!s) return
+    const h = unsaved.register({ label: () => docFilePath ?? 'the document', lostOn: 'view', dirty: () => s.dirty })
+    docUnsaved = h
+    return () => { h.dispose(); if (docUnsaved === h) docUnsaved = null }
+  })
+  let docCommentUnsaved: UnsavedHandle | null = null
+  $effect(() => {
+    if (!docCommentDraft) return
+    const h = unsaved.register({ label: () => 'the doc comment', lostOn: 'view', dirty: () => docCommentDraftBody.trim() !== '' })
+    docCommentUnsaved = h
+    return () => { h.dispose(); if (docCommentUnsaved === h) docCommentUnsaved = null }
+  })
+  /** Every way out of the comment box short of Add (Cancel, Escape in it or
+   *  elsewhere in doc mode, a new selection's 💬 Comment) asks before dropping
+   *  typed text. False = kept. */
+  function cancelDocComment(): boolean {
+    if (docCommentUnsaved && !docCommentUnsaved.confirmDiscard()) return false
+    docCommentDraft = null
+    return true
+  }
+
   function submitDocComment() {
     const body = docCommentDraftBody.trim()
-    if (!body || !docCommentDraft || !docSession) return
-    void docSession.addComment(docCommentDraft.from, docCommentDraft.to, body)
+    const range = docSession?.commentRange
+    if (!body || !docCommentDraft || !docSession || !range) return
+    void docSession.addComment(range.from, range.to, body)
     docCommentDraft = null
   }
 
@@ -565,6 +608,10 @@
 
   async function handleDocReload() {
     if (!docSession) return
+    // Reloading replaces the document: its unsaved edits go, and so does the
+    // comment box, whose range points into the old text.
+    if (!unsaved.confirmDiscardOf([docUnsaved, docCommentUnsaved])) return
+    docCommentDraft = null
     await docSession.reload()
     docStale = false
   }
@@ -658,7 +705,7 @@
   // the keyboard and op-sync behind something the user can't see or close.
   let divergenceOpen = $derived(divergence.active && activeView === 'log')
   // Every modal but the divergence panel, which can sit beneath one of them.
-  let otherModalOpen = $derived(paletteOpen || bookmarkModalOpen || bookmarkInputOpen || gitModalOpen || configModalOpen || !!contextMenu || welcomeOpen || !!fileHistoryPath || !!fileTree)
+  let otherModalOpen = $derived(paletteOpen || bookmarkModalOpen || bookmarkInputOpen || destInputOpen || gitModalOpen || configModalOpen || !!contextMenu || welcomeOpen || !!fileHistoryPath || !!fileTree)
   let anyModalOpen = $derived(otherModalOpen || divergenceOpen)
   let inlineMode = $derived(rebase.active || squash.active || split.active || megamerge.active)
   // Which mode (if any). `inlineMode` answers "is ANY mode active?" for
@@ -667,6 +714,9 @@
   // previously read `inlineMode` and conflated these.
   let activeInlineMode = $derived(rebase.active ? rebase : squash.active ? squash : split.active ? split : megamerge.active ? megamerge : null)
   let diffFrozen = $derived(activeInlineMode ? !activeInlineMode.diffFollows : false)
+  // The destination picker belongs to the mode it types for, so whatever ends
+  // the mode closes it too, not only cancelInlineModes.
+  $effect(() => { if (!activeInlineMode) destInputOpen = false })
   let conflictCount = $derived(changedFiles.filter(f => f.conflict).length)
 
   // Mutation lock — prevents queuing ops against stale/changing state.
@@ -1386,12 +1436,17 @@
     const run = ++logRunGen
 
     const filter = revsetFilter
-    const focusedBefore = document.activeElement
-    const ok = await log.load(filter || undefined)
+    const landed = { focus: null as Element | null }
+    const ok = await log.load(filter || undefined, landed)
     if (ok) appliedRevset = filter
-    // Only focus that LANDED on an input during the reload. Blurring one the user
-    // was already in (an empty commit message) turns their typing into hotkeys.
-    if (document.activeElement !== focusedBefore) blurActiveInput()
+    // Only focus the reload's own re-render moved onto an empty input: from the
+    // response to here only microtasks run (among them the apply and its
+    // render), never a user event, so the user can't be the cause. Focus that moved while the request was out
+    // belongs to the user, whenever the press behind it came — `/` into the
+    // destination picker or the revset input, a click into a field, or the
+    // describe editor that `e` opens once its text arrives. Blurring it turns
+    // their typing into hotkeys (in a rebase, Enter runs onto the cursor row).
+    if (document.activeElement !== landed.focus) blurActiveInput()
     if (!ok) {
       // Superseded or errored — don't post-process stale state. One exception:
       // the ERRORED widen reload of a `?change=` locate (an ambiguous short
@@ -2101,13 +2156,24 @@
     runMutation(() => api.newRevision(revs), msg, { after: clearChecks })
   }
 
+  /** A save refused because the description changed outside since the editor
+   *  opened (409 content_changed): keep the draft and say so; the next save
+   *  overwrites. True when handled. */
+  function descriptionChangedOutside(e: unknown, targetId: string, notDone: string): boolean {
+    if (apiErrorCode(e) !== 'content_changed' || descEdit?.targetId !== targetId) return false
+    descEdit.baseCommitId = undefined
+    const msg = e instanceof Error ? e.message : String(e)
+    setMessage({ kind: 'warning', text: `${notDone} — ${msg}. Your text is still here; save again to overwrite it (the other version stays in jj evolog).` })
+    return true
+  }
+
   async function handleDescribe() {
     if (!descEdit) return
-    const { targetId, draft } = descEdit
+    const { targetId, draft, baseCommitId } = descEdit
     const cid = selectedRevision?.commit.commit_id
     return withMutation(async () => {
       try {
-        const result = await api.describe(targetId, draft)
+        const result = await api.describe(targetId, draft, baseCommitId)
         setMessage(mutationMessage(`Updated description for ${targetId.slice(0, 8)}`, result))
         // Only poke the loader if selection unchanged — otherwise we'd write
         // the old revision's draft into the new selection's description loader.
@@ -2119,8 +2185,13 @@
           else descEdit.prefill = draft
         }
         await logSync.refresh()
+        // Still open (keystrokes landed during the save): its base is now the
+        // rewritten commit, whose description is the one just saved.
+        if (descEdit?.targetId === targetId) {
+          descEdit.baseCommitId = revisions.find(r => effectiveId(r.commit) === targetId)?.commit.commit_id
+        }
       } catch (e) {
-        showError(e)
+        if (!descriptionChangedOutside(e, targetId, 'Not saved')) showError(e)
       }
     })
   }
@@ -2154,7 +2225,7 @@
     if (descEdit && descEdit.targetId !== targetId && descEditDirty()) {
       setMessage({ kind: 'warning', text: `Discarded unsaved description draft for ${descEdit.targetId.slice(0, 8)}`, details: descEdit.draft })
     }
-    descEdit = { kind, targetId, prefill, draft: prefill, focus: true }
+    descEdit = { kind, targetId, prefill, draft: prefill, focus: true, baseCommitId: row.commit.commit_id }
     focusDescEditor()
   }
 
@@ -2183,7 +2254,7 @@
 
   async function executeCommit() {
     if (!descEdit) return
-    const { targetId, draft } = descEdit
+    const { targetId, draft, baseCommitId } = descEdit
     // @ moved while the editor was open (CLI `jj edit`, agent): committing now
     // would commit a different change with this message.
     if (!workingCopyEntry || effectiveId(workingCopyEntry.commit) !== targetId) {
@@ -2192,12 +2263,12 @@
     }
     return withMutation(async () => {
       try {
-        const result = await api.commit(draft)
+        const result = await api.commit(draft, baseCommitId)
         setMessage(mutationMessage('Committed working copy', result))
         if (descEdit?.targetId === targetId) descEdit = null
         await logSync.refresh()
       } catch (e) {
-        showError(e)
+        if (!descriptionChangedOutside(e, targetId, 'Not committed')) showError(e)
       }
     })
   }
@@ -2843,6 +2914,7 @@
     paletteOpen = false
     bookmarkModalOpen = false
     bookmarkInputOpen = false
+    destInputOpen = false
     gitModalOpen = false
     configModalOpen = false
     contextMenu = null
@@ -2860,7 +2932,6 @@
     fileSel.clear()
     selectedHunks.clear()
     hunkCursor = 0
-    destInputOpen = false
     // Restore focus to the revision list so j/k keys work immediately
     blurActiveInput()
   }
@@ -2879,6 +2950,7 @@
     else if (gitModalOpen) gitModalOpen = false
     else if (bookmarkModalOpen) bookmarkModalOpen = false
     else if (bookmarkInputOpen) bookmarkInputOpen = false
+    else if (destInputOpen) destInputOpen = false
     else if (welcomeOpen) dismissWelcome()
     else if (divergenceOpen && !otherModalOpen) divergence.cancel()
     else return false
@@ -3070,7 +3142,7 @@
     routeKeydown(
       {
         key: e.key,
-        hasModifier: e.metaKey || e.ctrlKey,
+        hasModifier: isChord(e),
         inInput: isInInput(target),
         defaultPrevented: e.defaultPrevented,
         fileHistoryOpen: !!fileHistoryPath || !!fileTree, // the overlay-delegate slot
@@ -3080,6 +3152,11 @@
       },
       {
         globalOverrides: () => handleGlobalOverrides(e),
+        diffLayerEscape: () => {
+          if (!closeDiffLayer()) return false
+          e.preventDefault()
+          return true
+        },
         inlineCommit: () => handleInlineCommit(e, target),
         diffScroll: () => handleDiffScroll(e),
         delegateFileHistory: () => {
@@ -3105,7 +3182,14 @@
           if (conflictQueueRef?.handleKeydown(e)) { e.preventDefault(); return true }
           return false
         },
-        docEscape: () => { closeDocView(); e.preventDefault() },
+        // One Escape closes one layer: an open comment box, then the agent
+        // hint, then doc mode.
+        docEscape: () => {
+          if (docCommentDraft) cancelDocComment()
+          else if (docAgentPopover) docAgentPopover = false
+          else closeDocView()
+          e.preventDefault()
+        },
         docKeys: () => {
           if (e.key === '}' || e.key === '{') {
             e.preventDefault()
@@ -3123,7 +3207,8 @@
     )
   }
 
-  // Cmd+K / Cmd+F — fire regardless of input focus, mode, or open modals.
+  // Cmd+K fires regardless of input focus, mode, or open modals; Cmd+F
+  // regardless of input focus or mode, but never behind a modal.
   function handleGlobalOverrides(e: KeyboardEvent): boolean {
     if (!(e.metaKey || e.ctrlKey)) return false
     if (e.key === 'k') {
@@ -3133,12 +3218,13 @@
       openPalette()
       return true
     }
-    // Gate preventDefault on diffPanelRef + !overlay — otherwise branches view
-    // eats the browser's native find shortcut without opening any search UI,
-    // and file-history overlay would open DiffPanel's search BEHIND itself
-    // (bug_030 — steals focus, invisible input). Falling through to native
-    // Cmd+F lets the user search the overlay's visible diff text.
-    if (e.key === 'f' && diffPanelRef && !fileHistoryPath && !fileTree) {
+    // Gate preventDefault on diffPanelRef + !anyModalOpen — otherwise branches
+    // view eats the browser's native find shortcut without opening any search
+    // UI, and a modal or overlay (bookmark/git/config dialog, palette, file
+    // history, file tree…) would open DiffPanel's search BEHIND itself and
+    // move focus into it (bug_030): typing then leaves the dialog. Falling
+    // through to native Cmd+F lets the user search what's on screen.
+    if (e.key === 'f' && diffPanelRef && !anyModalOpen) {
       e.preventDefault()
       diffPanelRef.openSearch()
       return true
@@ -3256,17 +3342,35 @@
     return false
   }
 
+  // Escape for the layers drawn in the diff panel, topmost first. Each closes
+  // itself on Escape only while it holds focus, and a click on a graph row or
+  // the diff moves focus out, so App closes the one that lost it. They sit
+  // above an inline mode and above handleEscapeStack's drawers and checks
+  // (routeKeydown's diffLayerEscape runs before both). The description editor
+  // and the review comment ask first when text was typed. Every check here is
+  // false unless its layer is rendered (DiffPanel is mounted only in the log
+  // view), so a flag that outlives its markup never takes an Escape.
+  function closeDiffLayer(): boolean {
+    if (descEditVisible) { cancelDescEdit(); return true }
+    if (!diffPanelRef) return false
+    return diffPanelRef.closeCommentComposer()
+      // The compare picker (file header → Compare to…).
+      || diffPanelRef.closeComparePicker()
+      // Ctrl/⌘+F's results list: a click on a result moves focus to the row.
+      || diffPanelRef.closeSearchList()
+  }
+
   // Escape backs out of the most-nested thing. Priority stack:
-  // inline modes (handled in handleInlineCommit) > description editor >
+  // diff-panel layers (closeDiffLayer, via routeKeydown's diffLayerEscape) >
+  // inline modes (handleInlineCommit) > oplog/evolog drawers >
   // checked revisions > message-expand > message > nothing.
   function handleEscapeStack(): void {
-    if (descEditVisible) cancelDescEdit()
     // Oplog/Evolog are bottom DRAWERS opened by 4/5 (or O/E). Their own panels
     // close on Escape only while focused; opening via the shortcut leaves focus
     // on the graph, so an App-level Escape fallback is needed — otherwise a
     // keyboard-opened drawer can only be dismissed by re-pressing its toggle
     // (a soft trap; caught by the e2e escapeUnwindsLayers property).
-    else if (oplogOpen || evologOpen) { oplogOpen = false; evologOpen = false }
+    if (oplogOpen || evologOpen) { oplogOpen = false; evologOpen = false }
     else if (checkedRevisions.size > 0) clearChecksAndReload()
     else if (messageExpanded) messageExpanded = false
     else if (message) dismissMessage()
@@ -3986,7 +4090,9 @@
                     focusedComment={docFocusedComment}
                     onsave={handleDocCommit}
                     onaddcomment={(from, to, x, y) => {
-                      docCommentDraft = { from, to, x, y }
+                      if (!cancelDocComment()) return
+                      docSession?.setCommentRange(from, to)
+                      docCommentDraft = { x, y }
                       docCommentDraftBody = ''
                     }}
                   />
@@ -4020,13 +4126,14 @@
                   placeholder="Comment… (⌘Enter to add)"
                   onkeydown={(e) => {
                     e.stopPropagation()
-                    if (e.key === 'Escape') { docCommentDraft = null }
+                    if (e.key === 'Escape') cancelDocComment()
                     else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); submitDocComment() }
                   }}
                 ></textarea>
                 <div class="doc-comment-bubble-actions">
-                  <button class="btn" onclick={() => docCommentDraft = null}>Cancel</button>
-                  <button class="btn btn-primary" disabled={!docCommentDraftBody.trim()} onclick={submitDocComment}>Add</button>
+                  <button class="btn" onclick={cancelDocComment}>Cancel</button>
+                  {#if !docSession.commentRange}<span class="placeholder-text">The selected text was deleted.</span>{/if}
+                  <button class="btn btn-primary" disabled={!docCommentDraftBody.trim() || !docSession.commentRange} onclick={submitDocComment}>Add</button>
                 </div>
               </div>
             {/if}
@@ -4090,7 +4197,7 @@
                 oncanceldescribe={cancelDescEdit}
                 ondraftchange={(v) => { if (descEdit) descEdit.draft = v }}
                 onbookmarkclick={openBookmarkModal}
-                onresolveDivergence={() => { if (selectedRevision) divergence.enter(selectedRevision.commit.change_id) }}
+                onresolveDivergence={() => { if (selectedRevision) openDivergence(selectedRevision.commit.change_id) }}
                 oneditparents={() => enterMegamergeMode()}
                 onbrowsefiles={openFileTree}
               />

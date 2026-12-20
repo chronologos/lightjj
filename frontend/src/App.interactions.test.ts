@@ -6,7 +6,7 @@
 // Covers the keyboard-gate.ts ORDER invariants from the App side, not just
 // the routeKeydown unit. Bombadil stays for SSE/tab-remount/real-jj e2e.
 
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, vi, beforeAll, beforeEach, afterAll, afterEach } from 'vitest'
 import { render, fireEvent, cleanup } from '@testing-library/svelte'
 
 // Partial mock: pure helpers (effectiveId, diffTargetKey, multiRevset, etc.)
@@ -28,7 +28,7 @@ vi.stubGlobal('fetch', async () => new Response(null, { status: 204 }))
 import App from './App.svelte'
 import {
   resetMockApi, calls, triggerNavigate, triggerStale,
-  setFixtures, defaultFixtures, mkRevision, setLogHandler, setEvologHandler, setMutationError, setApiDelay, mkInfo, mkFileChange,
+  setFixtures, defaultFixtures, mkRevision, setLogHandler, setEvologHandler, setMutationError, setApiDelay, setApiHandler, mkInfo, mkFileChange,
 } from './testutil/mock-api'
 import type { LogEntry } from './lib/api'
 import { waitFor } from './testutil/wait-for'
@@ -846,7 +846,33 @@ describe('App write targets', () => {
     await type('new text')
     await save()
     await waitFor(() => writes().length === 1)
-    expect(writes()[0]).toEqual({ method: 'describe', args: ['cmid', 'new text'] })
+    expect(writes()[0]).toEqual({ method: 'describe', args: ['cmid', 'new text', 'kmid'] })
+  })
+
+  // The save carries the commit the editor read its text from, and the server
+  // refuses it (409 content_changed) when the description changed outside since
+  // (CLI, agent, another tab). Found with jj describe run while the editor was
+  // open: the outside text was overwritten without a word.
+  it.each([
+    ['describe', 'Not saved', async () => { await draftOnCmid() }, ['cmid', 'DRAFT']],
+    ['commit', 'Not committed', async () => {
+      await mountApp()
+      await press('c')
+      await waitFor(() => editor() !== null)
+      await type('DRAFT')
+    }, ['DRAFT']],
+  ] as const)('%s refused for an outside change keeps the draft; the next save overwrites', async (method, notDone, open, args) => {
+    setMutationError(method, new ApiError('the description of x changed since you opened it', 409, 'content_changed'))
+    await open()
+    const base = method === 'describe' ? 'kmid' : 'kwc'
+    await save()
+    await waitFor(() => qs('.message-text')?.textContent?.includes(notDone) === true)
+    expect(qs('.message-text')!.textContent).toContain('save again to overwrite')
+    expect(editor()!.value).toBe('DRAFT')
+    expect(writes()).toEqual([{ method, args: [...args, base] }])
+    await save()
+    await waitFor(() => writes().length === 2)
+    expect(writes()[1]).toEqual({ method, args: [...args, undefined] })
   })
 
   it("'c' off @ opens the commit editor on @, with @'s own description", async () => {
@@ -913,7 +939,7 @@ describe('App write targets', () => {
     expect(document.activeElement).not.toBe(editor()) // j/k onto it stays j/k
     await save()
     await waitFor(() => writes().length === 1)
-    expect(writes()[0]).toEqual({ method: 'describe', args: ['cmid', 'DRAFT'] })
+    expect(writes()[0]).toEqual({ method: 'describe', args: ['cmid', 'DRAFT', 'kmid'] })
   })
 
   it('agent navigate is refused while a description is being edited', async () => {
@@ -1337,6 +1363,188 @@ describe('App unsaved edits', () => {
     })
   })
 
+  // The review-comment composer (Alt+click a diff line). Its text used to go
+  // with no question on Escape, ×, j or a row click — found by the E2E fuzz.
+  describe('review comment', () => {
+    const TWO = 'diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -1,2 +1,2 @@\n-a\n-c\n+bee\n+dee\n'
+    const bubble = () => qs('.annotation-bubble') as HTMLElement | null
+    const ta = () => (bubble()?.querySelector('textarea') ?? null) as HTMLTextAreaElement | null
+    const cancelButton = () => [...bubble()!.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Cancel')!
+    const line = (t: string) => [...document.querySelectorAll('.diff-line')].find(l => l.textContent?.includes(t))!
+    async function openComposer(typed = 'half a thought') {
+      const f = defaultFixtures()
+      setFixtures({ diffs: { ...f.diffs, kwc: TWO }, files: { ...f.files, kwc: [mkFileChange({ path: 'x.ts' })] } })
+      await mountApp()
+      await waitFor(() => qs('.diff-line') !== null && line('bee') !== undefined)
+      await fireEvent.click(line('bee'), { altKey: true })
+      await waitFor(() => ta() !== null)
+      if (typed !== '') await fireEvent.input(ta()!, { target: { value: typed } })
+    }
+    const exits: [string, () => Promise<unknown>][] = [
+      ['j', () => press('j')],
+      ['row click', () => fireEvent.click(row(1))],
+      ['Escape in it', () => fireEvent.keyDown(ta()!, { key: 'Escape' })],
+      ['Escape after focus left it', () => { (document.activeElement as HTMLElement | null)?.blur(); return press('Escape') }],
+      ['the × button', () => fireEvent.click(bubble()!.querySelector('.close-btn')!)],
+      ['the Cancel button', () => fireEvent.click(cancelButton())],
+      ['a comment on another line', () => fireEvent.click(line('dee'), { altKey: true })],
+    ]
+
+    it.each(exits)('%s: declining keeps the comment and the selection', async (_, exit) => {
+      await openComposer()
+      await exit()
+      await sleep(60)
+      expect(confirmSpy).toHaveBeenCalledTimes(1)
+      expect(confirmSpy).toHaveBeenCalledWith('Discard unsaved changes to the review comment?')
+      expect(ta()?.value).toBe('half a thought')
+      expect(selectedEntry()).toBe('0')
+    })
+
+    it.each(exits)('%s: an empty composer goes without asking', async (_, exit) => {
+      await openComposer('')
+      await exit()
+      await sleep(60)
+      expect(confirmSpy).not.toHaveBeenCalled()
+    })
+
+    // Its own Escape works only while it has focus. After a click on a row or
+    // the diff, Escape reached nothing and the composer stayed until × or Cancel.
+    it('Escape after focus has left it closes the composer, and not the drawer beneath', async () => {
+      await openComposer('')
+      ;(document.activeElement as HTMLElement | null)?.blur()
+      await press('4')
+      await waitFor(() => qs('.oplog-content') !== null)
+      await press('Escape')
+      await waitFor(() => bubble() === null)
+      expect(qs('.oplog-content')).not.toBeNull() // one Escape, one layer
+      await press('Escape')
+      await waitFor(() => qs('.oplog-content') === null)
+    })
+
+    it('accepting j moves on and drops the comment', async () => {
+      confirmSpy.mockReturnValue(true as never)
+      await openComposer()
+      await press('j')
+      await waitFor(() => selectedEntry() === '1')
+      await waitFor(() => ta() === null) // once revision 1's diff replaces the panel
+      // and the next opening starts clean: nothing left registered as dirty
+      confirmSpy.mockClear()
+      await fireEvent.click(row(0))
+      await waitFor(() => selectedEntry() === '0')
+      expect(confirmSpy).not.toHaveBeenCalled()
+    })
+
+    it('saving it asks nothing', async () => {
+      await openComposer()
+      await fireEvent.keyDown(ta()!, { key: 'Enter', ctrlKey: true })
+      await waitFor(() => ta() === null)
+      await fireEvent.click(row(1))
+      await waitFor(() => selectedEntry() === '1')
+      expect(confirmSpy).not.toHaveBeenCalled()
+    })
+  })
+
+  // The divergence panel takes the diff's place, so opening it unmounts every
+  // editor there. All three ways in used to drop a dirty editor without asking.
+  describe('opening the divergence panel', () => {
+    const panel = () => qs('.divergence-panel')
+    /** Editor open on a divergent working copy: rows 0 (kwc, @) and 1 (kwc2). */
+    async function openDivergentEditor(dirty = true) {
+      const f = defaultFixtures()
+      setFixtures({
+        revisions: [
+          mkRevision({ change_id: 'cwc', commit_id: 'kwc', is_working_copy: true, divergent: true, parent_ids: ['kmid'] }),
+          mkRevision({ change_id: 'cwc', commit_id: 'kwc2', divergent: true, parent_ids: ['kmid'] }),
+          f.revisions[1], f.revisions[2]],
+        diffs: { ...f.diffs, kwc: DIFF }, files: { ...f.files, kwc: [mkFileChange({ path: 'x.ts' })] },
+      })
+      render(App)
+      await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 4)
+      await waitFor(() => [...document.querySelectorAll('.diff-file button')].some(b => b.textContent?.trim() === 'Edit'))
+      await fireEvent.click([...document.querySelectorAll('.diff-file button')].find(b => b.textContent?.trim() === 'Edit')!)
+      await waitFor(() => cm() !== null)
+      if (dirty) EditorView.findFromDOM(cm()!)!.dispatch({ changes: { from: 0, insert: 'MINE' } })
+    }
+    const ways: [string, () => Promise<unknown>][] = [
+      ['row context menu → Resolve divergence', async () => {
+        await fireEvent.contextMenu(row(0))
+        await waitFor(() => qs('.ctx-item') !== null)
+        await fireEvent.click([...document.querySelectorAll('.ctx-item')].find(b => b.textContent?.includes('Resolve divergence'))!)
+      }],
+      ['the graph badge', () => fireEvent.click(row(0).querySelector('.alert-badge-click')!)],
+      ['the header button', () => fireEvent.click(qs('button[title="Resolve divergent commit"]')!)],
+    ]
+
+    it.each(ways)('%s: declining keeps the editor, its text and the diff', async (_, open) => {
+      await openDivergentEditor()
+      const el = cm()
+      await open()
+      await sleep(60)
+      expect(confirmSpy).toHaveBeenCalledTimes(1)
+      expect(confirmSpy).toHaveBeenCalledWith('Discard unsaved changes to x.ts?')
+      expect(panel()).toBeNull()
+      expect(cm()).toBe(el)
+      expect(text()).toBe('MINE')
+      expect(selectedEntry()).toBe('0')
+    })
+
+    it.each(ways)('%s: accepting opens the panel, asking once', async (_, open) => {
+      confirmSpy.mockReturnValue(true as never)
+      await openDivergentEditor()
+      await open()
+      await waitFor(() => panel() !== null)
+      expect(cm()).toBeNull()
+      expect(confirmSpy).toHaveBeenCalledTimes(1)
+    })
+
+    it.each(ways)('%s: an untouched editor opens the panel without asking', async (_, open) => {
+      await openDivergentEditor(false)
+      await open()
+      await waitFor(() => panel() !== null)
+      expect(confirmSpy).not.toHaveBeenCalled()
+    })
+
+    // The review-comment composer is a 'selection' buffer too, so the same
+    // guard covers it; this pins that.
+    it.each(ways)('%s: a typed review comment is asked about too', async (_, open) => {
+      const TWO = 'diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -1,2 +1,2 @@\n-a\n-c\n+bee\n+dee\n'
+      const f = defaultFixtures()
+      setFixtures({
+        revisions: [
+          mkRevision({ change_id: 'cwc', commit_id: 'kwc', is_working_copy: true, divergent: true, parent_ids: ['kmid'] }),
+          mkRevision({ change_id: 'cwc', commit_id: 'kwc2', divergent: true, parent_ids: ['kmid'] }),
+          f.revisions[1], f.revisions[2]],
+        diffs: { ...f.diffs, kwc: TWO }, files: { ...f.files, kwc: [mkFileChange({ path: 'x.ts' })] },
+      })
+      render(App)
+      const line = (t: string) => [...document.querySelectorAll('.diff-line')].find(l => l.textContent?.includes(t))
+      await waitFor(() => line('bee') !== undefined)
+      await fireEvent.click(line('bee')!, { altKey: true })
+      const ta = () => qs('.annotation-bubble textarea') as HTMLTextAreaElement | null
+      await waitFor(() => ta() !== null)
+      await fireEvent.input(ta()!, { target: { value: 'half a thought' } })
+      await open()
+      await sleep(60)
+      expect(confirmSpy).toHaveBeenCalledTimes(1)
+      expect(confirmSpy).toHaveBeenCalledWith('Discard unsaved changes to the review comment?')
+      expect(panel()).toBeNull()
+      expect(ta()?.value).toBe('half a thought')
+    })
+
+    // The badge selects its row first; a declined selection stops it there
+    // rather than asking a second time.
+    it("another row's badge: declining asks once and keeps everything", async () => {
+      await openDivergentEditor()
+      const el = cm()
+      await fireEvent.click(row(1).querySelector('.alert-badge-click')!)
+      await sleep(60)
+      expect(confirmSpy).toHaveBeenCalledTimes(1)
+      expect(panel()).toBeNull()
+      expect(cm()).toBe(el)
+      expect(selectedEntry()).toBe('0')
+    })
+  })
+
   it('a saved editor does not prompt afterwards', async () => {
     await openEditor()
     await fireEvent.click([...document.querySelectorAll('.diff-file button')].find(b => b.textContent?.trim() === 'Save')!)
@@ -1378,6 +1586,82 @@ describe('App revset input', () => {
     await waitFor(() => logArgs().length === 2)
     await sleep(30)
     expect(document.activeElement).toBe(ta)
+  })
+
+  // A reload in flight when `/` opens the rebase destination picker: the
+  // picker's input is empty when the log lands, and blurring it sent the next
+  // keys to the mode (`a` flipped it to insert-after, Enter rebased onto the
+  // cursor row instead of the destination being typed).
+  it('a reload that lands after `/` opened the destination picker leaves focus in it', async () => {
+    await mountApp()
+    let land!: () => void
+    setLogHandler(() => new Promise(r => { land = () => r(defaultFixtures().revisions) }))
+    triggerStale('op-bg3')
+    await waitFor(() => logArgs().length === 2)
+    await press('R')
+    await waitFor(() => qs('.statusbar.rebase-active') !== null)
+    await press('/')
+    const picker = () => qs('.bm-set-input') as HTMLInputElement | null
+    await waitFor(() => picker() !== null && document.activeElement === picker())
+    land()
+    await sleep(30)
+    expect(document.activeElement).toBe(picker())
+    await fireEvent.keyDown(picker()!, { key: 'Escape' })
+    await waitFor(() => picker() === null)
+    expect(qs('.statusbar.rebase-active')).not.toBeNull()
+    expect(calls.some(c => c.method === 'rebase')).toBe(false)
+  })
+
+  // The press (`e`) comes BEFORE the reload starts, and the editor takes focus
+  // only once the description arrives, while the reload is out. No press falls
+  // inside the reload, yet the focus is the user's: blurring the empty
+  // textarea turned what they typed next into single-key shortcuts.
+  it('a reload keeps focus that a key pressed before it moved while it was out', async () => {
+    await mountApp()
+    let giveDesc!: () => void
+    setApiHandler('description', () => new Promise(r => { giveDesc = () => r({ description: '' }) }))
+    await press('e')
+    await waitFor(() => giveDesc !== undefined)
+    let land!: () => void
+    setLogHandler(() => new Promise(r => { land = () => r(defaultFixtures().revisions) }))
+    triggerStale('op-bg4')
+    await waitFor(() => land !== undefined)
+    giveDesc()
+    const ta = () => qs('.desc-editor textarea')
+    await waitFor(() => ta() !== null && document.activeElement === ta())
+    land()
+    await sleep(30)
+    expect(document.activeElement).toBe(ta())
+  })
+
+  // What the blur is for: a re-render that leaves focus on an input (the
+  // revset input after a mutation, 3bb369b) silently swallows every shortcut.
+  // Stand-in for such a render: the input takes focus synchronously while
+  // Svelte removes the dropped third row, inside the reload's own flush.
+  it('a reload still drops focus that its own render moved onto an empty input', async () => {
+    await mountApp()
+    const [a, b] = defaultFixtures().revisions
+    setLogHandler(() => Promise.resolve([a, b]))
+    const rows = () => document.querySelectorAll('.graph-row.node-row').length
+    const remove = Element.prototype.remove
+    let focused = false
+    const spy = vi.spyOn(Element.prototype, 'remove').mockImplementation(function (this: Element) {
+      const wasRow = this.matches('.graph-row.node-row') || this.querySelector('.graph-row.node-row') !== null
+      remove.call(this)
+      if (wasRow && !focused) {
+        focused = true
+        input().focus()
+      }
+    })
+    try {
+      triggerStale('op-bg5')
+      await waitFor(() => rows() === 2)
+      await sleep(30)
+    } finally {
+      spy.mockRestore()
+    }
+    expect(focused).toBe(true)
+    expect(document.activeElement).not.toBe(input())
   })
 })
 
@@ -1595,6 +1879,32 @@ describe('App Escape closes one layer', () => {
     })
   }
 
+  // The `/` destination picker sits over a rebase. Unfocused, its keys went to
+  // the mode: Enter rebased onto the cursor row and left the picker open for
+  // good, since only cancelling the mode closed it.
+  it('with focus out of the destination picker, Enter runs nothing and Escape closes the picker, then the rebase', async () => {
+    await mountApp()
+    await press('R')
+    await waitFor(() => qs('.statusbar.rebase-active') !== null)
+    await press('j') // the destination cursor, off the source
+    await waitFor(() => selectedEntry() === '1')
+    await press('/')
+    await waitFor(() => document.activeElement === qs('.bm-set-input'))
+    ;(document.activeElement as HTMLElement).blur()
+    await press('a')
+    await press('Enter')
+    await sleep(30)
+    expect(writes()).toEqual([])
+    expect(qs('.bm-set-input')).not.toBeNull()
+    expect(qs('.statusbar .mode-badge')?.textContent).toBe('rebase')
+    await press('Escape')
+    await waitFor(() => qs('.bm-set-input') === null)
+    expect(qs('.statusbar.rebase-active')).not.toBeNull() // one Escape, one layer
+    await press('Escape')
+    await waitFor(() => qs('.statusbar.rebase-active') === null)
+    expect(writes()).toEqual([])
+  })
+
   it('Escape closes the config editor after focus has left it', async () => {
     await mountApp()
     await runPaletteCommand('Edit config (JSON)')
@@ -1621,5 +1931,214 @@ describe('App Escape closes one layer', () => {
     await press('Escape')
     await waitFor(() => qs('.ctx-menu') === null)
     expect(qs('.graph-row[data-entry="0"].checked')).not.toBeNull()
+  })
+
+  // The compare picker (file header → Compare to…) closes itself on Escape
+  // only while it holds focus. A click elsewhere in the diff moves focus out
+  // of it, and Escape then closed nothing until its × was clicked.
+  it('Escape closes the compare picker after focus has left it, then the drawer beneath', async () => {
+    const f = defaultFixtures()
+    setFixtures({ diffs: { ...f.diffs, kwc: 'diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n' } })
+    await mountApp()
+    await press('4')
+    await waitFor(() => qs('.oplog-content') !== null)
+    await waitFor(() => qs('.diff-file-header') !== null)
+    await fireEvent.contextMenu(qs('.diff-file-header')!)
+    await waitFor(() => qs('.ctx-menu') !== null)
+    await fireEvent.click([...document.querySelectorAll('.ctx-menu button')].find(b => b.textContent?.includes('Compare to'))!)
+    await waitFor(() => document.activeElement === qs('.fcp-root'))
+    ;(document.activeElement as HTMLElement).blur()
+    await press('Escape')
+    await waitFor(() => qs('.fcp-root') === null)
+    expect(qs('.oplog-content')).not.toBeNull() // one Escape, one layer
+    await press('Escape')
+    await waitFor(() => qs('.oplog-content') === null)
+  })
+
+  // Layers drawn in the diff panel (the search results list, a review comment,
+  // the compare picker) close on an unfocused Escape before anything beneath
+  // them: a drawer, or an inline mode. The mode's own Escape used to run first,
+  // so in rebase/squash/split/Edit parents the first Escape cancelled the mode
+  // and left the comment or picker open; the search results list never closed
+  // on Escape at all once focus had left the search input.
+  describe('diff-panel layers sit above drawers and inline modes', () => {
+    const DIFF = 'diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -1,2 +1,2 @@\n-a\n-c\n+bee\n+dee\n'
+    const line = (t: string) => [...document.querySelectorAll('.diff-line')].find(l => l.textContent?.includes(t))!
+    const modeBadge = () => qs('.mode-badge')
+    const MODES: [string, string][] = [['rebase', 'R'], ['squash', 'S'], ['split', 's'], ['Edit parents', 'M']]
+
+    async function mountWithDiff() {
+      const f = defaultFixtures()
+      setFixtures({ diffs: { ...f.diffs, kwc: DIFF }, files: { ...f.files, kwc: [mkFileChange({ path: 'x.ts' })] } })
+      await mountApp()
+      await waitFor(() => qs('.diff-line') !== null && line('bee') !== undefined)
+    }
+    async function enterMode(key: string) {
+      await press(key)
+      await waitFor(() => modeBadge() !== null)
+      await waitFor(() => line('bee') !== undefined)
+    }
+    // Ctrl+F, a query, then a click on a result row: focus leaves the input
+    // for the row (tabindex=-1), as it does in a browser.
+    async function openSearchResultsAndClickARow() {
+      await fireEvent.keyDown(document.body, { key: 'f', ctrlKey: true })
+      await waitFor(() => qs('.search-input') !== null)
+      await fireEvent.input(qs('.search-input')!, { target: { value: 'ee' } })
+      await waitFor(() => qs('.sr-row') !== null)
+      const r = qs('.sr-row') as HTMLElement
+      r.focus()
+      await fireEvent.click(r)
+      expect(document.activeElement).toBe(r)
+    }
+    async function openCommentThenBlur() {
+      await fireEvent.click(line('bee'), { altKey: true })
+      await waitFor(() => qs('.annotation-bubble textarea') !== null)
+      ;(document.activeElement as HTMLElement | null)?.blur()
+    }
+    async function openComparePickerThenBlur() {
+      await fireEvent.contextMenu(qs('.diff-file-header')!)
+      await waitFor(() => qs('.ctx-menu') !== null)
+      await fireEvent.click([...document.querySelectorAll('.ctx-menu button')].find(b => b.textContent?.includes('Compare to'))!)
+      await waitFor(() => document.activeElement === qs('.fcp-root'))
+      ;(document.activeElement as HTMLElement).blur()
+    }
+    const escapeOnFocused = () => fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' })
+
+    it('the search results list closes before the oplog drawer', async () => {
+      await mountWithDiff()
+      await press('4')
+      await waitFor(() => qs('.oplog-content') !== null)
+      await openSearchResultsAndClickARow()
+      await escapeOnFocused()
+      await waitFor(() => qs('.sr-dropdown') === null)
+      expect(qs('.oplog-content')).not.toBeNull() // one Escape, one layer
+      expect(qs('.search-input')).not.toBeNull() // the bar stays: only its input's Escape closes it
+      await press('Escape')
+      await waitFor(() => qs('.oplog-content') === null)
+    })
+
+    it('the search results list closes before the rebase is cancelled', async () => {
+      await mountWithDiff()
+      await enterMode('R')
+      await openSearchResultsAndClickARow()
+      await escapeOnFocused()
+      await waitFor(() => qs('.sr-dropdown') === null)
+      expect(modeBadge()).not.toBeNull()
+      await press('Escape')
+      await waitFor(() => modeBadge() === null)
+      expect(calls.some(c => c.method === 'rebase')).toBe(false)
+    })
+
+    it.each(MODES)('in %s mode, an unfocused review comment closes before the mode', async (_, key) => {
+      await mountWithDiff()
+      await enterMode(key)
+      await openCommentThenBlur()
+      await press('Escape')
+      await waitFor(() => qs('.annotation-bubble') === null)
+      expect(modeBadge()).not.toBeNull() // one Escape, one layer
+      await press('Escape')
+      await waitFor(() => modeBadge() === null)
+    })
+
+    it.each(MODES)('in %s mode, an unfocused compare picker closes before the mode', async (_, key) => {
+      await mountWithDiff()
+      await enterMode(key)
+      await openComparePickerThenBlur()
+      await press('Escape')
+      await waitFor(() => qs('.fcp-root') === null)
+      expect(modeBadge()).not.toBeNull() // one Escape, one layer
+      await press('Escape')
+      await waitFor(() => modeBadge() === null)
+    })
+
+    // The description editor is a diff-panel layer too (it lives in the diff
+    // header). Split keeps the cursor on the revision, so the editor stays
+    // drawn in the mode.
+    it('in split mode, an unfocused description editor closes before the mode', async () => {
+      await mountWithDiff()
+      await press('e')
+      await waitFor(() => qs('.desc-editor textarea') !== null)
+      ;(document.activeElement as HTMLElement | null)?.blur()
+      await enterMode('s')
+      expect(qs('.desc-editor')).not.toBeNull()
+      await press('Escape')
+      await waitFor(() => qs('.desc-editor') === null)
+      expect(modeBadge()).not.toBeNull() // one Escape, one layer
+      await press('Escape')
+      await waitFor(() => modeBadge() === null)
+    })
+
+    // The mode still gets the Escape when no diff-panel layer is open.
+    it.each(MODES)('in %s mode with nothing open in the diff, Escape cancels the mode', async (_, key) => {
+      await mountWithDiff()
+      await enterMode(key)
+      await press('Escape')
+      await waitFor(() => modeBadge() === null)
+    })
+  })
+})
+
+// Over SSH, resolving a conflict that is not @ runs `jj edit` and writes the
+// file, and says "working copy moved" — jj also abandons the empty @ it left.
+// The refresh after the save used to see the merge panel's just-saved text as
+// unsaved work, hold the diff on that vanished @ and replace the notice with
+// "your unsaved edits are kept. Save or cancel them" (found by a fake-ssh run).
+describe('merge view over SSH', () => {
+  // The merge panel's editors stay mounted here long enough for CodeMirror's
+  // measure frame, which reads Range rects — jsdom has none.
+  const rangeProto = Range.prototype as Partial<Pick<Range, 'getClientRects' | 'getBoundingClientRect'>>
+  const own = { rects: rangeProto.getClientRects, box: rangeProto.getBoundingClientRect }
+  beforeAll(() => {
+    rangeProto.getClientRects ??= () => [] as unknown as DOMRectList
+    rangeProto.getBoundingClientRect ??= () => new DOMRect()
+  })
+  afterAll(() => {
+    if (own.rects) rangeProto.getClientRects = own.rects; else delete rangeProto.getClientRects
+    if (own.box) rangeProto.getBoundingClientRect = own.box; else delete rangeProto.getBoundingClientRect
+  })
+
+  const conflict = [
+    '<<<<<<< Conflict 1 of 1',
+    '%%%%%%% Changes from base to side #1',
+    '-base',
+    '+ours',
+    '+++++++ Contents of side #2',
+    'theirs',
+    '>>>>>>> Conflict 1 of 1 ends',
+    '',
+  ].join('\n')
+
+  it('a resolve that moved @ keeps its notice, and the saved text is not held as unsaved', async () => {
+    const f = defaultFixtures()
+    const [, mid, trunk] = f.revisions
+    let moved = false
+    // After `jj edit cmid`: the empty @ (cwc) is gone and cmid is the working copy.
+    setLogHandler(async () => moved
+      ? [{ ...mid, commit: { ...mid.commit, commit_id: 'kmid2', is_working_copy: true } }, trunk]
+      : f.revisions)
+    setApiHandler('conflicts', async () => moved ? [] : [
+      { commit_id: 'kmid', change_id: 'cmid', description: 'feature work', files: [{ path: 'a.go', sides: 2 }] },
+    ])
+    setApiHandler('fileShow', async () => ({ content: conflict }))
+    setMutationError('mergeResolve', new Error('merge-resolve requires local mode'))
+    setApiHandler('edit', async () => { moved = true; return { output: '' } })
+
+    await mountApp()
+    await press('3')
+    await waitFor(() => qs('.cq-item') !== null)
+    await fireEvent.click(qs('.cq-item')!)
+    await waitFor(() => qs('.merge-btn-ours') !== null)
+    await fireEvent.click(qs('.merge-btn-ours')!)   // an edit: the panel holds unsaved text
+    const logsBefore = calls.filter(c => c.method === 'log').length
+    await fireEvent.click(qs('.merge-panel .btn-success')!)
+    await waitFor(() => calls.some(c => c.method === 'fileWrite'))
+    await waitFor(() => calls.filter(c => c.method === 'log').length > logsBefore)
+    await new Promise(r => setTimeout(r, 20))
+    const text = qs('.message-text')?.textContent ?? ''
+    expect(text).toContain('working copy moved')
+    expect(text).not.toContain('no longer in view')
+    // The cursor follows @ onto the resolved change instead of staying on the vanished one.
+    await press('1')
+    await waitFor(() => qs('.graph-row.node-row.selected')?.textContent?.includes('feature work') === true)
   })
 })

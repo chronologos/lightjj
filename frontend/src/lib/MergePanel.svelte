@@ -59,14 +59,17 @@
   import type { MergeSides } from './conflict-extract'
   import { registerUnsaved } from './unsaved'
   import { withEol } from './eol'
+  import { isChord } from './keyboard-gate'
 
   interface Props {
     sides: MergeSides
     filePath: string
     busy?: boolean     // save in progress — disable buttons
     error?: string     // saveMerge error — shown in toolbar (bug_027: not visible behind {#if mergeSides})
-    /** Resolves true when the content was written. */
-    onsave: (content: string) => Promise<boolean>
+    /** Resolves true when the content was written. A save that refreshes
+     *  before resolving calls `written` once the content has landed, so the
+     *  refresh doesn't see the saved text as unsaved work. */
+    onsave: (content: string, written: () => void) => Promise<boolean>
     oncancel: () => void
   }
   let { sides, filePath, busy = false, error = '', onsave, oncancel }: Props = $props()
@@ -366,7 +369,8 @@
     if (!centerView || busy) return
     const doc = centerView.state.doc
     // Only what was written is clean — keystrokes during the save aren't.
-    if (await onsave(withEol(doc.toString(), sides.eol)) && centerView?.state.doc.eq(doc)) dirty = false
+    const written = () => { if (centerView?.state.doc.eq(doc)) dirty = false }
+    if (await onsave(withEol(doc.toString(), sides.eol), written)) written()
   }
 
   function tryCancel() {
@@ -401,11 +405,13 @@
     // bubble-up → two confirm() dialogs when dirty (user dismisses one, gets hit
     // with another), or double oncancel() when clean.
     if (e.defaultPrevented) { e.stopPropagation(); return }
-    // Allow browser-level shortcuts (Cmd-R, Cmd-W, devtools) to pass.
-    if (e.metaKey || e.ctrlKey) {
-      // Except Cmd-S — MergePanel handles it, but if focus is on a button
-      // (not CM6), the keymap won't fire. Handle it here too.
-      if (e.key === 's') { e.preventDefault(); save(); return }
+    // Chords pass to the browser (Cmd-R, Cmd-W, devtools), Alt ones too
+    // (Windows/Linux Alt+B arrives as 'b' and would take both sides).
+    // Option-typed [ ] (German Mac Option+5/6) aren't chords.
+    if (isChord(e)) {
+      // Except Cmd/Ctrl-S — MergePanel handles it, but if focus is on a
+      // button (not CM6), the keymap won't fire. Handle it here too.
+      if (e.key === 's' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); save() }
       return
     }
     if (e.key === 'Escape') { tryCancel(); e.stopPropagation(); return }

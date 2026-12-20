@@ -187,19 +187,23 @@ const VIEWS: ReadonlyArray<readonly [string, string]> = [
 //
 // BookmarkModal's and BookmarksPanel's armed delete/forget/untrack confirm
 // (`d`/`f`/`t` once: "d again to delete … · Esc to cancel") is a layer too:
-// the first Escape disarms it. DiffPanel's search results list
-// (`.sr-dropdown`) is one only while its input has focus (escapeLayers
-// below): Escape there closes the list, not the bar, and the bar takes
-// Escape only from its own input.
+// the first Escape disarms it.
+//
+// The diff panel's layers close on an unfocused Escape too, through App's
+// closeDiffLayer, ahead of an inline mode or drawer: the search results list
+// (`.sr-dropdown`, also the first Escape in the search input), a review
+// comment (`.annotation-bubble`) and the compare picker (`.fcp-root`). The
+// search bar itself takes Escape only from its own input (the focused-field
+// layer below).
 //
 // Doc mode's comment box (select a word → 💬 Comment) closes on Escape before
 // doc mode does, focused or not (it asks first if a comment was typed). The
-// review-comment bubble needs no entry: it is a role="dialog". Neither does
-// the command palette, but its submenus (Theme… ›) are a layer inside it:
-// Escape there goes back to the full list, same dialog, same empty input.
+// command palette is already a layer (the "dialog" overlay), but its submenus
+// (Theme… ›) are a layer inside it: Escape there goes back to the full list,
+// same dialog, same empty input.
 //
-// Still unmodelled: MergePanel ignores Escape while a save is in flight, a
-// correct Escape that this list would see as changing nothing.
+// MergePanel ignores Escape while a save is in flight: escapeInert (below)
+// exempts that Escape instead of a layer here.
 const POPUPS: ReadonlyArray<readonly [string, string]> = [
   ["revset help", ".revset-help-popover"],
   ["doc comment box", ".doc-comment-bubble"],
@@ -210,6 +214,9 @@ const POPUPS: ReadonlyArray<readonly [string, string]> = [
   // closes it on an unfocused Escape (asking first if a draft was typed).
   // Reached only by spec-wide.ts, which presses `e`/`c` and clicks buttons.
   ["description editor", ".desc-editor"],
+  ["search results", ".sr-dropdown"],
+  ["review comment", ".annotation-bubble"],
+  ["compare picker", ".fcp-root"],
   ["armed confirm", ".bm-confirm, .bp-confirm"],
 ];
 
@@ -234,9 +241,6 @@ const escapeLayers = extract((s) => {
   const mode = d.querySelector(".mode-badge")?.textContent?.trim();
   if (mode) layers.push(`mode: ${mode}`);
   if (d.querySelector(".revset-suggestions")) layers.push("revset suggestions");
-  if (d.querySelector(".sr-dropdown") && d.activeElement?.classList.contains("search-input")) {
-    layers.push("search results");
-  }
   const a = d.activeElement as HTMLElement | null;
   if (a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA" || a.isContentEditable)) {
     const text = "value" in a ? ` "${(a as HTMLInputElement).value}"` : "";

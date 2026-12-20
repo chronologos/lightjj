@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte'
 import BookmarkModal from './BookmarkModal.svelte'
+import { tick } from 'svelte'
 
 vi.mock('./api', () => ({
   api: {
@@ -332,6 +333,40 @@ describe('BookmarkModal', () => {
       await fireEvent.keyDown(modal(), { key: 'a' }) // disarms + fires advance
       expect(onexecute).toHaveBeenCalledWith({ action: 'advance', bookmark: 'feat' })
       expect(onexecute).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  // ⌘A / ⌘D / ⌘F are the browser's (select all, bookmark the page, find).
+  // The modal used to read them as bare a/d/f: ⌘A advanced the bookmark,
+  // and a second ⌘D deleted it.
+  describe('modifier chords are not actions', () => {
+    const local = { remote: '.', commit_id: 'x', description: '', author_name: '', author_email: '', commit_ts: 0, mine: false, tracked: false, ahead: 0, behind: 0 }
+    const chords = ['ctrlKey', 'metaKey', 'altKey'] as const
+
+    it.each(chords)('%s with d, f or a twice fires nothing and leaves the key to the browser', async (mod) => {
+      const onexecute = vi.fn()
+      mockBookmarks.mockResolvedValue([makeBookmark({ name: 'feat', local, commit_id: 'aaa' })])
+      await renderSettled(defaultProps({ currentCommitId: 'bbb', onexecute }))
+      for (const key of ['d', 'd', 'f', 'f', 'a', 'a']) {
+        const ev = new KeyboardEvent('keydown', { key, [mod]: true, cancelable: true, bubbles: true })
+        modal().dispatchEvent(ev)
+        expect(ev.defaultPrevented).toBe(false)
+      }
+      await tick()
+      expect(onexecute).not.toHaveBeenCalled()
+      expect(footer()).not.toContain('again to')
+    })
+
+    it.each(chords)('%s chord disarms a pending delete', async (mod) => {
+      const onexecute = vi.fn()
+      mockBookmarks.mockResolvedValue([makeBookmark({ name: 'feat', local })])
+      await renderSettled(defaultProps({ onexecute }))
+      await fireEvent.keyDown(modal(), { key: 'd' })
+      expect(footer()).toContain('again to delete')
+      await fireEvent.keyDown(modal(), { key: 'd', [mod]: true })
+      expect(footer()).not.toContain('again to delete')
+      await fireEvent.keyDown(modal(), { key: 'd' }) // arms again, doesn't fire
+      expect(onexecute).not.toHaveBeenCalled()
     })
   })
 
