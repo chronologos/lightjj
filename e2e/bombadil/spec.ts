@@ -189,10 +189,14 @@ const VIEWS: ReadonlyArray<readonly [string, string]> = [
 // (`d`/`f`/`t` once: "d again to delete … · Esc to cancel") is a layer too:
 // the first Escape disarms it.
 //
-// The diff panel's layers close on an unfocused Escape too, through App's
-// closeDiffLayer, ahead of an inline mode or drawer: the search results list
-// (`.sr-dropdown`, also the first Escape in the search input), a review
-// comment (`.annotation-bubble`) and the compare picker (`.fcp-root`). The
+// The diff panel's layers close on an unfocused Escape too, ahead of an
+// inline mode or drawer: through App's closeDiffLayer, the search results list
+// (`.sr-dropdown`, also the first Escape in the search input), the inline
+// review comment and the compare picker; through closeUnfocusedModal, the
+// review comment's popup (a modal since #118). The review comment
+// (`.annotation-bubble`) and the compare picker (`.fcp-root`) are
+// role="dialog", so OVERLAYS counts them too; their entries here only name
+// them in a violation. The
 // search bar itself takes Escape only from its own input (the focused-field
 // layer below).
 //
@@ -474,43 +478,23 @@ export const escapeKeys = actions(() => [press(KEY.ESC)]);
 // If we want mutation coverage, that's a separate spec against a
 // `jj op restore`-on-loop fixture.
 //
-// IMPORTANT — these press LOWERCASE keys. Bombadil's PressKey carries only a
-// keyCode with no shift/modifier, and a letter keyCode emits the lowercase char
-// (verified: 0.6.1 logs "Pressing m (code: 77)"). So keyCode 82/83 dispatch
-// `r`/`s`, NOT `R`/`S`: `r` is REFRESH and `s` is SPLIT (an inline mode — this
-// is what actually exercises escapeUnwindsLayers), while lightjj's `R` (rebase)
-// and `S` (squash) are uppercase and CANNOT be driven by 0.6.1 — the same
-// hard limit that blocks megamerge's `M` (see megamergeKeys below). `b` opens
-// the bookmark modal (lowercase, reachable).
+// These press LOWERCASE keys on purpose: keyCode 82/83 without `shift` are
+// `r` (REFRESH) and `s` (SPLIT — an inline mode, which is what exercises
+// escapeUnwindsLayers). Uppercase `R` (rebase) and `S` (squash) need
+// `shift: true`, which PressKey takes since Bombadil 0.9; spec-wide.ts's
+// shiftKeys drives them, CI's pool doesn't. `b` opens the bookmark modal.
 export const modeKeys = actions(() => [
-  press(KEY.r),  // 'r' → refresh (NOT rebase; uppercase R is undriveable)
+  press(KEY.r),  // 'r' → refresh (NOT rebase — that's Shift+R, in spec-wide.ts)
   press(KEY.s),  // 's' → split mode (an inline mode — reachable)
   press(KEY.b),  // 'b' → bookmark modal
 ]);
 
-// Megamerge entry. The mode is bound to uppercase `M` (matching jjui). PressKey
-// carries only a keyCode with no modifier state, and a letter keyCode emits the
-// LOWERCASE char (keyCode 77 → `m`, markdown preview) — so `TypeText` is the
-// only in-vocabulary action that could deliver an uppercase character to the
-// `<svelte:window onkeydown>` handler. Once in the mode, Space (navKeys) toggles
-// the cursor row in/out of the parent set, Enter (commitKeys) executes, Escape
+// Megamerge entry: Shift+M (keyCode 77 with `shift`, Bombadil 0.9+). Before
+// 0.9, PressKey had no modifiers and TypeText("M") sent no keydown, so the
+// mode was reachable only through clickEditParents (below), which stays in
+// the pool as the mouse path. Once in the mode, Space (navKeys) toggles the
+// cursor row in/out of the parent set, Enter (commitKeys) executes, Escape
 // cancels.
-//
-// KNOWN REACHABILITY GAP — confirmed by focused probe on BOTH Bombadil 0.4.2
-// AND 0.6.1: `TypeText("M")` does NOT enter megamerge (`megamergeActive` stayed
-// false across every captured state, 4 attempts total), while the control
-// `PressKey('s')` DID reach split — so the harness can drive lowercase-key
-// inline modes, just not uppercase. 0.6.0's keyboard rework (#199, "only emit
-// text for text-producing keys") did not change this: `TypeText` still injects
-// text without a window `keydown` for the shortcut, and `PressKey` has no shift
-// field (Action type is `{ code }` only). Megamerge's three real entry points
-// (uppercase `M`, right-click "Edit parents…", Cmd+K) each need input 0.6.1
-// cannot produce (Shift, contextmenu, meta). REACHABILITY IS NOW PROVIDED BY THE
-// `clickEditParents` GENERATOR (below): a real RevisionHeader "Edit parents"
-// button that Bombadil's Click action can drive. This keyboard generator is kept
-// as a forward-compatible best effort (a future Bombadil whose TypeText
-// dispatches real key events, or which grows modifier support, would drive the
-// `M` shortcut with no spec change) but is currently a no-op for mode entry.
 export const megamergeKeys = actions(() => [
   { PressKey: { code: 77, shift: true } } as const,
 ]);
@@ -628,7 +612,7 @@ export const lightjjActions = weighted([
   [9,  clickWsIcon],    // open the tab workspace menu (◇N icon — left-click)
   [8,  clickDismiss],
   [7,  clickWsMenuItem],// drive the workspace menu's actions (switch/open/add)
-  [6,  megamergeKeys],  // reach megamerge (TypeText 'M') — see generator note; undriveable on 0.6.1
+  [6,  megamergeKeys],  // reach megamerge by keyboard (Shift+M)
   [5,  modeKeys],
   [4,  clickInputs],
   [3,  commitKeys],     // Enter — execute inline modes (megamerge/split)
