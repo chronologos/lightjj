@@ -260,6 +260,54 @@ func TestApplyHunkSpec_SymlinkEscape(t *testing.T) {
 			t.Fatalf("escape target was modified: %q", got)
 		}
 	})
+
+	// The symlink is a GRANDparent and the directory below it doesn't exist
+	// yet: the parent is missing, and MkdirAll would follow the link to create
+	// it outside $right. Both actions that create directories.
+	t.Run("symlinked ancestor of a missing directory", func(t *testing.T) {
+		leftDir := filepath.Join(dir, "left")
+		mkTree(t, leftDir, tree{"ancestor/newsub/f": "from-left"})
+		os.Symlink(escapeDir, filepath.Join(rightDir, "ancestor"))
+		for _, action := range []string{"write", "revert"} {
+			spec := writeSpec(t, []hunkSpecFile{{Path: "ancestor/newsub/f", Action: action, Content: "pwned"}})
+			if err := applyHunkSpec(spec, leftDir, rightDir); err == nil {
+				t.Errorf("%s: expected parent-escape error", action)
+			}
+			assertAbsent(t, filepath.Join(escapeDir, "newsub"))
+		}
+	})
+}
+
+func TestApplyHunkSpec_RevertSymlink(t *testing.T) {
+	// The commit deleted a symlink (or turned it into a file) and the hunk
+	// review keeps it: revert must put the LINK back, not the bytes of what
+	// it points at — that would commit a file from outside the repo.
+	outside := filepath.Join(t.TempDir(), "secret")
+	os.WriteFile(outside, []byte("outside the repo"), 0644)
+
+	for _, rightHas := range []string{"", "now a regular file\n"} {
+		dir := t.TempDir()
+		leftDir := filepath.Join(dir, "left")
+		rightDir := filepath.Join(dir, "right")
+		os.MkdirAll(leftDir, 0755)
+		mkTree(t, rightDir, tree{"cfg": rightHas})
+		os.Symlink(outside, filepath.Join(leftDir, "cfg"))
+
+		spec := writeSpec(t, []hunkSpecFile{{Path: "cfg", Action: "revert"}})
+		if err := applyHunkSpec(spec, leftDir, rightDir); err != nil {
+			t.Fatalf("right %q: %v", rightHas, err)
+		}
+		fi, err := os.Lstat(filepath.Join(rightDir, "cfg"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("right %q: cfg restored as %v, want a symlink", rightHas, fi.Mode())
+		}
+		if got, _ := os.Readlink(filepath.Join(rightDir, "cfg")); got != outside {
+			t.Errorf("right %q: link target %q, want %q", rightHas, got, outside)
+		}
+	}
 }
 
 func TestApplyHunkSpec_TSContract(t *testing.T) {
