@@ -277,7 +277,8 @@ func (r *LocalRunner) WriteFile(_ context.Context, relPath string, content []byt
 //
 //   - the parent is resolved (EvalSymlinks) and must lie inside the resolved
 //     root, or the write escapes the repository; and the directory the checks
-//     walked to must be, by identity, the one the write opens.
+//     walked to, and then the file in it, must be, by identity, the ones the
+//     write opens (sameEntry).
 //   - no directory between the two, nor the file itself, may be its parent's
 //     .git or .jj, at any depth, as jj refuses for the paths it checks out
 //     (it tracks nothing in a nested repository's store either). They are
@@ -317,20 +318,10 @@ func checkWriteTarget(root, target string) error {
 	// The checks above went by the resolved parent and compared names, but
 	// the write opens target as spelled, and a file system can read a name
 	// differently from both. So the directory checked must be, by identity,
-	// the one the write opens.
-	checked, err := os.Stat(dir)
-	if err != nil {
+	// the one the write opens; the file itself is held to the same once it
+	// exists, below.
+	if err := sameEntry(filepath.Dir(target), dir); err != nil {
 		return err
-	}
-	opened, err := os.Stat(filepath.Dir(target))
-	if err != nil {
-		return fmt.Errorf("parent directory does not exist")
-	}
-	if !os.SameFile(checked, checked) || !os.SameFile(opened, opened) {
-		return fmt.Errorf("cannot check the parent directory: no file identity")
-	}
-	if !os.SameFile(checked, opened) {
-		return fmt.Errorf("path escapes repository")
 	}
 
 	if info, err := os.Lstat(target); err == nil && info.Mode()&os.ModeSymlink != 0 {
@@ -349,6 +340,11 @@ func checkWriteTarget(root, target string) error {
 	if err == nil {
 		err = notStore(info, parent)
 	}
+	if err == nil {
+		// A name can read differently as the last in a path than inside one,
+		// so the directory check can't speak for the file's own directory.
+		err = sameEntry(target, filepath.Join(dir, filepath.Base(target)))
+	}
 	if err != nil && created {
 		if rmErr := removeFile(target); rmErr != nil {
 			return fmt.Errorf("%w (and the empty file it created stays: %w)", err, rmErr)
@@ -359,6 +355,30 @@ func checkWriteTarget(root, target string) error {
 
 // removeFile is os.Remove; a var so tests can make the removal fail.
 var removeFile = os.Remove
+
+// sameEntry refuses unless opens, the path a write opens, and checked, the
+// path the checks looked at, name one entry, compared by identity. One whose
+// identity the file system won't give is refused too.
+func sameEntry(opens, checked string) error {
+	a, err := os.Stat(opens)
+	if err != nil {
+		return err
+	}
+	b, err := os.Stat(checked)
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("path escapes repository")
+	}
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(a, a) || !os.SameFile(b, b) {
+		return fmt.Errorf("cannot check where the write lands: no file identity")
+	}
+	if !os.SameFile(a, b) {
+		return fmt.Errorf("path escapes repository")
+	}
+	return nil
+}
 
 // notStore refuses info if it is dir's .git or .jj, compared by identity: any
 // name the file system resolves to them, or a symlink to them, counts. One that
