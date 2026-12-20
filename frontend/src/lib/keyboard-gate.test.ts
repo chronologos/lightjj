@@ -11,6 +11,7 @@ function harness(handled: Partial<Record<keyof GateHandlers, boolean>> = {}) {
     (() => { calls.push(name); return handled[name] ?? false }) as GateHandlers[K]
   const h: GateHandlers = {
     globalOverrides: spy('globalOverrides'),
+    diffLayerEscape: spy('diffLayerEscape'),
     inlineCommit: spy('inlineCommit'),
     diffScroll: spy('diffScroll'),
     delegateFileHistory: spy('delegateFileHistory'),
@@ -101,6 +102,43 @@ describe('routeKeydown — gate priority', () => {
     it('inlineCommit BEFORE inInput — Enter executes squash while FileSelectionPanel focused', () => {
       const { h, calls } = harness({ inlineCommit: true })
       routeKeydown(ctx({ key: 'Enter', inInput: true, inlineMode: true }), h)
+      expect(calls).toEqual(['globalOverrides', 'inlineCommit'])
+    })
+
+    // A diff-panel layer that lost focus (review comment, compare picker,
+    // search results, description editor) sits above the mode and the
+    // drawers: the first Escape closes it and nothing beneath.
+    it('diffLayerEscape BEFORE inlineCommit — Escape closes an unfocused comment, not the mode', () => {
+      const { h, calls } = harness({ diffLayerEscape: true, inlineCommit: true })
+      routeKeydown(ctx({ key: 'Escape', inlineMode: true }), h)
+      expect(calls).toEqual(['globalOverrides', 'diffLayerEscape'])
+    })
+
+    it('diffLayerEscape BEFORE escapeStack — Escape closes the search results, not the drawer', () => {
+      const { h, calls } = harness({ diffLayerEscape: true })
+      routeKeydown(ctx({ key: 'Escape' }), h)
+      expect(calls).toEqual(['globalOverrides', 'diffLayerEscape'])
+    })
+
+    it('with no diff-panel layer open, Escape in an inline mode still cancels it', () => {
+      const { h, calls } = harness({ inlineCommit: true })
+      routeKeydown(ctx({ key: 'Escape', inlineMode: true }), h)
+      expect(calls).toEqual(['globalOverrides', 'diffLayerEscape', 'inlineCommit'])
+    })
+
+    it.each<[string, Partial<GateCtx>]>([
+      ['from a text field (it handles its own Escape)', { inInput: true, inlineMode: true }],
+      ['behind a modal (the modal is above it)', { anyModalOpen: true, inlineMode: true }],
+      ['already handled by a focused layer', { defaultPrevented: true, inlineMode: true }],
+    ])('diffLayerEscape is not consulted %s', (_, over) => {
+      const { h, calls } = harness({ diffLayerEscape: true })
+      routeKeydown(ctx({ key: 'Escape', ...over }), h)
+      expect(calls).not.toContain('diffLayerEscape')
+    })
+
+    it('diffLayerEscape only for Escape — Enter in an inline mode commits', () => {
+      const { h, calls } = harness({ diffLayerEscape: true, inlineCommit: true })
+      routeKeydown(ctx({ key: 'Enter', inlineMode: true }), h)
       expect(calls).toEqual(['globalOverrides', 'inlineCommit'])
     })
 

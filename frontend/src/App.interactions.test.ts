@@ -1954,6 +1954,128 @@ describe('App Escape closes one layer', () => {
     await press('Escape')
     await waitFor(() => qs('.oplog-content') === null)
   })
+
+  // Layers drawn in the diff panel (the search results list, a review comment,
+  // the compare picker) close on an unfocused Escape before anything beneath
+  // them: a drawer, or an inline mode. The mode's own Escape used to run first,
+  // so in rebase/squash/split/Edit parents the first Escape cancelled the mode
+  // and left the comment or picker open; the search results list never closed
+  // on Escape at all once focus had left the search input.
+  describe('diff-panel layers sit above drawers and inline modes', () => {
+    const DIFF = 'diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -1,2 +1,2 @@\n-a\n-c\n+bee\n+dee\n'
+    const line = (t: string) => [...document.querySelectorAll('.diff-line')].find(l => l.textContent?.includes(t))!
+    const modeBadge = () => qs('.mode-badge')
+    const MODES: [string, string][] = [['rebase', 'R'], ['squash', 'S'], ['split', 's'], ['Edit parents', 'M']]
+
+    async function mountWithDiff() {
+      const f = defaultFixtures()
+      setFixtures({ diffs: { ...f.diffs, kwc: DIFF }, files: { ...f.files, kwc: [mkFileChange({ path: 'x.ts' })] } })
+      await mountApp()
+      await waitFor(() => qs('.diff-line') !== null && line('bee') !== undefined)
+    }
+    async function enterMode(key: string) {
+      await press(key)
+      await waitFor(() => modeBadge() !== null)
+      await waitFor(() => line('bee') !== undefined)
+    }
+    // Ctrl+F, a query, then a click on a result row: focus leaves the input
+    // for the row (tabindex=-1), as it does in a browser.
+    async function openSearchResultsAndClickARow() {
+      await fireEvent.keyDown(document.body, { key: 'f', ctrlKey: true })
+      await waitFor(() => qs('.search-input') !== null)
+      await fireEvent.input(qs('.search-input')!, { target: { value: 'ee' } })
+      await waitFor(() => qs('.sr-row') !== null)
+      const r = qs('.sr-row') as HTMLElement
+      r.focus()
+      await fireEvent.click(r)
+      expect(document.activeElement).toBe(r)
+    }
+    async function openCommentThenBlur() {
+      await fireEvent.click(line('bee'), { altKey: true })
+      await waitFor(() => qs('.annotation-bubble textarea') !== null)
+      ;(document.activeElement as HTMLElement | null)?.blur()
+    }
+    async function openComparePickerThenBlur() {
+      await fireEvent.contextMenu(qs('.diff-file-header')!)
+      await waitFor(() => qs('.ctx-menu') !== null)
+      await fireEvent.click([...document.querySelectorAll('.ctx-menu button')].find(b => b.textContent?.includes('Compare to'))!)
+      await waitFor(() => document.activeElement === qs('.fcp-root'))
+      ;(document.activeElement as HTMLElement).blur()
+    }
+    const escapeOnFocused = () => fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' })
+
+    it('the search results list closes before the oplog drawer', async () => {
+      await mountWithDiff()
+      await press('4')
+      await waitFor(() => qs('.oplog-content') !== null)
+      await openSearchResultsAndClickARow()
+      await escapeOnFocused()
+      await waitFor(() => qs('.sr-dropdown') === null)
+      expect(qs('.oplog-content')).not.toBeNull() // one Escape, one layer
+      expect(qs('.search-input')).not.toBeNull() // the bar stays: only its input's Escape closes it
+      await press('Escape')
+      await waitFor(() => qs('.oplog-content') === null)
+    })
+
+    it('the search results list closes before the rebase is cancelled', async () => {
+      await mountWithDiff()
+      await enterMode('R')
+      await openSearchResultsAndClickARow()
+      await escapeOnFocused()
+      await waitFor(() => qs('.sr-dropdown') === null)
+      expect(modeBadge()).not.toBeNull()
+      await press('Escape')
+      await waitFor(() => modeBadge() === null)
+      expect(calls.some(c => c.method === 'rebase')).toBe(false)
+    })
+
+    it.each(MODES)('in %s mode, an unfocused review comment closes before the mode', async (_, key) => {
+      await mountWithDiff()
+      await enterMode(key)
+      await openCommentThenBlur()
+      await press('Escape')
+      await waitFor(() => qs('.annotation-bubble') === null)
+      expect(modeBadge()).not.toBeNull() // one Escape, one layer
+      await press('Escape')
+      await waitFor(() => modeBadge() === null)
+    })
+
+    it.each(MODES)('in %s mode, an unfocused compare picker closes before the mode', async (_, key) => {
+      await mountWithDiff()
+      await enterMode(key)
+      await openComparePickerThenBlur()
+      await press('Escape')
+      await waitFor(() => qs('.fcp-root') === null)
+      expect(modeBadge()).not.toBeNull() // one Escape, one layer
+      await press('Escape')
+      await waitFor(() => modeBadge() === null)
+    })
+
+    // The description editor is a diff-panel layer too (it lives in the diff
+    // header). Split keeps the cursor on the revision, so the editor stays
+    // drawn in the mode.
+    it('in split mode, an unfocused description editor closes before the mode', async () => {
+      await mountWithDiff()
+      await press('e')
+      await waitFor(() => qs('.desc-editor textarea') !== null)
+      ;(document.activeElement as HTMLElement | null)?.blur()
+      await enterMode('s')
+      expect(qs('.desc-editor')).not.toBeNull()
+      await press('Escape')
+      await waitFor(() => qs('.desc-editor') === null)
+      expect(modeBadge()).not.toBeNull() // one Escape, one layer
+      await press('Escape')
+      await waitFor(() => modeBadge() === null)
+    })
+
+    // The mode still gets the Escape when no diff-panel layer is open.
+    it.each(MODES)('in %s mode with nothing open in the diff, Escape cancels the mode', async (_, key) => {
+      await mountWithDiff()
+      await enterMode(key)
+      await press('Escape')
+      await waitFor(() => modeBadge() === null)
+    })
+  })
 })
 
 // Over SSH, resolving a conflict that is not @ runs `jj edit` and writes the

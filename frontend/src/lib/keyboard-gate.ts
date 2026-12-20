@@ -77,6 +77,12 @@ export interface GateCtx {
  *  terminal — nothing falls through past them. */
 export interface GateHandlers {
   globalOverrides(): boolean
+  /** Escape for a layer drawn in the diff panel that has lost focus (the
+   *  description editor, a review comment, the compare picker, the search
+   *  results list): close the topmost one. BEFORE inlineCommit — those
+   *  layers sit above an inline mode, and in the log view above the escape
+   *  stack's drawers and checks. */
+  diffLayerEscape(): boolean
   inlineCommit(): boolean
   /** Ctrl+e/y/d/u diff-pane scroll. AFTER inInput (Ctrl+E is readline
    *  end-of-line in text fields), BEFORE hasModifier passthrough. */
@@ -117,12 +123,18 @@ export interface GateHandlers {
 //     see the layer BENEATH it (inline mode, drawer, checks) and close that
 //     too. Anything that closes on Escape outside this router must
 //     preventDefault() so the router knows.
+//   - diffLayerEscape BEFORE inlineCommit, never behind a modal or from a
+//     text field: a layer drawn in the diff panel that lost focus (a click
+//     on a row or the diff moves focus out of it) sits above the mode, the
+//     drawers and the checks, so the first Escape closes it, not them. A
+//     text field handles its own Escape (inInput below), as before.
 //   - modalEscape at the modal swallow gate: the unfocused case — no layer's
 //     own handler took the Escape, so close the modal that lost focus.
 //   - inlineNav swallows EVERYTHING: no normal-mode keys leak into modes.
 export function routeKeydown(c: GateCtx, h: GateHandlers): void {
   if (h.globalOverrides()) return
   if (c.key === 'Escape' && c.defaultPrevented) return
+  if (c.key === 'Escape' && !c.anyModalOpen && !c.inInput && h.diffLayerEscape()) return
   if (!c.anyModalOpen && h.inlineCommit()) return
   if (c.inInput) return
   if (h.diffScroll()) return
