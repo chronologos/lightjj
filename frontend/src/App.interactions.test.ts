@@ -1567,6 +1567,118 @@ describe('App unsaved edits', () => {
     })
   })
 
+  // Squash, split and Edit parents keep the diff on their source while the
+  // cursor moves. Two ways left the diff off that rule: the palette's "Jump to
+  // working copy (@)" (the palette works inside a mode) moved the diff to @
+  // while the mode went on, so its execute read rename sources from the wrong
+  // diff; and a squash `/` destination equal to the source ended the mode with
+  // the diff still on the source and the cursor elsewhere.
+  describe('the diff in squash, split or Edit parents', () => {
+    const SRC = 'diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -1,2 +1,2 @@\n-a\n-c\n+bee\n+dee\n'
+    const WC = 'diff --git a/w.ts b/w.ts\n--- a/w.ts\n+++ b/w.ts\n@@ -1 +1 @@\n-a\n+wcline\n'
+    const TRUNK = 'diff --git a/t.ts b/t.ts\n--- a/t.ts\n+++ b/t.ts\n@@ -1 +1 @@\n-a\n+trunkline\n'
+    const ta = () => qs('.annotation-bubble textarea') as HTMLTextAreaElement | null
+    const line = (t: string) => [...document.querySelectorAll('.diff-line')].find(l => l.textContent?.includes(t))
+    const modeBadge = () => qs('.mode-badge')
+    const writes = () => calls.filter(c => ['squash', 'split', 'rebase'].includes(c.method)).map(c => c.method)
+    /** The mode entered on `mid` (entry 1, not @), the diff on it. */
+    async function enterModeOnMid(key: string) {
+      const f = defaultFixtures()
+      setFixtures({
+        diffs: { ...f.diffs, kwc: WC, kmid: SRC, ktrunk: TRUNK },
+        files: { ...f.files, kwc: [mkFileChange({ path: 'w.ts' })], kmid: [mkFileChange({ path: 'x.ts' }), mkFileChange({ path: 'y.ts' })] },
+      })
+      await mountApp()
+      await waitFor(() => line('wcline') !== undefined)
+      await press('j')
+      await waitFor(() => line('bee') !== undefined)
+      await press(key)
+      await waitFor(() => modeBadge() !== null)
+    }
+    async function typeComment() {
+      await fireEvent.click(line('bee')!, { altKey: true })
+      await waitFor(() => ta() !== null)
+      await fireEvent.input(ta()!, { target: { value: 'half a thought' } })
+      ;(document.activeElement as HTMLElement | null)?.blur()
+    }
+    async function jumpToWorkingCopy() {
+      await fireEvent.keyDown(document.body, { key: 'k', metaKey: true })
+      await waitFor(() => qs('.palette') !== null)
+      const input = qs('.palette-input') as HTMLInputElement
+      input.value = 'Jump to working copy'
+      await fireEvent.input(input)
+      await waitFor(() => qs('.palette-item') !== null)
+      await fireEvent.keyDown(input, { key: 'Enter' })
+      await waitFor(() => qs('.palette') === null)
+    }
+    const frozen: [string, string][] = [['squash', 'S'], ['split', 's'], ['Edit parents', 'M']]
+
+    it.each(frozen)('%s: the palette jump to @ moves the cursor and leaves the diff on the source', async (_, key) => {
+      await enterModeOnMid(key)
+      await jumpToWorkingCopy()
+      await waitFor(() => selectedEntry() === '0')
+      await sleep(150)
+      expect(line('bee')).toBeDefined()
+      expect(line('wcline')).toBeUndefined()
+      expect(modeBadge()).not.toBeNull()
+    })
+
+    it.each(frozen)('%s: with a comment typed, the palette jump asks nothing and keeps it', async (_, key) => {
+      await enterModeOnMid(key)
+      await typeComment()
+      await jumpToWorkingCopy()
+      await waitFor(() => selectedEntry() === '0')
+      await sleep(100)
+      expect(confirmSpy).not.toHaveBeenCalled()
+      expect(ta()?.value).toBe('half a thought')
+      expect(modeBadge()).not.toBeNull()
+    })
+
+    // Control: in rebase the diff follows the cursor (it previews the
+    // destination), and so does the jump.
+    it('rebase: the palette jump to @ moves the diff with the cursor', async () => {
+      await enterModeOnMid('R')
+      await jumpToWorkingCopy()
+      await waitFor(() => line('wcline') !== undefined)
+      expect(selectedEntry()).toBe('0')
+      expect(modeBadge()).not.toBeNull()
+    })
+
+    async function squashIntoItself() {
+      await waitFor(() => selectedEntry() === '2') // squash put the cursor on mid's parent
+      await press('/')
+      const picker = () => qs('.bm-set-input') as HTMLInputElement | null
+      await waitFor(() => picker() !== null && document.activeElement === picker())
+      picker()!.value = 'cmid'
+      await fireEvent.input(picker()!)
+      await fireEvent.keyDown(picker()!, { key: 'Enter' })
+    }
+
+    it('squash into a typed destination that is its source ends the mode with the diff on the cursor', async () => {
+      await enterModeOnMid('S')
+      await squashIntoItself()
+      await waitFor(() => modeBadge() === null)
+      expect(qs('.message-bar.kind-warning')?.textContent).toContain('Cannot squash into source revision')
+      await waitFor(() => line('trunkline') !== undefined)
+      expect(line('bee')).toBeUndefined()
+      expect(selectedEntry()).toBe('2')
+      expect(writes()).toEqual([])
+    })
+
+    it('squash into a typed destination that is its source asks about a typed comment; declining keeps both', async () => {
+      await enterModeOnMid('S')
+      await typeComment()
+      await squashIntoItself()
+      await sleep(100)
+      expect(confirmSpy).toHaveBeenCalledTimes(1)
+      expect(confirmSpy).toHaveBeenCalledWith('Discard unsaved changes to the review comment?')
+      expect(qs('.message-bar.kind-warning')?.textContent).toContain('Cannot squash into source revision')
+      expect(modeBadge()).not.toBeNull()
+      expect(ta()?.value).toBe('half a thought')
+      expect(writes()).toEqual([])
+    })
+  })
+
   // The divergence panel takes the diff's place, so opening it unmounts every
   // editor there. All three ways in used to drop a dirty editor without asking.
   describe('opening the divergence panel', () => {
