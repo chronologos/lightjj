@@ -705,7 +705,11 @@
   // the keyboard and op-sync behind something the user can't see or close.
   let divergenceOpen = $derived(divergence.active && activeView === 'log')
   // Every modal but the divergence panel, which can sit beneath one of them.
-  let otherModalOpen = $derived(paletteOpen || bookmarkModalOpen || bookmarkInputOpen || destInputOpen || gitModalOpen || configModalOpen || !!contextMenu || welcomeOpen || !!fileHistoryPath || !!fileTree)
+  // The review comment's popup (DiffPanel's fallback where the line has no row
+  // for the inline composer: split view, a rendered preview) is a dialog with a
+  // backdrop over the whole app, so it counts too.
+  const commentPopupOpen = () => !!diffPanelRef?.commentPopupOpen()
+  let otherModalOpen = $derived(paletteOpen || bookmarkModalOpen || bookmarkInputOpen || destInputOpen || gitModalOpen || configModalOpen || !!contextMenu || welcomeOpen || !!fileHistoryPath || !!fileTree || commentPopupOpen())
   let anyModalOpen = $derived(otherModalOpen || divergenceOpen)
   let inlineMode = $derived(rebase.active || squash.active || split.active || megamerge.active)
   // Which mode (if any). `inlineMode` answers "is ANY mode active?" for
@@ -1038,7 +1042,11 @@
     { label: 'Update all workspaces (recover stale)', category: 'Workspace', action: updateAllStaleWorkspaces, when: () => workspaceList.length > 1 },
 
     // View (non-dynamic)
-    { label: 'Edit config (JSON)…', category: 'View', hint: 'theme, fonts, editorArgs', action: () => { closeAllModals(); configModalOpen = true } },
+    // closeModals, not closeAllModals: like the palette it's opened from, the
+    // config editor leaves an inline mode alone. Cancelling a frozen mode here
+    // left its diff off the cursor, and the next refresh dropped the source's
+    // unsaved editors without asking.
+    { label: 'Edit config (JSON)…', category: 'View', hint: 'theme, fonts, editorArgs', action: () => { closeModals(); configModalOpen = true } },
     { label: 'Toggle split/unified diff', shortcut: '|', category: 'View', action: () => { config.splitView = !config.splitView }, when: () => !fileHistoryPath },
     { label: 'Browse files at revision', shortcut: 'F', category: 'View', hint: 'full tree, not just changed files', action: openFileTree, when: () => loadedTarget?.kind === 'single' },
     { label: 'Toggle operation log', shortcut: 'O', category: 'View', action: toggleOplog },
@@ -1555,6 +1563,16 @@
   function mayLeaveDiff(id: string | undefined): boolean {
     const staying = loadedTarget?.kind === 'single' && loadedTarget.changeId === id
     return staying || unsaved.confirmDiscard('selection')
+  }
+
+  /** A frozen mode (squash, split, Edit parents) shows its source's diff while the
+   *  cursor may sit elsewhere. Ending it moves the diff to the cursor (Escape
+   *  resyncs, Enter's refresh follows the cursor), which unmounts the source's
+   *  file editors and review comment: ask first, as a selection move does. */
+  function mayLeaveFrozenMode(): boolean {
+    if (!diffFrozen) return true
+    const cur = revisions[selectedIndex]
+    return mayLeaveDiff(cur ? effectiveId(cur.commit) : undefined)
   }
 
   /** False = not selected (no such row, or the user kept their unsaved edits). */
@@ -2526,7 +2544,8 @@
     const initial = megamerge.initialParentIds
     const unchanged = parents.length === initial.length
       && new Set(parents).size === new Set([...parents, ...initial]).size
-    if (unchanged) { megamerge.cancel(); return }
+    if (unchanged) { leaveInlineMode(); return }
+    if (!mayLeaveFrozenMode()) return
     const { ids, expect } = parentOperands(parents)
     megamerge.cancel()
     return withMutation(async () => {
@@ -2621,6 +2640,7 @@
       setMessage({ kind: 'warning', text: 'Select at least one file to squash' })
       return
     }
+    if (!mayLeaveFrozenMode()) return
     return withMutation(async () => {
       try {
         // W3: compare against snapshotted total, not live changedFiles
@@ -2774,6 +2794,7 @@
       setMessage({ kind: 'warning', text: 'Select at least one file to keep' })
       return
     }
+    if (!mayLeaveFrozenMode()) return
     return withMutation(async () => {
       try {
         const kept = fileSel.set.size
@@ -2820,6 +2841,7 @@
       const acceptedPaths = reviewParsedDiff
         .filter(f => fileSelectionState(f, selectedHunks) === 'all')
         .map(f => f.filePath)
+      if (!mayLeaveFrozenMode()) return
       return withMutation(async () => {
         try {
           const result = await api.split(revision, withRenameSources(acceptedPaths, reviewParsedDiff), undefined, splitExpect)
@@ -2852,6 +2874,7 @@
       setMessage({ kind: 'error', text: 'Cannot review root commit at hunk level' })
       return
     }
+    if (!mayLeaveFrozenMode()) return
 
     return withMutation(async () => {
       try {
@@ -2941,9 +2964,11 @@
   // it (Tab, a click on its body, the revset input beside the divergence
   // panel). The gate swallows every key while a modal is open, so without
   // this the keyboard stays dead until a click. Close the topmost one, and
-  // only that one. Dialogs open one at a time (closeModals); the divergence
-  // panel can sit beneath one, so it goes last, and never from under the
-  // context menu or a file overlay (they take Escape wherever focus is).
+  // only that one. Dialogs open one at a time (closeModals); the review
+  // comment's popup (Cmd+K or Edit config can open above it) and the
+  // divergence panel can sit beneath one, so they go last, and the divergence
+  // panel never from under the context menu or a file overlay (they take
+  // Escape wherever focus is).
   function closeUnfocusedModal(): boolean {
     if (paletteOpen) paletteOpen = false
     else if (configModalOpen) configModalRef?.requestClose() // asks first if edited
@@ -2952,6 +2977,7 @@
     else if (bookmarkInputOpen) bookmarkInputOpen = false
     else if (destInputOpen) destInputOpen = false
     else if (welcomeOpen) dismissWelcome()
+    else if (commentPopupOpen()) diffPanelRef?.closeCommentComposer() // asks first if text was typed
     else if (divergenceOpen && !otherModalOpen) divergence.cancel()
     else return false
     return true
@@ -3284,11 +3310,20 @@
     if (e.key === 'Enter') {
       if (activeInlineMode) executeInlineMode[activeInlineMode.kind]()
     } else {
-      const wasFrozen = diffFrozen
-      cancelInlineModes()
-      // A frozen mode left the SOURCE's diff under a cursor that has moved on.
-      if (wasFrozen && activeView === 'log') switchToLogView()
+      leaveInlineMode()
     }
+    return true
+  }
+
+  /** Escape's way out of an inline mode. A frozen mode left the SOURCE's diff
+   *  under a cursor that may have moved on, so the diff goes back to the cursor,
+   *  after asking about the source's unsaved editors. False = the user kept
+   *  them, and the mode stays. */
+  function leaveInlineMode(): boolean {
+    const wasFrozen = diffFrozen
+    if (!mayLeaveFrozenMode()) return false
+    cancelInlineModes()
+    if (wasFrozen && activeView === 'log') switchToLogView()
     return true
   }
 
