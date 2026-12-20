@@ -64,7 +64,7 @@ const selectedIdx = extract((s) => {
 // bound, not the log's length: the fixture's 16 revisions already overflow
 // the 1024x768 window, and once the cursor reaches the last row the first
 // one leaves the DOM. Good for "anything rendered" (appMounts), never as a
-// bound on the cursor; that is statusCount.
+// bound on the cursor; that is logLength.
 const revisionCount = extract((s) =>
   new Set(
     Array.from(s.document.querySelectorAll(".graph-row[data-entry]"))
@@ -72,13 +72,16 @@ const revisionCount = extract((s) =>
   ).size
 );
 
-// The log's length, from the status bar's "N revisions" (App's statusText,
-// revisions.length, the same list the graph renders). -1 while the bar shows
-// something else: an inline mode, "Working...", "Refreshing...", "Loading
-// diff...", or the branches view's bookmark counts.
-const statusCount = extract((s) => {
-  const m = (s.document.querySelector(".statusbar")?.textContent ?? "").match(/(\d+) revisions?\b/);
-  return m ? Number(m[1]) : -1;
+// The log's length, from the Revisions panel's header badge ("16", or
+// "16 (3 checked)"): RevisionGraph's revisions.length, the same list its rows
+// are drawn from. The badge is shown in every mode, including the inline ones
+// where j/k move a destination cursor and the status bar shows the mode
+// instead of "N revisions". It is absent for an empty log (0) and the panel
+// is absent in the merge view (0), where no row can be selected either.
+const logLength = extract((s) => {
+  const badge = s.document.querySelector(".revisions-panel .panel-badge");
+  const m = (badge?.textContent ?? "").match(/^\s*(\d+)/);
+  return m ? Number(m[1]) : 0;
 });
 
 // .graph-row is the 18px-locked row. Virtualization means only ~viewport
@@ -348,20 +351,27 @@ export const rowsAlwaysEighteen = always(() =>
   rowHeights.current.every((h) => Math.abs(h - 18) < 0.5)
 );
 
-// selectedIndex is either -1 (nothing selected — initial/empty-revset) or
-// within [0, count). Catches: off-by-one after revset filter shrinks the
-// list, stale index after a mutation removes the selected commit.
+// The row drawn as selected belongs to the log: its data-entry (the entry
+// index RevisionGraph draws `.selected` on) is below the log's length, or no
+// row is selected (-1: initial load, empty revset, the row scrolled out of the
+// virtualized window). Catches a `.selected` row the graph renders for an
+// entry the log no longer has, such as rows drawn from a stale list after a
+// revset filter or a mutation shrank it.
 //
-// Bounded by the status bar's count, not by the rows in the DOM: with the
-// rendered count, selecting the last revision (j to the bottom of the
-// fixture's log) scrolled the first one out of the window and failed with
-// "selectedIdx = 15, revisionCount = 15" on a 16-revision log (PR #150's CI
-// run). Unchecked while the status bar shows no count (a mode, a load).
+// It sees the DOM, not App's cursor: a cursor past the end draws no
+// `.selected` row, reads -1 and passes. That cursor can't happen today,
+// because App derives selectedIndex by identity (a findIndex over revisions,
+// else the working copy's index), so this checks the rendering side only.
+//
+// Bounded by the badge, not by the rows in the DOM: with the rendered count,
+// selecting the last revision (j to the bottom of the fixture's log) scrolled
+// the first one out of the window and failed with "selectedIdx = 15,
+// revisionCount = 15" on a 16-revision log (PR #150's CI run). Nor by the
+// status bar's "N revisions", which an inline mode replaces, leaving the
+// property unchecked in about half of all states.
 export const selectedIndexInBounds = always(() => {
   const idx = selectedIdx.current;
-  const count = statusCount.current;
-  if (count < 0) return true;
-  return idx === -1 || (idx >= 0 && idx < count);
+  return idx === -1 || (idx >= 0 && idx < logLength.current);
 });
 
 // State-machine form: between any two captured states, selectedIndex moves

@@ -47,9 +47,9 @@ func windowsCmdLineLen(argv []string) int {
 // The X-JJ-Expect check splits a header into jj calls of at most
 // jj.ExpectRevsetBudget bytes of revset each, so that every call fits a
 // Windows command line. In SSH mode the whole jj command is one argument of
-// ssh, and remoteCommand writes each ( ) | & ' of the revset, and a digit right
-// after one, as a four-byte escape: every batch of a full header must still
-// fit there, and in local mode.
+// ssh, and remoteCommand writes each ( ) | & ' of the revset, and the run of
+// digits right after one, as four-byte escapes: every batch of a full header
+// must still fit there, and in local mode.
 func TestExpectationBatchesFitWindowsCommandLine(t *testing.T) {
 	rnd := rand.New(rand.NewSource(1))
 	id := func(alphabet string) string {

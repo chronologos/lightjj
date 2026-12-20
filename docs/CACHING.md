@@ -211,9 +211,13 @@ policy lives in the syncs).
 | `logSync` | `log` | eager; `run` = `loadLog()` (fetch + cursor reconciliation + diff chase + evolog chain + prefetch) |
 | `workspacesSync` | `workspaces` | eager |
 | `oplogSync` / `bookmarksSync` | panel loaders | eager, `enabled:` panel-open predicates (op-id staleness while open); panel-open itself calls `refresh()` explicitly so the gate can't defer the first paint |
-| `prsSync` / `aliasesSync` / `remotesSync` | mirror loaders | throttled 60s (per-resource timestamps; an op-id inside the window is fetched when it ends) |
+| `prsSync` / `aliasesSync` / `remotesSync` | mirror loaders | throttled 60s (per-resource timestamps) |
 | `revsetSymbolsSync` | `revsetSymbols.load()` | throttled 60s; enabled while the revset filter is focused or its help is open. `bookmarksSync` is also enabled while it is focused |
 | `staleImmSync` | `staleImm` | throttled 60s + `startFresh` (the scan never runs at mount) |
+
+Throttled means at most one auto refresh per window, never a dropped one: an
+op-id that lands inside the window is fetched when the window ends (for
+`staleImmSync`, the first window starts at mount).
 
 **The evolog has NO op-sync** — it is *selection-scoped* per-revision data (the
 other identity granularity). Every op-id change refreshes the log, and `loadLog`
