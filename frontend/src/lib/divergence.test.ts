@@ -665,10 +665,10 @@ describe('buildKeepPlan', () => {
     expect(plan.nonEmptyDescendants.map(d => d.commit_id)).toEqual(['d_full'])
   })
 
-  it('rebaseSources starts empty (populated by confirm resolution, not planning)', () => {
-    // rebaseSources is post-confirm state — buildKeepPlan produces the
-    // pre-confirm plan. Confirm either appends to abandonCommitIds (discard)
-    // or to rebaseSources (keep) — never both.
+  it('a non-empty descendant is not in rebaseSources until the confirm', () => {
+    // buildKeepPlan produces the pre-confirm plan: its rebaseSources holds only
+    // empty descendants something hangs on. Confirm either appends a non-empty
+    // one to abandonCommitIds (discard) or to rebaseSources (keep) — never both.
     const g = mkGroup({
       changeIds: ['X'],
       versions: [[e({ commit_id: 'x0' }), e({ commit_id: 'x1' })]],
@@ -766,11 +766,51 @@ describe('buildKeepPlan — an empty descendant something hangs on', () => {
     expect(p.abandonCommitIds).toEqual(['x0'])
     expect(p.nonEmptyDescendants).toEqual([])
   })
-  it('a bookmark on it: rebased (abandoned, the bookmark went to the losing stack\'s parent)', () => {
+  it('a bookmark on it: rebased (abandoned, the bookmark went to its surviving parents)', () => {
     expect(plan({ bookmarks: ['feat'] }).rebaseSources.map(r => r.source)).toEqual(['mega'])
   })
-  it('a working copy on it: rebased (abandoned, the working copy went to the losing stack\'s parent)', () => {
+  it('a working copy on it: rebased (abandoned, the working copy went to its surviving parents)', () => {
     expect(plan({ wc_reachable: true }).rebaseSources.map(r => r.source)).toEqual(['mega'])
+  })
+  // x2, a third copy, sits on E: abandoned with the losers, it holds nothing
+  // up. Rebasing E would rewrite x2 before the abandon names it.
+  it('a losing version on it: dropped', () => {
+    const p = buildKeepPlan(mkGroup({
+      changeIds: ['X'],
+      versions: [[e({ commit_id: 'x0' }), e({ commit_id: 'x1' }), e({ commit_id: 'x2', parent_commit_ids: ['e'] })]],
+      descendants: [e({ change_id: 'E', commit_id: 'e', parent_commit_ids: ['x0'], divergent: false, empty: true })],
+    }), 1)
+    expect(p.abandonCommitIds).toEqual(['x0', 'x2', 'e'])
+    expect(p.rebaseSources).toEqual([])
+    expect(() => keepSteps(p)).not.toThrow()
+  })
+  const stack = (descendants: DivergenceEntry[], more: DivergenceEntry[] = []) => {
+    const g = mkGroup({
+      changeIds: ['X', 'Y'],
+      versions: [
+        [e({ change_id: 'X', commit_id: 'x0' }), e({ change_id: 'X', commit_id: 'x1' })],
+        [e({ change_id: 'Y', commit_id: 'y0', parent_commit_ids: ['x0'] }), e({ change_id: 'Y', commit_id: 'y1', parent_commit_ids: ['x1'] })],
+      ],
+      descendants,
+    })
+    return buildKeepPlan({ ...g, entries: [...g.entries, ...more] }, 1)
+  }
+  // E2, an empty merge of E1 and y0, holds nothing up: both are dropped.
+  it('only a dropped one on it: dropped too', () => {
+    const p = stack([
+      e({ change_id: 'E1', commit_id: 'e1', parent_commit_ids: ['x0'], divergent: false, empty: true }),
+      e({ change_id: 'E2', commit_id: 'e2', parent_commit_ids: ['e1', 'y0'], divergent: false, empty: true }),
+    ])
+    expect(p.abandonCommitIds).toEqual(['x0', 'y0', 'e1', 'e2'])
+    expect(p.rebaseSources).toEqual([])
+  })
+  it('a held one on it: rebased too, and stays its parent', () => {
+    const p = stack([
+      e({ change_id: 'E1', commit_id: 'e1', parent_commit_ids: ['x0'], divergent: false, empty: true }),
+      e({ change_id: 'E2', commit_id: 'e2', parent_commit_ids: ['e1', 'y0'], divergent: false, empty: true }),
+    ], [e({ change_id: 'F', commit_id: 'f', parent_commit_ids: ['e2'], divergent: false })])
+    expect(p.abandonCommitIds).toEqual(['x0', 'y0'])
+    expect(p.rebaseSources).toEqual([{ source: 'e1', dests: ['x1'] }, { source: 'e2', dests: ['e1', 'y1'] }])
   })
   // Rebased onto x1, P would sit on its own descendant.
   it('a kept version on it: dropped as before', () => {
@@ -905,6 +945,21 @@ describe('keepSteps', () => {
       ],
     })
     expect(keepSteps(confirmed(g, 1))[1]).toEqual({ kind: 'abandon', revisions: ['x0', 'E'], bound: ['x0', 'x1'] })
+  })
+
+  // The kept x1 sits on D, a non-empty descendant of the dropped x0: jj
+  // refuses `rebase -s D -d x1` as a loop. With E's rebase first, that
+  // refusal stopped the plan partway; it's refused before anything runs.
+  it('throws, before anything runs, when a descendant would move onto a kept version that sits on it', () => {
+    const g = mkGroup({
+      changeIds: ['X'],
+      versions: [[x({ commit_id: 'x0' }), x({ commit_id: 'x1', parent_commit_ids: ['d'] })]],
+      descendants: [
+        e({ change_id: 'E', commit_id: 'e', parent_commit_ids: ['x0'], divergent: false, empty: true, bookmarks: ['wip'] }),
+        e({ change_id: 'D', commit_id: 'd', parent_commit_ids: ['x0'], divergent: false }),
+      ],
+    })
+    expect(() => keepSteps(confirmed(g, 1))).toThrow(/the kept version sits on d/)
   })
 
   // No name is safe for a divergent commit lightjj rewrote: its commit id is

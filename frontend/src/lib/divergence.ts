@@ -342,6 +342,17 @@ export interface KeepPlan {
   entries: DivergenceEntry[]
 }
 
+// Whether one of targets descends from id (id itself excluded).
+function descendsTo(children: Map<string, string[]>, id: string, targets: Set<string>): boolean {
+  const seen = new Set<string>(), stack = [...(children.get(id) ?? [])]
+  while (stack.length > 0) {
+    const c = stack.pop()!
+    if (targets.has(c)) return true
+    if (!seen.has(c)) { seen.add(c); stack.push(...(children.get(c) ?? [])) }
+  }
+  return false
+}
+
 // commit_id → the commit ids of its children among entries.
 function childrenOf(entries: DivergenceEntry[]): Map<string, string[]> {
   const children = new Map<string, string[]>()
@@ -385,26 +396,33 @@ export function buildKeepPlan(g: DivergenceGroup, keeperIdx: number): KeepPlan {
   }
   const collateral = g.descendants.filter(d => !d.parent_commit_ids.some(p => keeperCommitIds.has(p)))
   // An empty descendant is dropped (abandoned with the losers) only when
-  // nothing hangs on it: no commit, bookmark or working copy. Abandoning one
-  // that holds work — the empty merge commit of the megamerge workflow, with
-  // the work on top — made jj move the work onto the losing stack's own
-  // parents (trunk), off the kept copy and out of the megamerge, or fail on
-  // jj < 0.48 ("merge commits with the root commit"); its bookmark went the
-  // same way, and so did the working copy. Rebased, the work follows it onto
-  // the kept copy. One with a kept version above it is dropped as before:
-  // rebased onto that keeper, it would sit on its own descendant.
+  // nothing hangs on it: no bookmark, no working copy, and no child but the
+  // ones the plan abandons too (a losing version, another dropped
+  // descendant). Abandoning one that holds work — the empty merge commit of
+  // the megamerge workflow, with the work on top — made jj move the work
+  // onto its surviving parents (the losing stack's base, a megamerge's other
+  // branches), off the kept copy, or fail on jj < 0.48 ("merge commits with
+  // the root commit"); its bookmark and working copy went the same way.
+  // Rebased, what sits on it follows it onto the kept copy. One with a kept
+  // version above it is dropped as before: rebased onto that keeper, it
+  // would sit on its own descendant.
   const children = childrenOf(g.entries)
-  const reachesKept = (id: string): boolean => {
-    const seen = new Set<string>(), stack = [...(children.get(id) ?? [])]
-    while (stack.length > 0) {
-      const c = stack.pop()!
-      if (keeperCommitIds.has(c)) return true
-      if (!seen.has(c)) { seen.add(c); stack.push(...(children.get(c) ?? [])) }
-    }
-    return false
+  const reachesKept = (id: string) => descendsTo(children, id, keeperCommitIds)
+  const losing = new Set(abandonCommitIds)
+  const collateralById = new Map(collateral.map(d => [d.commit_id, d]))
+  const droppedMemo = new Map<string, boolean>()
+  const dropped = (d: DivergenceEntry): boolean => {
+    const known = droppedMemo.get(d.commit_id)
+    if (known !== undefined) return known
+    const result = d.empty && (reachesKept(d.commit_id) || (
+      d.bookmarks.length === 0 && !d.wc_reachable &&
+      (children.get(d.commit_id) ?? []).every(c => {
+        const cd = collateralById.get(c)
+        return losing.has(c) || (cd !== undefined && dropped(cd))
+      })))
+    droppedMemo.set(d.commit_id, result)
+    return result
   }
-  const dropped = (d: DivergenceEntry) => d.empty && (
-    (!children.has(d.commit_id) && d.bookmarks.length === 0 && !d.wc_reachable) || reachesKept(d.commit_id))
   // A dropped descendant is abandoned with the losers, so as a parent of a
   // merge descendant it counts as one of them (below): kept as a parent, the
   // abandon would move the merge onto the losers' own parents.
@@ -546,6 +564,13 @@ export function keepSteps(plan: KeepPlan): KeepStep[] {
   const checks = (...named: string[][]) =>
     [...new Set([...named.flat(), ...plan.keptCommitIds.filter(id => !rewritten.has(id))])]
 
+  // A descendant can't move onto a kept version that sits on it: jj refuses
+  // the loop, which, with an earlier rebase gone through, would stop the plan
+  // partway. Refuse it before anything runs.
+  const kept = new Set(plan.keptCommitIds)
+  for (const { source, dests } of plan.rebaseSources) {
+    if (descendsTo(children, source, new Set(dests))) throw new Error(`Keep can't resolve this divergence in one go: the kept version sits on ${source.slice(0, 8)}, which would have to move onto it. Resolve it with jj rebase or jj abandon.`)
+  }
   const byDests = new Map<string, { sources: string[]; dests: string[] }>()
   for (const { source, dests } of plan.rebaseSources) {
     const key = dests.join(' ')
@@ -568,7 +593,6 @@ export function keepSteps(plan: KeepPlan): KeepStep[] {
   // rewrote it, or if it is a kept version — the abandon left it its change's
   // one copy, and the step that didn't run may have been stopped by a rewrite
   // outside lightjj that gave it a new commit id.
-  const kept = new Set(plan.keptCommitIds)
   const nameNow = (id: string) => {
     const e = byId.get(id)
     return e && (kept.has(id) || (rewritten.has(id) && !e.divergent)) ? e.change_id : id
