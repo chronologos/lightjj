@@ -122,6 +122,9 @@ export function createMergeController(deps: MergeControllerDeps): MergeControlle
 
   async function selectFile(item: MergeQueueItem) {
     current = item
+    // A fresh read: its panel's first Save is based on what it reads, whatever an
+    // earlier panel on this item saved or was told it may overwrite.
+    writeBases.delete(`${item.commitId}:${item.path}`)
     const g = ++gen
     // bug_047: clear before await so {#key} remounts to "Loading…" not stale.
     sides = null

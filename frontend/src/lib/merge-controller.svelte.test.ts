@@ -180,6 +180,22 @@ describe('save()', () => {
     expect(mockApi.fileWrite).toHaveBeenLastCalledWith('a.go', 'fixed', { expectChangeId: 'zzz' })
   })
 
+  it('re-selecting an item reads it afresh and guards its Save again', async () => {
+    // A refusal lets the NEXT Save of that panel overwrite; a panel opened later
+    // on the same item must not inherit that.
+    mockApi.fileWrite.mockRejectedValueOnce(new ApiError('a.go changed since you opened it', 409, 'content_changed'))
+    const mc = createMergeController(deps)
+    mc.selectFile(item('a.go'))
+    await flush()
+    expect(await mc.save('fixed')).toBe(false)
+    mc.selectFile(item('b.go'))
+    await flush()
+    mc.selectFile(item('a.go'))
+    await flush()
+    await mc.save('fixed')
+    expect(mockApi.fileWrite).toHaveBeenLastCalledWith('a.go', 'fixed', { expectChangeId: 'zzz', baseCommitId: 'c_a.go' })
+  })
+
   it('a second Save from the same panel is based on the first', async () => {
     mockApi.fileWrite.mockResolvedValueOnce({ output: '', commit_id: 'c_saved' } as MutationResult)
     const mc = createMergeController(deps)
