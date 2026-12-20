@@ -53,7 +53,13 @@ export async function executeKeepPlan(plan: KeepPlan): Promise<DivergenceActionR
         : api.bookmarkSet(step.target, step.name, expect)))
     } catch (e) {
       if (i === 0) throw e
-      throw new KeepStopped(steps.slice(0, i).map(s => stepLabel(s).done), steps.slice(i).map(s => stepLabel(s).todo), results, e)
+      const done = steps.slice(0, i), left = steps.slice(i)
+      const abandoned = done.some(s => s.kind === 'abandon')
+      throw new KeepStopped(
+        done.map(s => stepLabel(s).done), left.map(s => stepLabel(s).todo), results, e,
+        abandoned ? left.flatMap(s => s.kind === 'bookmark' ? [{ name: s.name, at: s.leftOn }] : []) : [],
+        abandoned,
+      )
     }
   }
   const parts = [`kept ${plan.keeperCommitId.slice(0, 8)}`]
@@ -81,17 +87,38 @@ function stepLabel(s: KeepStep): { done: string; todo: string } {
 
 /** A Keep that failed after some of its steps went through. `done` and `left`
  *  are the steps as the user reads them; `failure` is what stopped it (a 409
- *  revision_changed when a commit the step names moved while the plan ran). */
+ *  revision_changed when a commit the step names moved while the plan ran).
+ *  Once the abandon has run (`abandoned`) the dropped copies are gone, and a
+ *  bookmark whose step didn't run sits where the abandon left it (`stranded`):
+ *  the dropped copy's parent, trunk for a stack's root — a push from there
+ *  would move the remote branch back. */
 export class KeepStopped extends Error {
   constructor(
     readonly done: string[],
     readonly left: string[],
     readonly results: MutationResult[],
     readonly failure: unknown,
+    readonly stranded: { name: string; at: string[] }[] = [],
+    readonly abandoned = false,
   ) {
     super(`Keep stopped partway: ${done.join(', ')}; not done: ${left.join(', ')}.`)
     this.name = 'KeepStopped'
   }
+}
+
+/** What the user reads when a Keep stops: what was done and wasn't, `why`,
+ *  where each bookmark it didn't move sits, and — while the divergence is
+ *  still there (the abandon didn't run) — to open it again. */
+export function keepStoppedText(e: KeepStopped, why: string): string {
+  const parts = [e.message, why]
+  for (const { name, at } of e.stranded) {
+    const ids = at.map(id => id.slice(0, 8))
+    parts.push(ids.length === 1
+      ? `Bookmark ${name} is on ${ids[0]}, where the abandon left it, not on the kept version: set it before you push.`
+      : `Bookmark ${name} is conflicted, on ${ids.join(' and ')}, where the abandon left it: set it before you push.`)
+  }
+  if (!e.abandoned) parts.push('Open the divergence again to see it as it is now.')
+  return parts.join(' ')
 }
 
 // Split-identity (Strategy 2): reroll one commit's change_id. Single-command

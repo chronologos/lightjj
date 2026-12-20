@@ -737,7 +737,7 @@ describe('keepSteps', () => {
     expect(keepSteps(confirmed(g, 1))).toEqual([
       { kind: 'rebase', sources: ['d'], dests: ['x1'], bound: ['x0', 'x1', 'd'] },
       { kind: 'abandon', revisions: ['x0'], bound: ['x0', 'x1'] },
-      { kind: 'bookmark', name: 'feat', target: 'x1', bound: ['x1'] },
+      { kind: 'bookmark', name: 'feat', target: 'x1', leftOn: [], bound: ['x1'] },
     ])
   })
 
@@ -812,6 +812,78 @@ describe('keepSteps', () => {
       descendants: [e({ change_id: 'P', commit_id: 'p', parent_commit_ids: ['x0'], divergent: false, empty: true })],
     })
     expect(() => keepSteps(buildKeepPlan(g, 1))).toThrow(/rewritten by an earlier step/)
+  })
+
+  // The kept y1 is a merge of x1 and D, a descendant of the dropped x0: D's
+  // rebase moves y1 too. Binding y1's old id at the abandon would refuse
+  // lightjj's own rebase as a change made outside.
+  it('a kept version an earlier step rewrote is no longer bound', () => {
+    const g = mkGroup({
+      changeIds: ['X', 'Y'],
+      versions: [
+        [x({ commit_id: 'x0' }), x({ commit_id: 'x1' })],
+        [e({ change_id: 'Y', commit_id: 'y0', parent_commit_ids: ['x0'] }), e({ change_id: 'Y', commit_id: 'y1', parent_commit_ids: ['x1', 'd'] })],
+      ],
+      descendants: [e({ change_id: 'D', commit_id: 'd', parent_commit_ids: ['x0'], divergent: false })],
+    })
+    const steps = keepSteps(confirmed(g, 1))
+    expect(steps[0]).toMatchObject({ kind: 'rebase', sources: ['d'], dests: ['x1'] })
+    expect(steps[0].bound).toContain('y1') // the first step still checks the whole group
+    expect(steps[1]).toEqual({ kind: 'abandon', revisions: ['x0', 'y0'], bound: ['x0', 'y0', 'x1'] })
+  })
+
+  // A megamerge of the dropped x0 and B, and D on x0 alone: their parent sets
+  // start with the same commit but differ, so they're two rebases. One rebase
+  // with the first's destinations would make D a merge with B; with the
+  // second's, it would drop B from the megamerge.
+  it('descendants are grouped by their whole parent set, not its first commit', () => {
+    const g = mkGroup({
+      changeIds: ['X'], versions: versions(),
+      descendants: [
+        e({ change_id: 'M', commit_id: 'mega', parent_commit_ids: ['x0', 'b'], divergent: false }),
+        e({ change_id: 'D', commit_id: 'd', parent_commit_ids: ['x0'], divergent: false }),
+      ],
+    })
+    expect(keepSteps(confirmed(g, 1)).filter(s => s.kind === 'rebase').map(s => s.kind === 'rebase' && [s.sources, s.dests])).toEqual([
+      [['mega'], ['x1', 'b']],
+      [['d'], ['x1']],
+    ])
+  })
+
+  // `jj abandon --retain-bookmarks` moves a bookmark off a dropped copy onto
+  // its nearest ancestor it doesn't abandon: trunk, under a dropped stack.
+  // If the bookmark step then doesn't run, that's where the bookmark stays.
+  describe('where the abandon leaves a bookmark', () => {
+    const stack = (bookmarks: { x0?: string[]; x1?: string[]; y0?: string[] }) => mkGroup({
+      changeIds: ['X', 'Y'],
+      versions: [
+        [x({ commit_id: 'x0', parent_commit_ids: ['trunk'], bookmarks: bookmarks.x0 ?? [] }), x({ commit_id: 'x1', parent_commit_ids: ['trunk'], bookmarks: bookmarks.x1 ?? [] })],
+        [e({ change_id: 'Y', commit_id: 'y0', parent_commit_ids: ['x0'], bookmarks: bookmarks.y0 ?? [] }), e({ change_id: 'Y', commit_id: 'y1', parent_commit_ids: ['x1'] })],
+      ],
+    })
+    const bookmarkSteps = (g: DivergenceGroup) => keepSteps(buildKeepPlan(g, 1)).filter(s => s.kind === 'bookmark')
+
+    it('on the dropped stack, past every commit it drops', () => {
+      expect(bookmarkSteps(stack({ y0: ['feat'] }))).toEqual([
+        { kind: 'bookmark', name: 'feat', target: 'y1', leftOn: ['trunk'], bound: ['y1', 'x1'] },
+      ])
+    })
+
+    it('on the kept version too, when it was on both (a conflicted bookmark)', () => {
+      expect(bookmarkSteps(stack({ x0: ['feat'], x1: ['feat'] }))[0]).toMatchObject({ name: 'feat', leftOn: ['trunk', 'x1'] })
+    })
+
+    it('off an empty descendant it drops, too; a commit a rebase moved is named by change id', () => {
+      const g = mkGroup({
+        changeIds: ['X'],
+        versions: [[x({ commit_id: 'x0', bookmarks: ['feat'], parent_commit_ids: ['p'] }), x({ commit_id: 'x1' })]],
+        descendants: [
+          e({ change_id: 'E', commit_id: 'empty', parent_commit_ids: ['x0'], divergent: false, empty: true, bookmarks: ['feat'] }),
+          e({ change_id: 'D', commit_id: 'd', parent_commit_ids: ['x0'], divergent: false, bookmarks: ['feat'] }),
+        ],
+      })
+      expect(keepSteps(confirmed(g, 1)).find(s => s.kind === 'bookmark')).toMatchObject({ leftOn: ['p', 'D'] })
+    })
   })
 
   it('a parent outside the group is named and bound by commit id', () => {

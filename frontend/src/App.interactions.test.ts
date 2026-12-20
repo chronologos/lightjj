@@ -1489,8 +1489,9 @@ describe('App write targets', () => {
     await waitFor(() => qs('.divergence-panel .keep-btn') !== null)
     await fireEvent.click(qs('.divergence-panel .keep-btn')!) // keep kmid2, drop kmid3
     await waitFor(() => qs('.divergence-panel') === null)
-    expect(qs('.message-text')!.textContent).toContain(
-      'Keep stopped partway: abandoned 1 commit; not done: move bookmark feat. A commit it acts on changed outside lightjj while it ran.')
+    expect(qs('.message-text')!.textContent).toBe(
+      'Keep stopped partway: abandoned 1 commit; not done: move bookmark feat. A commit it acts on changed outside lightjj while it ran. '
+      + 'Bookmark feat is on ktrunk00, where the abandon left it, not on the kept version: set it before you push.')
     const kept = 'kmid2'.padEnd(40, '0')
     expect(calls.find(c => c.method === 'bookmarkSet')!.args).toEqual([kept, 'feat', { [kept]: kept.slice(0, 12) }])
   })

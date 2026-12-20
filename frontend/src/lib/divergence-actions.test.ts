@@ -18,7 +18,7 @@ vi.mock('./api', async (importOriginal) => {
 
 import { api } from './api'
 import { ApiError } from './api-error'
-import { executeKeepPlan, KeepStopped, splitIdentity, squashDivergent, abandonMutable } from './divergence-actions'
+import { executeKeepPlan, KeepStopped, keepStoppedText, splitIdentity, squashDivergent, abandonMutable } from './divergence-actions'
 import { classify, buildKeepPlan, type KeepPlan } from './divergence'
 import { entry as e } from './divergence.fixtures'
 
@@ -202,6 +202,27 @@ describe('executeKeepPlan', () => {
       expect(err.message).toBe('Keep stopped partway: rebased 1 descendant onto the kept version, abandoned 3 commits; not done: move bookmark feat.')
     })
 
+    // The abandon (--retain-bookmarks) already moved feat off the dropped
+    // loser0, onto its parent: that's where it stays.
+    it('stopped after the abandon, it says where each bookmark it didn\'t move is', async () => {
+      const trunk = id('7777')
+      mockBookmarkSet.mockRejectedValue(new ApiError('changed', 409, 'revision_changed'))
+      const err = await executeKeepPlan({ ...full(), entries: [
+        e({ change_id: 'x', commit_id: loser0, parent_commit_ids: [trunk], bookmarks: ['feat'] }),
+        e({ change_id: 'x', commit_id: keeper0, parent_commit_ids: [trunk] }),
+      ] }).catch(e => e)
+      expect(err).toBeInstanceOf(KeepStopped)
+      expect(err.abandoned).toBe(true)
+      expect(err.stranded).toEqual([{ name: 'feat', at: [trunk] }])
+    })
+
+    it('stopped before the abandon, no bookmark has moved', async () => {
+      mockAbandon.mockRejectedValueOnce(new Error('jj exploded'))
+      const err = await executeKeepPlan({ ...full(), entries: [e({ commit_id: loser0, parent_commit_ids: [id('7777')], bookmarks: ['feat'] })] }).catch(e => e)
+      expect(err.abandoned).toBe(false)
+      expect(err.stranded).toEqual([])
+    })
+
     it('any failure after the first step is a KeepStopped; at the first, the error itself', async () => {
       mockAbandon.mockRejectedValueOnce(new Error('jj exploded'))
       const err = await executeKeepPlan(full()).catch(e => e)
@@ -223,6 +244,26 @@ describe('executeKeepPlan', () => {
       expect(mockBookmarkSet).not.toHaveBeenCalled()
     })
 
+  })
+})
+
+describe('keepStoppedText', () => {
+  const stopped = (stranded: { name: string; at: string[] }[], abandoned: boolean) =>
+    new KeepStopped(['abandoned 2 commits'], ['move bookmark feat'], [], new Error('x'), stranded, abandoned)
+
+  it('before the abandon: the divergence is still there to open again', () => {
+    expect(keepStoppedText(new KeepStopped(['rebased 1 descendant onto the kept version'], ['abandon 2 commits'], [], new Error('x')), 'Why.'))
+      .toBe('Keep stopped partway: rebased 1 descendant onto the kept version; not done: abandon 2 commits. Why. Open the divergence again to see it as it is now.')
+  })
+
+  it('after it: where the bookmark is, and no divergence to open', () => {
+    expect(keepStoppedText(stopped([{ name: 'feat', at: ['7777aaaabbbbcccc'] }], true), 'Why.'))
+      .toBe('Keep stopped partway: abandoned 2 commits; not done: move bookmark feat. Why. Bookmark feat is on 7777aaaa, where the abandon left it, not on the kept version: set it before you push.')
+  })
+
+  it('a bookmark left on two commits is conflicted', () => {
+    expect(keepStoppedText(stopped([{ name: 'feat', at: ['7777aaaabbbb', '8888aaaabbbb'] }], true), 'Why.'))
+      .toContain('Bookmark feat is conflicted, on 7777aaaa and 8888aaaa, where the abandon left it: set it before you push.')
   })
 })
 

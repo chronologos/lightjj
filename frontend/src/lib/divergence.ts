@@ -436,11 +436,14 @@ export function buildKeepPlan(g: DivergenceGroup, keeperIdx: number): KeepPlan {
 
 // One jj command of a Keep. Every id is as sent: a commit id, or a change id
 // for a commit an earlier step rewrote. `bound` lists the commit ids the step
-// expects still there, visible (commitsExpect).
+// expects still there, visible (commitsExpect). A bookmark step's `leftOn` is
+// where the abandon before it leaves the bookmark (`--retain-bookmarks` moves
+// it off a dropped copy to that copy's nearest ancestors it doesn't abandon;
+// two or more → a conflicted bookmark): where it stays if the step doesn't run.
 export type KeepStep = { bound: string[] } & (
   | { kind: 'rebase'; sources: string[]; dests: string[] }
   | { kind: 'abandon'; revisions: string[] }
-  | { kind: 'bookmark'; name: string; target: string }
+  | { kind: 'bookmark'; name: string; target: string; leftOn: string[] }
 )
 
 // The commands that carry out a confirmed plan, in order: one `rebase -s` per
@@ -524,9 +527,17 @@ export function keepSteps(plan: KeepPlan): KeepStep[] {
   const abandon = operands(plan.abandonCommitIds)
   steps.push({ kind: 'abandon', revisions: abandon.sent, bound: checks(abandon.bound) })
   rewrite(plan.abandonCommitIds) // jj rebases their descendants
+  const abandoned = new Set(plan.abandonCommitIds)
+  const survivors = (id: string): string[] =>
+    abandoned.has(id) ? (byId.get(id)?.parent_commit_ids ?? []).flatMap(survivors) : [id]
+  const nameNow = (id: string) => { // as a message names it once the abandon ran
+    const e = byId.get(id)
+    return rewritten.has(id) && e && !e.divergent ? e.change_id : id
+  }
   for (const { name, targetCommitId } of plan.bookmarkRepoints) {
     const t = operands([targetCommitId])
-    steps.push({ kind: 'bookmark', name, target: t.sent[0], bound: checks(t.bound) })
+    const leftOn = [...new Set(plan.entries.filter(e => e.bookmarks.includes(name)).flatMap(e => survivors(e.commit_id)).map(nameNow))]
+    steps.push({ kind: 'bookmark', name, target: t.sent[0], leftOn, bound: checks(t.bound) })
   }
   steps[0].bound = [...new Set([...plan.seenCommitIds, ...steps[0].bound])]
   return steps

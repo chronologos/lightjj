@@ -2875,13 +2875,21 @@ func TestIntegration_KeepOutsideRewriteBetweenSteps(t *testing.T) {
 			require.Equal(t, http.StatusOK, bookmark(p, false).Code)
 			assert.Equal(t, 2, copiesOfX(p.jjExec))
 		})
-		t.Run("bound: the bookmark step is refused", func(t *testing.T) {
+		// The bookmark stays where the abandon (--retain-bookmarks) left it:
+		// on the dropped copy's parent, which the stopped message names
+		// (keepSteps' leftOn).
+		t.Run("bound: the bookmark step is refused, and the bookmark is on the dropped copy's parent", func(t *testing.T) {
 			p := setup(t)
+			logId := func(revset string) string {
+				return strings.TrimSpace(p.jjExec("log", "--no-graph", "--ignore-working-copy", "-r", revset, "-T", `commit_id ++ "\n"`))
+			}
+			parent := logId(jj.PinRevision(p.loser) + "-")
 			require.Equal(t, http.StatusOK, abandon(p, true).Code)
 			describe(p, p.keeper, "x one, rewritten outside")
 			w := bookmark(p, true)
 			assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
 			assert.Equal(t, 1, copiesOfX(p.jjExec))
+			assert.Equal(t, parent, logId("feat"))
 		})
 	})
 }
