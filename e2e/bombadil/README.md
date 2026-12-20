@@ -62,4 +62,4 @@ Then:
 - **A property that assumed too much.** For example, a layer that Escape correctly closes but that `escapeLayers` doesn't list, or a count that only sees the virtualized rows on screen. Fix the spec.
 - **Chance.** `messageBarDismissable` needs the fuzzer to click ✕ on a warning within 15 s. A very wide pool can miss that by luck. Rerun the run to check.
 
-`spec-wide.ts` replaces the three properties its wider pool would break (see its header). Its other findings are as real as `spec.ts`'s. Its own property, `draftsNotDroppedSilently`, fails when a typed review comment, doc comment or doc edit disappears in a step that neither asked (`confirm()`) nor submitted. It found #97 and #98.
+`spec-wide.ts` replaces the two properties its wider pool would break (see its header). Its other findings are as real as `spec.ts`'s. Its own property, `draftsNotDroppedSilently`, fails when a typed review comment, doc comment or doc edit disappears in a step that neither asked (`confirm()`) nor submitted. It found #97 and #98.
