@@ -57,6 +57,17 @@ func TestRepoStorePath(t *testing.T) {
 	assert.Equal(t, filepath.Join(primary, ".jj", "repo"), srvS.repoStorePath())
 	// Memoized: second call doesn't re-stat.
 	assert.Equal(t, filepath.Join(primary, ".jj", "repo"), srvS.repoStorePath())
+
+	// A workspace added by jj < 0.39 points at the store by ABSOLUTE path, and
+	// jj still reads it. Joining it onto .jj/ produced a path that doesn't exist:
+	// no watcher (no auto-refresh), and a wrong repoRoot (tab grouping) and
+	// workspace-add destination.
+	legacy := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(legacy, ".jj"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(legacy, ".jj", "repo"), []byte(filepath.Join(primary, ".jj", "repo")), 0o644))
+	srvL := NewServer(testutil.NewMockRunner(t), legacy)
+	assert.Equal(t, filepath.Join(primary, ".jj", "repo"), srvL.repoStorePath())
+	assert.Equal(t, primary, srvL.repoRoot())
 }
 
 func TestOpIdHeader(t *testing.T) {
