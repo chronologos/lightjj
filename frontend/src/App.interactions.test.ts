@@ -637,7 +637,7 @@ describe('App routable-URL initial selection', () => {
   // A target that is NOT in the default 3-row log. Ids chosen to pass
   // isRevisionIdLike: change id from jj's k–z alphabet, commit id hex.
   const TARGET_CHANGE = 'xtrst'
-  const LOCATOR = `present(${TARGET_CHANGE}) | present(@) | present(trunk())`
+  const LOCATOR = `present(change_id(${TARGET_CHANGE})) | present(@) | present(trunk())`
   const withTarget = (): LogEntry[] =>
     [...defaultFixtures().revisions, mkRevision({ change_id: TARGET_CHANGE, commit_id: 'ff00aa', description: 'the target' })]
   function deferred<T>() {
@@ -702,7 +702,7 @@ describe('App routable-URL initial selection', () => {
 
   it('(c) widen load ERRORS (ambiguous prefix) → previous revset restored, jj error kept, no not-found overwrite', async () => {
     const AMBIG = '00ff'
-    const loc = `present(${AMBIG}) | present(@) | present(trunk())`
+    const loc = `present(commit_id(${AMBIG})) | present(@) | present(trunk())`
     setLogHandler(async (revset) => {
       if (revset === loc) throw new Error(`Commit ID prefix "${AMBIG}" is ambiguous`)
       return defaultFixtures().revisions
@@ -724,7 +724,7 @@ describe('App routable-URL initial selection', () => {
     await waitFor(() => logCalls().length === 3)
     await waitFor(() => qs('.message-bar.kind-warning') !== null)
     await settle()
-    expect(logRevsets()).toEqual(['mine()', 'present(zzzz) | present(@) | present(trunk())', 'mine()'])
+    expect(logRevsets()).toEqual(['mine()', 'present(change_id(zzzz)) | present(@) | present(trunk())', 'mine()'])
     expect(revsetInput()).toBe('mine()')
     expect(qs('.message-bar.kind-warning')?.textContent).toContain('zzzz')
     expect(selectedEntry()).toBe('0')
@@ -732,7 +732,7 @@ describe('App routable-URL initial selection', () => {
 
   it('(d′) user replaces our locator mid-widen — their revset wins: no restore, no stale warning', async () => {
     const widen = deferred<LogEntry[]>()
-    const loc = 'present(zzzz) | present(@) | present(trunk())'
+    const loc = 'present(change_id(zzzz)) | present(@) | present(trunk())'
     setLogHandler((revset) => revset === loc ? widen.promise : Promise.resolve(defaultFixtures().revisions))
     render(App, state({ selectRef: 'zzzz' }))
     await waitFor(() => logCalls().length === 2) // widen in flight

@@ -8,7 +8,7 @@
 //   revset=<revset>                  set the revset filter (as if typed)
 //   path=<repo-relative file>        scroll the selected revision's diff to it
 
-import { effectiveId, type LogEntry } from './api'
+import { effectiveId, idRevset, type LogEntry } from './api'
 
 export interface UrlIntent {
   change?: string
@@ -65,7 +65,7 @@ export function isRevisionIdLike(ref: string): boolean {
  *  but NOT an ambiguous short prefix; that still errors, and App's loadLog
  *  error path restores the previous revset when it does. */
 export function locatorRevset(ref: string): string {
-  return `present(${ref}) | present(@) | present(trunk())`
+  return `present(${idRevset(ref)}) | present(@) | present(trunk())`
 }
 
 /** Index of the log row a change/commit ref names, or -1. Exact effectiveId

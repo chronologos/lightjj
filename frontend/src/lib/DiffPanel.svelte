@@ -2,7 +2,7 @@
   import { tick, untrack, onDestroy } from 'svelte'
   import type { Snippet } from 'svelte'
   import { SvelteSet, SvelteMap } from 'svelte/reactivity'
-  import { api, diffTargetKey, FILE_TYPE_LABELS, type FileChange, type DiffTarget, type DiffSide } from './api'
+  import { api, diffTargetKey, idRevset, FILE_TYPE_LABELS, type FileChange, type DiffTarget, type DiffSide } from './api'
   import { parseDiffContent, firstChangedLine, hunkIndexForLine, type DiffFile, type DiffLine } from './diff-parser'
   import { showsSplit } from './split-view'
   import { expandGaps, type ExpandedDiff } from './context-expand'
@@ -303,7 +303,7 @@
     if (!diffTarget) return {}
     if (diffTarget.kind === 'multi') return { rev: `roots(${diffTarget.revset})-` }
     const p = diffTarget.parentIds
-    if (!p) return { rev: `${diffTarget.commitId}-` }
+    if (!p) return { rev: `${idRevset(diffTarget.commitId)}-` }
     if (p.length === 1) return { rev: p[0] }
     return p.length > 1 ? { note: 'merge commit — no single previous version' } : {}
   })

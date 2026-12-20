@@ -967,6 +967,20 @@ export function effectiveId(commit: LogEntry['commit']): string {
   return (commit.divergent || commit.hidden) ? commit.commit_id : commit.change_id
 }
 
+/** A change or commit id as a revset that resolves it as that id. jj reads a
+ *  bare id as a symbol and resolves a symbol tag → bookmark → id, so a tag or
+ *  bookmark named like the id (one fetched from a remote is enough) would
+ *  stand in for it. For ids the frontend writes INTO a revset it composes
+ *  (connected(…), ancestors(…), `x-`). A bare id sent as a revision argument
+ *  needs nothing: the backend pins id-shaped arguments itself (jj.PinRevision,
+ *  revision.go), and the API also takes `@`, bookmarks and revsets there.
+ *  Anything not id-shaped (k–z change id, hex commit id) is returned as is. */
+export function idRevset(id: string): string {
+  if (/^[k-z]+$/.test(id)) return `change_id(${id})`
+  if (/^[0-9a-f]+$/.test(id)) return `commit_id(${id})`
+  return id
+}
+
 /** Defense-in-depth against duplicate effectiveId()s in a LogEntry[].
  *
  *  Bug class this prevents (do not remove without an equivalent guard):
@@ -1025,7 +1039,7 @@ export function diffTargetKey(t: DiffTarget): string {
 export function multiRevset(ids: string[]): string {
   if (ids.length === 0) return ''
   if (ids.length === 1) return ids[0]
-  return `connected(${ids.toSorted().join('|')})`
+  return `connected(${ids.toSorted().map(idRevset).join('|')})`
 }
 
 /** Computes the connected closure of a set of checked commit IDs over the

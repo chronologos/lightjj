@@ -106,6 +106,11 @@ GET <base>/api/file-show?revision=@&path=docs/DESIGN.md
 `path` is repo-relative, forward slashes, no leading `./` or `/`. Use the same
 form everywhere — it must byte-match across `file-show` and `doc-comments`.
 
+`revision` (here and on every endpoint that takes one) is a revset: `@`, a
+bookmark, an expression. A value that looks like an id — 12 or more characters
+of a change id (`k`–`z`) or a commit id (hex), as `/api/log` and `/api/focus`
+report them — is read as that id even if a tag or bookmark has the same name.
+
 ## Anchor model
 
 Comments and suggestions are anchored by **content**, not line numbers or

@@ -2721,7 +2721,7 @@ func TestHandleFileRaw_SVG_CSPNeutersScript(t *testing.T) {
 // bytes pinned under the immutable cache. Non-hex revisions pass through bare.
 func TestHandleFileRaw_HexPinnedToCommitId(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
-	runner.Expect(jj.FileShow("commit_id(a1b2c3d4e5f6)", "x.png", false)).SetOutput([]byte("png"))
+	runner.Expect(jj.FileShow(jj.CommitIdRevset("a1b2c3d4e5f6"), "x.png", false)).SetOutput([]byte("png"))
 	runner.Expect(jj.FileShow("main", "x.png", false)).SetOutput([]byte("png"))
 	defer runner.Verify()
 	srv := newTestServer(runner)

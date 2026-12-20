@@ -313,13 +313,13 @@ func (c *fileTreeCache) insertLocked(key string, tree *fileTree) {
 var errBadRevision = errors.New("bad revision")
 
 // fileTreeFor resolves `revision` to a commit id and returns that commit's
-// index. Hex commit ids (what the UI always sends) are used as-is and pinned
-// with commit_id() — a same-named bookmark/tag must not alias them (see
-// commitIdRe). Anything else (`@`, a bookmark — handy for agents) is resolved
+// index. Hex commit ids (what the UI always sends) are used as-is; FileList
+// pins them to commit-id resolution (jj.PinRevision), so a same-named
+// bookmark/tag can't alias them. Anything else (`@`, a bookmark — handy for agents) is resolved
 // to its commit id FIRST, so the cache key is always content-addressed.
 func (s *Server) fileTreeFor(ctx context.Context, revision string) (*fileTree, string, error) {
 	commitId := revision
-	if !commitIdRe.MatchString(revision) {
+	if !jj.IsCommitId(revision) {
 		out, err := s.Runner.Run(ctx, jj.ResolveCommitId(revision))
 		if err != nil {
 			return nil, "", err
@@ -330,11 +330,10 @@ func (s *Server) fileTreeFor(ctx context.Context, revision string) (*fileTree, s
 		}
 		commitId = ids[0]
 	}
-	rev := jj.CommitIdRevset(commitId)
 	tree, err := s.fileTrees.get(ctx, commitId, func(lctx context.Context) (*fileTree, error) {
 		// ReadBytes: stdout only, byte-exact (paths may end in spaces; Run
 		// would also fold a stderr warning into the output on empty stdout).
-		out, err := s.Runner.ReadBytes(lctx, jj.FileList(rev))
+		out, err := s.Runner.ReadBytes(lctx, jj.FileList(commitId))
 		if err != nil {
 			return nil, err
 		}

@@ -1,0 +1,87 @@
+package jj
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+)
+
+func TestPinRevision(t *testing.T) {
+	for _, tt := range []struct{ in, want string }{
+		// Ids as lightjj sends them (.short() = 12) and full length.
+		{"kxyzwvutsrqp", "exactly(change_id(kxyzwvutsrqp), 1)"},
+		{"kxyzwvutsrqpkxyzwvutsrqpkxyzwvut", "exactly(change_id(kxyzwvutsrqpkxyzwvutsrqpkxyzwvut), 1)"},
+		{"0123456789ab", "exactly(commit_id(0123456789ab), 1)"},
+		{"0123456789abcdef0123456789abcdef01234567", "exactly(commit_id(0123456789abcdef0123456789abcdef01234567), 1)"},
+		// Not ids: symbols, revsets and short words stay as written.
+		{"@", "@"},
+		{"@-", "@-"},
+		{"main", "main"},
+		{"work", "work"},               // k–z, but a plausible bookmark name
+		{"cafe", "cafe"},               // hex, likewise
+		{"kxyzwvutsrq", "kxyzwvutsrq"}, // 11 characters
+		{"0123456789abc-", "0123456789abc-"},
+		{"connected(0123456789ab|0123456789ac)", "connected(0123456789ab|0123456789ac)"},
+		{"exactly(commit_id(0123456789ab), 1)", "exactly(commit_id(0123456789ab), 1)"}, // already pinned
+		{"kxyzwvutsrqpA", "kxyzwvutsrqpA"},
+		{"0123456789AB", "0123456789AB"}, // jj prints ids lowercase
+		{"abcdefghijkl", "abcdefghijkl"}, // mixes the two alphabets
+		{"", ""},
+	} {
+		assert.Equal(t, tt.want, PinRevision(tt.in), tt.in)
+	}
+}
+
+// Every builder that takes a revision pins an id-shaped one, so no tag or
+// bookmark named like the id can stand in for it.
+func TestBuilders_PinRevisionIds(t *testing.T) {
+	const chg, cmt = "kxyzwvutsrqp", "0123456789ab"
+	pc, pm := ChangeIdRevset(chg), CommitIdRevset(cmt)
+	revs := FromIDs([]string{chg, cmt})
+	describe, _ := SetDescription(chg, "m")
+
+	for name, tt := range map[string]struct {
+		args CommandArgs
+		want []string // the pinned values, in order
+	}{
+		"New":                    {New(revs), []string{pc, pm}},
+		"Edit":                   {Edit(chg, false), []string{pc}},
+		"Split":                  {Split(chg, nil, false), []string{pc}},
+		"SplitWithTool":          {SplitWithTool(chg, "cfg", "m"), []string{pc}},
+		"SetDescription":         {describe, []string{pc}},
+		"GetDescription":         {GetDescription(cmt), []string{pm}},
+		"MetaeditUpdateChangeId": {MetaeditUpdateChangeId(cmt), []string{pm}},
+		"Abandon":                {Abandon(revs, false), []string{pc, pm}},
+		"Diff":                   {Diff(cmt, "", "never"), []string{pm}},
+		"Restore":                {Restore(chg, []string{"f"}), []string{pc}},
+		"RestoreFromTo":          {RestoreFromTo(cmt, chg), []string{pm, pc}},
+		"BookmarkSet":            {BookmarkSet(chg, "b"), []string{pc}},
+		"BookmarkMove":           {BookmarkMove(chg, "b"), []string{pc}},
+		"BookmarkAdvance":        {BookmarkAdvance(chg, "b"), []string{pc}},
+		"Squash":                 {Squash(FromIDs([]string{chg}), cmt, nil, false, false, ""), []string{pc, pm}},
+		"DiffRange":              {DiffRange(cmt, chg, nil), []string{pm, pc}},
+		"Rebase":                 {Rebase(FromIDs([]string{chg}), []string{cmt, chg}, "-r", "-d", RebaseOptions{}), []string{pc, pm, pc}},
+		"Evolog":                 {Evolog(chg), []string{pc}},
+		"FileShow":               {FileShow(cmt, "f", false), []string{pm}},
+		"ResolveApply":           {ResolveApply(chg, "bin", "out", "f"), []string{pc}},
+		"Resolve":                {Resolve(chg, "f", ":ours"), []string{pc}},
+		"WorkspaceAdd":           {WorkspaceAdd("dir", "ws", cmt), []string{pm}},
+		"FilesTemplate":          {FilesTemplate(cmt), []string{pm}},
+		"RevisionMeta":           {RevisionMeta(cmt), []string{pm}},
+		"FileList":               {FileList(cmt), []string{pm}},
+		"ResolveCommitId":        {ResolveCommitId(chg), []string{pc}},
+		"Identity":               {Identity(chg), []string{pc}},
+		"SnapshotIdentity":       {SnapshotIdentity(cmt), []string{pm}},
+	} {
+		var got []string
+		for _, a := range tt.args {
+			switch a {
+			case chg, cmt:
+				t.Errorf("%s: bare id %q in %q", name, a, tt.args)
+			case pc, pm:
+				got = append(got, a)
+			}
+		}
+		assert.Equal(t, tt.want, got, name)
+	}
+}

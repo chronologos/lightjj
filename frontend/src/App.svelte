@@ -69,7 +69,7 @@
   // state_referenced_locally warning; we DO want the mount-time snapshot.
   const init = untrack(() => initialState)
 
-  import { api, effectiveId, prLabel, prNoun, multiRevset, computeConnectedCommitIds, getCached, prefetchRevision, onStale, onStaleWC, onPollFail, onSSEState, onNavigate, wireAutoRefresh, clearAllCaches, bookmarkPushFlags, agentBaseURL, type LogEntry, type FileChange, type OpEntry, type EvologEntry, type Workspace, type Alias, type PullRequest, type DiffTarget, type Bookmark, type MutationResult, type RemotesResponse, type RevsetSymbols, type StaleImmutableGroup, type NavigatePayload, type TabInfo, type Expect } from './lib/api'
+  import { api, effectiveId, idRevset, prLabel, prNoun, multiRevset, computeConnectedCommitIds, getCached, prefetchRevision, onStale, onStaleWC, onPollFail, onSSEState, onNavigate, wireAutoRefresh, clearAllCaches, bookmarkPushFlags, agentBaseURL, type LogEntry, type FileChange, type OpEntry, type EvologEntry, type Workspace, type Alias, type PullRequest, type DiffTarget, type Bookmark, type MutationResult, type RemotesResponse, type RevsetSymbols, type StaleImmutableGroup, type NavigatePayload, type TabInfo, type Expect } from './lib/api'
   import { groupTabs } from './lib/tab-groups'
   import RevsetInput from './lib/RevsetInput.svelte'
   import { REVSET_FUNCTIONS, aliasDoc, type RevsetSources } from './lib/revset-complete'
@@ -1883,10 +1883,11 @@
     if (idx >= 0) { select(idx); return }
     if (!unsaved.confirmDiscard('selection')) return
     // Not loaded: reload with a context-preserving revset. | @ keeps the
-    // working copy visible for @-jump-back. commit_id is hex-safe unquoted;
-    // bookmark names can contain revset operators (@ in git refs) → revsetQuote.
+    // working copy visible for @-jump-back. A commit_id goes through idRevset
+    // (a tag named like it must not stand in); bookmark names can contain
+    // revset operators (@ in git refs) → revsetQuote.
     pendingSelect = { ref: commitId, widen: false }
-    const target = (bm.local && !overrideCommitId) ? revsetQuote(bm.name) : commitId
+    const target = (bm.local && !overrideCommitId) ? revsetQuote(bm.name) : idRevset(commitId)
     setRevset(`ancestors(${target}, 20) | @`)
     handleRevsetSubmit()
   }

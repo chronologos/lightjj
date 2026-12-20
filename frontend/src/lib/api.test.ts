@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { api, isCached, getCached, onStale, onStaleWC, onPollFail, onTabsChanged, wireAutoRefresh, multiRevset, computeConnectedCommitIds, prefetchRevision, setActiveTab, listTabs, MAX_CACHE_SIZE, _testInternals, effectiveId, prLabel, guardEffectiveIdCollisions, type LogEntry } from './api'
+import { api, isCached, getCached, onStale, onStaleWC, onPollFail, onTabsChanged, wireAutoRefresh, multiRevset, computeConnectedCommitIds, prefetchRevision, setActiveTab, listTabs, MAX_CACHE_SIZE, _testInternals, effectiveId, idRevset, prLabel, guardEffectiveIdCollisions, type LogEntry } from './api'
 
 // Mock fetch globally
 const mockFetch = vi.fn()
@@ -720,13 +720,26 @@ describe('session-cached endpoints', () => {
   })
 })
 
+describe('idRevset', () => {
+  // A bare id is a symbol, and jj resolves tags and bookmarks before ids, so a
+  // tag named like the id would stand in for it inside a composed revset.
+  it.each([
+    ['kxyzwvutsrqp', 'change_id(kxyzwvutsrqp)'],                 // change id: k–z
+    ['0123456789ab', 'commit_id(0123456789ab)'],                 // commit id: hex
+    ['wqnwkozp', 'change_id(wqnwkozp)'],                         // short prefixes too
+    ['@', '@'], ['main', 'main'], ['trunk()', 'trunk()'], ['x-', 'x-'], ['', ''],
+  ])('%s → %s', (id, want) => {
+    expect(idRevset(id)).toBe(want)
+  })
+})
+
 describe('multiRevset', () => {
   it('returns bare ID for single revision', () => {
     expect(multiRevset(['abc'])).toBe('abc')
   })
   it('wraps multiple in connected() — sorted for stable cache keys', () => {
-    expect(multiRevset(['abc', 'def', 'ghi'])).toBe('connected(abc|def|ghi)')
-    expect(multiRevset(['ghi', 'abc', 'def'])).toBe('connected(abc|def|ghi)')
+    expect(multiRevset(['abc', 'def', '012'])).toBe('connected(commit_id(012)|commit_id(abc)|commit_id(def))')
+    expect(multiRevset(['def', '012', 'abc'])).toBe('connected(commit_id(012)|commit_id(abc)|commit_id(def))')
   })
   it('returns empty for empty input', () => {
     expect(multiRevset([])).toBe('')
