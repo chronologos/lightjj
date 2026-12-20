@@ -594,12 +594,17 @@ func TestLocalRunner_WriteFile_LandsInTheDirectoryItChecked(t *testing.T) {
 
 	t.Run("trailing space", func(t *testing.T) {
 		require.NoError(t, os.Symlink(".git", literalName(filepath.Join(dir, "x "))))
-		p := filepath.Join("x ", "hooks", "pre-commit")
-		err := r.WriteFile(context.Background(), p, []byte("x"))
-		require.Error(t, err)
-		for _, at := range []string{".git/hooks/pre-commit", "x/hooks/pre-commit"} {
-			_, statErr := os.Lstat(filepath.Join(dir, filepath.FromSlash(at)))
-			assert.True(t, os.IsNotExist(statErr), "nothing may be written at %s", at)
+		for _, c := range []struct{ path, lands string }{
+			{"hooks/pre-commit", ".git/hooks/pre-commit"},
+			{"probe", ".git/probe"},
+		} {
+			p := filepath.Join("x ", filepath.FromSlash(c.path))
+			err := r.WriteFile(context.Background(), p, []byte("x"))
+			require.Error(t, err, p)
+			for _, at := range []string{c.lands, "x/" + c.path} {
+				_, statErr := os.Lstat(filepath.Join(dir, filepath.FromSlash(at)))
+				assert.True(t, os.IsNotExist(statErr), "nothing may be written at %s", at)
+			}
 		}
 	})
 }
