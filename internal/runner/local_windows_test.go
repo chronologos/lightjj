@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"syscall"
 	"testing"
@@ -51,4 +52,23 @@ func TestLocalRunner_WriteFile_RefusesNamesThatAreNotFiles(t *testing.T) {
 	entries, err := os.ReadDir(filepath.Join(dir, "plain"))
 	require.NoError(t, err)
 	assert.Empty(t, entries)
+}
+
+func TestLocalRunner_WriteFile_RefusesAJunctionOnTheWay(t *testing.T) {
+	// A junction leads somewhere the walk never went, so a write may not go
+	// through one, even where it leads somewhere harmless.
+	dir := t.TempDir()
+	mkdirs(t, dir, ".git/hooks", "src", "docs")
+	r := &LocalRunner{RepoDir: dir}
+	for _, j := range []struct{ name, to string }{
+		{filepath.Join("src", "j"), filepath.Join(".git", "hooks")},
+		{filepath.Join("src", "k"), "docs"},
+	} {
+		out, err := exec.Command("cmd", "/c", "mklink", "/J", filepath.Join(dir, j.name), filepath.Join(dir, j.to)).CombinedOutput()
+		require.NoError(t, err, string(out))
+		p := filepath.Join(j.name, "probe")
+		require.Error(t, r.WriteFile(context.Background(), p, []byte("x")), p)
+		_, statErr := os.Lstat(filepath.Join(dir, j.to, "probe"))
+		assert.True(t, os.IsNotExist(statErr), "nothing may be written in %s", j.to)
+	}
 }

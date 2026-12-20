@@ -593,15 +593,23 @@ func TestLocalRunner_WriteFile_LandsInTheDirectoryItChecked(t *testing.T) {
 	})
 
 	t.Run("trailing space", func(t *testing.T) {
+		mkdirs(t, dir, ".git/sub")
 		require.NoError(t, os.Symlink(".git", literalName(filepath.Join(dir, "x "))))
-		for _, c := range []struct{ path, lands string }{
-			{"hooks/pre-commit", ".git/hooks/pre-commit"},
-			{"probe", ".git/probe"},
+		require.NoError(t, os.Symlink(filepath.Join("..", ".git", "linked"), filepath.Join(dir, "x", "linked")))
+		require.NoError(t, os.Symlink(filepath.Join("..", ".git", "sub"), filepath.Join(dir, "x", "sub")))
+		for _, c := range []struct {
+			path  string
+			never []string
+		}{
+			{"hooks/pre-commit", []string{".git/hooks/pre-commit", "x/hooks/pre-commit"}},
+			{"probe", []string{".git/probe", "x/probe"}},
+			{"linked", []string{".git/linked"}},
+			{"sub/probe", []string{".git/sub/probe"}},
 		} {
 			p := filepath.Join("x ", filepath.FromSlash(c.path))
 			err := r.WriteFile(context.Background(), p, []byte("x"))
 			require.Error(t, err, p)
-			for _, at := range []string{c.lands, "x/" + c.path} {
+			for _, at := range c.never {
 				_, statErr := os.Lstat(filepath.Join(dir, filepath.FromSlash(at)))
 				assert.True(t, os.IsNotExist(statErr), "nothing may be written at %s", at)
 			}
