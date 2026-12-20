@@ -316,7 +316,10 @@ export interface KeepPlan {
   keeperCommitId: string           // for the status line
   keptCommitIds: string[]          // the keeper column, root→tip: every step checks it is still there
   abandonCommitIds: string[]       // losing column + empty descendants nothing hangs on (+ the non-empty ones, 'abandon')
-  bookmarkRepoints: { name: string; targetCommitId: string }[]
+  // `from`: the descendant the bookmark sat on, when the plan abandons one
+  // (not a version): the bookmark leaves that commit's work, so the confirm
+  // names it (bookmarksOffAbandoned).
+  bookmarkRepoints: { name: string; targetCommitId: string; from?: string }[]
   // Non-empty descendants are NOT in abandonCommitIds — they go through
   // confirm first ('ask'). Its answer plans again (buildKeepPlan's 'rebase'
   // or 'abandon'), which puts them in EITHER abandonCommitIds OR
@@ -460,18 +463,20 @@ export function buildKeepPlan(g: DivergenceGroup, keeperIdx: number, nonEmpty: N
     const up = cd.parent_commit_ids.flatMap(leadsTo)
     return reachesKept(p) ? up.filter(u => typeof u === 'number') : up
   }
+  // The kept version a descendant goes onto, given where its parents lead:
+  // the keeper at the MAX level among them. If D merges level-0 and level-2,
+  // D's base already includes level-0+1+2's content. Rebasing onto keeper[2]
+  // preserves that; keeper[0] would drop levels 1+2 from D's base.
+  const keeperUnder = (parents: (number | string)[]) =>
+    g.versions[Math.max(0, ...parents.filter(p => typeof p === 'number'))][keeperIdx].commit_id
   const moved = collateral.filter(d => !gone(d)).map(d => {
     const parents = d.parent_commit_ids.flatMap(leadsTo)
-    // MAX level for merge descendants: if D merges level-0 and level-2, D's
-    // base already includes level-0+1+2's content. Rebasing onto keeper[2]
-    // preserves that; keeper[0] would drop levels 1+2 from D's base.
-    const maxLevel = Math.max(0, ...parents.filter(p => typeof p === 'number'))
     // Its parents, with the losing ones replaced by that keeper (once, where
     // the first stood): `rebase -s D -d <parent>…` sets D's whole parent set,
     // so a merge descendant keeps its other parents — another collateral
     // commit, trunk, the branches of a megamerge — instead of dropping them
     // and, with them, their content from its tree.
-    const keeper = g.versions[maxLevel][keeperIdx].commit_id
+    const keeper = keeperUnder(parents)
     const rebaseDests: string[] = []
     for (const p of parents) {
       const dest = typeof p === 'number' ? keeper : p
@@ -496,7 +501,7 @@ export function buildKeepPlan(g: DivergenceGroup, keeperIdx: number, nonEmpty: N
   // (one per loser column); jj bookmark set is idempotent but the log noise
   // isn't worth it.
   const repointed = new Set<string>()
-  const bookmarkRepoints: { name: string; targetCommitId: string }[] = []
+  const bookmarkRepoints: KeepPlan['bookmarkRepoints'] = []
   for (let levelIdx = 0; levelIdx < g.versions.length; levelIdx++) {
     const keeperAtLevel = g.versions[levelIdx][keeperIdx].commit_id
     for (let col = 0; col < g.versions[levelIdx].length; col++) {
@@ -506,6 +511,24 @@ export function buildKeepPlan(g: DivergenceGroup, keeperIdx: number, nonEmpty: N
         repointed.add(name)
         bookmarkRepoints.push({ name, targetCommitId: keeperAtLevel })
       }
+    }
+  }
+  // A bookmark on a descendant the plan abandons ("Abandon anyway", or an
+  // empty one a kept version sits on) goes to the kept version that
+  // descendant sat on: where `jj abandon --retain-bookmarks` moves a bookmark
+  // (the commit's parent), with the dropped copy's place taken by the kept one,
+  // as for every other commit on the losing stack. Left to the abandon, it
+  // went past the whole dropped stack, onto trunk, with no step and no word in
+  // the confirm; a push from there moved the remote branch back to trunk. The
+  // confirm names each one (bookmarksOffAbandoned): it leaves the work it named.
+  const abandonedNow = new Set(abandonCommitIds)
+  for (const d of collateral) {
+    if (!abandonedNow.has(d.commit_id)) continue
+    const target = keeperUnder(d.parent_commit_ids.flatMap(leadsTo))
+    for (const name of d.bookmarks) {
+      if (repointed.has(name)) continue
+      repointed.add(name)
+      bookmarkRepoints.push({ name, targetCommitId: target, from: d.commit_id })
     }
   }
 
@@ -553,6 +576,20 @@ export function carriedOff(plan: KeepPlan): { entry: DivergenceEntry; onto: Carr
       const onto = ids.some(id => !isRoot(id)) ? ids.filter(id => !isRoot(id)) : ids
       return { entry, onto: onto.map(commitId => ({ commitId, description: descriptions.get(commitId) ?? '', root: isRoot(commitId) })) }
     })
+}
+
+// The bookmarks a plan moves off a descendant it abandons, with that
+// descendant and the kept version each goes to (KeepPlan.bookmarkRepoints'
+// `from`). The confirm lists those on the commits "Abandon anyway" abandons:
+// each bookmark leaves the work it named, so a push would move its remote
+// branch back to the kept version.
+export function bookmarksOffAbandoned(plan: KeepPlan): { name: string; from: DivergenceEntry; onto: DivergenceEntry }[] {
+  const byId = new Map(plan.entries.map(e => [e.commit_id, e]))
+  return plan.bookmarkRepoints.flatMap(({ name, targetCommitId, from }) => {
+    const f = from === undefined ? undefined : byId.get(from)
+    const onto = byId.get(targetCommitId)
+    return f && onto ? [{ name, from: f, onto }] : []
+  })
 }
 
 // One jj command of a Keep. Every id is as sent: a commit id, or a change id

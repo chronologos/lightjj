@@ -18,7 +18,7 @@ vi.mock('./api', async (importOriginal) => {
 
 import { api } from './api'
 import { ApiError } from './api-error'
-import { executeKeepPlan, KeepStopped, keepStoppedText, splitIdentity, squashDivergent, abandonMutable } from './divergence-actions'
+import { executeKeepPlan, KeepStopped, keepStoppedText, changedOutside, splitIdentity, squashDivergent, abandonMutable } from './divergence-actions'
 import { classify, buildKeepPlan, type KeepPlan } from './divergence'
 import { entry as e } from './divergence.fixtures'
 
@@ -261,6 +261,19 @@ describe('executeKeepPlan', () => {
       expect(mockBookmarkSet).not.toHaveBeenCalled()
     })
 
+  })
+})
+
+// The two refusals that mean the repo changed outside lightjj under a Keep:
+// a bound commit id rewritten, and a change id it names (for a commit its own
+// earlier step rewrote) made divergent or gone. Any other error is not.
+describe('changedOutside', () => {
+  it('revision_changed and not_one_revision; nothing else', () => {
+    expect(changedOutside(new ApiError('x', 409, 'revision_changed'))).toBe(true)
+    expect(changedOutside(new ApiError('x', 409, 'not_one_revision'))).toBe(true)
+    expect(changedOutside(new ApiError('x', 409, 'content_changed'))).toBe(false)
+    expect(changedOutside(new ApiError('x', 500))).toBe(false)
+    expect(changedOutside(new Error('x'))).toBe(false)
   })
 })
 

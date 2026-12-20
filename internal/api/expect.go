@@ -34,6 +34,8 @@ const (
 	codeRevisionChanged = "revision_changed"
 	codeWCMoved         = "wc_moved"
 	codeContentChanged  = "content_changed"
+	// A pinned id names no visible revision, or more than one (runMutation).
+	codeNotOneRevision = "not_one_revision"
 )
 
 // expectIdRe admits change/commit ids only — never revset syntax.

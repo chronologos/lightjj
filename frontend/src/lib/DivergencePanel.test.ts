@@ -265,6 +265,26 @@ describe('DivergencePanel — confirm flow', () => {
     expect(container.querySelector('.confirm-overlay')).not.toBeNull()
     expect(container.querySelector('.confirm-carried')).toBeNull()
     expect(container.querySelector('.confirm-overlay')?.textContent).not.toContain('on top of them')
+    expect(container.querySelector('.confirm-bookmark')).toBeNull()
+  })
+
+  // bm_on_collateral on real jj: "Abandon anyway" left a bookmark on the
+  // listed commit behind on trunk, unsaid. The plan moves it to the kept
+  // version the commit sat on, and the confirm names it and where it goes.
+  it('the confirm names a bookmark Abandon anyway moves, and where; the plan moves it', async () => {
+    mockDivergence.mockResolvedValue([
+      twoColumn[0], { ...twoColumn[1], description: 'x one' },
+      { ...withDescendant[2], bookmarks: ['wip'] },
+    ])
+    const h = handlers()
+    const { container } = render(DivergencePanel, { props: { changeId: 'X', ...h } })
+    await settle()
+    await fireEvent.click(container.querySelectorAll('.keep-btn')[1])
+    const rows = [...container.querySelectorAll('.confirm-bookmark')].map(el => el.textContent?.replace(/\s+/g, ' ').trim())
+    expect(rows).toEqual(['wip → x1 x one'])
+    expect(container.querySelector('.confirm-overlay')?.textContent).toContain('Abandon anyway moves the bookmark on them to the kept copy of the commit they sat on')
+    await fireEvent.click(container.querySelector('.dp-btn-abandon')!)  // "Abandon anyway"
+    expect(h.onkeep.mock.calls[0][0].bookmarkRepoints).toEqual([{ name: 'wip', targetCommitId: 'x1', from: 'desc' }])
   })
 
   // The review of #149, finding 2: an empty E (on x0) that only the

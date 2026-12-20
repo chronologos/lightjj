@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import fc from 'fast-check'
-import { classify, refineRebaseKind, buildKeepPlan, keepSteps, carriedOff, computeRefinedKind, findCrossColumnMerge, type DivergenceGroup, type RefinedKind } from './divergence'
+import { classify, refineRebaseKind, buildKeepPlan, bookmarksOffAbandoned, keepSteps, carriedOff, computeRefinedKind, findCrossColumnMerge, type DivergenceGroup, type RefinedKind } from './divergence'
 import type { DivergenceEntry } from './api'
 import { entry as e, group as g, groupEntries } from './divergence.fixtures'
 
@@ -940,6 +940,66 @@ describe('carriedOff — what an abandon moves without the plan naming it', () =
       descendants: [e({ change_id: 'P', commit_id: 'p', parent_commit_ids: ['x0'], divergent: false, empty: true })],
     })
     expect(carriedOff(buildKeepPlan(grp, 1, 'abandon'))).toEqual([])
+  })
+})
+
+// A bookmark on a descendant the plan abandons (bm_on_collateral on real jj,
+// divergence-keep.jj.test.ts). Left to jj's abandon (--retain-bookmarks), it
+// went past the whole dropped stack to trunk, with no step and no word in the
+// confirm: a push from there moved the remote branch back to trunk.
+describe('buildKeepPlan — a bookmark on a descendant it abandons', () => {
+  const stack = (d: Partial<DivergenceEntry>, bookmarks: { x0?: string[] } = {}) => mkGroup({
+    changeIds: ['X', 'Y'],
+    versions: [
+      [e({ change_id: 'X', commit_id: 'x0', parent_commit_ids: ['trunk'], bookmarks: bookmarks.x0 ?? [] }), e({ change_id: 'X', commit_id: 'x1', parent_commit_ids: ['trunk'], description: 'x one' })],
+      [e({ change_id: 'Y', commit_id: 'y0', parent_commit_ids: ['x0'] }), e({ change_id: 'Y', commit_id: 'y1', parent_commit_ids: ['x1'], description: 'y one' })],
+    ],
+    descendants: [e({ change_id: 'D', commit_id: 'd', parent_commit_ids: ['y0'], divergent: false, bookmarks: ['wip'], description: 'wip work', ...d })],
+  })
+
+  it('"Abandon anyway": a step moves it to the kept version it sat on, and the confirm names it', () => {
+    const p = buildKeepPlan(stack({}), 1, 'abandon')
+    expect(p.bookmarkRepoints).toEqual([{ name: 'wip', targetCommitId: 'y1', from: 'd' }])
+    expect(bookmarksOffAbandoned(p).map(b => [b.name, b.from.description, b.onto.commit_id, b.onto.description])).toEqual([['wip', 'wip work', 'y1', 'y one']])
+    // After the abandon; stopped before it, the bookmark is where the abandon left it.
+    expect(keepSteps(p).at(-1)).toMatchObject({ kind: 'bookmark', name: 'wip', target: 'y1', leftOn: ['trunk'] })
+  })
+
+  it('on a merge of two levels: the kept version at the higher one, as its rebase would', () => {
+    const p = buildKeepPlan(stack({ parent_commit_ids: ['x0', 'y0'] }), 1, 'abandon')
+    expect(p.bookmarkRepoints).toEqual([{ name: 'wip', targetCommitId: 'y1', from: 'd' }])
+    const low = buildKeepPlan(stack({ parent_commit_ids: ['x0', 'side'] }), 1, 'abandon')
+    expect(low.bookmarkRepoints).toEqual([{ name: 'wip', targetCommitId: 'x1', from: 'd' }])
+  })
+
+  it('"Rebase onto keeper": it moves with its commit; no step, nothing to name', () => {
+    const p = buildKeepPlan(stack({}), 1, 'rebase')
+    expect(p.bookmarkRepoints).toEqual([])
+    expect(bookmarksOffAbandoned(p)).toEqual([])
+  })
+
+  // On a dropped version too (a conflicted bookmark): that version's rule
+  // decides, and the bookmark is set once.
+  it('also on a dropped version: set once, to that version\'s keeper', () => {
+    const p = buildKeepPlan(stack({}, { x0: ['wip'] }), 1, 'abandon')
+    expect(p.bookmarkRepoints).toEqual([{ name: 'wip', targetCommitId: 'x1' }])
+  })
+
+  // An empty one a kept version sits on is abandoned without a question; its
+  // bookmark goes to the kept version too. That kept version is the one the
+  // abandon moves, so, as for a bookmark on the dropped x0 in this shape
+  // (keepSteps' "rewritten by an earlier step"), the Keep is refused before
+  // anything runs rather than leave the bookmark on trunk.
+  it('an empty one a kept version sits on, abandoned unasked', () => {
+    const g = mkGroup({
+      changeIds: ['X'],
+      versions: [[e({ change_id: 'X', commit_id: 'x0', parent_commit_ids: ['trunk'] }), e({ change_id: 'X', commit_id: 'x1', parent_commit_ids: ['p'] })]],
+      descendants: [e({ change_id: 'P', commit_id: 'p', parent_commit_ids: ['x0'], divergent: false, empty: true, bookmarks: ['held'] })],
+    })
+    const p = buildKeepPlan(g, 1)
+    expect(p.abandonCommitIds).toContain('p')
+    expect(p.bookmarkRepoints).toEqual([{ name: 'held', targetCommitId: 'x1', from: 'p' }])
+    expect(() => keepSteps(p)).toThrow(/rewritten by an earlier step/)
   })
 })
 

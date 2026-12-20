@@ -44,3 +44,14 @@ func ChangeIdRevset(id string) string { return "exactly(change_id(" + id + "), 1
 
 // CommitIdRevset names exactly the commit with this id (hidden ones included).
 func CommitIdRevset(hex string) string { return "exactly(commit_id(" + hex + "), 1)" }
+
+// notOneRevision is jj's refusal of exactly(…, 1) (jj 0.40 through 0.48:
+// "The revset has more than the expected 1 revisions", or "fewer than the
+// expected 1 revisions", which 0.48 follows with "(got 0)").
+var notOneRevision = regexp.MustCompile(`The revset has (?:more|fewer) than the expected 1 revisions`)
+
+// NotOneRevision reports whether jj's error text is that refusal: a revision
+// pinned by PinRevision (or ChangeIdRevset/CommitIdRevset) no longer names one
+// revision — the change became divergent since the client read it, or is gone.
+// The client was acting on a revision that has changed under it.
+func NotOneRevision(errText string) bool { return notOneRevision.MatchString(errText) }
