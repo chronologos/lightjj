@@ -1870,9 +1870,9 @@ func (s *Server) handleFileWrite(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Lexical validation only — traversal, .jj/.git, absolute, null bytes.
-	// Where the path really lands is the Runner's concern (LocalRunner
-	// compares the directories it passes by identity; SSHRunner omits it —
-	// same trust boundary as remote shell).
+	// Where the path really lands is the Runner's concern (both runners
+	// compare the directories it passes by identity; SSHRunner on the
+	// remote).
 	// Runner.WriteFile joins against its own repo-root knowledge.
 	cleaned, err := validateRepoRelativePath(req.Path)
 	if err != nil {

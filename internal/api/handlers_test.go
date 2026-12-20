@@ -3757,8 +3757,9 @@ func TestHandleFileWrite_RoundTrips(t *testing.T) {
 }
 
 // TestHandleFileWrite covers handler-layer concerns: lexical validation +
-// delegation to Runner.WriteFile. Symlink-escape is a runner-layer concern —
-// tested in internal/runner/local_test.go (TestLocalRunner_WriteFile_*).
+// delegation to Runner.WriteFile. Where a write really lands is a runner-layer
+// concern — tested in internal/runner/local_test.go (TestLocalRunner_WriteFile_*)
+// and, for SSH mode, ssh_write_test.go (TestSSHRunner_WriteFile_*).
 func TestHandleFileWrite(t *testing.T) {
 	// newFileWriteSrv returns a server whose MockRunner writes to dir.
 	// The handler no longer uses s.RepoDir for writes; it delegates to
@@ -3892,9 +3893,9 @@ func TestHandleFileWrite(t *testing.T) {
 		assert.Equal(t, http.StatusOK, w.Code)
 	})
 
-	// Symlink-escape tests moved to internal/runner/local_test.go
-	// (TestLocalRunner_WriteFile_*) — the check is now a LocalRunner
-	// concern, not a handler concern.
+	// Symlink-escape tests live with the runners (local_test.go,
+	// ssh_write_test.go) — the check is a runner concern, not a handler
+	// concern.
 }
 
 // assertOutputEnvelope asserts a success body is the standard MutationResult
