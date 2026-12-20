@@ -1,6 +1,6 @@
 // Shared test fixtures for divergence tests — imported by divergence.test.ts,
 // divergence-strategy.test.ts, DivergencePanel.test.ts.
-// DivergenceEntry has 11 required fields; every test redefining a builder
+// DivergenceEntry has 12 required fields; every test redefining a builder
 // violates DRY and makes field additions painful (miss one test file → type error).
 
 import type { DivergenceEntry } from './api'

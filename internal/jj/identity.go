@@ -29,8 +29,8 @@ func Identity(revision string) CommandArgs {
 }
 
 // Lineage lists the commits a revision has been: its own, then each earlier
-// version of it (`jj evolog`), newest first, as identity rows with a commit id
-// only (ParseIdentities reads them). A copy of a divergent change is told from
+// version of it (`jj evolog`), newest first, as identity rows (ParseIdentities
+// reads them). A copy of a divergent change is told from
 // the other copies by this alone: they share the change id, and a snapshot gives
 // the copy a new commit id. --ignore-working-copy: callers snapshot first.
 func Lineage(revision string) CommandArgs {
@@ -38,8 +38,11 @@ func Lineage(revision string) CommandArgs {
 }
 
 // lineageTemplate prints one identity row per evolog entry. The entry is a
-// CommitEvolutionEntry (jj 0.40–0.48), whose commit is `commit`.
-const lineageTemplate = `'{"commit_id":' ++ json(commit.commit_id().short()) ++ "}\n"`
+// CommitEvolutionEntry (jj 0.40–0.48), whose commit is `commit`. Not every
+// entry is a version the revision replaced: one still visible is a live copy
+// of its own (`jj edit` of a rewritten commit brings it back, divergent with
+// what it became), and one with another change id was split or squashed off.
+const lineageTemplate = `'{"commit_id":' ++ json(commit.commit_id().short()) ++ ',"change_id":' ++ json(commit.change_id().short()) ++ ',"hidden":' ++ json(commit.hidden()) ++ "}\n"`
 
 // Expectation is a revision the client looked at, and the commit it saw there.
 type Expectation struct{ Rev, CommitId string }
@@ -109,7 +112,7 @@ func BatchExpectations(expected []Expectation, budget int) [][]Expectation {
 }
 
 // ParseIdentities parses ExpectedIdentities and Lineage output: one RevIdentity
-// per revision (Lineage's carry a commit id only).
+// per revision.
 func ParseIdentities(output string) []RevIdentity {
 	ids := []RevIdentity{}
 	for id := range decodeLines[RevIdentity](output) {
