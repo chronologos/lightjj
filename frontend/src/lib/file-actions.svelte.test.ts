@@ -375,7 +375,7 @@ describe('quickResolve — conflict resolution strategy', () => {
     await fa.quickResolve('a.go', 'theirs')
 
     expect(mockApi.edit).not.toHaveBeenCalled()
-    expect(mockApi.fileWrite).toHaveBeenCalledWith('a.go', 'THEIRS', { expectChangeId: 'ch-A' })
+    expect(mockApi.fileWrite).toHaveBeenCalledWith('a.go', 'THEIRS', { expectChangeId: 'ch-A', baseCommitId: 'co-A' })
     expect(onFileSaved).toHaveBeenCalled()
   })
 
@@ -397,7 +397,7 @@ describe('quickResolve — conflict resolution strategy', () => {
     await fa.quickResolve('a.go', 'ours')
 
     expect(mockApi.edit).toHaveBeenCalledWith('ch-A')
-    expect(mockApi.fileWrite).toHaveBeenCalledWith('a.go', 'OURS', { expectChangeId: 'ch-A' })
+    expect(mockApi.fileWrite).toHaveBeenCalledWith('a.go', 'OURS', { expectChangeId: 'ch-A', baseCommitId: 'co-A' })
     expect(fa.editError).toContain('working copy moved')
     expect(onFileSaved).toHaveBeenCalled()
   })
@@ -524,10 +524,35 @@ describe('startMerge / saveMerge', () => {
     await fa.startMerge('a.go')
 
     await fa.saveMerge('resolved content')
-    expect(mockApi.fileWrite).toHaveBeenCalledWith('a.go', 'resolved content', { expectChangeId: 'ch-A' })
+    expect(mockApi.fileWrite).toHaveBeenCalledWith('a.go', 'resolved content', { expectChangeId: 'ch-A', baseCommitId: 'co-A' })
     expect(fa.mergingPath).toBeNull()
     expect(fa.mergeSides).toBeNull()
     expect(onFileSaved).toHaveBeenCalled()
+  })
+
+  it('saveMerge is based on the commit the conflict was read from: a change outside refuses it, Save again overwrites', async () => {
+    liveTarget = target('co-A', 'ch-A', { isWorkingCopy: true })
+    const fa = createFileActions(deps)
+    await fa.startMerge('a.go')
+    // The file is resolved by hand meanwhile; the snapshot gives @ a new commit.
+    liveTarget = target('co-A2', 'ch-A', { isWorkingCopy: true })
+    mockApi.fileWrite.mockRejectedValueOnce(new ApiError('a.go changed since you opened it', 409, 'content_changed'))
+    await fa.saveMerge('resolved content')
+    expect(mockApi.fileWrite).toHaveBeenLastCalledWith('a.go', 'resolved content', { expectChangeId: 'ch-A', baseCommitId: 'co-A' })
+    expect(fa.mergingPath).toBe('a.go')
+    expect(fa.editError).toContain('Save again to overwrite')
+    await fa.saveMerge('resolved content')
+    expect(mockApi.fileWrite).toHaveBeenLastCalledWith('a.go', 'resolved content', { expectChangeId: 'ch-A' })
+    expect(fa.mergingPath).toBeNull()
+  })
+
+  it('quickResolve refused as changed says so, with nothing to save again', async () => {
+    liveTarget = target('co-A', 'ch-A', { isWorkingCopy: true })
+    const fa = createFileActions(deps)
+    mockApi.fileWrite.mockRejectedValueOnce(new ApiError('a.go changed since you opened it', 409, 'content_changed'))
+    await fa.quickResolve('a.go', 'theirs')
+    expect(mockApi.fileWrite).toHaveBeenCalledWith('a.go', 'THEIRS', { expectChangeId: 'ch-A', baseCommitId: 'co-A' })
+    expect(fa.editError).toBe('Not saved — a.go changed since you opened it.')
   })
 
   it('saveMerge write failure → panel stays open, error surfaced', async () => {

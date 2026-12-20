@@ -9,6 +9,7 @@ import { bindTab } from './tab-scope'
 import { notUtf8Message } from './eol'
 import { reconstructSides, type MergeSides } from './conflict-extract'
 import { resolveConflictFile } from './conflict-resolve'
+import { apiErrorCode } from './api-error'
 
 export interface MergeQueueItem {
   commitId: string
@@ -121,6 +122,9 @@ export function createMergeController(deps: MergeControllerDeps): MergeControlle
 
   async function selectFile(item: MergeQueueItem) {
     current = item
+    // A fresh read: its panel's first Save is based on what it reads, whatever an
+    // earlier panel on this item saved or was told it may overwrite.
+    writeBases.delete(`${item.commitId}:${item.path}`)
     const g = ++gen
     // bug_047: clear before await so {#key} remounts to "Loading…" not stale.
     sides = null
@@ -145,9 +149,17 @@ export function createMergeController(deps: MergeControllerDeps): MergeControlle
     }
   }
 
+  // Base of the next working-copy write per item (`commitId:path`): the commit
+  // its conflict was read from until a write lands, then that write's commit, so
+  // a second Save from the same panel isn't refused against the first; undefined
+  // after a content_changed refusal, so the next Save overwrites (FileEditor's rule).
+  const writeBases = new Map<string, string | undefined>()
+
   async function save(content: string, written?: () => void): Promise<boolean> {
     const cur = current
     if (!cur) return false
+    const key = `${cur.commitId}:${cur.path}`
+    const base = writeBases.has(key) ? writeBases.get(key) : cur.commitId
     // bug_048/051: shared gen + withMutation mutex.
     const g = ++gen
     const result = await deps.withMutation(async () => {
@@ -171,9 +183,11 @@ export function createMergeController(deps: MergeControllerDeps): MergeControlle
             changeId: cur.changeId,
             revision: queue.filter(e => e.change_id === cur.changeId).length > 1 ? cur.commitId : cur.changeId,
             expectChangeId: cur.changeId,
+            baseCommitId: base,
           },
           cur.path, content,
         )
+        if (outcome.ok && outcome.commitId) writeBases.set(key, outcome.commitId)
         // A relocated working copy MUST be reported BEFORE any early return —
         // including the gen-supersede one below. By the time the SSH
         // fallback's `jj edit` has run, @ has moved on the remote; navigating
@@ -192,7 +206,13 @@ export function createMergeController(deps: MergeControllerDeps): MergeControlle
         if (outcome.ok) written?.()
         if (g !== gen) return false  // superseded — not an error (@ move reported above)
         if (!outcome.ok) {
-          if (outcome.reason === 'error') deps.onError(outcome.error)
+          if (outcome.reason === 'error' && apiErrorCode(outcome.error) === 'content_changed') {
+            // Changed outside since it was read (resolved by hand, `jj resolve`):
+            // the panel's result was built from the old conflict.
+            writeBases.set(key, undefined)
+            const msg = outcome.error instanceof Error ? outcome.error.message : String(outcome.error)
+            deps.onError(new Error(`Not saved — ${msg}. Save again to overwrite it (the other version stays in jj evolog).`))
+          } else if (outcome.reason === 'error') deps.onError(outcome.error)
           return false  // 'stale' is silent: gen check above already covers it
         }
         resolved = new Set([...resolved, `${cur.commitId}:${cur.path}`])

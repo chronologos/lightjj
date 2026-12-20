@@ -1337,7 +1337,7 @@ describe('DiffPanel', () => {
       await settle()
 
       expect(mockEdit).toHaveBeenCalledWith('ch-A')            // fallback moves @ ...
-      expect(mockFileWrite).toHaveBeenCalledWith('a.go', 'OURS', { expectChangeId: 'ch-A' })
+      expect(mockFileWrite).toHaveBeenCalledWith('a.go', 'OURS', { expectChangeId: 'ch-A', baseCommitId: 'co-A' })
       expect(onfilesaved).toHaveBeenCalled()
       // ... and surfaces it — never silent.
       expect(container.querySelector('.edit-error-banner')?.textContent).toContain('working copy moved')
@@ -1355,7 +1355,7 @@ describe('DiffPanel', () => {
       await settle()
 
       expect(mockEdit).not.toHaveBeenCalled()                // already @
-      expect(mockFileWrite).toHaveBeenCalledWith('a.go', 'THEIRS', { expectChangeId: 'ch-A' })
+      expect(mockFileWrite).toHaveBeenCalledWith('a.go', 'THEIRS', { expectChangeId: 'ch-A', baseCommitId: 'co-A' })
     })
 
     it('hides resolve buttons while the file is open in the editor (bug_001 — no stale-buffer Save)', async () => {
@@ -1458,7 +1458,7 @@ describe('DiffPanel', () => {
       // The surviving (non-deleted) side still resolves one-click on the same conflict.
       await fireEvent.click(quickBtn(container, '◀ Ours')!)
       await settle()
-      expect(mockFileWrite).toHaveBeenCalledWith('a.go', 'OURS', { expectChangeId: 'ch-A' })
+      expect(mockFileWrite).toHaveBeenCalledWith('a.go', 'OURS', { expectChangeId: 'ch-A', baseCommitId: 'co-A' })
     })
 
     it.each([true, false])('an open editor survives every view change, unasked (split=%s)', async (start) => {
