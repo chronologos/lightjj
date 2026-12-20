@@ -20,7 +20,7 @@ func FromIDs(ids []string) SelectedRevisions {
 func (s SelectedRevisions) AsPrefixedArgs(prefix string) []string {
 	var ret []string
 	for _, revision := range s.Revisions {
-		ret = append(ret, prefix, revision.GetChangeId())
+		ret = append(ret, prefix, PinRevision(revision.GetChangeId()))
 	}
 	return ret
 }

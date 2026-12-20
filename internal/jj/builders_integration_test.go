@@ -4,12 +4,8 @@ package jj
 
 import (
 	"errors"
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -29,36 +25,42 @@ func TestBuilders_AcceptedByInstalledJJ(t *testing.T) {
 	one := FromIDs([]string{"@"})
 	const op, file = "000000000000", "f.txt"
 	describe, _ := SetDescription("@", "msg")
+	// Id-shaped revisions, which PinRevision wraps: jj must parse the wrapping
+	// (exactly(change_id(…), 1)) wherever a builder puts a revision. Neither
+	// exists, so jj answers "Error: …", never "Failed to parse".
+	const chg, cmt = "kkkkkkkkkkkk", "aaaaaaaaaaaa"
+	ids := FromIDs([]string{chg, cmt})
+	describeId, _ := SetDescription(chg, "msg")
 
 	cases := map[string][]CommandArgs{
 		"Version":                {Version()},
 		"LogGraph":               {LogGraph("@", 5)},
-		"New":                    {New(one)},
+		"New":                    {New(one), New(ids)},
 		"CommitWorkingCopy":      {CommitWorkingCopy("m"), CommitWorkingCopy("- m")},
-		"Edit":                   {Edit("@", true)},
-		"Split":                  {Split("@", []string{file}, true)},
-		"SplitWithTool":          {SplitWithTool("@", os.DevNull, "m"), SplitWithTool("@", os.DevNull, "- m")},
-		"SetDescription":         {describe},
-		"GetDescription":         {GetDescription("@")},
-		"MetaeditUpdateChangeId": {MetaeditUpdateChangeId("@")},
-		"Abandon":                {Abandon(one, true)},
-		"Diff":                   {Diff("@", file, "never")},
-		"Restore":                {Restore("@", []string{file})},
+		"Edit":                   {Edit("@", true), Edit(chg, false)},
+		"Split":                  {Split("@", []string{file}, true), Split(cmt, []string{file}, false)},
+		"SplitWithTool":          {SplitWithTool("@", os.DevNull, "m"), SplitWithTool("@", os.DevNull, "- m"), SplitWithTool(chg, os.DevNull, "m")},
+		"SetDescription":         {describe, describeId},
+		"GetDescription":         {GetDescription("@"), GetDescription(cmt)},
+		"MetaeditUpdateChangeId": {MetaeditUpdateChangeId("@"), MetaeditUpdateChangeId(cmt)},
+		"Abandon":                {Abandon(one, true), Abandon(ids, false)},
+		"Diff":                   {Diff("@", file, "never"), Diff(chg, "", "never")},
+		"Restore":                {Restore("@", []string{file}), Restore(chg, []string{file})},
 		"Undo":                   {Undo()},
 		"OpRevert":               {OpRevert(op)},
 		"OpRestore":              {OpRestore(op)},
 		"OpShow":                 {OpShow(op)},
-		"RestoreFromTo":          {RestoreFromTo("@", "@")},
-		"BookmarkSet":            {BookmarkSet("@", "b")},
+		"RestoreFromTo":          {RestoreFromTo("@", "@"), RestoreFromTo(cmt, chg)},
+		"BookmarkSet":            {BookmarkSet("@", "b"), BookmarkSet(chg, "b")},
 		"BookmarkSetToRemote":    {BookmarkSetToRemote("b", "origin")},
-		"BookmarkMove":           {BookmarkMove("@", "b")},
-		"BookmarkAdvance":        {BookmarkAdvance("@", "b")},
+		"BookmarkMove":           {BookmarkMove("@", "b"), BookmarkMove(cmt, "b")},
+		"BookmarkAdvance":        {BookmarkAdvance("@", "b"), BookmarkAdvance(chg, "b")},
 		"BookmarkDelete":         {BookmarkDelete("b")},
 		"BookmarkForget":         {BookmarkForget("b")},
 		"BookmarkTrack":          {BookmarkTrack("b", "origin")},
 		"BookmarkUntrack":        {BookmarkUntrack("b", "origin")},
-		"Squash":                 {Squash(one, "@-", []string{file}, true, true, "m"), Squash(one, "@-", nil, false, false, ""), Squash(one, "@-", nil, false, false, "- m")},
-		"DiffRange":              {DiffRange("@-", "@", []string{file})},
+		"Squash":                 {Squash(one, "@-", []string{file}, true, true, "m"), Squash(one, "@-", nil, false, false, ""), Squash(one, "@-", nil, false, false, "- m"), Squash(ids, chg, nil, false, false, "m")},
+		"DiffRange":              {DiffRange("@-", "@", []string{file}), DiffRange(cmt, chg, nil)},
 		"BookmarkList":           {BookmarkList("@")},
 		"BookmarkListAll":        {BookmarkListAll()},
 		"GitFetch":               {GitFetch("--all-remotes")},
@@ -68,8 +70,9 @@ func TestBuilders_AcceptedByInstalledJJ(t *testing.T) {
 			Rebase(one, []string{"@-"}, "-r", "-d", RebaseOptions{}),
 			Rebase(one, []string{"@-"}, "-s", "--insert-after", RebaseOptions{SkipEmptied: true, IgnoreImmutable: true, SimplifyParents: true}),
 			Rebase(one, []string{"@-"}, "-b", "-d", RebaseOptions{}),
+			Rebase(ids, []string{cmt, chg}, "-r", "-d", RebaseOptions{}),
 		},
-		"Evolog":                 {Evolog("@")},
+		"Evolog":                 {Evolog("@"), Evolog(chg)},
 		"CurrentOpId":            {CurrentOpId()},
 		"PollOpId":               {PollOpId()},
 		"DebugSnapshot":          {DebugSnapshot()},
@@ -78,13 +81,13 @@ func TestBuilders_AcceptedByInstalledJJ(t *testing.T) {
 		"ConfigRevsetAliases":    {ConfigRevsetAliases()},
 		"TagList":                {TagList()},
 		"ConfigGet":              {ConfigGet("ui.color")},
-		"FileShow":               {FileShow("@", file, true)},
-		"ResolveApply":           {ResolveApply("@", os.DevNull, os.DevNull, file)},
-		"Resolve":                {Resolve("@", file, ":ours")},
+		"FileShow":               {FileShow("@", file, true), FileShow(cmt, file, false)},
+		"ResolveApply":           {ResolveApply("@", os.DevNull, os.DevNull, file), ResolveApply(chg, os.DevNull, os.DevNull, file)},
+		"Resolve":                {Resolve("@", file, ":ours"), Resolve(cmt, file, ":ours")},
 		"FileLog":                {FileLog(file, 5, false), FileLog(file, 5, true)},
 		"IndexChangedPaths":      {IndexChangedPaths()},
 		"ConflictList":           {ConflictList("")},
-		"WorkspaceAdd":           {WorkspaceAdd("ws", "ws", "@"), WorkspaceAdd("ws2", "ws2", ""), WorkspaceAdd("ws3", "-ws3", "")},
+		"WorkspaceAdd":           {WorkspaceAdd("ws", "ws", "@"), WorkspaceAdd("ws2", "ws2", ""), WorkspaceAdd("ws3", "-ws3", ""), WorkspaceAdd("ws4", "ws4", chg)},
 		"WorkspaceForget":        {WorkspaceForget("nope")},
 		"WorkspaceRename":        {WorkspaceRename("renamed")},
 		"WorkspaceUpdateStale":   {WorkspaceUpdateStale()},
@@ -92,12 +95,12 @@ func TestBuilders_AcceptedByInstalledJJ(t *testing.T) {
 		"WorkspaceList":          {WorkspaceList()},
 		"Divergence":             {Divergence()},
 		"StaleImmutable":         {StaleImmutable()},
-		"FilesTemplate":          {FilesTemplate("@")},
-		"RevisionMeta":           {RevisionMeta("@")},
-		"FileList":               {FileList("@")},
-		"ResolveCommitId":        {ResolveCommitId("@")},
-		"Identity":               {Identity("@")},
-		"SnapshotIdentity":       {SnapshotIdentity("@")},
+		"FilesTemplate":          {FilesTemplate("@"), FilesTemplate(cmt)},
+		"RevisionMeta":           {RevisionMeta("@"), RevisionMeta(chg)},
+		"FileList":               {FileList("@"), FileList(cmt)},
+		"ResolveCommitId":        {ResolveCommitId("@"), ResolveCommitId(chg)},
+		"Identity":               {Identity("@"), Identity(cmt)},
+		"SnapshotIdentity":       {SnapshotIdentity("@"), SnapshotIdentity(chg)},
 	}
 
 	for _, name := range builderNames(t) {
@@ -131,31 +134,4 @@ func TestBuilders_AcceptedByInstalledJJ(t *testing.T) {
 			}
 		})
 	}
-}
-
-// builderNames lists the package's exported functions whose first result is
-// CommandArgs, so a new builder can't be forgotten above.
-func builderNames(t *testing.T) []string {
-	t.Helper()
-	files, err := filepath.Glob("*.go")
-	require.NoError(t, err)
-	var names []string
-	for _, f := range files {
-		if strings.HasSuffix(f, "_test.go") {
-			continue
-		}
-		parsed, err := parser.ParseFile(token.NewFileSet(), f, nil, 0)
-		require.NoError(t, err)
-		for _, d := range parsed.Decls {
-			fn, ok := d.(*ast.FuncDecl)
-			if !ok || fn.Recv != nil || !fn.Name.IsExported() || fn.Type.Results == nil {
-				continue
-			}
-			if id, ok := fn.Type.Results.List[0].Type.(*ast.Ident); ok && id.Name == "CommandArgs" {
-				names = append(names, fn.Name.Name)
-			}
-		}
-	}
-	require.NotEmpty(t, names)
-	return names
 }

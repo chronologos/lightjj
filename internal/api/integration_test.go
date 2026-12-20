@@ -2197,3 +2197,57 @@ func TestIntegration_ExpectHeader(t *testing.T) {
 		assert.Equal(t, http.StatusBadRequest, post(srv, bad, "a.txt").Code, bad)
 	}
 }
+
+// A tag or bookmark named like a change or commit id must not redirect what
+// the UI sends: jj resolves a bare symbol tag → bookmark → id, and a tag can
+// arrive with a fetch. Here every id of `target` is also a tag or bookmark on
+// `other`; reads and mutations by those ids must still reach `target`.
+func TestIntegration_IdShadowedByTagOrBookmark(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	writeFile(t, r.RepoDir, "f.txt", "target\n")
+	jjExec("describe", "-m", "target")
+	jjExec("new", "root()", "-m", "other")
+	writeFile(t, r.RepoDir, "f.txt", "other\n")
+	jjExec("new", "root()", "-m", "child")
+
+	srv := NewServer(r, "")
+	rows := getLogRows(t, srv, "revset=all()")
+	target, other := findRow(t, rows, "target").Commit, findRow(t, rows, "other").Commit
+	jjExec("tag", "set", "-r", other.CommitId, target.ChangeId)
+	jjExec("bookmark", "create", "-r", other.CommitId, target.CommitId)
+
+	for _, id := range []string{target.ChangeId, target.CommitId} {
+		w := apiGet(t, srv, "/api/description?revision="+id)
+		var desc map[string]string
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &desc))
+		assert.Equal(t, "target", desc["description"], id)
+		assert.Contains(t, apiGet(t, srv, "/api/diff?revision="+id).Body.String(), "+target", id)
+		w = apiGet(t, srv, "/api/file-show?revision="+id+"&path=f.txt")
+		assert.Contains(t, w.Body.String(), `"content":"target\n"`, id)
+	}
+
+	// Rebase @ (child) onto target, by change id.
+	child := findRow(t, rows, "child").Commit
+	w := apiPost(t, srv, "/api/rebase", map[string]any{
+		"revisions": []string{child.ChangeId}, "destination": target.ChangeId,
+	})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	rows = getLogRows(t, srv, "revset=all()")
+	assert.Equal(t, []string{target.CommitId}, findRow(t, rows, "child").Commit.ParentIds)
+
+	// Describe by change id, then abandon by commit id: both reach target only.
+	w = apiPost(t, srv, "/api/describe", map[string]any{"revision": target.ChangeId, "description": "renamed"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	rows = getLogRows(t, srv, "revset=all()")
+	renamed := findRow(t, rows, "renamed").Commit
+	findRow(t, rows, "other")
+	w = apiPost(t, srv, "/api/abandon", map[string]any{"revisions": []string{renamed.CommitId}})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	rows = getLogRows(t, srv, "revset=all()")
+	findRow(t, rows, "other")
+	for _, row := range rows {
+		assert.NotEqual(t, "renamed", row.Description)
+	}
+}

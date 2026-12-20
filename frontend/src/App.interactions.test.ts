@@ -638,7 +638,7 @@ describe('App routable-URL initial selection', () => {
   // A target that is NOT in the default 3-row log. Ids chosen to pass
   // isRevisionIdLike: change id from jj's k–z alphabet, commit id hex.
   const TARGET_CHANGE = 'xtrst'
-  const LOCATOR = `present(${TARGET_CHANGE}) | present(@) | present(trunk())`
+  const LOCATOR = `present(change_id(${TARGET_CHANGE})) | present(@) | present(trunk())`
   const withTarget = (): LogEntry[] =>
     [...defaultFixtures().revisions, mkRevision({ change_id: TARGET_CHANGE, commit_id: 'ff00aa', description: 'the target' })]
   function deferred<T>() {
@@ -703,7 +703,7 @@ describe('App routable-URL initial selection', () => {
 
   it('(c) widen load ERRORS (ambiguous prefix) → previous revset restored, jj error kept, no not-found overwrite', async () => {
     const AMBIG = '00ff'
-    const loc = `present(${AMBIG}) | present(@) | present(trunk())`
+    const loc = `present(commit_id(${AMBIG})) | present(@) | present(trunk())`
     setLogHandler(async (revset) => {
       if (revset === loc) throw new Error(`Commit ID prefix "${AMBIG}" is ambiguous`)
       return defaultFixtures().revisions
@@ -725,7 +725,7 @@ describe('App routable-URL initial selection', () => {
     await waitFor(() => logCalls().length === 3)
     await waitFor(() => qs('.message-bar.kind-warning') !== null)
     await settle()
-    expect(logRevsets()).toEqual(['mine()', 'present(zzzz) | present(@) | present(trunk())', 'mine()'])
+    expect(logRevsets()).toEqual(['mine()', 'present(change_id(zzzz)) | present(@) | present(trunk())', 'mine()'])
     expect(revsetInput()).toBe('mine()')
     expect(qs('.message-bar.kind-warning')?.textContent).toContain('zzzz')
     expect(selectedEntry()).toBe('0')
@@ -733,7 +733,7 @@ describe('App routable-URL initial selection', () => {
 
   it('(d′) user replaces our locator mid-widen — their revset wins: no restore, no stale warning', async () => {
     const widen = deferred<LogEntry[]>()
-    const loc = 'present(zzzz) | present(@) | present(trunk())'
+    const loc = 'present(change_id(zzzz)) | present(@) | present(trunk())'
     setLogHandler((revset) => revset === loc ? widen.promise : Promise.resolve(defaultFixtures().revisions))
     render(App, state({ selectRef: 'zzzz' }))
     await waitFor(() => logCalls().length === 2) // widen in flight
@@ -1695,6 +1695,9 @@ describe('App unsaved edits', () => {
     // The repo's revset resolution: every spelling below names one revision.
     const NAMES: Record<string, LogEntry> = {
       cmi: mid, cmid0000: mid, kmid: mid, km: mid, '"feat"': mid, '@': wc, cw: wc, ctr: trunk,
+      // mid's 12-character commit id, which a same-named tag on trunk shadows
+      // when it is resolved bare; the backend pins it, so the action means mid.
+      'exactly(commit_id(c0ffee000012), 1)': mid, c0ffee000012: trunk,
     }
     function resolveLike(revset: string | undefined): Promise<LogEntry[]> {
       if (revset === undefined) return Promise.resolve(f.revisions)
@@ -1736,6 +1739,15 @@ describe('App unsaved edits', () => {
       await sleep(30)
       expect(writes()).toEqual([])
       expect(qs('.message-bar.kind-success')).toBeNull()
+    })
+
+    it('a 12-character id is looked up as the id, as the action will send it — not as a same-named tag', async () => {
+      await enterOn('1', 'S')
+      await typeDest('c0ffee000012')
+      await waitFor(() => modeBadge() === null)
+      expect(qs('.message-bar.kind-warning')?.textContent).toContain('Cannot squash into source revision')
+      await sleep(30)
+      expect(writes()).toEqual([])
     })
 
     it('squash of the working copy into `@` ends the mode and runs nothing', async () => {

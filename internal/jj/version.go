@@ -18,11 +18,6 @@ var MinVersion = Semver{0, 40}
 
 func (v Semver) String() string { return fmt.Sprintf("%d.%d", v[0], v[1]) }
 
-// CommitIdRevset pins `hex` to commit-id resolution — `commit_id(hex)` — so a
-// tag or bookmark that happens to be named like a hex prefix can't shadow it
-// (jj resolves bare symbols tag → bookmark → id).
-func CommitIdRevset(hex string) string { return "commit_id(" + hex + ")" }
-
 var versionRe = regexp.MustCompile(`(\d+)\.(\d+)`)
 
 // ParseSemver extracts (major, minor) from `jj --version` output, e.g.

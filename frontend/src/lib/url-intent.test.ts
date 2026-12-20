@@ -52,8 +52,11 @@ describe('isRevisionIdLike', () => {
 describe('locatorRevset', () => {
   it('wraps the ref and its context in present() and never uses all()', () => {
     const r = locatorRevset('abc123')
-    expect(r).toBe('present(abc123) | present(@) | present(trunk())')
+    expect(r).toBe('present(commit_id(abc123)) | present(@) | present(trunk())')
     expect(r).not.toContain('all()')
+  })
+  it('resolves the ref as an id, never as a same-named tag or bookmark', () => {
+    expect(locatorRevset('wqnwkozp')).toBe('present(change_id(wqnwkozp)) | present(@) | present(trunk())')
   })
 })
 
