@@ -359,8 +359,8 @@ func (m *TabManager) handleCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "path is required")
 		return
 	}
-	// Defense-in-depth: shellQuote handles single-quotes correctly but a
-	// newline would split the remote command. No legitimate path contains one.
+	// No legitimate path holds a newline, and no command can take a NUL:
+	// refuse both with a clear 400 before any mode-specific resolve.
 	if strings.ContainsAny(path, "\n\x00") {
 		writeJSONError(w, http.StatusBadRequest, "path contains invalid characters")
 		return

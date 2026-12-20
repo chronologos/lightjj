@@ -95,7 +95,7 @@ ssh -L 3001:localhost:3001 user@host \
 lightjj --remote user@host:/path
 ```
 
-SSH proxy mode adds ~400ms per command (reduce to ~20ms with ControlMaster). Auto-refresh polls on `--snapshot-interval` (default 5s), snapshotting the remote working copy automatically.
+SSH proxy mode adds ~400ms per command (reduce to ~20ms with ControlMaster). Auto-refresh polls on `--snapshot-interval` (default 5s), snapshotting the remote working copy automatically. The remote needs `jj` and `sh` on the login shell's PATH; any login shell that leaves a single-quoted word alone works (sh, bash, zsh, ksh, fish, nushell, tcsh and csh do), and lightjj checks that once before its first command and refuses to run on one that doesn't. An account limited to running `jj` alone (rbash, or a `ForceCommand`/`command=` key) can't run `sh`, so it is refused too. Under csh (not tcsh) a command longer than about 8 KB once encoded fails, because csh caps the length of a word; every byte that isn't a letter, digit or one of a few marks takes four, so that is about 2 KB of CJK text in a message, or a squash of about a hundred files.
 
 **Updating:** re-run the install command. Check your version with `lightjj --version`.
 
