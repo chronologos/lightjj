@@ -1832,9 +1832,9 @@ type fileWriteRequest struct {
 // validateRepoRelativePath applies lexical security checks to a user-supplied
 // repo-relative path: rejects null bytes, absolute paths, traversal, and
 // .jj/.git. Returns the cleaned path (filepath.Clean — OS-native separators;
-// callers sending to a POSIX remote must filepath.ToSlash it). Filesystem
-// reality checks (symlink escape) are the Runner's concern — see
-// LocalRunner.WriteFile.
+// callers sending to a POSIX remote must filepath.ToSlash it). What the path
+// names on disk (a symlink out of the tree, another name for .git or .jj) is
+// the Runner's concern — see LocalRunner.WriteFile.
 func validateRepoRelativePath(p string) (cleaned string, err error) {
 	if p == "" {
 		return "", fmt.Errorf("path is required")
@@ -1870,8 +1870,9 @@ func (s *Server) handleFileWrite(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Lexical validation only — traversal, .jj/.git, absolute, null bytes.
-	// Symlink-escape is the Runner's concern (LocalRunner does EvalSymlinks;
-	// SSHRunner omits it — same trust boundary as remote shell).
+	// Where the path really lands is the Runner's concern (LocalRunner
+	// compares the directories it passes by identity; SSHRunner omits it —
+	// same trust boundary as remote shell).
 	// Runner.WriteFile joins against its own repo-root knowledge.
 	cleaned, err := validateRepoRelativePath(req.Path)
 	if err != nil {

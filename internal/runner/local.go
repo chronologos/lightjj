@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -251,37 +252,98 @@ func (r *LocalRunner) RunRaw(ctx context.Context, argv []string) ([]byte, error)
 	return sub.run(ctx, argv[1:], "")
 }
 
-// WriteFile writes content to relPath under RepoDir, with symlink-escape
-// hardening. relPath MUST be pre-validated (lexical checks: no `..`, no
-// absolute, no `.jj`/`.git`) — this layer only guards against a tracked
-// symlink inside the repo (e.g. `link → /etc`) that would pass lexical
-// checks but resolve outside the tree.
+// WriteFile writes content to relPath under RepoDir. relPath MUST be
+// pre-validated (lexical checks: no `..`, no absolute, no `.jj`/`.git` at the
+// top) — this layer checks what the file system says the path names
+// (checkWriteTarget), which no check of its spelling can.
 func (r *LocalRunner) WriteFile(_ context.Context, relPath string, content []byte) error {
 	target := filepath.Join(r.RepoDir, relPath)
-
-	// Parent-directory symlink escape: `src/link/foo.go` where `src/link → /`.
-	// EvalSymlinks on the parent, check it's still under RepoDir.
-	parentDir := filepath.Dir(target)
-	resolvedParent, err := filepath.EvalSymlinks(parentDir)
-	if err != nil {
-		return fmt.Errorf("parent directory does not exist")
+	if err := checkWriteTarget(r.RepoDir, target); err != nil {
+		return err
 	}
-	resolvedRepo, err := filepath.EvalSymlinks(r.RepoDir)
+	return os.WriteFile(target, content, 0o644)
+}
+
+// checkWriteTarget refuses a write to target unless it lands in a working-copy
+// file under root. A path's spelling can't settle that: a symlink in the tree
+// (`src/link → /`) leads elsewhere, and a file system may accept more than one
+// name for the same directory. So directories are compared by identity
+// (os.SameFile), never by name:
+//
+//   - the parent is resolved and its real ancestors walked up until one IS
+//     root; never reaching root means the write escapes the repository.
+//   - no directory on that walk may be its parent's .git or .jj, nor may the
+//     file itself: jj's own rule for the paths it checks out, at every depth
+//     (jj tracks nothing in a nested repository's store either). A file that
+//     doesn't exist yet is created empty first, so the check sees the entry
+//     the file system really made, and removed again if refused.
+//   - the file may not be a symlink (`link.txt → /etc/shadow`).
+func checkWriteTarget(root, target string) error {
+	rootInfo, err := os.Stat(root)
 	if err != nil {
 		return fmt.Errorf("cannot resolve repository path")
 	}
-	sep := string(filepath.Separator)
-	if resolvedParent != resolvedRepo && !strings.HasPrefix(resolvedParent+sep, resolvedRepo+sep) {
-		return fmt.Errorf("path escapes repository")
+	dir, err := filepath.EvalSymlinks(filepath.Dir(target))
+	if err != nil {
+		return fmt.Errorf("parent directory does not exist")
+	}
+	for {
+		info, err := os.Stat(dir)
+		if err != nil {
+			return err
+		}
+		if os.SameFile(info, rootInfo) {
+			break
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return fmt.Errorf("path escapes repository")
+		}
+		if err := notStore(info, parent); err != nil {
+			return err
+		}
+		dir = parent
 	}
 
-	// Leaf-level symlink escape: `link.txt → /etc/shadow`. Parent check
-	// passes (parent IS in repo); Lstat catches it.
 	if info, err := os.Lstat(target); err == nil && info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("cannot write to symlink")
 	}
+	// O_EXCL: never opens an existing entry, so it creates only what wasn't
+	// there, and the removal below can only undo that.
+	f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	created := err == nil
+	if created {
+		f.Close()
+	} else if !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	info, err := os.Stat(target)
+	if err == nil {
+		err = notStore(info, filepath.Dir(target))
+	}
+	if err != nil && created {
+		os.Remove(target)
+	}
+	return err
+}
 
-	return os.WriteFile(target, content, 0o644)
+// notStore refuses info if it is dir's .git or .jj, compared by identity: any
+// name the file system resolves to them, or a symlink to them, counts. One that
+// can't be looked at counts too, since the write can't be shown to miss it.
+func notStore(info os.FileInfo, dir string) error {
+	for _, name := range [...]string{".git", ".jj"} {
+		store, err := os.Stat(filepath.Join(dir, name))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("cannot check for %s: %w", name, err)
+		}
+		if os.SameFile(info, store) {
+			return fmt.Errorf("cannot write to a repository's %s", name)
+		}
+	}
+	return nil
 }
 
 func (r *LocalRunner) StreamCombined(ctx context.Context, args []string) (io.ReadCloser, error) {
