@@ -27,8 +27,8 @@ import (
 // the "remote", `jj` and `gh` are this test binary, which prints its cwd, argv,
 // stdin and LC_ALL hex-encoded, so every comparison is byte for byte.
 //
-// Each shell runs where it is installed (CI has sh, dash and bash); add others
-// with LIGHTJJ_TEST_SHELLS=/path/to/nu:/path/to/fish4.
+// Each shell runs where it is installed (on Linux CI, test.yml installs every
+// one apt has); add others with LIGHTJJ_TEST_SHELLS=/path/to/nu:/path/to/fish4.
 
 const argvDumpEnv = "LIGHTJJ_TEST_ARGV_DUMP"
 
