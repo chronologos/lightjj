@@ -22,7 +22,7 @@ import (
 // commit. Any endpoint that goes through runMutation honours it.
 const (
 	expectHeader = "X-JJ-Expect"
-	maxExpect    = 32
+	maxExpect    = 32 // api.ts EXPECT_MAX
 
 	codeRevisionChanged = "revision_changed"
 	codeWCMoved         = "wc_moved"

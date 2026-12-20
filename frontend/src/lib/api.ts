@@ -622,6 +622,8 @@ export interface FileWriteGuard { expectChangeId?: string; baseCommitId?: string
 /** "These revisions must still be these commits": rev → commit_id. The server
  *  snapshots, checks, and 409s (code revision_changed) before mutating. */
 export type Expect = Record<string, string>
+/** Most entries one Expect may hold (expect.go maxExpect); more is a 400. */
+export const EXPECT_MAX = 32
 
 function post<T>(url: string, body: unknown, expect?: Expect): Promise<T> {
   const pairs = Object.entries(expect ?? {}).map(([rev, commitId]) => `${rev}=${commitId}`)
@@ -1354,14 +1356,14 @@ export const api = {
 
   squash: (revisions: string[], destination: string, opts?: {
     files?: string[], keepEmptied?: boolean, ignoreImmutable?: boolean,
-    descriptionMode?: 'source' | 'combine'
+    descriptionMode?: 'source' | 'combine', expect?: Expect
   }) =>
     post<MutationResult>('/api/squash', {
       revisions, destination,
       files: opts?.files, keep_emptied: opts?.keepEmptied,
       ignore_immutable: opts?.ignoreImmutable,
       description_mode: opts?.descriptionMode,
-    }),
+    }, opts?.expect),
 
   undo: () => post<MutationResult>('/api/undo', {}),
 

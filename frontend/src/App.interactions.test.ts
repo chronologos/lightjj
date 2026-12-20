@@ -1066,6 +1066,40 @@ describe('App write targets', () => {
     expect(writes()[0].args[2]).toMatchObject({ files: ['old.ts', 'new.ts'] })
   })
 
+  it('squash sends the commits it was opened on; revision_changed cancels the mode and refreshes', async () => {
+    // The file list is a snapshot of the source; a file landing in it while the
+    // mode is open (an editor save, a CLI command) must not be moved unseen.
+    const f = defaultFixtures()
+    setFixtures({ files: { ...f.files, kmid: [mkFileChange({ path: 'a.ts' }), mkFileChange({ path: 'b.ts' })] } })
+    setMutationError('squash', new ApiError('cmid changed since you opened it', 409, 'revision_changed'))
+    await mountApp()
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await sleep(120)
+    await press('S')
+    await waitFor(() => qs('.statusbar.squash-active') !== null)
+    const logsBefore = calls.filter(c => c.method === 'log').length
+    await press('Enter')
+    await waitFor(() => qs('.message-text')?.textContent?.includes('revision changed underneath') === true)
+    expect(calls.find(c => c.method === 'squash')!.args[2]).toMatchObject({ expect: { cmid: 'kmid' } })
+    expect(qs('.statusbar.squash-active')).toBeNull()
+    await waitFor(() => calls.filter(c => c.method === 'log').length > logsBefore)
+  })
+
+  it('a squash that fails for another reason keeps the mode for a retry', async () => {
+    setMutationError('squash', new Error('boom'))
+    await mountApp()
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await sleep(120)
+    await press('S')
+    await waitFor(() => qs('.statusbar.squash-active') !== null)
+    await press('Enter')
+    await waitFor(() => calls.some(c => c.method === 'squash'))
+    await sleep(50)
+    expect(qs('.statusbar.squash-active')).not.toBeNull()
+  })
+
   it('split sends the commit it was opened on; revision_changed cancels the mode and refreshes', async () => {
     const f = defaultFixtures()
     setFixtures({ files: { ...f.files, kmid: [mkFileChange({ path: 'a.ts' }), mkFileChange({ path: 'b.ts' })] } })

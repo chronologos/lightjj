@@ -69,7 +69,7 @@
   // state_referenced_locally warning; we DO want the mount-time snapshot.
   const init = untrack(() => initialState)
 
-  import { api, effectiveId, idRevset, pinRevision, prLabel, prNoun, multiRevset, computeConnectedCommitIds, getCached, prefetchRevision, onStale, onStaleWC, onPollFail, onSSEState, onNavigate, wireAutoRefresh, clearAllCaches, bookmarkPushFlags, agentBaseURL, type LogEntry, type FileChange, type OpEntry, type EvologEntry, type Workspace, type Alias, type PullRequest, type DiffTarget, type Bookmark, type MutationResult, type RemotesResponse, type RevsetSymbols, type StaleImmutableGroup, type NavigatePayload, type TabInfo, type Expect } from './lib/api'
+  import { api, effectiveId, idRevset, pinRevision, prLabel, prNoun, multiRevset, computeConnectedCommitIds, getCached, prefetchRevision, onStale, onStaleWC, onPollFail, onSSEState, onNavigate, wireAutoRefresh, clearAllCaches, bookmarkPushFlags, agentBaseURL, type LogEntry, type FileChange, type OpEntry, type EvologEntry, type Workspace, type Alias, type PullRequest, type DiffTarget, type Bookmark, type MutationResult, type RemotesResponse, type RevsetSymbols, type StaleImmutableGroup, type NavigatePayload, type TabInfo, type Expect, EXPECT_MAX } from './lib/api'
   import { groupTabs } from './lib/tab-groups'
   import RevsetInput from './lib/RevsetInput.svelte'
   import { REVSET_FUNCTIONS, aliasDoc, type RevsetSources } from './lib/revset-complete'
@@ -2669,12 +2669,25 @@
     })
   }
 
+  // The commits squash mode was opened on, as for splitExpect: the file list is a
+  // snapshot of them, and refresh is gated for the whole mode, so without it a
+  // file that landed meanwhile would be moved though the list never showed it.
+  // The server checks at most EXPECT_MAX; a larger squash goes unchecked.
+  let squashExpect: Expect = {}
+
   function enterSquashMode() {
     const revs = effectiveRevisions
     if (revs.length === 0) return
     cancelInlineModes()
     if (!filesReady()) return
     fileSel.init(changedFiles)
+    squashExpect = {}
+    if (revs.length <= EXPECT_MAX) {
+      for (const id of revs) {
+        const row = revisions.find(r => effectiveId(r.commit) === id)
+        if (row) squashExpect[id] = row.commit.commit_id
+      }
+    }
     squash.enter(revs)
     // Move cursor to parent of first source (default squash target)
     const sourceIdx = revisions.findIndex(r => effectiveId(r.commit) === revs[0])
@@ -2722,6 +2735,7 @@
           revisions.findIndex(r => effectiveId(r.commit) === a) - revisions.findIndex(r => effectiveId(r.commit) === b))
         const result = await tabApi.squash(orderedSources, destination, {
           files,
+          expect: squashExpect,
           keepEmptied: keepEmptied || undefined,
           ignoreImmutable: ignoreImmutable || undefined,
           // Default 'destination' = jj's --use-destination-message; omit it so
@@ -2737,8 +2751,9 @@
         clearChecks()
         await logSync.refresh()
       } catch (e) {
-        // W1: keep squash mode active so user can retry or Escape
-        showError(e)
+        // W1: keep squash mode active so user can retry or Escape — unless a
+        // source changed: then its file list is stale, and the mode ends.
+        showChangedUnderneathError(e)
       }
     })
   }
@@ -2821,7 +2836,9 @@
   // user never saw.
   let splitExpect: Expect = {}
 
-  function showSplitError(e: unknown) {
+  /** For a mutation sent with the commits its mode was opened on (splitExpect,
+   *  squashExpect): revision_changed ends the mode and reloads the log. */
+  function showChangedUnderneathError(e: unknown) {
     if (apiErrorCode(e) !== 'revision_changed') return showError(e)
     cancelInlineModes()
     setMessage({ kind: 'warning', text: 'Cancelled — the revision changed underneath. Review it again.' })
@@ -2873,7 +2890,7 @@
         clearChecks()
         await logSync.refresh()
       } catch (e) {
-        showSplitError(e)
+        showChangedUnderneathError(e)
       }
     })
   }
@@ -2916,7 +2933,7 @@
           setMessage(mutationMessage(`Reviewed ${revision.slice(0, 8)} (${accepted}/${total} hunks)`, result))
           clearChecks()
           await logSync.refresh()
-        } catch (e) { showSplitError(e) }
+        } catch (e) { showChangedUnderneathError(e) }
       })
     }
 
@@ -2970,7 +2987,7 @@
       } catch (e) {
         // 501 in SSH lands here with a clear backend message. User can
         // a/n to whole-file granularity and Enter again.
-        showSplitError(e)
+        showChangedUnderneathError(e)
       }
     })
   }
