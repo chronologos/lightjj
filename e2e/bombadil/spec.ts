@@ -59,12 +59,27 @@ const selectedIdx = extract((s) => {
   return el ? Number(el.getAttribute("data-entry") ?? -1) : -1;
 });
 
+// Revisions with at least one row in the DOM. The graph is virtualized (a
+// window of rows around the viewport, plus overscan), so this is a lower
+// bound, not the log's length: the fixture's 16 revisions already overflow
+// the 1024x768 window, and once the cursor reaches the last row the first
+// one leaves the DOM. Good for "anything rendered" (appMounts), never as a
+// bound on the cursor; that is statusCount.
 const revisionCount = extract((s) =>
   new Set(
     Array.from(s.document.querySelectorAll(".graph-row[data-entry]"))
       .map((el) => el.getAttribute("data-entry"))
   ).size
 );
+
+// The log's length, from the status bar's "N revisions" (App's statusText,
+// revisions.length, the same list the graph renders). -1 while the bar shows
+// something else: an inline mode, "Working...", "Refreshing...", "Loading
+// diff...", or the branches view's bookmark counts.
+const statusCount = extract((s) => {
+  const m = (s.document.querySelector(".statusbar")?.textContent ?? "").match(/(\d+) revisions?\b/);
+  return m ? Number(m[1]) : -1;
+});
 
 // .graph-row is the 18px-locked row. Virtualization means only ~viewport
 // rows exist in the DOM; that's fine — we only need to check the ones
@@ -336,9 +351,16 @@ export const rowsAlwaysEighteen = always(() =>
 // selectedIndex is either -1 (nothing selected — initial/empty-revset) or
 // within [0, count). Catches: off-by-one after revset filter shrinks the
 // list, stale index after a mutation removes the selected commit.
+//
+// Bounded by the status bar's count, not by the rows in the DOM: with the
+// rendered count, selecting the last revision (j to the bottom of the
+// fixture's log) scrolled the first one out of the window and failed with
+// "selectedIdx = 15, revisionCount = 15" on a 16-revision log (PR #150's CI
+// run). Unchecked while the status bar shows no count (a mode, a load).
 export const selectedIndexInBounds = always(() => {
   const idx = selectedIdx.current;
-  const count = revisionCount.current;
+  const count = statusCount.current;
+  if (count < 0) return true;
   return idx === -1 || (idx >= 0 && idx < count);
 });
 

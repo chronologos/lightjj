@@ -27,9 +27,6 @@
 // which is how this file replaces the properties the wider pool breaks:
 //   - tabCountMonotonic: buttons include the tab ✕, and the tab menu has
 //     "Close tab", so the count may fall.
-//   - selectedIndexInBounds: scrolling/resizing leaves only part of the
-//     virtualized graph in the DOM, so the rendered row count undercounts;
-//     this version bounds against the status bar's "N revisions".
 //   - clickDismiss: also clicks a message's action button ("Update stale"),
 //     the only way to clear a message that has no ✕.
 // And it adds one: draftsNotDroppedSilently (below).
@@ -70,21 +67,6 @@ const centers = (selector: string, cap = 20) => extract((s) =>
 // ---- replaced properties -------------------------------------------------
 
 export const tabCountMonotonic = always(() => true);
-
-const statusCount = extract((s) => {
-  const m = (s.document.querySelector(".statusbar")?.textContent ?? "").match(/(\d+) revisions?\b/);
-  return m ? Number(m[1]) : -1;
-});
-const selectedEntry = extract((s) => {
-  const el = s.document.querySelector(".graph-row.selected");
-  return el ? Number(el.getAttribute("data-entry") ?? -1) : -1;
-});
-export const selectedIndexInBounds = always(() => {
-  const idx = selectedEntry.current;
-  const count = statusCount.current;
-  if (count < 0) return true; // status bar shows a mode, not the count
-  return idx === -1 || (idx >= 0 && idx < count);
-});
 
 // ---- added property: typed drafts are never dropped without asking --------
 //
