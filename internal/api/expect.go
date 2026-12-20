@@ -102,19 +102,49 @@ func (s *Server) checkFileWrite(ctx context.Context, w http.ResponseWriter, req 
 		return false
 	}
 	// Same commit = same content. Otherwise something else changed: was it this file?
-	if req.BaseCommitId != "" && !(ok && id.CommitId == req.BaseCommitId) {
-		var cur, base []byte
-		var curErr, baseErr error
-		var wg sync.WaitGroup
-		wg.Go(func() { cur, curErr = s.Runner.ReadBytes(ctx, jj.FileShow("@", path, false)) })
-		wg.Go(func() { base, baseErr = s.Runner.ReadBytes(ctx, jj.FileShow(req.BaseCommitId, path, false)) })
-		wg.Wait()
-		// Missing on both sides = a new file, which is not a conflict.
-		if (curErr == nil) != (baseErr == nil) || !bytes.Equal(cur, base) {
-			s.refreshOpId()
-			s.writeConflict(w, codeContentChanged, fmt.Sprintf("%s changed since you opened it", path))
-			return false
-		}
+	if req.BaseCommitId != "" && !(ok && id.CommitId == req.BaseCommitId) && !s.fileUnchanged(ctx, "@", req.BaseCommitId, path) {
+		s.refreshOpId()
+		s.writeConflict(w, codeContentChanged, fmt.Sprintf("%s changed since you opened it", path))
+		return false
+	}
+	return true
+}
+
+// fileUnchanged reports whether path holds the same bytes at rev as at base.
+// Missing on both sides = a new file, which is not a change.
+func (s *Server) fileUnchanged(ctx context.Context, rev, base, path string) bool {
+	var cur, was []byte
+	var curErr, wasErr error
+	var wg sync.WaitGroup
+	wg.Go(func() { cur, curErr = s.Runner.ReadBytes(ctx, jj.FileShow(rev, path, false)) })
+	wg.Go(func() { was, wasErr = s.Runner.ReadBytes(ctx, jj.FileShow(base, path, false)) })
+	wg.Wait()
+	return (curErr == nil) == (wasErr == nil) && bytes.Equal(cur, was)
+}
+
+// checkResolveBase enforces merge-resolve's base_commit_id: the commit the
+// conflict was read from, at a revision that need not be @. If the file there
+// has changed since (resolved or edited by hand, a parent rewritten so the
+// conflict holds other sides), the resolution was built from a conflict that no
+// longer exists, and it is refused with 409 content_changed — file-write's rule
+// for @. A revision that is gone or hidden (a divergent commit id, rewritten
+// outside) is refused with 409 revision_changed: resolving it would bring it back.
+func (s *Server) checkResolveBase(ctx context.Context, w http.ResponseWriter, rev, base, path string) bool {
+	if base == "" {
+		return true
+	}
+	// Snapshots too: the revision may be @ by now, and its file is then on disk.
+	out, err := s.Runner.Run(ctx, jj.SnapshotIdentity(rev))
+	id, ok := jj.ParseIdentity(string(out))
+	if err != nil || !ok || id.Hidden {
+		s.refreshOpId()
+		s.writeConflict(w, codeRevisionChanged, fmt.Sprintf("%s changed since you opened it", shortID(rev)))
+		return false
+	}
+	if id.CommitId != base && !s.fileUnchanged(ctx, id.CommitId, base, path) {
+		s.refreshOpId()
+		s.writeConflict(w, codeContentChanged, fmt.Sprintf("%s changed since you opened it", path))
+		return false
 	}
 	return true
 }

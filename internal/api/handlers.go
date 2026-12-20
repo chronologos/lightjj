@@ -1664,6 +1664,9 @@ type mergeResolveRequest struct {
 	Revision string `json:"revision"`
 	Path     string `json:"path"`
 	Content  string `json:"content"`
+	// BaseCommitId (optional): the commit the conflict was read from. The file
+	// at Revision must still equal its content there (checkResolveBase).
+	BaseCommitId string `json:"base_commit_id,omitempty"`
 }
 
 // handleMergeResolve commits MergePanel's resolved content at any mutable
@@ -1671,6 +1674,8 @@ type mergeResolveRequest struct {
 // tempfile must be readable by the jj subprocess; SSH 501 matches
 // handleSplitHunks. Frontend keeps api.fileWrite for @ (SSH-compatible,
 // handles empty content natively); this is the non-@ branch only.
+// The response carries the revision's commit after the resolve as
+// `commit_id`, the base for writing the same file again (as file-write's does).
 func (s *Server) handleMergeResolve(w http.ResponseWriter, r *http.Request) {
 	if !s.hasLocalFS() || s.SelfBinary == "" {
 		s.writeError(w, http.StatusNotImplemented, "merge-resolve requires local mode")
@@ -1683,6 +1688,15 @@ func (s *Server) handleMergeResolve(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Revision == "" || req.Path == "" {
 		s.writeError(w, http.StatusBadRequest, "revision and path are required")
+		return
+	}
+	if req.BaseCommitId != "" && !expectIdRe.MatchString(req.BaseCommitId) {
+		s.writeError(w, http.StatusBadRequest, "base_commit_id must be a commit id")
+		return
+	}
+	ctx, cancel := mutationContext(r)
+	defer cancel()
+	if !s.checkResolveBase(ctx, w, req.Revision, req.BaseCommitId, req.Path) {
 		return
 	}
 	// jj rejects an empty-or-unchanged $output ("output file is either
@@ -1706,7 +1720,15 @@ func (s *Server) handleMergeResolve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.Close()
-	s.runMutation(w, r, jj.ResolveApply(req.Revision, s.SelfBinary, resultPath, req.Path))
+	s.runMutationReporting(w, r, jj.ResolveApply(req.Revision, s.SelfBinary, resultPath, req.Path), "", func(ctx context.Context) map[string]string {
+		// A hidden commit (the divergent commit id the resolve just rewrote) is
+		// no base: the client keeps the one it has.
+		out, err := s.Runner.Run(ctx, jj.SnapshotIdentity(req.Revision))
+		if id, ok := jj.ParseIdentity(string(out)); err == nil && ok && !id.Hidden {
+			return map[string]string{"commit_id": id.CommitId}
+		}
+		return nil
+	})
 }
 
 func (s *Server) handleAliases(w http.ResponseWriter, r *http.Request) {

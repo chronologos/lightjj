@@ -2103,6 +2103,104 @@ func TestIntegration_FileWritePreconditions(t *testing.T) {
 	})
 }
 
+// merge-resolve's base_commit_id against real jj: a conflict at a revision other
+// than @ that changed outside after lightjj read it is not replaced; one whose
+// revision was only rewritten (the file the same) is resolved.
+func TestIntegration_MergeResolveBase(t *testing.T) {
+	// Stands in for lightjj --copy-file=<src> $output (cmd/lightjj/copy_file.go).
+	copyTool := filepath.Join(t.TempDir(), "copy-file")
+	require.NoError(t, os.WriteFile(copyTool, []byte("#!/bin/sh\ncp \"${1#--copy-file=}\" \"$2\"\n"), 0o755))
+
+	type repo struct {
+		srv    *Server
+		jjExec func(...string) string
+		left   string // change_id of the merge's first parent
+		merge  string // change_id of the conflicted merge, @'s parent
+		top    string // change_id of @
+		read   string // commit_id the conflict was read at
+	}
+	ident := func(jjExec func(...string) string, rev string) jj.RevIdentity {
+		id, ok := jj.ParseIdentity(jjExec(jj.SnapshotIdentity(rev)...))
+		require.True(t, ok)
+		return id
+	}
+	setup := func(t *testing.T) repo {
+		r, jjExec := jjTestRepo(t)
+		writeFile(t, r.RepoDir, "f.txt", "base\n")
+		jjExec("commit", "-m", "base")
+		base := ident(jjExec, "@-").ChangeId
+		writeFile(t, r.RepoDir, "f.txt", "left\n")
+		jjExec("commit", "-m", "left")
+		left := ident(jjExec, "@-").ChangeId
+		jjExec("new", base)
+		writeFile(t, r.RepoDir, "f.txt", "right\n")
+		jjExec("commit", "-m", "right")
+		jjExec("new", left, ident(jjExec, "@-").ChangeId, "-m", "merge")
+		jjExec("new")
+		writeFile(t, r.RepoDir, "top.txt", "x\n") // not empty, so `jj edit` away keeps it
+		srv := NewServer(r, r.RepoDir)
+		srv.SelfBinary = copyTool
+		m := ident(jjExec, "@-")
+		require.Contains(t, jjExec("file", "show", "-r", m.CommitId, "f.txt"), "<<<<<<<")
+		return repo{srv, jjExec, left, m.ChangeId, ident(jjExec, "@").ChangeId, m.CommitId}
+	}
+	resolve := func(t *testing.T, r repo, base string) *httptest.ResponseRecorder {
+		return apiPost(t, r.srv, "/api/merge-resolve", mergeResolveRequest{Revision: r.merge, Path: "f.txt", Content: "mine\n", BaseCommitId: base})
+	}
+	fileAt := func(r repo, rev string) string {
+		return r.jjExec("file", "show", "-r", rev, "f.txt", "--ignore-working-copy")
+	}
+	resp := func(w *httptest.ResponseRecorder) map[string]string {
+		var m map[string]string
+		_ = json.Unmarshal(w.Body.Bytes(), &m)
+		return m
+	}
+
+	t.Run("nothing changed: resolves without moving @, returns the next base", func(t *testing.T) {
+		r := setup(t)
+		w := resolve(t, r, r.read)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.Equal(t, "mine\n", fileAt(r, r.merge))
+		assert.Equal(t, r.top, ident(r.jjExec, "@").ChangeId)
+		assert.Equal(t, ident(r.jjExec, r.merge).CommitId, resp(w)["commit_id"])
+	})
+	t.Run("a parent rewritten outside so the conflict holds other sides: refused and kept", func(t *testing.T) {
+		r := setup(t)
+		r.jjExec("edit", r.left)
+		writeFile(t, r.srv.RepoDir, "f.txt", "left v2\n")
+		r.jjExec("edit", r.top)
+		w := resolve(t, r, r.read)
+		assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+		assert.Equal(t, codeContentChanged, resp(w)["code"])
+		assert.Contains(t, fileAt(r, r.merge), "left v2")
+	})
+	t.Run("resolved by hand outside: refused and kept", func(t *testing.T) {
+		r := setup(t)
+		r.jjExec("edit", r.merge)
+		writeFile(t, r.srv.RepoDir, "f.txt", "by hand\n")
+		r.jjExec("edit", r.top)
+		w := resolve(t, r, r.read)
+		assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+		assert.Equal(t, codeContentChanged, resp(w)["code"])
+		assert.Equal(t, "by hand\n", fileAt(r, r.merge))
+	})
+	t.Run("only described outside (the file the same): resolves", func(t *testing.T) {
+		r := setup(t)
+		r.jjExec("describe", r.merge, "-m", "merge, described outside")
+		w := resolve(t, r, r.read)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.Equal(t, "mine\n", fileAt(r, r.merge))
+	})
+	t.Run("the old commit, rewritten outside, is hidden: refused, not brought back", func(t *testing.T) {
+		r := setup(t)
+		r.jjExec("describe", r.merge, "-m", "merge, described outside")
+		w := apiPost(t, r.srv, "/api/merge-resolve", mergeResolveRequest{Revision: r.read, Path: "f.txt", Content: "mine\n", BaseCommitId: r.read})
+		assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+		assert.Equal(t, codeRevisionChanged, resp(w)["code"])
+		assert.Contains(t, fileAt(r, r.merge), "<<<<<<<")
+	})
+}
+
 // describe/commit base_commit_id against real jj: a description changed outside
 // while the editor was open is refused; a rewrite that kept it is not.
 func TestIntegration_DescriptionBase(t *testing.T) {

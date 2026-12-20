@@ -149,10 +149,11 @@ export function createMergeController(deps: MergeControllerDeps): MergeControlle
     }
   }
 
-  // Base of the next working-copy write per item (`commitId:path`): the commit
-  // its conflict was read from until a write lands, then that write's commit, so
-  // a second Save from the same panel isn't refused against the first; undefined
-  // after a content_changed refusal, so the next Save overwrites (FileEditor's rule).
+  // Base of the next write per item (`commitId:path`), @ or not: the commit its
+  // conflict was read from until a write lands, then the commit that write
+  // produced, so a second Save from the same panel isn't refused against the
+  // first; undefined after a content_changed refusal, so the next Save
+  // overwrites (FileEditor's rule).
   const writeBases = new Map<string, string | undefined>()
 
   async function save(content: string, written?: () => void): Promise<boolean> {

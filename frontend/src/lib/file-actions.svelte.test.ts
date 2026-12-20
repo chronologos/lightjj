@@ -130,6 +130,40 @@ describe('startEdit — post-await identity guards', () => {
     expect(fa.editingFiles.has('a.go')).toBe(true)
   })
 
+  it('a snapshot landing during the read: Save is based on the commit read, not the newer one', async () => {
+    // The editor holds co-A's bytes. If a write snapshotted @ to co-A2 while the
+    // read was in flight, co-A2's file is a change the user never saw.
+    liveTarget = target('co-A', 'ch-A', { isWorkingCopy: true })
+    const d = deferred<{ content: string }>()
+    mockApi.fileShow.mockReturnValueOnce(d.p)
+    const fa = createFileActions(deps)
+    const p = fa.startEdit('a.go')
+    await flush()
+    expect(mockApi.fileShow).toHaveBeenCalledWith('co-A', 'a.go')
+    liveTarget = target('co-A2', 'ch-A', { isWorkingCopy: true }) // same change, new commit
+    d.resolve({ content: 'body at co-A' })
+    await p
+    expect(fa.editFileContents.get('a.go')).toBe('body at co-A')
+    await fa.saveFile('a.go', 'edited')
+    expect(mockApi.fileWrite).toHaveBeenCalledWith('a.go', 'edited', { expectChangeId: 'ch-A', baseCommitId: 'co-A' })
+  })
+
+  it('the unparseable-conflict fallback editor is based on the commit read, too', async () => {
+    liveTarget = target('co-A', 'ch-A', { isWorkingCopy: true })
+    mockApi.fileShow.mockResolvedValueOnce({ content: 'not a conflict lightjj can split' })
+    const d = deferred<{ content: string }>()
+    mockApi.fileShow.mockReturnValueOnce(d.p)
+    const fa = createFileActions(deps)
+    const p = fa.startMerge('a.go')
+    await flush()
+    liveTarget = target('co-A2', 'ch-A', { isWorkingCopy: true })
+    d.resolve({ content: 'raw conflict' })
+    await p
+    expect(fa.editingFiles.has('a.go')).toBe(true)
+    await fa.saveFile('a.go', 'by hand')
+    expect(mockApi.fileWrite).toHaveBeenCalledWith('a.go', 'by hand', { expectChangeId: 'ch-A', baseCommitId: 'co-A' })
+  })
+
   it('blocked mutation lock (resolves undefined) → bail, editor never opens', async () => {
     lock = async () => undefined // withMutation: blocked
     const fa = createFileActions(deps)
@@ -386,7 +420,7 @@ describe('quickResolve — conflict resolution strategy', () => {
 
     expect(mockApi.edit).not.toHaveBeenCalled()
     expect(mockApi.fileWrite).not.toHaveBeenCalled()
-    expect(mockApi.mergeResolve).toHaveBeenCalledWith('ch-A', 'a.go', 'OURS')
+    expect(mockApi.mergeResolve).toHaveBeenCalledWith('ch-A', 'a.go', 'OURS', { baseCommitId: 'co-A' })
     expect(onFileSaved).toHaveBeenCalled()
   })
 
@@ -543,6 +577,23 @@ describe('startMerge / saveMerge', () => {
     expect(fa.editError).toContain('Save again to overwrite')
     await fa.saveMerge('resolved content')
     expect(mockApi.fileWrite).toHaveBeenLastCalledWith('a.go', 'resolved content', { expectChangeId: 'ch-A' })
+    expect(fa.mergingPath).toBeNull()
+  })
+
+  it('non-@ saveMerge is guarded the same way: a change outside refuses it, Save again overwrites', async () => {
+    // liveTarget is not the working copy: the write is `jj resolve -r` (mergeResolve).
+    const fa = createFileActions(deps)
+    await fa.startMerge('a.go')
+    // A parent is rewritten outside meanwhile, so the conflict holds other sides.
+    liveTarget = target('co-A2', 'ch-A')
+    mockApi.mergeResolve.mockRejectedValueOnce(new ApiError('a.go changed since you opened it', 409, 'content_changed'))
+    await fa.saveMerge('resolved content')
+    expect(mockApi.mergeResolve).toHaveBeenLastCalledWith('ch-A', 'a.go', 'resolved content', { baseCommitId: 'co-A' })
+    expect(mockApi.fileWrite).not.toHaveBeenCalled()
+    expect(fa.mergingPath).toBe('a.go')
+    expect(fa.editError).toBe('Not saved — a.go changed since you opened it. Save again to overwrite it (the other version stays in jj evolog).')
+    await fa.saveMerge('resolved content')
+    expect(mockApi.mergeResolve).toHaveBeenLastCalledWith('ch-A', 'a.go', 'resolved content', { baseCommitId: undefined })
     expect(fa.mergingPath).toBeNull()
   })
 

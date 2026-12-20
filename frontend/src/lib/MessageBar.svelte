@@ -113,12 +113,18 @@
     flex-shrink: 0;
   }
 
+  /* Wraps, up to three lines: a message often ends with what to do next ("Save
+     again to overwrite it"), which a one-line ellipsis cut off in a narrow
+     window. Longer output belongs in the expandable details. */
   .message-text {
     flex: 1;
     min-width: 0;
     overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    line-clamp: 3;
   }
 
   .expand-badge {
