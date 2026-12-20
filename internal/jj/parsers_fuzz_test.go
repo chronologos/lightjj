@@ -25,7 +25,7 @@ func FuzzParsers(f *testing.F) {
 		`{"commit_id":"a","time":"t","operation":"o","predecessor_ids":[],"diff":"d\u001e"}`,
 		`{"commit_id":"a","change_id":"b","description":"d","files":[{"path":"p","sides":2}]}`,
 		`{"name":"my ws","change_id":"a","commit_id":"b","current":true,"path":<Error: gone>}`,
-		`{"change_id":"a","commit_id":"b","divergent":true,"parent_commit_ids":[],"parent_change_ids":[],"wc_reachable":false,"bookmarks":["x"],"description":"","empty":false,"is_working_copy":false}`,
+		`{"change_id":"a","commit_id":"b","divergent":true,"parent_commit_ids":[],"parent_change_ids":[],"wc_reachable":false,"any_working_copy":true,"bookmarks":["x"],"description":"","empty":false,"is_working_copy":false}`,
 		`{"change_id":"a","commit_id":"b","local_bookmarks":[],"remote_bookmarks":["m@o"],"is_head":true,"description":""}`,
 		`{"id":"a","description":"d","time":"t","current":true}`,
 		`{"key":"aliases.\"a.b\".doc","value":"x"}` + "\n" + `{"key":"aliases.'q'","value":["a"]}`,
@@ -194,7 +194,7 @@ func FuzzRecordRoundTrip(f *testing.F) {
 		}
 
 		// Divergence / StaleImmutable.
-		de := DivergenceEntry{ChangeId: "k1", CommitId: "c1", Divergent: flag, ParentCommitIds: []string{"p"}, ParentChangeIds: []string{"q"}, Bookmarks: []string{name, text}, Description: text}
+		de := DivergenceEntry{ChangeId: "k1", CommitId: "c1", Divergent: flag, ParentCommitIds: []string{"p"}, ParentChangeIds: []string{"q"}, AnyWorkingCopy: flag, Bookmarks: []string{name, text}, Description: text}
 		if got := ParseDivergence(jsonLines(de)); len(got) != 1 || !reflect.DeepEqual(got[0], de) {
 			t.Fatalf("divergence: %+v", got)
 		}

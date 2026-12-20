@@ -10,14 +10,18 @@ on:
 
 # Bombadil property-based UI fuzzing — see e2e/bombadil/spec.ts for the LTL
 # properties. Exit-on-violation means a single counterexample fails the job;
-# trace + screenshots are uploaded as an artifact for replay.
+# trace (trace.bin for --reproduce, trace.jsonl to read) + screenshots are
+# uploaded as an artifact for replay.
 jobs:
   bombadil:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
       JJ_VERSION: v0.40.0
-      BOMBADIL_VERSION: v0.6.1
+      # 0.9 is the floor: the specs use PressKey modifiers, fingerprinted
+      # clicks and binary traces (see e2e/bombadil/run.sh).
+      # Bumping it? Update the sha256 in "Install bombadil" too.
+      BOMBADIL_VERSION: v0.9.0
     steps:
       - uses: actions/checkout@v7
 
@@ -50,6 +54,10 @@ jobs:
         run: |
           sudo curl -fsSL "https://github.com/antithesishq/bombadil/releases/download/${BOMBADIL_VERSION}/bombadil-x86_64-linux" \
             -o /usr/local/bin/bombadil
+          # Pinned per version: Dependabot doesn't see this binary, so a bump
+          # is a deliberate edit of BOMBADIL_VERSION and this hash together.
+          # sha256sum -c exits non-zero on a mismatch, failing the step.
+          echo "8c5d4a2963a2856931f3251630c5627b8b5e84cd1c5f02f0198f6db23c00b7a4  /usr/local/bin/bombadil" | sha256sum -c -
           sudo chmod +x /usr/local/bin/bombadil
           bombadil --version
 

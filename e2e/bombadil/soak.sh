@@ -11,6 +11,8 @@
 #   DURATION  seconds per run (default 300)
 #   SPEC      spec.ts (CI's, default) or spec-wide.ts (wider action pool)
 #   BASE_PORT first port (default 4100); run k uses BASE_PORT + k
+#   WATCH, EXTERNAL  passed to run.sh: watcher on / repo changed from outside
+#   LIGHTJJ   passed to run.sh: the lightjj binary to fuzz (default: repo root)
 #
 # Every run is a fresh random exploration on a fresh fixture (Bombadil has no
 # seed flag, so more runs = more "seeds"), and stops at its first violation.
@@ -20,11 +22,11 @@
 # Use a new or scratch results-dir: each run replaces <results-dir>/<run>.
 #
 # Output: <results-dir>/results.txt has one line per run
-#   <run> <clean|VIOLATION: names|NO TRACE> actions=<n> secs=<s>
-# and <results-dir>/<run>/ keeps the trace. Screenshots are kept only for
-# runs with a violation (a clean 5-minute run's are ~70 MB). Replay one with
-# the `bombadil browser test ... --reproduce <results-dir>/<run>` line at the
-# end of <results-dir>/<run>.log.
+#   <run> <clean|VIOLATION: names|ERROR ...> actions=<n> secs=<s>
+# and <results-dir>/<run>/ keeps the trace: a clean run only its gzipped
+# trace.jsonl, a failed one also trace.bin and its screenshots. Replay one with
+# the `bombadil browser test ... --reproduce <results-dir>/<run>/trace.bin`
+# line at the end of <results-dir>/<run>.log.
 
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -44,19 +46,20 @@ one_run() {
   local k=$1 fix="$FIXTURES/run$1" out="$RESULTS/$1" start rc status actions names
   start=$(date +%s)
   FIXTURE="$fix" PORT=$((BASE_PORT + k)) OUT="$out" DURATION="$DURATION" SPEC="$SPEC" \
+    WATCH="${WATCH:-}" EXTERNAL="${EXTERNAL:-}" LIGHTJJ="${LIGHTJJ:-}" \
     BOMBADIL_FLAGS="${BOMBADIL_FLAGS:---no-sandbox}" \
     "$HERE/run.sh" > "$RESULTS/$k.log" 2>&1
   rc=$?
   if [ -f "$out/trace.jsonl" ]; then
-    actions=$(jq -r '.action // empty | keys[0]' "$out/trace.jsonl" 2>/dev/null | wc -l | tr -d ' ')
+    actions=$(jq -r 'select(.action != null) | .index' "$out/trace.jsonl" 2>/dev/null | wc -l | tr -d ' ')
   else
     actions=0
   fi
   case $rc in
-    0) status=clean; rm -rf "$out/screenshots" ;;
+    0) status=clean; rm -f "$out/trace.bin"; gzip -f "$out/trace.jsonl" ;;
     1) names=$(jq -r 'select(.violations != []) | .violations[].name' "$out/trace.jsonl" 2>/dev/null | sort -u | tr '\n' ' ')
        status="VIOLATION: ${names:-(none named, run.sh failed: see $k.log)}" ;;
-    *) status="NO TRACE (run.sh exit $rc)" ;;
+    *) status="ERROR (run.sh exit $rc: no violation, see $k.log)" ;;
   esac
   echo "$k $status actions=$actions secs=$(( $(date +%s) - start ))" >> "$RESULTS/results.txt"
   rm -rf "$fix" "$fix-ws2" "$fix-home"

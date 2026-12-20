@@ -2894,6 +2894,93 @@ func TestIntegration_KeepOutsideRewriteBetweenSteps(t *testing.T) {
 	})
 }
 
+// The megamerge workflow on the dropped copy: x→y is a divergent stack ("x
+// one"→y kept, "x two"→y dropped), E is an empty merge of the dropped y and a
+// branch B, with the work F on top and a bookmark on E. On main the Keep
+// abandoned E with the losers, as an empty descendant: jj moved F onto E's
+// surviving parents, B alone on jj 0.48, with x and y gone from its tree, and
+// on jj 0.40 the abandon failed outright. buildKeepPlan (divergence.ts) now
+// rebases an empty descendant that something hangs on, like a non-empty one;
+// the requests below are those its test ("an empty megamerge with work on
+// top", divergence.test.ts) expects.
+func TestIntegration_KeepEmptyMegamerge(t *testing.T) {
+	type shape struct {
+		srv                  *Server
+		jjExec               func(...string) string
+		x1, x2, y1, y2, b, e string
+	}
+	setup := func(t *testing.T) shape {
+		r, jjExec := jjTestRepo(t)
+		snap := func() string {
+			return strings.TrimSpace(jjExec("log", "-r", "@", "--no-graph", "-T", "commit_id"))
+		}
+		writeFile(t, r.RepoDir, "x.txt", "x\n")
+		jjExec("commit", "-m", "x")
+		writeFile(t, r.RepoDir, "y.txt", "y\n")
+		jjExec("commit", "-m", "y")
+		op := strings.TrimSpace(jjExec("op", "log", "--no-graph", "--limit", "1", "-T", "id.short()"))
+		jjExec("describe", "-r", `description(exact:"x\n")`, "-m", "x one")
+		jjExec("describe", "-r", `description(exact:"x\n")`, "-m", "x two", "--at-op", op)
+		jjExec("abandon", `mutable() & description(exact:"")`)
+		srv := NewServer(r, "")
+		by := divergenceEntries(t, srv)
+		x1, x2 := by["x one"][0].CommitId, by["x two"][0].CommitId
+		yOn := func(x string) string {
+			for _, y := range by["y"] {
+				if y.ParentCommitIds[0] == x {
+					return y.CommitId
+				}
+			}
+			t.Fatalf("no y on %s", x)
+			return ""
+		}
+		y1, y2 := yOn(x1), yOn(x2)
+		jjExec("new", "root()", "-m", "B")
+		writeFile(t, r.RepoDir, "b.txt", "b\n")
+		b := snap()
+		jjExec("new", jj.PinRevision(y2), jj.PinRevision(b), "-m", "E")
+		jjExec("bookmark", "create", "-r", "@", "pr")
+		e := snap()
+		jjExec("new", "@", "-m", "F")
+		writeFile(t, r.RepoDir, "f.txt", "f\n")
+		snap()
+		jjExec("new", "root()", "-m", "elsewhere")
+		by = divergenceEntries(t, srv)
+		require.Len(t, by["E"], 1)
+		require.True(t, by["E"][0].Empty, "E is an empty merge")
+		return shape{srv, jjExec, x1, x2, y1, y2, b, e}
+	}
+	files := func(sh shape, rev string) []string {
+		return strings.Fields(sh.jjExec("file", "list", "--ignore-working-copy", "-r", rev))
+	}
+	parents := func(sh shape, rev string) string {
+		return strings.TrimSpace(sh.jjExec("log", "--no-graph", "--ignore-working-copy", "-r", rev, "-T", `parents.map(|p| p.description().first_line()).join(",")`))
+	}
+
+	t.Run("premise: abandoning the empty merge, as main did, moves the work off the kept copy", func(t *testing.T) {
+		sh := setup(t)
+		w := keepPost(sh.srv, "/api/abandon", map[string]any{"revisions": []string{sh.x2, sh.y2, sh.e}}, sh.x1, sh.x2, sh.y1, sh.y2, sh.e)
+		if w.Code != http.StatusOK { // jj 0.40: E's surviving parents are root() and B
+			assert.Contains(t, w.Body.String(), "root commit")
+			return
+		}
+		assert.NotContains(t, files(sh, `description(exact:"F\n")`), "x.txt", "jj no longer moves F off the kept copy — revisit buildKeepPlan's dropped()")
+	})
+
+	t.Run("keep's steps: E, with F and the bookmark, on the kept y and B", func(t *testing.T) {
+		sh := setup(t)
+		w := keepPost(sh.srv, "/api/rebase", map[string]any{"revisions": []string{sh.e}, "destinations": []string{sh.y1, sh.b}, "source_mode": "-s", "target_mode": "-d"},
+			sh.x2, sh.x1, sh.y2, sh.y1, sh.e, sh.b)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		w = keepPost(sh.srv, "/api/abandon", map[string]any{"revisions": []string{sh.x2, sh.y2}}, sh.x2, sh.y2, sh.x1, sh.y1)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.Equal(t, "y,B", parents(sh, "pr"), "the bookmark stays on E, and E on the kept y and B")
+		assert.Equal(t, "E", parents(sh, `description(exact:"F\n")`))
+		assert.Equal(t, []string{"b.txt", "f.txt", "x.txt", "y.txt"}, files(sh, `description(exact:"F\n")`))
+		assert.Empty(t, strings.TrimSpace(sh.jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "divergent()", "-T", "commit_id")))
+	})
+}
+
 // A tag or bookmark named like a change or commit id must not redirect what
 // the UI sends: jj resolves a bare symbol tag → bookmark → id, and a tag can
 // arrive with a fetch. Here every id of `target` is also a tag or bookmark on

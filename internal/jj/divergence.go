@@ -16,10 +16,11 @@ type DivergenceEntry struct {
 	Divergent       bool     `json:"divergent"`
 	ParentCommitIds []string `json:"parent_commit_ids"`
 	ParentChangeIds []string `json:"parent_change_ids"`
-	WCReachable     bool     `json:"wc_reachable"` // contained_in("::working_copies()") — see doc for tautology guard
+	WCReachable     bool     `json:"wc_reachable"`     // contained_in("::working_copies()") — see doc for tautology guard
+	AnyWorkingCopy  bool     `json:"any_working_copy"` // SOME workspace's @ IS this commit (is_working_copy is this one's) — Keep holds an empty descendant up on it, not on wc_reachable (buildKeepPlan)
 	Bookmarks       []string `json:"bookmarks"`
 	Description     string   `json:"description"`
-	Empty           bool     `json:"empty"`           // for descendant confirm: empty descendants abandon silently, non-empty prompt
+	Empty           bool     `json:"empty"`           // for descendant confirm: non-empty prompt; empty ones abandon silently, or rebase if something hangs on them
 	IsWorkingCopy   bool     `json:"is_working_copy"` // @ IS this commit — tautology guard: if true anywhere in group, strip liveVersion hint
 }
 
@@ -27,6 +28,10 @@ type DivergenceEntry struct {
 // rule, CLAUDE.md); the keys are DivergenceEntry's tags. The \x1F-positional
 // template this replaced DROPPED any commit whose first description line held a
 // \x1F (git accepts one), so the panel classified the group without it.
+//
+// any_working_copy is the working_copies() REVSET, not the commit's
+// working_copies keyword: that one lists workspace names only in a repo with
+// two or more workspaces (empty in a single-workspace repo, jj 0.40–0.48).
 //
 // local_bookmarks.map(|b| b.name()) strips @origin tracking and * ahead-marker;
 // json() of a name is the bare name, never jj's quoted display form.
@@ -45,6 +50,7 @@ const divergenceTemplate = `'{"change_id":' ++ json(change_id.short()) ++ ` +
 	`',"parent_commit_ids":[' ++ parents.map(|p| json(stringify(p.commit_id()))).join(",") ++ ` +
 	`'],"parent_change_ids":[' ++ parents.map(|p| json(p.change_id().short())).join(",") ++ ` +
 	`'],"wc_reachable":' ++ json(self.contained_in("::working_copies()")) ++ ` +
+	`',"any_working_copy":' ++ json(self.contained_in("working_copies()")) ++ ` +
 	`',"bookmarks":[' ++ local_bookmarks.map(|b| json(b.name())).join(",") ++ ` +
 	`'],"description":' ++ json(description.first_line()) ++ ` +
 	`',"empty":' ++ json(empty) ++ ` +
