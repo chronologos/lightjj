@@ -3089,3 +3089,78 @@ describe('merge view over SSH', () => {
     await waitFor(() => qs('.graph-row.node-row.selected')?.textContent?.includes('feature work') === true)
   })
 })
+
+// Which ambient notice the message bar shows when several hold at once. A
+// passing message wins over all of them; below it: poll failure, a config
+// syntax error, a stale working copy (which needs acting on), the read-only
+// config notice, then stale immutable commits (which can sit there for good
+// and would hide the read-only notice for the whole session).
+describe('App message bar: notice order', () => {
+  const barText = () => qs('.message-text')?.textContent ?? ''
+  // config.svelte.ts saves with raw fetch, debounced 500ms: answer its POSTs
+  // with `post`, its load with 204 (no config dir), as the file-level stub does.
+  let post: () => Response
+  let theme: typeof config.theme
+  beforeEach(() => {
+    theme = config.theme
+    post = () => new Response(null, { status: 204 })
+    vi.stubGlobal('fetch', async (_url: string, init?: RequestInit) =>
+      init?.method === 'POST' ? post() : new Response(null, { status: 204 }))
+  })
+  afterEach(() => {
+    vi.stubGlobal('fetch', async () => new Response(null, { status: 204 }))
+    config.theme = theme
+  })
+  const json = (status: number, body: unknown) => () =>
+    new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
+  /** Changes a config key (the theme) so the next debounced save POSTs, and waits for its answer to show. */
+  async function saveAnd(shows: string) {
+    await press('t')
+    await waitFor(() => barText().startsWith(shows), { timeout: 3000 })
+  }
+
+  it('stale working copy > read-only config > stale immutable; a config syntax error above all three', async () => {
+    setApiHandler('staleImmutable', async () => [{
+      change_id: 'cold',
+      stale: { commit_id: 'kold1', description: 'old', local_bookmarks: [], remote_bookmarks: ['main@origin'] },
+      keeper: { commit_id: 'kold2', description: 'old', local_bookmarks: ['main'], remote_bookmarks: [] },
+      safe: true,
+    }])
+    await mountApp()
+    // A fetch is what rescans for stale immutable commits; its success toast
+    // wins until dismissed.
+    await press('f')
+    await waitFor(() => barText() === 'Git fetch complete')
+    await press('Escape')
+    await waitFor(() => barText().startsWith('1 stale immutable commit'))
+
+    post = json(409, { error: 'config.json links to /nix/store/x, which is read-only', code: 'config_read_only' })
+    await saveAnd('Config file is read-only')
+
+    // A mutation refused because the working copy is stale raises its notice
+    // once the error itself is dismissed.
+    setMutationError('undo', new Error('Error: The working copy is stale (not updated since operation abc)'))
+    await press('u')
+    await waitFor(() => barText().includes('working copy is stale'))
+    await press('Escape')
+    await waitFor(() => barText().startsWith('Working copy is stale'))
+
+    post = json(422, { error: 'config.json: syntax error at line 3' })
+    await saveAnd('Config has a syntax error')
+
+    // A save that goes through clears both config notices.
+    post = json(200, {})
+    await saveAnd('Working copy is stale')
+    setApiHandler('workspaceUpdateStale', async () => ({ output: '' }))
+    await fireEvent.click([...document.querySelectorAll('.message-bar button')].find(b => b.textContent === 'Update stale')!)
+    await waitFor(() => barText() === 'Working copy updated')
+    await press('Escape')
+    await waitFor(() => barText().startsWith('1 stale immutable commit'))
+
+    // Dismissing the read-only notice uncovers the stale immutable one.
+    post = json(409, { error: 'config.json links to /nix/store/x, which is read-only', code: 'config_read_only' })
+    await saveAnd('Config file is read-only')
+    await fireEvent.click([...document.querySelectorAll('.message-bar button')].find(b => b.textContent === 'Dismiss')!)
+    await waitFor(() => barText().startsWith('1 stale immutable commit'))
+  })
+})
