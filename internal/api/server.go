@@ -99,8 +99,10 @@ func (s *Server) isSSHMode() bool { return s.SSHHost != "" }
 
 // repoStorePath returns the absolute path to the shared .jj/repo store. In a
 // PRIMARY workspace this is just RepoDir/.jj/repo (a directory). In a
-// SECONDARY workspace, .jj/repo is a one-line text FILE containing a relative
-// path back to the primary's store (e.g. "../../lightjj/.jj/repo"). fsnotify
+// SECONDARY workspace, .jj/repo is a one-line text FILE containing the path of
+// the primary's store: relative to the .jj/ dir (e.g. "../../lightjj/.jj/repo")
+// since jj 0.39, absolute in workspaces added by older jj, which jj still reads
+// (a relative one joins onto .jj/, an absolute one stands alone). fsnotify
 // on op_heads/ needs the resolved directory; without this, opening a workspace as a tab fails watcher startup
 // → handleEventsDisabled 204 → frontend shows "disconnected". Memoized: the
 // pointer never changes for a workspace's lifetime.
@@ -109,8 +111,11 @@ func (s *Server) repoStorePath() string {
 		p := filepath.Join(s.RepoDir, ".jj", "repo")
 		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
 			if b, err := os.ReadFile(p); err == nil {
-				// Pointer is relative to the .jj/ dir that contains it.
-				p = filepath.Join(s.RepoDir, ".jj", strings.TrimSpace(string(b)))
+				p = strings.TrimSpace(string(b))
+				if !filepath.IsAbs(p) {
+					// Relative to the .jj/ dir that contains it.
+					p = filepath.Join(s.RepoDir, ".jj", p)
+				}
 			}
 		}
 		s.repoStore = filepath.Clean(p)
