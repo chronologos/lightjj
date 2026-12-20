@@ -1775,6 +1775,44 @@ describe('App unsaved edits', () => {
       expect(writes()).toEqual([])
     })
 
+    /** Enters squash or rebase on mid, holds the lookup of `ctr`, and types it. */
+    async function typeHeld(key: string) {
+      await enterOn('1', key)
+      let land!: () => void
+      setLogHandler((revset) => revset === 'ctr'
+        ? new Promise(r => { land = () => r([trunk]) })
+        : resolveLike(revset))
+      await typeDest('ctr')
+      await waitFor(() => land !== undefined)
+      return () => land()
+    }
+
+    // The {#key} tab remount destroys App, not its suspended execute: once the
+    // lookup lands, an unpinned request would go to whichever tab is active.
+    it.each([['squash', 'S'], ['rebase', 'R']])('%s: a tab switch while the destination is looked up runs nothing', async (_, key) => {
+      const land = await typeHeld(key)
+      cleanup()
+      land()
+      await sleep(30)
+      expect(writes()).toEqual([])
+    })
+
+    // The lookup holds the mutation lock: an Enter on the cursor row meanwhile
+    // ran a squash there and dropped the typed destination. Squash's cursor
+    // starts on mid's parent, so one k puts it on the source itself, two on @.
+    it.each([['squash', 'S', 1], ['squash', 'S', 2], ['rebase', 'R', 1]])('%s (%s, then k ×%i): Enter while the destination is looked up runs nothing in its place', async (method, key, ks) => {
+      const land = await typeHeld(key as string)
+      for (let i = 0; i < (ks as number); i++) await press('k')
+      await press('Enter')
+      await sleep(30)
+      expect(writes()).toEqual([])
+      expect(qs('.message-bar.kind-warning')?.textContent).toContain('Operation in progress')
+      land()
+      await waitFor(() => writes().length === 1)
+      expect(writes()[0].method).toBe(method)
+      expect(writes()[0].args.slice(0, 2)).toEqual([['cmid'], 'ctr'])
+    })
+
     // jj refuses -r/-s onto a source, but takes -b and --insert-after/before
     // onto one as a no-op and exits 0: "Rebased X after X".
     it.each([['onto', ''], ['after', 'a']])('rebase %s a prefix of its source warns, stays in the mode and runs nothing', async (_, targetKey) => {
