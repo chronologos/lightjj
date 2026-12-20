@@ -267,6 +267,14 @@ func handleConfigSet(w http.ResponseWriter, r *http.Request) {
 func mergeAndWriteConfig(path string, incoming map[string]json.RawMessage) error {
 	unlock, err := lockConfig(path)
 	if err != nil {
+		// A read-only directory refuses the lock file before the config is
+		// read. A 409 tells the frontend the file parsed (it clears the
+		// syntax-error warning), so a file that doesn't is still its 422.
+		if isReadOnly(err) {
+			if _, rerr := readOrTemplate(path); errors.Is(rerr, ErrConfigUnparseable) {
+				return rerr
+			}
+		}
 		return err
 	}
 	defer unlock()

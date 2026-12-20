@@ -36,9 +36,19 @@ func jsonPost(url string, body []byte) *http.Request {
 	return req
 }
 
+// physicalTempDir is t.TempDir with its symlinks resolved (macOS's /var is a
+// link to /private/var), as RepoDir is in production: `jj workspace root`
+// prints the physical path.
+func physicalTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	return dir
+}
+
 func TestRepoStorePath(t *testing.T) {
 	// Primary workspace: .jj/repo is a directory → returned as-is.
-	primary := t.TempDir()
+	primary := physicalTempDir(t)
 	require.NoError(t, os.MkdirAll(filepath.Join(primary, ".jj", "repo", "op_heads", "heads"), 0o755))
 	srvP := NewServer(testutil.NewMockRunner(t), primary)
 	assert.Equal(t, filepath.Join(primary, ".jj", "repo"), srvP.repoStorePath())
@@ -48,7 +58,7 @@ func TestRepoStorePath(t *testing.T) {
 	// Without resolution, NewWatcher's fsnotify.Add(op_heads/heads/) fails
 	// (can't traverse into a file) → nil Watcher → handleEventsDisabled 204
 	// → frontend shows "disconnected" on every workspace tab.
-	secondary := t.TempDir()
+	secondary := physicalTempDir(t)
 	require.NoError(t, os.MkdirAll(filepath.Join(secondary, ".jj"), 0o755))
 	rel, err := filepath.Rel(filepath.Join(secondary, ".jj"), filepath.Join(primary, ".jj", "repo"))
 	require.NoError(t, err)
@@ -62,12 +72,24 @@ func TestRepoStorePath(t *testing.T) {
 	// jj still reads it. Joining it onto .jj/ produced a path that doesn't exist:
 	// no watcher (no auto-refresh), and a wrong repoRoot (tab grouping) and
 	// workspace-add destination.
-	legacy := t.TempDir()
+	legacy := physicalTempDir(t)
 	require.NoError(t, os.MkdirAll(filepath.Join(legacy, ".jj"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(legacy, ".jj", "repo"), []byte(filepath.Join(primary, ".jj", "repo")), 0o644))
 	srvL := NewServer(testutil.NewMockRunner(t), legacy)
 	assert.Equal(t, filepath.Join(primary, ".jj", "repo"), srvL.repoStorePath())
 	assert.Equal(t, primary, srvL.repoRoot())
+
+	// An absolute pointer through a symlink (the repo moved and linked back
+	// from its old place) resolves as jj resolves it: to the physical store,
+	// so the workspace's repoRoot matches the primary tab's and they group.
+	link := filepath.Join(physicalTempDir(t), "repo-link")
+	require.NoError(t, os.Symlink(primary, link))
+	linked := physicalTempDir(t)
+	require.NoError(t, os.MkdirAll(filepath.Join(linked, ".jj"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(linked, ".jj", "repo"), []byte(filepath.Join(link, ".jj", "repo")), 0o644))
+	srvLink := NewServer(testutil.NewMockRunner(t), linked)
+	assert.Equal(t, filepath.Join(primary, ".jj", "repo"), srvLink.repoStorePath())
+	assert.Equal(t, srvP.repoRoot(), srvLink.repoRoot())
 }
 
 func TestOpIdHeader(t *testing.T) {
@@ -566,7 +588,7 @@ func TestHandleWorkspaceAddFromSecondaryWorkspace(t *testing.T) {
 	// Issue #15: adding a workspace while a SECONDARY workspace tab is active
 	// must base the new dir on the DEFAULT workspace, not the current one —
 	// otherwise suffixes compound (repo-withclaude-withcodex).
-	parent := t.TempDir()
+	parent := physicalTempDir(t)
 	primary := filepath.Join(parent, "repo")
 	require.NoError(t, os.MkdirAll(filepath.Join(primary, ".jj", "repo"), 0o755))
 
@@ -3172,6 +3194,44 @@ func TestHandleRemotes_GitFallback(t *testing.T) {
 	}, "/repo")
 	assert.Equal(t, http.StatusInternalServerError, w.Code)
 	assert.Equal(t, http.StatusInternalServerError, get(t, func(*testutil.MockRunner) {}, "").Code) // no path → no fallback
+}
+
+// Locally the --git-dir fallback reads the store the way jj does: through a
+// secondary workspace's .jj/repo pointer, then the store's git_target (which
+// names the colocated .git). Joining RepoPath with .jj/repo/store/git ran git
+// on a path that doesn't exist in any secondary workspace.
+func TestHandleRemotes_GitFallbackFollowsRepoPointer(t *testing.T) {
+	for _, tc := range []struct{ name, gitTarget, wantRel string }{
+		{"non-colocated", "git", filepath.Join(".jj", "repo", "store", "git")},
+		{"colocated", "../../../.git", ".git"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			primary := physicalTempDir(t)
+			store := filepath.Join(primary, ".jj", "repo", "store")
+			require.NoError(t, os.MkdirAll(store, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(store, "git_target"), []byte(tc.gitTarget), 0o644))
+			ws := physicalTempDir(t)
+			require.NoError(t, os.MkdirAll(filepath.Join(ws, ".jj"), 0o755))
+			rel, err := filepath.Rel(filepath.Join(ws, ".jj"), filepath.Join(primary, ".jj", "repo"))
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(ws, ".jj", "repo"), []byte(rel), 0o644))
+
+			runner := testutil.NewMockRunner(t)
+			runner.Allow(jj.CurrentOpId()).SetOutput([]byte("abc123"))
+			runner.Allow(jj.Version()).SetOutput([]byte("jj 0.40.0"))
+			runner.Expect(jj.GitRemoteList()).SetError(fmt.Errorf("Negative glob patterns are not allowed"))
+			runner.Expect([]string{"git", "-C", ws, "remote", "-v"}).SetError(fmt.Errorf("not a git repo"))
+			runner.Expect([]string{"git", "--git-dir", filepath.Join(primary, tc.wantRel), "remote", "-v"}).
+				SetOutput([]byte("origin\tgit@github.com:a/b.git (fetch)\n"))
+			defer runner.Verify()
+			srv := NewServer(runner, ws)
+			srv.RepoPath = ws
+			w := httptest.NewRecorder()
+			srv.Mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/remotes", nil))
+			assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			assert.Contains(t, w.Body.String(), `"remotes":["origin"]`)
+		})
+	}
 }
 
 // prTestServer wires the `jj git remote list` → `gh pr list --repo X` chain
