@@ -124,6 +124,11 @@ func ParseBookmarkListOutput(output string, defaultRemote string) []Bookmark {
 				}
 			} else {
 				bookmark.Remotes = append(bookmark.Remotes, remote)
+				// Remote-only after a skipped deleted-local line, which
+				// set the empty CommitId: fall back to this remote's.
+				if bookmark.Local == nil && bookmark.CommitId == "" {
+					bookmark.CommitId = rec.CommitId
+				}
 			}
 		}
 	}

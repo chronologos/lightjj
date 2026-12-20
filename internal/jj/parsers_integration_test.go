@@ -38,8 +38,15 @@ var hostilePaths = []string{"fs\x1cname.txt", "gs\x1dname.txt", "nl\nname.txt", 
 func hostileJJ(t *testing.T) (dir string, run func(args ...string) string) {
 	t.Helper()
 	dir = t.TempDir()
+	run = jjIn(t, dir)
+	run("git", "init")
+	return dir, run
+}
+
+// jjIn returns a runner for jj in dir, with the hostile author.
+func jjIn(t *testing.T, dir string) func(args ...string) string {
 	env := append(os.Environ(), "JJ_CONFIG=", "NO_COLOR=1", "JJ_USER="+hostileName, "JJ_EMAIL="+hostileEmail)
-	run = func(args ...string) string {
+	return func(args ...string) string {
 		t.Helper()
 		cmd := exec.Command("jj", args...)
 		cmd.Dir, cmd.Env = dir, env
@@ -53,8 +60,6 @@ func hostileJJ(t *testing.T) (dir string, run func(args ...string) string) {
 		}
 		return string(out)
 	}
-	run("git", "init")
-	return dir, run
 }
 
 func idsOf(run func(args ...string) string, rev string) (changeId, commitId string) {
@@ -249,4 +254,84 @@ func TestParsers_EvologAbandonedOperation(t *testing.T) {
 		ops = append(ops, e.Operation)
 	}
 	assert.Contains(t, ops, "")
+}
+
+// A bookmark deleted on one side and moved on the other. jj 0.48 lists the
+// absent side in added_targets, and commit_id() on it renders an inline
+// <Error:> that made the record undecodable, so the bookmark vanished from the
+// list, local and tracked-remote entries both.
+func TestParsers_BookmarkDeletedAndMoved(t *testing.T) {
+	t.Run("ConcurrentOps", func(t *testing.T) {
+		_, run := hostileJJ(t)
+		run("describe", "-m", "A")
+		run("new", "-m", "B")
+		run("bookmark", "create", "delmove", "-r", "@-")
+		op := strings.TrimSpace(run("op", "log", "--no-graph", "--limit", "1", "-T", "self.id().short()"))
+		run("bookmark", "delete", "delmove")
+		run("bookmark", "set", "delmove", "-r", "@", "--at-op", op)
+		_, moved := idsOf(run, "@")
+
+		bms := jj.ParseBookmarkListOutput(run(jj.BookmarkListAll()...), "origin")
+		require.Len(t, bms, 1)
+		assert.Equal(t, "delmove", bms[0].Name)
+		assert.True(t, bms[0].Conflict)
+		assert.Equal(t, []string{moved}, bms[0].AddedTargets)
+		require.NotNil(t, bms[0].Local)
+	})
+
+	// The everyday route: a tracked branch moved locally is deleted on the
+	// remote (a merged pull request), then fetched.
+	t.Run("FetchedDeletion", func(t *testing.T) {
+		originDir, origin := hostileJJ(t)
+		origin("describe", "-m", "base")
+		origin("bookmark", "create", "feat", "-r", "@")
+		origin("new")
+
+		dir := t.TempDir()
+		jjIn(t, dir)("git", "clone", originDir, "a")
+		run := jjIn(t, filepath.Join(dir, "a"))
+		run("bookmark", "track", "feat@origin")
+		run("new", "feat", "-m", "local work")
+		run("bookmark", "set", "feat", "-r", "@")
+		_, moved := idsOf(run, "@")
+		origin("bookmark", "delete", "feat")
+		run("git", "fetch")
+
+		bms := jj.ParseBookmarkListOutput(run(jj.BookmarkListAll()...), "origin")
+		var feat *jj.Bookmark
+		for i := range bms {
+			if bms[i].Name == "feat" {
+				feat = &bms[i]
+			}
+		}
+		require.NotNil(t, feat, "feat missing from %+v", bms)
+		assert.True(t, feat.Conflict)
+		assert.Equal(t, []string{moved}, feat.AddedTargets)
+		require.NotNil(t, feat.Local)
+		require.Len(t, feat.Remotes, 1)
+		assert.Equal(t, "origin", feat.Remotes[0].Remote)
+	})
+
+	// Deleted locally only: the same absent target, which must leave no local
+	// entry, just the tracked remote.
+	t.Run("DeletedLocal", func(t *testing.T) {
+		originDir, origin := hostileJJ(t)
+		origin("describe", "-m", "base")
+		origin("bookmark", "create", "gone", "-r", "@")
+		origin("new")
+
+		dir := t.TempDir()
+		jjIn(t, dir)("git", "clone", originDir, "a")
+		run := jjIn(t, filepath.Join(dir, "a"))
+		run("bookmark", "track", "gone@origin")
+		run("bookmark", "delete", "gone")
+
+		bms := jj.ParseBookmarkListOutput(run(jj.BookmarkListAll()...), "origin")
+		require.Len(t, bms, 1)
+		assert.Equal(t, "gone", bms[0].Name)
+		assert.Nil(t, bms[0].Local)
+		assert.False(t, bms[0].Conflict)
+		require.Len(t, bms[0].Remotes, 1)
+		assert.Equal(t, "origin", bms[0].Remotes[0].Remote)
+	})
 }

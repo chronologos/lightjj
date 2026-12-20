@@ -382,6 +382,17 @@ func DiffRange(from, to string, files []string) CommandArgs {
 // self. prefix is required on tracking_* methods. remote is null for the
 // local ref.
 //
+// added_targets: jj 0.48 lists an absent "+" side (a bookmark deleted on one
+// side and moved on the other, e.g. a fetch of a remote branch deletion after
+// a local move); calling commit_id() on it renders an inline <Error:>, which
+// makes the record undecodable and the bookmark vanish. jj 0.40 omits that
+// side and types the elements as Commit, not Option<Commit>, so `if(c, …)`
+// doesn't parse there. json(c) is "null" exactly for an absent side on both,
+// so the filter drops it without matching error text. Only the comparison
+// sees json(c): what lands in the record is still the one json() field. A
+// normal target's added_targets is just that target, so it skips the filter,
+// whose json(c) serializes the whole commit (+20% on 3000 bookmarks).
+//
 // .short() (no arg) matches the log template so commit_id strings compare
 // equal across endpoints (jumpToBookmark findIndex depends on this).
 // commit_ts is the committer timestamp in epoch seconds, 0 without a target.
@@ -390,7 +401,8 @@ const bookmarkListTemplate = `'{"name":' ++ json(name) ++ ` +
 	`',"tracked":' ++ json(tracked) ++ ` +
 	`',"conflict":' ++ json(conflict) ++ ` +
 	`',"commit_id":' ++ if(normal_target, json(normal_target.commit_id().short()), '""') ++ ` +
-	`',"added_targets":[' ++ added_targets.map(|c| json(c.commit_id().short())).join(",") ++ ` +
+	`',"added_targets":[' ++ if(normal_target, json(normal_target.commit_id().short()), ` +
+	`added_targets.filter(|c| json(c) != "null").map(|c| json(c.commit_id().short())).join(",")) ++ ` +
 	`'],"ahead":' ++ if(tracked, stringify(self.tracking_ahead_count().lower()), "0") ++ ` +
 	`',"behind":' ++ if(tracked, stringify(self.tracking_behind_count().lower()), "0") ++ ` +
 	`',"synced":' ++ json(synced) ++ ` +

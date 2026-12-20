@@ -29,7 +29,7 @@ export interface LogEntry {
     parent_ids?: string[]
   }
   description: string
-  // Local bookmarks with conflict state — RefSymbol quotes stripped by parser.
+  // Local bookmarks with conflict state, by bare name (json() of a RefSymbol).
   // Before the local/remote_bookmarks template split this was a mixed array
   // with `name@remote` strings; consumers had to @-split, which broke on
   // git-created branch names containing `@`.
