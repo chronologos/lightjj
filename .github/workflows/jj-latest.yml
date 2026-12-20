@@ -74,6 +74,16 @@ jobs:
             | sudo tar xz -C /usr/local/bin ./jj
           jj --version
 
+      # TestSSHRunner_LegacyLocales builds GB18030, GBK, Big5, Shift_JIS and
+      # EUC-TW locales with localedef, from glibc's locale sources, which the
+      # runner image lacks. With CI set, the test fails rather than skips
+      # without them, so the coverage of SSH mode's locale handling can't
+      # silently stop running.
+      - name: Install glibc locale sources
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends locales
+
       # Only the integration tests run jj. -count=1 never replays a cached
       # result (none exists today without a cache, but it keeps it that way).
       - run: go test -count=1 -tags integration ./internal/...
