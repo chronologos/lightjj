@@ -54,6 +54,28 @@ func TestPatchPreservesComment(t *testing.T) {
 	assert.Contains(t, string(out), `"theme": "light"`)
 }
 
+// A key named twice: readers take the last occurrence, so the save must reach
+// it — every occurrence gets the new value, comments intact.
+func TestPatchDuplicateKey(t *testing.T) {
+	input := []byte(`{
+  "theme": "dark",
+  // pasted from the docs
+  "theme": "nord",
+  "splitView": false
+}`)
+	out, err := patchConfigKeys(input, map[string][]byte{"theme": []byte(`"light"`)})
+	require.NoError(t, err)
+	assert.Equal(t, `{
+  "theme": "light",
+  // pasted from the docs
+  "theme": "light",
+  "splitView": false
+}`, string(out))
+	var m map[string]any
+	require.NoError(t, unmarshalJSONC(out, &m))
+	assert.Equal(t, "light", m["theme"])
+}
+
 func TestPatchAddsMissingKey(t *testing.T) {
 	input := []byte(`{"theme":"dark"}`)
 	out, err := patchConfigKeys(input, map[string][]byte{

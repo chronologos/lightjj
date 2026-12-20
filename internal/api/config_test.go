@@ -524,3 +524,24 @@ func TestHandleConfigGetRaw_PermissionErrorReturns500(t *testing.T) {
 	srv.Mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/config/raw", nil))
 	assert.Equal(t, http.StatusInternalServerError, w.Code)
 }
+
+// A setting saved from the UI sticks even when the user's file names it twice:
+// the next GET (which the browser parses, last key winning) returns it.
+func TestHandleConfigSet_DuplicateKeySticks(t *testing.T) {
+	path := withConfigDir(t)
+	seedConfig(t, path, "{\n  \"theme\": \"dark\",\n  // mine\n  \"theme\": \"nord\"\n}\n")
+	srv := NewServer(testutil.NewMockRunner(t), t.TempDir())
+
+	w := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(w, jsonPost("/api/config", []byte(`{"theme":"light"}`)))
+	require.Equal(t, http.StatusOK, w.Code)
+
+	w = httptest.NewRecorder()
+	srv.Mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/config", nil))
+	require.Equal(t, http.StatusOK, w.Code)
+	var got map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+	assert.Equal(t, "light", got["theme"])
+	data, _ := os.ReadFile(path)
+	assert.Contains(t, string(data), "// mine")
+}

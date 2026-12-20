@@ -78,6 +78,11 @@ func unmarshalJSONC(data []byte, v any) error {
 //
 // The patch document itself is built from RawMessage values, which the caller
 // has already verified as valid JSON (or which came from json.Marshal).
+//
+// A hand-edited file can name a key twice (a snippet pasted below the
+// template's own line). The patch replaces only the first, but every reader —
+// the browser's JSON.parse, encoding/json — takes the last, so the save would
+// silently not stick. Every member with a patched name gets the new value.
 func patchConfigKeys(existing []byte, keys map[string][]byte) ([]byte, error) {
 	v, err := hujson.Parse(existing)
 	if err != nil {
@@ -89,6 +94,19 @@ func patchConfigKeys(existing []byte, keys map[string][]byte) ([]byte, error) {
 	}
 	if err := v.Patch(patch); err != nil {
 		return nil, fmt.Errorf("patch config: %w", err)
+	}
+	obj, _ := v.Value.(*hujson.Object) // the patch above fails on a non-object root
+	for i := range obj.Members {
+		name, _ := obj.Members[i].Name.Value.(hujson.Literal)
+		raw, ok := keys[name.String()]
+		if !ok {
+			continue
+		}
+		nv, err := hujson.Parse(raw)
+		if err != nil {
+			return nil, fmt.Errorf("patch config: %w", err)
+		}
+		obj.Members[i].Value.Value = nv.Value
 	}
 	return v.Pack(), nil
 }
