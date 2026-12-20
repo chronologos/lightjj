@@ -945,7 +945,7 @@ func (s *Server) handleSquash(w http.ResponseWriter, r *http.Request) {
 }
 
 // composeSquashMessage reads the descriptions a squash will combine and joins
-// them for -m (issue #22). "source" = the source revision(s) only; "combine" =
+// them for --message (issue #22). "source" = the source revision(s) only; "combine" =
 // destination first, then sources. Empty descriptions are skipped so the
 // result never has blank-line padding; if nothing non-empty remains it returns
 // "", and Squash falls back to --use-destination-message (keeping the
