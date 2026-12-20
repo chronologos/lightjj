@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { createMergeController, type MergeControllerDeps, type MergeQueueItem } from './merge-controller.svelte'
 import { api, type MutationResult } from './api'
+import { ApiError } from './api-error'
 
 vi.mock('./api', async (orig) => {
   const actual = await orig<typeof import('./api')>()
@@ -160,8 +161,33 @@ describe('save()', () => {
     await flush()
     const ok = await mc.save('fixed')
     expect(ok).toBe(true)
-    expect(mockApi.fileWrite).toHaveBeenCalledWith('a.go', 'fixed', { expectChangeId: 'zzz' })
+    expect(mockApi.fileWrite).toHaveBeenCalledWith('a.go', 'fixed', { expectChangeId: 'zzz', baseCommitId: 'c_a.go' })
     expect(mockApi.mergeResolve).not.toHaveBeenCalled()
+  })
+
+  it('a file changed outside since it was read is not overwritten; Save again overwrites', async () => {
+    // Resolved by hand in an editor (or `jj resolve` in a terminal) while the
+    // panel was open: its result was built from the old conflict.
+    mockApi.fileWrite.mockRejectedValueOnce(new ApiError('a.go changed since you opened it', 409, 'content_changed'))
+    const mc = createMergeController(deps)
+    mc.selectFile(item('a.go'))
+    await flush()
+    expect(await mc.save('fixed')).toBe(false)
+    expect(mockApi.fileWrite).toHaveBeenLastCalledWith('a.go', 'fixed', { expectChangeId: 'zzz', baseCommitId: 'c_a.go' })
+    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining('Save again to overwrite') }))
+    expect(mc.resolved.has('c_a.go:a.go')).toBe(false)
+    expect(await mc.save('fixed')).toBe(true)
+    expect(mockApi.fileWrite).toHaveBeenLastCalledWith('a.go', 'fixed', { expectChangeId: 'zzz' })
+  })
+
+  it('a second Save from the same panel is based on the first', async () => {
+    mockApi.fileWrite.mockResolvedValueOnce({ output: '', commit_id: 'c_saved' } as MutationResult)
+    const mc = createMergeController(deps)
+    mc.selectFile(item('a.go'))
+    await flush()
+    expect(await mc.save('one')).toBe(true)
+    expect(await mc.save('two')).toBe(true)
+    expect(mockApi.fileWrite).toHaveBeenLastCalledWith('a.go', 'two', { expectChangeId: 'zzz', baseCommitId: 'c_saved' })
   })
 
   it('non-@ branch (change_id mismatch) → mergeResolve by change_id', async () => {
@@ -191,7 +217,7 @@ describe('save()', () => {
     const ok = await mc.save('fixed')
     expect(ok).toBe(true)
     expect(mockApi.edit).toHaveBeenCalledWith('aaa')
-    expect(mockApi.fileWrite).toHaveBeenCalledWith('a.go', 'fixed', { expectChangeId: 'aaa' })
+    expect(mockApi.fileWrite).toHaveBeenCalledWith('a.go', 'fixed', { expectChangeId: 'aaa', baseCommitId: 'c_a.go' })
     expect(onError).not.toHaveBeenCalled()
     expect(onWarning).toHaveBeenCalledWith(expect.stringContaining('working copy moved'))
     expect(mc.resolved.has('c_a.go:a.go')).toBe(true)

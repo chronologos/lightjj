@@ -21,8 +21,9 @@
 // target-identity comparison) via the isStale hook.
 
 export interface ResolveConflictApi {
-  /** Write content into the working copy (snapshots @). SSH-compatible. */
-  fileWrite: (path: string, content: string, guard?: { expectChangeId?: string }) => Promise<unknown>
+  /** Write content into the working copy (snapshots @). SSH-compatible.
+   *  Resolves to the resulting @ commit_id (api.fileWrite). */
+  fileWrite: (path: string, content: string, guard?: { expectChangeId?: string; baseCommitId?: string }) => Promise<{ commit_id?: string } | undefined>
   /** `jj resolve -r <revision> --tool` apply — resolves at any mutable
    *  revision WITHOUT moving @. Local-only: rejects with a "local mode"
    *  error (HTTP 501) in SSH mode. */
@@ -63,11 +64,19 @@ export interface ResolveTarget {
    *  @/non-@ decision above is made from a possibly stale view). Omit when only
    *  a commit_id is known. */
   expectChangeId?: string
+  /** The commit the conflict was read from — the resolution was built from
+   *  that file. A working-copy write is refused (409 content_changed) if the
+   *  file has changed since: resolved by hand in an editor, by `jj resolve`
+   *  in a terminal, by an agent. Omit to overwrite whatever is there. */
+  baseCommitId?: string
 }
 
 export type ResolveOutcome =
   | {
       ok: true
+      /** The working copy's commit after a working-copy write — the base for
+       *  writing the same file again. Absent when `jj resolve` wrote it. */
+      commitId?: string
       /** True when the SSH fallback ran `jj edit` — the working copy now sits
        *  at the target revision. Callers MUST surface this through their
        *  message path (e.g. "Resolved <file>; working copy moved to <rev>
@@ -103,13 +112,15 @@ export async function resolveConflictFile(
   content: string,
 ): Promise<ResolveOutcome> {
   const isWorkingCopy = target.changeId === deps.getWorkingCopyChangeId()
-  const guard = { expectChangeId: target.expectChangeId }
+  const guard = target.baseCommitId
+    ? { expectChangeId: target.expectChangeId, baseCommitId: target.baseCommitId }
+    : { expectChangeId: target.expectChangeId }
   try {
     if (isWorkingCopy) {
       // @ → plain working-copy write. SSH-compatible, handles empty content
       // natively (no "\n" normalization needed).
-      await deps.api.fileWrite(path, content, guard)
-      return { ok: true, movedWorkingCopy: false }
+      const res = await deps.api.fileWrite(path, content, guard)
+      return { ok: true, commitId: res?.commit_id, movedWorkingCopy: false }
     }
 
     // Non-@ → `jj resolve --tool` at the target. The canonical strategy: does
@@ -124,15 +135,16 @@ export async function resolveConflictFile(
       // copy, and it reports doing so.
       if (deps.isStale?.()) return { ok: false, reason: 'stale' }
       await deps.api.edit(target.revision)
+      let res: { commit_id?: string } | undefined
       try {
-        await deps.api.fileWrite(path, content, guard)
+        res = await deps.api.fileWrite(path, content, guard)
       } catch (writeErr) {
         // @ has already moved. A failed write here is the worst state
         // (relocated working copy + still-conflicted file) — report BOTH
         // facts so the caller can tell the user, never silently.
         return { ok: false, reason: 'error', error: writeErr, movedWorkingCopy: true }
       }
-      return { ok: true, movedWorkingCopy: true }
+      return { ok: true, commitId: res?.commit_id, movedWorkingCopy: true }
     }
   } catch (e) {
     return { ok: false, reason: 'error', error: e }
