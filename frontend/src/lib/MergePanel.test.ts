@@ -5,6 +5,7 @@ import { EditorState, type Transaction, type TransactionSpec, type StateField } 
 import { EditorView } from '@codemirror/view'
 import { undo, redo, undoDepth, redoDepth, isolateHistory } from '@codemirror/commands'
 import MergePanel from './MergePanel.svelte'
+import { cssRule } from '../testutil/css-rule'
 import { createUnsaved, UNSAVED_KEY } from './unsaved'
 import { blockTracker, trackerHistory, takeSpec, takeAllSpec, type CenterBlock } from './merge-tracker'
 import type { MergeSides } from './conflict-extract'
@@ -486,9 +487,20 @@ describe('MergePanel — toolbar', () => {
     expect(container.querySelector('.merge-counter')).toBeNull()
   })
 
-  it('error prop renders in toolbar', () => {
-    const { container } = render(MergePanel, { props: props({ error: 'save failed: disk full' }) })
-    expect(container.querySelector('.merge-error')?.textContent).toContain('save failed')
+  it('error prop renders whole, in a wrapping row of its own below the toolbar', () => {
+    // A refused save tells the user what to do next ("Save again to overwrite
+    // it"); squeezed between the toolbar's buttons it was cut to an ellipsis.
+    const msg = 'Not saved — f.txt changed since you opened it. Save again to overwrite it (the other version stays in jj evolog).'
+    const { container } = render(MergePanel, { props: props({ error: msg }) })
+    const el = container.querySelector<HTMLElement>('.merge-error')!
+    expect(el.textContent).toBe(`⚠ ${msg}`)
+    expect(el.closest('.merge-toolbar')).toBeNull()
+    expect(el.getAttribute('role')).toBe('alert')
+    const rule = cssRule('src/lib/MergePanel.svelte', '.merge-error')
+    expect(rule).not.toMatch(/white-space:\s*nowrap|text-overflow:\s*ellipsis|max-width/)
+    // …and Save stays on screen to be pressed again: the toolbar wraps instead
+    // of pushing it past the edge of a narrow window.
+    expect(cssRule('src/lib/MergePanel.svelte', '.merge-toolbar')).toMatch(/flex-wrap:\s*wrap/)
   })
 
   it('busy prop disables Save and Cancel buttons (cycle stays enabled)', () => {

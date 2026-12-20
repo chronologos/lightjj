@@ -53,9 +53,20 @@ describe('resolveConflictFile — strategy table', () => {
     expect(r).toEqual({ ok: true, commitId: 'newcommit', movedWorkingCopy: false })
   })
 
-  it('a non-@ target goes through jj resolve, which takes no base', async () => {
-    await resolveConflictFile(deps(), { ...target, baseCommitId: 'readfrom' }, 'a.go', 'fixed')
-    expect(mergeResolve).toHaveBeenCalledWith('cafe1234', 'a.go', 'fixed')
+  it('passes baseCommitId to jj resolve at a non-@ target and returns its new commit', async () => {
+    mergeResolve.mockResolvedValueOnce({ output: '', commit_id: 'rewritten' })
+    const r = await resolveConflictFile(deps(), { ...target, baseCommitId: 'readfrom' }, 'a.go', 'fixed')
+    expect(mergeResolve).toHaveBeenCalledWith('cafe1234', 'a.go', 'fixed', { baseCommitId: 'readfrom' })
+    expect(fileWrite).not.toHaveBeenCalled()
+    expect(r).toEqual({ ok: true, commitId: 'rewritten', movedWorkingCopy: false })
+  })
+
+  it("a non-@ refusal (content_changed) comes back as the caller's error, nothing else tried", async () => {
+    const refused = Object.assign(new Error('a.go changed since you opened it'), { code: 'content_changed' })
+    mergeResolve.mockRejectedValueOnce(refused)
+    const r = await resolveConflictFile(deps(), { ...target, baseCommitId: 'readfrom' }, 'a.go', 'fixed')
+    expect(r).toEqual({ ok: false, reason: 'error', error: refused })
+    expect(edit).not.toHaveBeenCalled()
     expect(fileWrite).not.toHaveBeenCalled()
   })
 
@@ -77,7 +88,7 @@ describe('resolveConflictFile — strategy table', () => {
   it('non-@ target, local mode → mergeResolve at the revision; @ never moves', async () => {
     const r = await resolveConflictFile(deps(), target, 'a.go', 'fixed')
     expect(r).toEqual({ ok: true, movedWorkingCopy: false })
-    expect(mergeResolve).toHaveBeenCalledWith('cafe1234', 'a.go', 'fixed')
+    expect(mergeResolve).toHaveBeenCalledWith('cafe1234', 'a.go', 'fixed', { baseCommitId: undefined })
     expect(fileWrite).not.toHaveBeenCalled()
     expect(edit).not.toHaveBeenCalled()
   })

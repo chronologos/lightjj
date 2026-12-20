@@ -1239,9 +1239,15 @@ export const api = {
 
   /** Commit MergePanel's resolved content at any mutable revision via
    *  `jj resolve --tool` (cp). Local-only — 501 in SSH; caller should fall
-   *  back to fileWrite for `@` (which IS SSH-compatible). */
-  mergeResolve: (revision: string, path: string, content: string) =>
-    post<MutationResult>('/api/merge-resolve', { revision, path, content }),
+   *  back to fileWrite for `@` (which IS SSH-compatible). With a
+   *  `baseCommitId` (the commit the conflict was read from) it is refused
+   *  (409 content_changed) if the file there has changed since, and with
+   *  revision_changed if the revision is gone or hidden. Returns the
+   *  revision's commit after the resolve — the next write's base. */
+  mergeResolve: (revision: string, path: string, content: string, guard?: { baseCommitId?: string }) =>
+    post<MutationResult & { commit_id?: string }>('/api/merge-resolve', {
+      revision, path, content, base_commit_id: guard?.baseCommitId,
+    }),
 
   remotes: () => _remotes ??= request<RemotesResponse>('/api/remotes').catch(e => { _remotes = undefined; throw e }),
 

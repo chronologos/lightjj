@@ -35,6 +35,15 @@ import { resolveConflictFile } from './conflict-resolve'
  *  when blocked by another in-flight mutation. */
 export type JJMutationLock = <T>(fn: () => Promise<T>) => Promise<T | undefined>
 
+/** A file as fetchFileForEdit read it: the content and the revision it came from. */
+interface ReadFile {
+  content: string
+  /** commit_id the content was read at — the base of a write built from it. */
+  readAt: string
+  /** The target's real change_id (undefined when divergent). */
+  changeId?: string
+}
+
 export interface FileActionsDeps {
   /** Live diff target (DiffPanel's diffTarget prop = nav.loadedTarget). Read
    *  through a closure so post-await guards always see the CURRENT prop, not
@@ -160,12 +169,6 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
     return t?.kind === 'single' && t.changeId === revId
   }
 
-  /** The displayed single revision's commit_id — what fetchFileForEdit reads. */
-  function singleCommitId(): string | undefined {
-    const t = deps.getDiffTarget()
-    return t?.kind === 'single' ? t.commitId : undefined
-  }
-
   /** Which revision's content previews render. Multi-select previews the
    *  NEWEST checked commit (commitIds is log-order = newest-first via
    *  revisions.filter in App). DiffPanel keeps a parallel $derived for its
@@ -268,8 +271,14 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
    *  FileEditor's Save writes via fileWrite-to-@, so @ must BE the target.
    *  Resolution paths (quickResolve/saveMerge) pass false — their write goes
    *  through writeResolution → conflict-resolve.ts, which never moves @ in
-   *  local mode. */
-  async function fetchFileForEdit(path: string, errorPrefix: string, moveWorkingCopy: boolean): Promise<string | undefined> {
+   *  local mode.
+   *
+   *  Returns the content with what it was read from: `readAt`, the commit, and
+   *  `changeId` (undefined when divergent), both captured BEFORE the read's
+   *  await. They are the write's base: a snapshot landing during the read gives
+   *  the target a new commit_id the content does not come from, so re-deriving
+   *  them from the target afterwards would take that change as already seen. */
+  async function fetchFileForEdit(path: string, errorPrefix: string, moveWorkingCopy: boolean): Promise<ReadFile | undefined> {
     const target = deps.getDiffTarget()
     if (target?.kind !== 'single' || editBusy.has(path)) return undefined
     const { changeId: revId, commitId, isWorkingCopy } = target
@@ -301,7 +310,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
       }
       // Post-await identity guard — j/k navigation is possible during await.
       if (!stillOn(revId)) return undefined
-      return resp.content
+      return { content: resp.content, readAt: commitId, changeId: realChangeId(target) }
     } catch (e) {
       editError = `${errorPrefix} failed: ${e instanceof Error ? e.message : String(e)}`
       return undefined
@@ -317,9 +326,8 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
    *  startEdit). It is the only resolution-flow step that still moves the
    *  working copy; the actual resolution writes never do (in local mode). */
   async function openEditorFallback(path: string, errorPrefix: string) {
-    const content = await fetchFileForEdit(path, errorPrefix, true)
-    if (content === undefined) return
-    openFileEditor(path, content)
+    const read = await fetchFileForEdit(path, errorPrefix, true)
+    if (read) openFileEditor(path, read)
   }
 
   /** Single write path for conflict resolutions (quickResolve + saveMerge).
@@ -402,23 +410,24 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
     }
   }
 
-  function openFileEditor(path: string, content: string): void {
+  /** Open the editor on what fetchFileForEdit read; its Save is based on the
+   *  commit that read came from (the bytes the buffer holds), never on
+   *  whatever the target is by now. */
+  function openFileEditor(path: string, read: ReadFile): void {
     // Edit wins over preview — DiffFileView's {#if previewContent} branch
     // precedes the FileEditor branch; a stale preview would hide the editor.
     if (previewContents.has(path)) closePreview(path)
     deps.revealFile(path)
-    editFileContents = new Map(editFileContents).set(path, content)
-    const target = deps.getDiffTarget()
-    if (target?.kind === 'single') editBases.set(path, { changeId: realChangeId(target), commitId: target.commitId })
+    editFileContents = new Map(editFileContents).set(path, read.content)
+    editBases.set(path, { changeId: read.changeId, commitId: read.readAt })
     editingFiles.add(path)
   }
 
   async function startEdit(path: string) {
     // Editor-opening path: moving @ to the target is the expected semantic —
     // the editor's Save writes via fileWrite-to-@.
-    const content = await fetchFileForEdit(path, 'Edit', true)
-    if (content === undefined) return
-    openFileEditor(path, content)
+    const read = await fetchFileForEdit(path, 'Edit', true)
+    if (read) openFileEditor(path, read)
   }
 
   async function togglePreview(path: string) {
@@ -454,10 +463,9 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
     // nothing typed during the read goes unasked, and a read that fails or
     // falls back to the raw editor leaves no "agreed" mark on buffers that
     // live on.
-    const readAt = singleCommitId() // what fetchFileForEdit reads, in this same tick
-    const content = await fetchFileForEdit(path, 'Merge', false)
-    if (content === undefined) return
-    const sides = reconstructSides(content)
+    const read = await fetchFileForEdit(path, 'Merge', false)
+    if (!read) return
+    const sides = reconstructSides(read.content)
     // Unparseable (N-way, git-style) OR auto-resolved race (conflict_sides
     // said 2 but jj resolved between /api/files and here → all identical)
     // → fall back to raw FileEditor (which DOES need @ at the target).
@@ -472,7 +480,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
     editFileContents = new Map()
     mergeSides = sides
     mergingPath = path
-    mergeBase = readAt
+    mergeBase = read.readAt
   }
 
   function closeMerge() {
@@ -490,10 +498,9 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
    *  SSH → explicit jj-edit fallback). N-way / git-style / auto-resolved-race
    *  → fall back to the editor, same as startMerge. */
   async function quickResolve(path: string, side: 'ours' | 'theirs') {
-    const readAt = singleCommitId() // what fetchFileForEdit reads, in this same tick
-    const content = await fetchFileForEdit(path, 'Resolve', false)
-    if (content === undefined) return
-    const sides = reconstructSides(content)
+    const read = await fetchFileForEdit(path, 'Resolve', false)
+    if (!read) return
+    const sides = reconstructSides(read.content)
     if (!sides || sides.ours === sides.theirs) {
       await openEditorFallback(path, 'Resolve')
       return
@@ -511,7 +518,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
         + `Quick-resolve can't delete files; delete the file in the working copy to take that side.`
       return
     }
-    if (!await writeResolution(path, withEol(chosen, sides.eol), 'Resolve', readAt)) return
+    if (!await writeResolution(path, withEol(chosen, sides.eol), 'Resolve', read.readAt)) return
     await deps.getOnFileSaved()?.()
   }
 
