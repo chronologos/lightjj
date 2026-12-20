@@ -2580,6 +2580,8 @@ func TestHandleMergeResolve_BaseCommitId(t *testing.T) {
 	setup := func(t *testing.T) (*testutil.MockRunner, *Server) {
 		runner := testutil.NewMockRunner(t)
 		runner.Allow(jj.CurrentOpId()).SetOutput([]byte("op2"))
+		// The success response's next base, read after the resolve.
+		runner.Allow(jj.SnapshotIdentity("abc")).SetOutput(ident("c2", false))
 		srv := newTestServer(runner)
 		srv.RepoDir = "/some/repo"
 		srv.SelfBinary = "/opt/lightjj"
@@ -2599,14 +2601,16 @@ func TestHandleMergeResolve_BaseCommitId(t *testing.T) {
 
 	t.Run("revision still at the base: no comparison, resolves", func(t *testing.T) {
 		runner, srv := setup(t)
-		runner.Expect(jj.SnapshotIdentity("abc")).SetOutput(ident("c1", false))
+		runner.Expect(jj.DebugSnapshot()).SetOutput(nil)
+		runner.Expect(jj.Identity("abc")).SetOutput(ident("c1", false))
 		runner.ExpectPrefix([]string{"resolve", "-r", "abc"}).SetOutput(nil)
 		defer runner.Verify() // MockRunner fails on any ReadBytes
 		assert.Equal(t, http.StatusOK, post(srv, "c1").Code)
 	})
 	t.Run("rewritten, file the same: resolves", func(t *testing.T) {
 		runner, srv := setup(t)
-		runner.Expect(jj.SnapshotIdentity("abc")).SetOutput(ident("c9", false))
+		runner.Expect(jj.DebugSnapshot()).SetOutput(nil)
+		runner.Expect(jj.Identity("abc")).SetOutput(ident("c9", false))
 		runner.Expect(jj.FileShow("c9", "f.go", false)).SetOutput([]byte("conflict"))
 		runner.Expect(jj.FileShow("c1", "f.go", false)).SetOutput([]byte("conflict"))
 		runner.ExpectPrefix([]string{"resolve", "-r", "abc"}).SetOutput(nil)
@@ -2615,7 +2619,8 @@ func TestHandleMergeResolve_BaseCommitId(t *testing.T) {
 	})
 	t.Run("file changed since it was read: refused, nothing resolved", func(t *testing.T) {
 		runner, srv := setup(t)
-		runner.Expect(jj.SnapshotIdentity("abc")).SetOutput(ident("c9", false))
+		runner.Expect(jj.DebugSnapshot()).SetOutput(nil)
+		runner.Expect(jj.Identity("abc")).SetOutput(ident("c9", false))
 		runner.Expect(jj.FileShow("c9", "f.go", false)).SetOutput([]byte("resolved by hand"))
 		runner.Expect(jj.FileShow("c1", "f.go", false)).SetOutput([]byte("conflict"))
 		defer runner.Verify() // an unexpected `jj resolve` fails the test
@@ -2625,7 +2630,8 @@ func TestHandleMergeResolve_BaseCommitId(t *testing.T) {
 	})
 	t.Run("hidden revision: refused as changed", func(t *testing.T) {
 		runner, srv := setup(t)
-		runner.Expect(jj.SnapshotIdentity("abc")).SetOutput(ident("c1", true))
+		runner.Expect(jj.DebugSnapshot()).SetOutput(nil)
+		runner.Expect(jj.Identity("abc")).SetOutput(ident("c1", true))
 		defer runner.Verify()
 		w := post(srv, "c1")
 		assert.Equal(t, http.StatusConflict, w.Code)
@@ -2633,11 +2639,21 @@ func TestHandleMergeResolve_BaseCommitId(t *testing.T) {
 	})
 	t.Run("revision gone: refused as changed", func(t *testing.T) {
 		runner, srv := setup(t)
-		runner.Expect(jj.SnapshotIdentity("abc")).SetError(errors.New("Revision `abc` doesn't exist"))
+		runner.Expect(jj.DebugSnapshot()).SetOutput(nil)
+		runner.Expect(jj.Identity("abc")).SetError(errors.New("Revision `abc` doesn't exist"))
 		defer runner.Verify()
 		w := post(srv, "c1")
 		assert.Equal(t, http.StatusConflict, w.Code)
 		assert.Equal(t, codeRevisionChanged, code(w))
+	})
+	t.Run("snapshot fails: jj's error, not a change", func(t *testing.T) {
+		runner, srv := setup(t)
+		runner.Expect(jj.DebugSnapshot()).SetError(errors.New("The working copy is stale"))
+		defer runner.Verify() // no identity read, no resolve
+		w := post(srv, "c1")
+		assert.Equal(t, http.StatusInternalServerError, w.Code)
+		assert.Empty(t, code(w))
+		assert.Contains(t, w.Body.String(), "The working copy is stale")
 	})
 	t.Run("revset syntax is not a base", func(t *testing.T) {
 		runner, srv := setup(t)

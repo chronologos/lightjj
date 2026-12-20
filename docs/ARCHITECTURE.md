@@ -130,7 +130,7 @@ flowchart TD
 |--------|------|---------|
 | GET | `/api/conflicts` | Conflicted files across mutable commits (merge view) |
 | POST | `/api/resolve` | Resolve a conflicted file with `:ours`/`:theirs` |
-| POST | `/api/merge-resolve` | Apply MergePanel result via `jj resolve --tool` (local-only). Optional `base_commit_id` (the commit the conflict was read from) → 409 `content_changed` if the file at the revision changed since, `revision_changed` if the revision is gone or hidden; returns the revision's resulting `commit_id` |
+| POST | `/api/merge-resolve` | Apply MergePanel result via `jj resolve --tool` (local-only). Optional `base_commit_id` (the commit the conflict was read from) → 409 `content_changed` if the file at the revision changed since, `revision_changed` if the revision is gone or hidden (a failed snapshot is 500 with jj's error); returns the revision's resulting `commit_id` |
 
 **Operation & evolution log**
 

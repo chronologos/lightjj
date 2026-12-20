@@ -165,12 +165,20 @@ func (s *Server) fileUnchanged(ctx context.Context, rev, base, path string) bool
 // longer exists, and it is refused with 409 content_changed — file-write's rule
 // for @. A revision that is gone or hidden (a divergent commit id, rewritten
 // outside) is refused with 409 revision_changed: resolving it would bring it back.
+// A snapshot that fails (a stale or locked working copy) is jj's error, 500 as in
+// checkFileWrite, not a change to the revision.
 func (s *Server) checkResolveBase(ctx context.Context, w http.ResponseWriter, rev, base, path string) bool {
 	if base == "" {
 		return true
 	}
-	// Snapshots too: the revision may be @ by now, and its file is then on disk.
-	out, err := s.Runner.Run(ctx, jj.SnapshotIdentity(rev))
+	// Snapshot first: the revision may be @ by now, and its file is then on disk.
+	if _, err := s.Runner.Run(ctx, jj.DebugSnapshot()); err != nil {
+		s.writeError(w, http.StatusInternalServerError, err.Error())
+		return false
+	}
+	// After a snapshot that worked, the read fails only when rev no longer names
+	// one revision: gone (abandoned, a deleted bookmark) or divergent by now.
+	out, err := s.Runner.Run(ctx, jj.Identity(rev))
 	id, ok := jj.ParseIdentity(string(out))
 	if err != nil || !ok || id.Hidden {
 		s.refreshOpId()

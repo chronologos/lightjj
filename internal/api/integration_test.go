@@ -2200,6 +2200,27 @@ func TestIntegration_MergeResolveBase(t *testing.T) {
 		assert.Equal(t, codeRevisionChanged, resp(w)["code"])
 		assert.Contains(t, fileAt(r, r.merge), "<<<<<<<")
 	})
+	t.Run("abandoned outside: refused as changed", func(t *testing.T) {
+		r := setup(t)
+		r.jjExec("abandon", r.merge)
+		w := resolve(t, r, r.read)
+		assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+		assert.Equal(t, codeRevisionChanged, resp(w)["code"])
+	})
+	t.Run("a stale working copy: jj's error, not a change", func(t *testing.T) {
+		r := setup(t)
+		// Changing this workspace's @ from another one leaves its working copy stale
+		// (a new tree: a description alone, jj takes in silently).
+		other := filepath.Join(t.TempDir(), "other")
+		r.jjExec("workspace", "add", other)
+		writeFile(t, other, "g.txt", "from the other workspace\n")
+		r.jjExec("-R", other, "squash", "--into", r.top, "-m", "top")
+		w := resolve(t, r, r.read)
+		assert.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
+		assert.Empty(t, resp(w)["code"])
+		assert.Contains(t, resp(w)["error"], "stale")
+		assert.Contains(t, fileAt(r, r.merge), "<<<<<<<")
+	})
 }
 
 // describe/commit base_commit_id against real jj: a description changed outside

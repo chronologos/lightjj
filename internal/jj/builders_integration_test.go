@@ -100,6 +100,7 @@ func TestBuilders_AcceptedByInstalledJJ(t *testing.T) {
 		"FileList":               {FileList("@"), FileList(cmt)},
 		"ResolveCommitId":        {ResolveCommitId("@"), ResolveCommitId(chg)},
 		"SnapshotIdentity":       {SnapshotIdentity("@"), SnapshotIdentity(chg)},
+		"Identity":               {Identity("@"), Identity(chg)},
 		"ExpectedIdentities":     {ExpectedIdentities([]Expectation{{"@", cmt}, {chg, cmt}, {cmt, cmt}})},
 	}
 
