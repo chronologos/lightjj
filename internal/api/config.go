@@ -26,8 +26,24 @@ var ErrConfigUnparseable = errors.New("config file has a syntax error")
 // Serializes read-merge-write. Two tabs writing simultaneously (panel resize +
 // theme toggle) each read disk state, merge their delta, rename — last writer
 // wins, other's key dropped. The RFC 6902 patch preserves unknown keys across
-// versions but not across concurrent same-version writes.
+// versions but not across concurrent same-version writes. Take it through
+// lockConfig, which also locks out other lightjj processes.
 var configMu sync.Mutex
+
+// lockConfig serializes a read-modify-write of the config file at path against
+// this process (configMu) and against other lightjj processes (a file lock next
+// to it): instances on different ports share one config.json, and configMu alone
+// let them drop each other's keys. Lock order: configMu, the config file lock,
+// then stateMu (MigrateStateIfNeeded holds the first two across updateState).
+func lockConfig(path string) (unlock func(), err error) {
+	configMu.Lock()
+	release, err := lockFile(path + ".lock")
+	if err != nil {
+		configMu.Unlock()
+		return nil, err
+	}
+	return func() { release(); configMu.Unlock() }, nil
+}
 
 // User config is stored at $XDG_CONFIG_HOME/lightjj/config.json (or platform
 // equivalent via os.UserConfigDir). Unlike localStorage this survives port
@@ -68,12 +84,19 @@ func MigrateConfigIfNeeded() {
 	if err != nil {
 		return
 	}
-	configMu.Lock()
-	defer configMu.Unlock()
+	if _, err := os.Stat(path); err != nil {
+		return // ENOENT is normal — and leaves no lock file behind on a fresh install
+	}
+	unlock, err := lockConfig(path)
+	if err != nil {
+		log.Printf("warning: cannot lock config for migration: %v", err)
+		return
+	}
+	defer unlock()
 
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return // ENOENT is normal; other errors will surface via the write path
+		return // other errors will surface via the write path
 	}
 	if hasJSONCComments(data) {
 		return // already migrated or user-annotated
@@ -181,7 +204,8 @@ func handleConfigSet(w http.ResponseWriter, r *http.Request) {
 
 // mergeAndWriteConfig reads the existing config (JSONC-aware), applies each
 // incoming key as an RFC 6902 `add` patch (replaces if present, inserts if
-// missing), and atomic-writes back. Holds configMu for the whole cycle.
+// missing), and atomic-writes back. Holds the config lock (lockConfig) for
+// the whole cycle.
 // Comments attached to EXISTING members survive; added-by-patch members get
 // no comments (acceptable — nobody hand-comments programmatic values).
 //
@@ -196,8 +220,11 @@ func handleConfigSet(w http.ResponseWriter, r *http.Request) {
 // it lives in state.json (state.go), precisely so machine writes never touch
 // the comment-preservation machinery.
 func mergeAndWriteConfig(path string, incoming map[string]json.RawMessage) error {
-	configMu.Lock()
-	defer configMu.Unlock()
+	unlock, err := lockConfig(path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	existing, err := readOrTemplate(path)
 	if err != nil {
@@ -319,8 +346,14 @@ func handleConfigSetRaw(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "config must be a JSON object")
 		return
 	}
-	configMu.Lock()
-	defer configMu.Unlock()
+	// Locked like a merge: without it, another process's merge that read the
+	// file before this write would rename its stale copy over the user's edits.
+	unlock, err := lockConfig(path)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer unlock()
 	if err := atomicWriteFile(path, body); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return

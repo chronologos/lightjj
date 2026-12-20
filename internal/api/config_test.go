@@ -149,10 +149,14 @@ func TestHandleConfigSet_AtomicWrite(t *testing.T) {
 	assert.Equal(t, `{not valid json`, string(data))
 
 	// No temp files left behind (atomic-rename never happened, but check
-	// we also didn't leak a .config-*.json).
+	// we also didn't leak a .lightjj-*.tmp). The lock file stays by design.
 	entries, err := os.ReadDir(filepath.Dir(path))
 	require.NoError(t, err)
-	assert.Len(t, entries, 1)
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	assert.Equal(t, []string{"config.json", "config.json.lock"}, names)
 }
 
 func TestHandleConfigGet_CorruptFileReturns422(t *testing.T) {
