@@ -993,7 +993,7 @@
     { label: 'Focus revset filter', shortcut: '/', category: 'Navigation', action: () => revsetInputRef?.focus() },
     { label: 'Clear revset filter', category: 'Navigation', action: clearRevsetFilter, when: () => revsetFilter !== '' },
     ...STATIC_PRESETS.map(p => ({ label: `View: ${p.label}`, hint: p.revset, category: 'Navigation', action: () => applyRevsetExample(p.revset) })),
-    { label: 'Jump to working copy (@)', shortcut: '@', category: 'Navigation', action: () => { if (workingCopyIndex >= 0) selectRevision(workingCopyIndex) }, when: () => workingCopyIndex >= 0 },
+    { label: 'Jump to working copy (@)', shortcut: '@', category: 'Navigation', action: jumpToWorkingCopy, when: () => workingCopyIndex >= 0 },
     { label: 'Next / Previous hunk', shortcut: '] / [', category: 'Navigation', action: noop, infoOnly: true },
     { label: 'Next / Previous annotation', shortcut: '} / {', category: 'Navigation', action: noop, infoOnly: true },
     { label: 'Toggle markdown preview', shortcut: 'm', category: 'Navigation', action: () => diffPanelRef?.togglePreviewActive(), when: () => !inlineMode },
@@ -1554,6 +1554,16 @@
   function selectRevisionCursorOnly(index: number) {
     const entry = revisions[index]
     if (entry) selectedId = effectiveId(entry.commit)
+  }
+
+  /** `@` and the palette's "Jump to working copy". The palette works inside a
+   *  mode, so a frozen one (squash, split, Edit parents) moves only the cursor,
+   *  as a graph click does: the diff stays on the revision the mode works on,
+   *  which its execute reads (rename sources, the split's file list). */
+  function jumpToWorkingCopy() {
+    if (workingCopyIndex < 0) return
+    if (diffFrozen) selectRevisionCursorOnly(workingCopyIndex)
+    else selectRevision(workingCopyIndex)
   }
 
   let prevSelectedIndex = -1
@@ -2628,9 +2638,11 @@
     if (squash.sources.length === 0) return
     if (!typedDest && !selectedRevision) return
     const destination = typedDest ?? effectiveId(selectedRevision!.commit)
-    // C2: exit mode before guard so user isn't stuck
+    // C2: exit mode before guard so user isn't stuck. leaveInlineMode, not
+    // cancelInlineModes: a typed destination leaves the cursor wherever j/k put
+    // it, so the diff has to come back to the cursor, asking first as Escape does.
     if (squash.sources.includes(destination)) {
-      cancelInlineModes()
+      leaveInlineMode()
       setMessage({ kind: 'warning', text: 'Cannot squash into source revision' })
       return
     }
@@ -3478,7 +3490,7 @@
       case 'm': e.preventDefault(); diffPanelRef?.togglePreviewActive(); break
       case 'E': e.preventDefault(); if (goLog()) toggleEvolog(); break
       case 'O': e.preventDefault(); if (goLog()) toggleOplog(); break
-      case '@': e.preventDefault(); if (workingCopyIndex >= 0) selectRevision(workingCopyIndex); break
+      case '@': e.preventDefault(); jumpToWorkingCopy(); break
       case 'n':
         e.preventDefault()
         if (checkedRevisions.size > 0) handleNewFromChecked()
