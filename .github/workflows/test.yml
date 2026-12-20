@@ -23,6 +23,12 @@ jobs:
       # SSH mode's shell, locale and write tests, which run under each shell
       # installed (see the per-shell step below).
       SHELL_TESTS: '^TestSSHRunner_(LoginShells|RemoteSh|LegacyLocales|WriteFile_.*)$'
+      # For the Linux apt steps: retry a failed download (a mirror hiccup
+      # otherwise fails the job), and never stop at dpkg's prompt about a
+      # config file the image already has (DEBIAN_FRONTEND=noninteractive
+      # doesn't cover that prompt); keep the image's copy. DEBIAN_FRONTEND
+      # goes on sudo's command line: sudo's env_reset would drop it from env.
+      APT_OPTS: -o Acquire::Retries=3 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold
     strategy:
       fail-fast: false
       matrix:
@@ -98,8 +104,8 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           if [ ! -e /usr/share/i18n/charmaps/GB18030.gz ]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq --no-install-recommends locales
+            sudo apt-get update -qq $APT_OPTS
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $APT_OPTS locales
           fi
           sudo localedef -i zh_CN -f GB18030 zh_CN.GB18030
           sudo localedef -i zh_CN -f GBK zh_CN.GBK
@@ -110,21 +116,28 @@ jobs:
 
       # SSH mode runs its commands through the remote's login shell and its
       # sh, and ssh_shells_test.go / ssh_write_test.go run under each of the
-      # ones installed. The image ships only dash and bash, so install the
-      # rest that apt has (nu isn't packaged). ksh is ksh93; mksh, also a ksh,
-      # runs as mksh. A package that leaves apt fails this step rather than
-      # quietly dropping its shell from the tests.
+      # ones installed. The image ships dash, bash and busybox-static (Alpine's
+      # sh), so install the rest that apt has (nu isn't packaged). Naming
+      # busybox-static rather than busybox keeps the image's package: busybox
+      # would replace it and remove ubuntu-standard, for the same binary.
+      # ksh must be ksh93 and csh bsd-csh: mksh and tcsh, which also provide
+      # those names, run under their own. A package that leaves apt, or a name
+      # that resolves elsewhere, fails this step rather than quietly dropping
+      # its shell from the tests.
       - name: Install remote shells
         if: runner.os == 'Linux'
-        env:
-          DEBIAN_FRONTEND: noninteractive
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends \
-            zsh ksh mksh posh busybox yash fish tcsh csh elvish
+          sudo apt-get update -qq $APT_OPTS
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $APT_OPTS \
+            zsh ksh mksh posh busybox-static yash fish tcsh csh elvish
           for s in dash bash zsh ksh mksh posh busybox yash fish tcsh csh elvish; do
             p="$(command -v "$s")" || { echo "::error::$s is not installed"; exit 1; }
-            echo "$s: $(readlink -f "$p")"
+            r="$(readlink -f "$p")"
+            echo "$s: $r"
+            case "$s:$r" in
+              ksh:*/ksh93 | csh:*/bsd-csh) ;;
+              ksh:* | csh:*) echo "::error::$s is $r, not the one the tests expect"; exit 1 ;;
+            esac
           done
 
       - run: go vet ./...
@@ -132,12 +145,13 @@ jobs:
       # -count=1: a cached pass would skip the locale and shell tests, whose
       # inputs (installed locales and shells) Go's test cache doesn't track.
       # SSH mode's per-shell tests run verbosely in a step of their own, so the
-      # log names every shell they ran under; the next step skips them rather
-      # than run them twice.
+      # log names every shell they ran under; the next two steps skip them
+      # rather than run them again (internal/runner has no integration-tagged
+      # files, so the tag changes nothing for them).
       - name: SSH-mode tests, per shell
         run: go test -count=1 -v -run "$SHELL_TESTS" ./internal/runner/
       - run: go test -count=1 -skip "$SHELL_TESTS" ./...
-      - run: go test -count=1 -tags integration ./internal/...
+      - run: go test -count=1 -tags integration -skip "$SHELL_TESTS" ./internal/...
 
   # Windows ships as experimental. A trial: its failures show on the pull
   # request but don't fail the workflow (continue-on-error), so they block no
