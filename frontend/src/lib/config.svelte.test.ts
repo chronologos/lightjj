@@ -112,3 +112,85 @@ describe('config dirty-key saves (cross-instance lost-update fix)', () => {
     expect(posts()).toHaveLength(0) // values are already on disk — no echo
   })
 })
+
+describe('config read-only notice (409 config_read_only)', () => {
+  // POSTs answer with `post`; GETs keep the default remote config.
+  function stubPosts(post: () => { status: number; body: unknown }) {
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET'
+      fetchCalls.push({ url: String(url), method, body: init?.body as string | undefined })
+      const { status, body } = method === 'GET' ? { status: 200, body: remoteConfig } : post()
+      return {
+        ok: status >= 200 && status < 300,
+        status,
+        headers: { get: () => null },
+        json: () => Promise.resolve(body),
+      }
+    }))
+  }
+  const readOnly = { status: 409, body: { error: 'config.json links to /nix/store/x, which is read-only', code: 'config_read_only' } }
+
+  async function change(config: Awaited<ReturnType<typeof loadConfig>>, theme: string) {
+    config.theme = theme
+    flushSync()
+    await vi.advanceTimersByTimeAsync(1000)
+  }
+
+  it('a refused save surfaces the server message, not a syntax error', async () => {
+    stubPosts(() => readOnly)
+    const config = await loadConfig()
+    await change(config, 'dark')
+
+    expect(config.readOnlyError).toBe(readOnly.body.error)
+    expect(config.lastError).toBeNull()
+  })
+
+  it('once dismissed, later refused saves stay quiet', async () => {
+    stubPosts(() => readOnly)
+    const config = await loadConfig()
+    await change(config, 'dark')
+    config.dismissReadOnly()
+    expect(config.readOnlyError).toBeNull()
+
+    await change(config, 'light')
+    expect(posts()).toHaveLength(2)
+    expect(config.readOnlyError).toBeNull()
+  })
+
+  it('other failures (500, a 409 without the code) are not read-only', async () => {
+    let next = { status: 500, body: { error: 'disk full' } as unknown }
+    stubPosts(() => next)
+    const config = await loadConfig()
+    await change(config, 'dark')
+    next = { status: 409, body: { error: 'something else' } }
+    await change(config, 'light')
+
+    expect(posts()).toHaveLength(2)
+    expect(config.readOnlyError).toBeNull()
+  })
+
+  it('a refused save clears a stale syntax-error warning: the file parsed', async () => {
+    let next = { status: 422, body: { error: 'syntax error at 1:2' } } as { status: number; body: unknown }
+    stubPosts(() => next)
+    const config = await loadConfig()
+    await change(config, 'dark')
+    expect(config.lastError).toBe('syntax error at 1:2')
+
+    next = readOnly
+    await change(config, 'light')
+    expect(config.lastError).toBeNull()
+    expect(config.readOnlyError).toBe(readOnly.body.error)
+  })
+
+  it('a save that goes through clears the notice', async () => {
+    let next = readOnly as { status: number; body: unknown }
+    stubPosts(() => next)
+    const config = await loadConfig()
+    await change(config, 'dark')
+    expect(config.readOnlyError).not.toBeNull()
+
+    next = { status: 200, body: {} }
+    await change(config, 'light')
+    expect(config.readOnlyError).toBeNull()
+  })
+})

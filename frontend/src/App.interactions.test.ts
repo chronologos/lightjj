@@ -1990,7 +1990,9 @@ describe('App unsaved edits', () => {
     // active tab moves while App stays mounted, so only bindTab keeps the write
     // in the tab where Enter was pressed. Without it the write follows the
     // active tab — one repo's revisions squashed or rebased in another's.
-    it.each([['squash', 'S'], ['rebase', 'R']])('%s: the lookup and the write both go to the tab where Enter was pressed', async (method, key) => {
+    // The lookup is sent before execute's first await, so it can't reach
+    // another tab with or without bindTab: its check is only a precondition.
+    it.each([['squash', 'S'], ['rebase', 'R']])('%s: the write goes to the tab where Enter was pressed, though the tab changes while the destination is looked up', async (method, key) => {
       const land = await typeHeld(key)
       const lookup = calls.find(c => c.method === 'log' && c.args[0] === 'ctr')
       expect(lookup?.base).toBe('/tab/0')

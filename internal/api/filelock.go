@@ -27,14 +27,15 @@ var (
 
 // lockFile takes an exclusive advisory lock on path (created if missing, never
 // removed — unlinking a lock file lets two processes hold "the" lock). Where the
-// platform or filesystem has no such locks it succeeds without one.
+// platform or filesystem has no such locks it succeeds without one. A lock file
+// it may not create or open (a read-only directory) fails with a *readOnlyError.
 func lockFile(path string) (unlock func(), err error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return nil, err
+		return nil, readOnly(path, err)
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		return nil, err
+		return nil, readOnly(path, err) // a read-only directory: home-manager linked all of ~/.config/lightjj
 	}
 	deadline := time.Now().Add(fileLockTimeout)
 	for {

@@ -239,7 +239,9 @@ func MigrateStateIfNeeded() {
 	}
 	unlock, err := lockConfig(cfgPath)
 	if err != nil {
-		log.Printf("warning: cannot lock config for state migration: %v", err)
+		if !isReadOnly(err) {
+			log.Printf("warning: cannot lock config for state migration: %v", err)
+		}
 		return
 	}
 	defer unlock()
@@ -300,7 +302,11 @@ func MigrateStateIfNeeded() {
 		return
 	}
 	if err := atomicWriteFile(cfgPath, out); err != nil {
-		log.Printf("warning: migrated state but could not rewrite config: %v", err)
+		// A read-only config (home-manager) keeps its legacy keys for good;
+		// nothing reads them, so that's not worth a warning on every launch.
+		if !isReadOnly(err) {
+			log.Printf("warning: migrated state but could not rewrite config: %v", err)
+		}
 		return
 	}
 	log.Printf("migrated %v from config.json to state.json", migrated)

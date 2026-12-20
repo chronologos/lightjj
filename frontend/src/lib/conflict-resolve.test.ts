@@ -45,6 +45,20 @@ describe('resolveConflictFile — strategy table', () => {
     expect(fileWrite).toHaveBeenCalledWith('a.go', 'fixed', { expectChangeId: 'qqqqqqqq' })
   })
 
+  it('passes baseCommitId for the working-copy write and returns the new @ commit', async () => {
+    wcChangeId = 'qqqqqqqq'
+    fileWrite.mockResolvedValueOnce({ output: '', commit_id: 'newcommit' })
+    const r = await resolveConflictFile(deps(), { ...target, expectChangeId: 'qqqqqqqq', baseCommitId: 'readfrom' }, 'a.go', 'fixed')
+    expect(fileWrite).toHaveBeenCalledWith('a.go', 'fixed', { expectChangeId: 'qqqqqqqq', baseCommitId: 'readfrom' })
+    expect(r).toEqual({ ok: true, commitId: 'newcommit', movedWorkingCopy: false })
+  })
+
+  it('a non-@ target goes through jj resolve, which takes no base', async () => {
+    await resolveConflictFile(deps(), { ...target, baseCommitId: 'readfrom' }, 'a.go', 'fixed')
+    expect(mergeResolve).toHaveBeenCalledWith('cafe1234', 'a.go', 'fixed')
+    expect(fileWrite).not.toHaveBeenCalled()
+  })
+
   it('@ comparison is by change_id — a stale/different commit_id does not break it', async () => {
     // The documented rule: fileWrite snapshots @ → new commit_id, so targets
     // captured pre-snapshot can never match by commit_id. Only change_id is

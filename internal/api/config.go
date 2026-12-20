@@ -23,6 +23,46 @@ import (
 // write; we surface a warning in the frontend and leave the file alone.
 var ErrConfigUnparseable = errors.New("config file has a syntax error")
 
+// codeConfigReadOnly is the code of a 409 from a config save that couldn't be
+// written because config.json (or the file it links to) is in a read-only
+// place — home-manager links it into the Nix store. config.svelte.ts tells the
+// user once; retrying can't help.
+const codeConfigReadOnly = "config_read_only"
+
+// writeConfigWriteError answers a failed config save: 422 for the user's
+// unparseable file, 409 config_read_only for a read-only one, else 500.
+func writeConfigWriteError(w http.ResponseWriter, path string, err error) {
+	var ro *readOnlyError
+	switch {
+	case errors.Is(err, ErrConfigUnparseable):
+		// 422: the user's file is the problem, not the server. Distinct from
+		// 500 so the frontend can surface a dedicated warning and stop retrying
+		// — debounced panel-drag writes would otherwise hammer the endpoint.
+		writeJSONError(w, http.StatusUnprocessableEntity, err.Error())
+	case errors.As(err, &ro):
+		writeJSONErrorCode(w, http.StatusConflict, codeConfigReadOnly, configReadOnlyMessage(path, ro))
+	default:
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+	}
+}
+
+// configReadOnlyMessage says which file can't be written and where the change
+// has to go instead. ro.path is config.json, its lock file (the whole directory
+// is read-only, or a lock file left by another user), or — for a link — the
+// file it points to.
+func configReadOnlyMessage(path string, ro *readOnlyError) string {
+	var what string
+	switch ro.path {
+	case path:
+		what = ro.Error()
+	case path + ".lock":
+		what = fmt.Sprintf("lightjj can't create or open %s next to it (%v), so it can't save %s", ro.path, ro.err, path)
+	default:
+		what = fmt.Sprintf("%s links to %s, which is read-only (%v)", path, ro.path, ro.err)
+	}
+	return what + ". Settings changed in lightjj aren't saved to it, and after a reload the file's values win. To keep one, set it where this file is managed (your home-manager or dotfiles config), or make it writable."
+}
+
 // Serializes read-merge-write. Two tabs writing simultaneously (panel resize +
 // theme toggle) each read disk state, merge their delta, rename — last writer
 // wins, other's key dropped. The RFC 6902 patch preserves unknown keys across
@@ -89,7 +129,9 @@ func MigrateConfigIfNeeded() {
 	}
 	unlock, err := lockConfig(path)
 	if err != nil {
-		log.Printf("warning: cannot lock config for migration: %v", err)
+		if !isReadOnly(err) {
+			log.Printf("warning: cannot lock config for migration: %v", err)
+		}
 		return
 	}
 	defer unlock()
@@ -117,6 +159,16 @@ func MigrateConfigIfNeeded() {
 	migrated, err := patchConfigKeys([]byte(configTemplate), keys)
 	if err != nil {
 		log.Printf("warning: failed to migrate config to JSONC template: %v", err)
+		return
+	}
+	// A config lightjj can't write (home-manager links it into the Nix store,
+	// whose JSON never has comments) is managed elsewhere: leave it alone, with
+	// no warning and no fresh backup on every launch. A save from the app is
+	// where the user learns it's read-only (writeConfigWriteError).
+	if err := checkWritable(path); err != nil {
+		if !isReadOnly(err) {
+			log.Printf("warning: cannot write config for migration: %v", err)
+		}
 		return
 	}
 	// One-time backup so a downgrade-then-panel-drag doesn't silently wipe
@@ -189,14 +241,7 @@ func handleConfigSet(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := mergeAndWriteConfig(path, incoming); err != nil {
-		// 422: the user's file is the problem, not the server. Distinct from
-		// 500 so the frontend can surface a dedicated warning and stop retrying
-		// — debounced panel-drag writes would otherwise hammer the endpoint.
-		if errors.Is(err, ErrConfigUnparseable) {
-			writeJSONError(w, http.StatusUnprocessableEntity, err.Error())
-			return
-		}
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		writeConfigWriteError(w, path, err)
 		return
 	}
 	w.WriteHeader(http.StatusOK)
@@ -350,12 +395,12 @@ func handleConfigSetRaw(w http.ResponseWriter, r *http.Request) {
 	// file before this write would rename its stale copy over the user's edits.
 	unlock, err := lockConfig(path)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		writeConfigWriteError(w, path, err)
 		return
 	}
 	defer unlock()
 	if err := atomicWriteFile(path, body); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		writeConfigWriteError(w, path, err)
 		return
 	}
 	w.WriteHeader(http.StatusOK)

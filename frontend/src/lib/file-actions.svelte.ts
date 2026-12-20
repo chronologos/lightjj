@@ -142,6 +142,10 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
   // (vs FileEditor which slots into split-view's right column per-file).
   let mergeSides = $state<MergeSides | null>(null)
   let mergingPath = $state<string | null>(null)
+  // The commit the open merge's conflict was read from — its save's base
+  // (writeResolution). undefined once a save was refused as changed: the next
+  // Save overwrites, as in FileEditor.
+  let mergeBase: string | undefined
 
   /** Post-await identity guard: still showing the single-rev target whose
    *  changeId was captured before the await? Reads the LIVE target — exactly
@@ -154,6 +158,12 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
   function stillOn(revId: string): boolean {
     const t = deps.getDiffTarget()
     return t?.kind === 'single' && t.changeId === revId
+  }
+
+  /** The displayed single revision's commit_id — what fetchFileForEdit reads. */
+  function singleCommitId(): string | undefined {
+    const t = deps.getDiffTarget()
+    return t?.kind === 'single' ? t.commitId : undefined
   }
 
   /** Which revision's content previews render. Multi-select previews the
@@ -319,8 +329,14 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
    *    non-@ SSH (501) → explicit jj edit + fileWrite, surfaced via the
    *    error banner ("working copy moved"), never silent.
    *  Returns true when the write succeeded AND the target is still current,
-   *  so callers run their post-steps (closeMerge / onfilesaved). */
-  async function writeResolution(path: string, content: string, errorPrefix: string): Promise<boolean> {
+   *  so callers run their post-steps (closeMerge / onfilesaved).
+   *  baseCommitId: the commit the conflict was read from; a working-copy write
+   *  is refused if the file changed since (content_changed). onChanged: the
+   *  caller lets a second attempt overwrite, and does what that takes. */
+  async function writeResolution(
+    path: string, content: string, errorPrefix: string,
+    baseCommitId: string | undefined, onChanged?: () => void,
+  ): Promise<boolean> {
     const target = deps.getDiffTarget()
     if (target?.kind !== 'single' || editBusy.has(path)) return false
     const revId = target.changeId
@@ -338,7 +354,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
           isStale: () => !stillOn(revId),
         },
         // effectiveId for non-@ ops: follows rewrites, commit_id when divergent.
-        { changeId: target.changeId, revision: target.changeId, expectChangeId: realChangeId(target) },
+        { changeId: target.changeId, revision: target.changeId, expectChangeId: realChangeId(target), baseCommitId },
         path, content,
       )
       // jj mutations (resolve/edit) go through App's mutation lock, same as
@@ -351,7 +367,14 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
       if (!outcome.ok) {
         if (outcome.reason === 'error') {
           const e = outcome.error
-          editError = `${errorPrefix} failed: ${e instanceof Error ? e.message : String(e)}`
+          const msg = e instanceof Error ? e.message : String(e)
+          if (apiErrorCode(e) === 'content_changed') {
+            // Resolved or edited outside since the conflict was read.
+            editError = `Not saved — ${msg}.` + (onChanged ? ' Save again to overwrite it (the other version stays in jj evolog).' : '')
+            onChanged?.()
+          } else {
+            editError = `${errorPrefix} failed: ${msg}`
+          }
           // The SSH fallback's `jj edit` may have run BEFORE the failure —
           // the working copy moved even though the write failed. Append the
           // fact so the user isn't left with a silently relocated @.
@@ -431,6 +454,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
     // nothing typed during the read goes unasked, and a read that fails or
     // falls back to the raw editor leaves no "agreed" mark on buffers that
     // live on.
+    const readAt = singleCommitId() // what fetchFileForEdit reads, in this same tick
     const content = await fetchFileForEdit(path, 'Merge', false)
     if (content === undefined) return
     const sides = reconstructSides(content)
@@ -448,11 +472,13 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
     editFileContents = new Map()
     mergeSides = sides
     mergingPath = path
+    mergeBase = readAt
   }
 
   function closeMerge() {
     mergeSides = null
     mergingPath = null
+    mergeBase = undefined
   }
 
   /** One-click whole-file resolve to ours/theirs WITHOUT the 3-pane editor —
@@ -464,6 +490,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
    *  SSH → explicit jj-edit fallback). N-way / git-style / auto-resolved-race
    *  → fall back to the editor, same as startMerge. */
   async function quickResolve(path: string, side: 'ours' | 'theirs') {
+    const readAt = singleCommitId() // what fetchFileForEdit reads, in this same tick
     const content = await fetchFileForEdit(path, 'Resolve', false)
     if (content === undefined) return
     const sides = reconstructSides(content)
@@ -484,14 +511,14 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
         + `Quick-resolve can't delete files; delete the file in the working copy to take that side.`
       return
     }
-    if (!await writeResolution(path, withEol(chosen, sides.eol), 'Resolve')) return
+    if (!await writeResolution(path, withEol(chosen, sides.eol), 'Resolve', readAt)) return
     await deps.getOnFileSaved()?.()
   }
 
   async function saveMerge(content: string): Promise<boolean> {
     const path = mergingPath
     if (!path) return false
-    if (!await writeResolution(path, content, 'Save')) return false
+    if (!await writeResolution(path, content, 'Save', mergeBase, () => { mergeBase = undefined })) return false
     closeMerge()
     await deps.getOnFileSaved()?.()
     return true
@@ -577,6 +604,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
     previewContents = new Map()
     mergeSides = null
     mergingPath = null
+    mergeBase = undefined
   }
 
   return {

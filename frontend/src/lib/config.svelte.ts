@@ -119,11 +119,26 @@ function saveLocal(c: Config) {
 // alone without user-visible noise).
 interface LoadResult { config: Partial<Config> | null; error: string | null }
 
-// writeJSONError emits {"error":"..."} — unwrap for MessageBar.details so the
-// user sees the bare hujson line:column message instead of JSON noise.
-async function readError(res: Response): Promise<string> {
-  try { return (await res.json()).error ?? `HTTP ${res.status}` }
-  catch { return `HTTP ${res.status}` }
+// writeJSONError emits {"error":"...", "code"?:"..."} — unwrap for
+// MessageBar.details so the user sees the bare hujson line:column message
+// instead of JSON noise. ConfigModal's raw save reads it the same way.
+export async function readConfigError(res: Response): Promise<{ error: string; code?: string }> {
+  try {
+    const body = await res.json() as { error?: string; code?: string }
+    return { error: body.error ?? `HTTP ${res.status}`, code: body.code }
+  } catch { return { error: `HTTP ${res.status}` } }
+}
+const readError = async (res: Response) => (await readConfigError(res)).error
+
+/** Code of the 409 a save gets when config.json (or the file it links to) is
+ *  in a read-only place — home-manager links it into the Nix store. */
+export const CONFIG_READ_ONLY = 'config_read_only'
+
+// What a failed save tells the store: a syntax error in the user's file (422),
+// or a file that can't be written at all (409 config_read_only).
+interface SaveErrors {
+  onError: (msg: string | null) => void
+  onReadOnly: (msg: string) => void
 }
 
 async function loadRemote(): Promise<LoadResult> {
@@ -138,8 +153,9 @@ async function loadRemote(): Promise<LoadResult> {
   }
 }
 
-// saveRemote captures 422 → lastError via the closure. Other failures are
-// silent (network blip != syntax error; localStorage is the durable cache).
+// saveRemote captures 422 → lastError and a read-only file → onReadOnly via
+// the callbacks. Other failures are silent (network blip != syntax error;
+// localStorage is the durable cache).
 // Takes a PARTIAL config — only the keys dirtied locally since the last
 // flush. The backend merges per-key (mergeAndWriteConfig), so a partial POST
 // is safe and is what prevents the cross-instance lost update (see dirtyKeys).
@@ -149,7 +165,7 @@ async function loadRemote(): Promise<LoadResult> {
 // server config until the user changes them again.
 async function saveRemote(
   c: Partial<Config>,
-  onError: (msg: string | null) => void,
+  { onError, onReadOnly }: SaveErrors,
 ): Promise<boolean> {
   try {
     const res = await fetch('/api/config', {
@@ -159,6 +175,10 @@ async function saveRemote(
     })
     if (res.status === 422) {
       onError(await readError(res))
+      return false
+    } else if (res.status === 409) {
+      const { error, code } = await readConfigError(res)
+      if (code === CONFIG_READ_ONLY) onReadOnly(error)
       return false
     } else if (res.ok) {
       onError(null)
@@ -188,6 +208,14 @@ function createConfig() {
   // (422). App wires this into MessageBar as a non-dismissable warning with
   // an "Edit config" action. Cleared on successful load/save.
   let lastError = $state<string | null>(null)
+
+  // Set when a save was refused because config.json can't be written (a
+  // home-manager link into the Nix store): the change isn't saved to the file,
+  // whose values win at the next load.
+  // App shows it once; after the user dismisses it, later refused saves stay
+  // quiet for the rest of the session — each one would say the same thing.
+  let readOnlyError = $state<string | null>(null)
+  let readOnlyDismissed = false
 
   // Per-key typed assignment — the `keyof Config` cast on Object.keys() is
   // correct (iterating defaults, not the untrusted remote), but TS can't track
@@ -264,7 +292,18 @@ function createConfig() {
     // would let a stale 422 stomp a fresh ok's null-clear, leaving the warning
     // up after the user fixed their file.
     const gen = ++saveGen
-    void saveRemote(partial, msg => { if (gen === saveGen) lastError = msg })
+    void saveRemote(partial, {
+      onError: msg => {
+        if (gen !== saveGen) return
+        lastError = msg
+        if (msg === null) readOnlyError = null // saved: the file is writable now
+      },
+      onReadOnly: msg => {
+        if (gen !== saveGen) return
+        lastError = null // the file parsed: whatever syntax error it had is gone
+        if (!readOnlyDismissed) readOnlyError = msg
+      },
+    })
       .then(accepted => {
         // A failed/indeterminate write keeps its keys dirty so they ride along
         // with the NEXT flush that has a snapshot (i.e. the next config
@@ -404,6 +443,15 @@ function createConfig() {
      *  /api/config). App wires this into MessageBar so the user gets a warning
      *  with "Edit config" action instead of silently reseeding. */
     get lastError() { return lastError },
+
+    /** Non-null when a save was refused because the config file is read-only
+     *  (409 config_read_only): the server's message names the file and where
+     *  to make the change instead. App shows it until dismissReadOnly(). */
+    get readOnlyError() { return readOnlyError },
+    dismissReadOnly() {
+      readOnlyDismissed = true
+      readOnlyError = null
+    },
   }
 }
 
