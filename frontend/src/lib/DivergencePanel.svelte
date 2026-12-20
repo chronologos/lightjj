@@ -279,13 +279,14 @@
     // Descendants move to the keeper at their ORIGINAL parent's level (a
     // merge keeps its other parents); the stale stack is then abandoned with
     // no children pinning it visible. keepSteps groups them by parent set and
-    // runs one rebase per distinct set, BEFORE the abandon.
+    // runs one rebase per distinct set, BEFORE the abandon. The plan's own
+    // rebaseSources (empty descendants something hangs on) stay.
     execute({
       ...pendingPlan,
-      rebaseSources: pendingPlan.nonEmptyDescendants.map(d => ({
+      rebaseSources: [...pendingPlan.rebaseSources, ...pendingPlan.nonEmptyDescendants.map(d => ({
         source: d.commit_id,
         dests: d.rebaseDests,
-      })),
+      }))],
       nonEmptyDescendants: [],
     }, pendingKeeperIdx)
   }
