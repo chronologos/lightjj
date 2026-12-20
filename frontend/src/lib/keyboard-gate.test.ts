@@ -262,6 +262,11 @@ describe('isChord', () => {
     // German AltGr+Q/8/9/<, AltGr+E: the typed symbol, not a chord.
     ['@', false], ['[', false], ['}', false], ['|', false], ['€', false], ['ł', false],
     // Physical AltGr + a key that types nothing arrives as the bare key.
+    // The `4` and `p` rows also pin the accepted cost (see isChord's comment):
+    // a digit or letter that a layout types ONLY through AltGr stays a chord.
+    // Linux Lithuanian AltGr+4 types `4`, the same event as German AltGr+4's
+    // fallback on Windows. No digit exception: GitModal's 1–9 push a bookmark
+    // at once.
     ['p', true], ['P', true], ['4', true], [' ', true], ['Enter', true], ['Dead', true],
   ] as const)('AltGraph + %s → %s', (key, want) => {
     expect(ag(key)).toBe(want)

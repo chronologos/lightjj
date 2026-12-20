@@ -44,8 +44,23 @@ export type ActiveView = 'log' | 'branches' | 'merge' | 'doc'
  *  AltGraph too. Left Ctrl + left Alt + a key that types nothing (any key
  *  on a US layout) keeps both flags: a chord via ctrlKey. Never add a
  *  ctrlKey && altKey "AltGr" exception — it only lets real Ctrl+Alt chords
- *  through. Cost, as with Alt: a layout whose AltGr layer types an ASCII
- *  letter or digit can't use that key's binding with AltGr (fails safe).
+ *  through.
+ *
+ *  Cost, accepted on purpose: a layout that types an ASCII letter or digit
+ *  ONLY through AltGr loses that key's binding. In xkb (Linux) these include
+ *  the default Lithuanian `lt` (the digit row types ą č ę ė į …, AltGr the
+ *  digits: views/drawers 1–5, GitModal's push-bookmark 1–9), Indic, Persian,
+ *  Arabic-digit and Kazakh-ext layouts (digits), and Hausa (d m w), Turkmen
+ *  (c v), Ewe (c j), Esperanto, Sámi, Lithuanian IBM, Latvian adapted (w),
+ *  whose key types a letter with a diacritic and AltGr the plain letter.
+ *  No rule gives those back without reopening AltGr+P, because the events
+ *  are identical: Lithuanian AltGr+1 types `1`, German AltGr+1 on Windows
+ *  types nothing and falls back to `1`; Hausa AltGr+D types `d`, German
+ *  AltGr+D falls back to `d`, same `code` too (and on AZERTY a
+ *  fallback's `code` doesn't even match: Windows French AltGr+A arrives as
+ *  `a` on KeyQ). Exempting digits alone isn't safe either — GitModal's 1–9
+ *  push a bookmark at once.
+ *  Those users still have the numpad, O/E for the drawers and the toolbar.
  *
  *  Known gap: on Windows/Linux, Alt+`[` arrives as `[` and still steps a
  *  hunk — indistinguishable from Option-typed `[` without sniffing the
