@@ -700,9 +700,8 @@ describe('buildKeepPlan — a merge descendant keeps its other parents', () => {
     })
     expect(buildKeepPlan(g, 1).nonEmptyDescendants[0].rebaseDests).toEqual(['b1', 'other'])
   })
-  // The empty one is abandoned with the losers: kept as M's parent, the abandon
-  // would move M onto x0's own parent (on root(), jj 0.40 refuses the merge).
-  it('an empty descendant parent counts as a losing one: it is abandoned', () => {
+  // The empty one holds M up, so it is rebased too, and stays M's parent.
+  it('an empty descendant a merge sits on is rebased, and stays its parent', () => {
     const g = mkGroup({
       changeIds: ['A', 'B'],
       versions: [
@@ -715,8 +714,73 @@ describe('buildKeepPlan — a merge descendant keeps its other parents', () => {
       ],
     })
     const plan = buildKeepPlan(g, 1)
-    expect(plan.abandonCommitIds).toContain('empty')
-    expect(plan.nonEmptyDescendants[0].rebaseDests).toEqual(['b1'])
+    expect(plan.abandonCommitIds).toEqual(['a0', 'b0'])
+    expect(plan.rebaseSources).toEqual([{ source: 'empty', dests: ['b1'] }])
+    expect(plan.nonEmptyDescendants[0].rebaseDests).toEqual(['empty', 'a1'])
+  })
+  // P is dropped (the kept a1 sits on it): as a parent of M it counts as a
+  // losing one — kept as a parent, the abandon would move M onto a0's own
+  // parent (on root(), jj 0.40 refuses the merge).
+  it('a dropped empty descendant counts as a losing parent', () => {
+    const g = mkGroup({
+      changeIds: ['A'],
+      versions: [[e({ commit_id: 'a0' }), e({ commit_id: 'a1', parent_commit_ids: ['p'] })]],
+      descendants: [
+        e({ commit_id: 'p', parent_commit_ids: ['a0'], divergent: false, empty: true }),
+        e({ commit_id: 'm', parent_commit_ids: ['p', 'other'], divergent: false }),
+      ],
+    })
+    const plan = buildKeepPlan(g, 1)
+    expect(plan.abandonCommitIds).toContain('p')
+    expect(plan.nonEmptyDescendants[0].rebaseDests).toEqual(['a1', 'other'])
+  })
+})
+
+// An empty descendant holds no content, but it can hold work up. Abandoned,
+// jj moved what sat on it onto the losing stack's own parents (trunk, or root):
+// off the kept copy, and, for the megamerge workflow's empty merge commit, out
+// of the megamerge. So it's rebased like a non-empty one, with no question:
+// the work follows it.
+describe('buildKeepPlan — an empty descendant something hangs on', () => {
+  const plan = (d: Partial<DivergenceEntry>) => buildKeepPlan(mkGroup({
+    changeIds: ['X'],
+    versions: [[e({ commit_id: 'x0' }), e({ commit_id: 'x1' })]],
+    descendants: [e({ change_id: 'E', commit_id: 'mega', parent_commit_ids: ['x0', 'b'], divergent: false, empty: true, ...d })],
+  }), 1)
+  const withEntries = (extra: DivergenceEntry[]) => {
+    const g = mkGroup({
+      changeIds: ['X'],
+      versions: [[e({ commit_id: 'x0' }), e({ commit_id: 'x1' })]],
+      descendants: [e({ change_id: 'E', commit_id: 'mega', parent_commit_ids: ['x0', 'b'], divergent: false, empty: true })],
+    })
+    return buildKeepPlan({ ...g, entries: [...g.entries, ...extra] }, 1)
+  }
+
+  it('nothing on it: abandoned with the losers', () => {
+    expect(plan({}).abandonCommitIds).toEqual(['x0', 'mega'])
+    expect(plan({}).rebaseSources).toEqual([])
+  })
+  it('work on top: rebased, keeping its other parents, and not asked about', () => {
+    const p = withEntries([e({ change_id: 'F', commit_id: 'f', parent_commit_ids: ['mega'], divergent: false })])
+    expect(p.rebaseSources).toEqual([{ source: 'mega', dests: ['x1', 'b'] }])
+    expect(p.abandonCommitIds).toEqual(['x0'])
+    expect(p.nonEmptyDescendants).toEqual([])
+  })
+  it('a bookmark on it: rebased (abandoned, the bookmark went to the losing stack\'s parent)', () => {
+    expect(plan({ bookmarks: ['feat'] }).rebaseSources.map(r => r.source)).toEqual(['mega'])
+  })
+  it('a working copy on it: rebased (abandoned, the working copy went to the losing stack\'s parent)', () => {
+    expect(plan({ wc_reachable: true }).rebaseSources.map(r => r.source)).toEqual(['mega'])
+  })
+  // Rebased onto x1, P would sit on its own descendant.
+  it('a kept version on it: dropped as before', () => {
+    const p = buildKeepPlan(mkGroup({
+      changeIds: ['X'],
+      versions: [[e({ commit_id: 'x0' }), e({ commit_id: 'x1', parent_commit_ids: ['p'] })]],
+      descendants: [e({ change_id: 'P', commit_id: 'p', parent_commit_ids: ['x0'], divergent: false, empty: true })],
+    }), 1)
+    expect(p.abandonCommitIds).toEqual(['x0', 'p'])
+    expect(p.rebaseSources).toEqual([])
   })
 })
 
@@ -724,7 +788,7 @@ describe('keepSteps', () => {
   // Builds a plan whose non-empty descendants were confirmed as "Rebase onto keeper".
   const confirmed = (g: DivergenceGroup, k: number) => {
     const plan = buildKeepPlan(g, k)
-    return { ...plan, rebaseSources: plan.nonEmptyDescendants.map(n => ({ source: n.commit_id, dests: n.rebaseDests })), nonEmptyDescendants: [] }
+    return { ...plan, rebaseSources: [...plan.rebaseSources, ...plan.nonEmptyDescendants.map(n => ({ source: n.commit_id, dests: n.rebaseDests }))], nonEmptyDescendants: [] }
   }
   const x = (over: Partial<DivergenceEntry>) => e({ change_id: 'X', ...over })
   const versions = () => [[x({ commit_id: 'x0', bookmarks: ['feat'] }), x({ commit_id: 'x1' })]]
@@ -787,6 +851,48 @@ describe('keepSteps', () => {
     expect(keepSteps(confirmed(g, 1)).slice(0, 2).map(s => s.kind === 'rebase' && [s.sources, s.dests])).toEqual([
       [['m'], ['d', 'y1']],
       [['d'], ['x1']],
+    ])
+  })
+
+  // The megamerge workflow, the review of #146's shape: an empty merge E of
+  // the dropped y0 and B, the work F on top. On main E was abandoned: F
+  // landed on B alone (jj 0.48), or the abandon failed (jj 0.40).
+  it('an empty megamerge with work on top is rebased onto the kept copy, keeping its other branch', () => {
+    const g = mkGroup({
+      changeIds: ['X', 'Y'],
+      versions: [
+        [x({ commit_id: 'x0' }), x({ commit_id: 'x1' })],
+        [e({ change_id: 'Y', commit_id: 'y0', parent_commit_ids: ['x0'] }), e({ change_id: 'Y', commit_id: 'y1', parent_commit_ids: ['x1'] })],
+      ],
+      descendants: [e({ change_id: 'E', commit_id: 'mega', parent_commit_ids: ['y0', 'b'], divergent: false, empty: true })],
+    })
+    const plan = buildKeepPlan({ ...g, entries: [...g.entries, e({ change_id: 'F', commit_id: 'f', parent_commit_ids: ['mega'], divergent: false })] }, 1)
+    expect(plan.nonEmptyDescendants).toEqual([]) // no confirm
+    expect(keepSteps(plan)).toEqual([
+      { kind: 'rebase', sources: ['mega'], dests: ['y1', 'b'], bound: ['x0', 'x1', 'y0', 'y1', 'mega', 'b'] },
+      { kind: 'abandon', revisions: ['x0', 'y0'], bound: ['x0', 'y0', 'x1', 'y1'] },
+    ])
+  })
+
+  // An empty megamerge E of the dropped x0 and B, under a merge M of E and the
+  // dropped y0. On main E was abandoned and M rebased onto y1 alone: B's
+  // content dropped out of M's tree.
+  it('a merge on an empty megamerge keeps it, and the megamerge keeps its branch', () => {
+    const g = mkGroup({
+      changeIds: ['X', 'Y'],
+      versions: [
+        [x({ commit_id: 'x0' }), x({ commit_id: 'x1' })],
+        [e({ change_id: 'Y', commit_id: 'y0', parent_commit_ids: ['x0'] }), e({ change_id: 'Y', commit_id: 'y1', parent_commit_ids: ['x1'] })],
+      ],
+      descendants: [
+        e({ change_id: 'M', commit_id: 'm', parent_commit_ids: ['mega', 'y0'], divergent: false }),
+        e({ change_id: 'E', commit_id: 'mega', parent_commit_ids: ['x0', 'b'], divergent: false, empty: true }),
+      ],
+    })
+    expect(keepSteps(confirmed(g, 1)).map(s => s.kind === 'rebase' ? [s.sources, s.dests] : s.kind)).toEqual([
+      [['mega'], ['x1', 'b']],
+      [['M'], ['E', 'y1']],
+      'abandon',
     ])
   })
 
@@ -869,20 +975,26 @@ describe('keepSteps', () => {
       ])
     })
 
+    // The kept version by its change id: the abandon left it the change's one
+    // copy, and a rewrite outside lightjj, which is what stops the bookmark
+    // step, gives it a new commit id.
     it('on the kept version too, when it was on both (a conflicted bookmark)', () => {
-      expect(bookmarkSteps(stack({ x0: ['feat'], x1: ['feat'] }))[0]).toMatchObject({ name: 'feat', leftOn: ['trunk', 'x1'] })
+      expect(bookmarkSteps(stack({ x0: ['feat'], x1: ['feat'] }))[0]).toMatchObject({ name: 'feat', leftOn: ['trunk', 'X'] })
     })
 
-    it('off an empty descendant it drops, too; a commit a rebase moved is named by change id', () => {
+    it('off a commit it drops; one a rebase moved is named by change id', () => {
       const g = mkGroup({
         changeIds: ['X'],
         versions: [[x({ commit_id: 'x0', bookmarks: ['feat'], parent_commit_ids: ['p'] }), x({ commit_id: 'x1' })]],
         descendants: [
-          e({ change_id: 'E', commit_id: 'empty', parent_commit_ids: ['x0'], divergent: false, empty: true, bookmarks: ['feat'] }),
+          e({ change_id: 'E', commit_id: 'empty', parent_commit_ids: ['x0'], divergent: false, empty: true }),
+          e({ change_id: 'F', commit_id: 'held', parent_commit_ids: ['x0'], divergent: false, empty: true, bookmarks: ['feat'] }),
           e({ change_id: 'D', commit_id: 'd', parent_commit_ids: ['x0'], divergent: false, bookmarks: ['feat'] }),
         ],
       })
-      expect(keepSteps(confirmed(g, 1)).find(s => s.kind === 'bookmark')).toMatchObject({ leftOn: ['p', 'D'] })
+      const steps = keepSteps(confirmed(g, 1))
+      expect(steps.find(s => s.kind === 'abandon')).toMatchObject({ revisions: ['x0', 'empty'] })
+      expect(steps.find(s => s.kind === 'bookmark')).toMatchObject({ leftOn: ['p', 'F', 'D'] })
     })
   })
 
@@ -905,7 +1017,8 @@ describe('keepSteps', () => {
 
 type SweepShape = {
   levels: number; cols: number
-  descendants: Array<{ parentLevel: number; parentCol: number; empty: boolean }>
+  // held: a bookmark sits on the descendant — something hangs on it
+  descendants: Array<{ parentLevel: number; parentCol: number; empty: boolean; held?: boolean }>
   bookmarksAtLevel?: Array<{ name: string; levelIdx: number }>
 }
 
@@ -934,7 +1047,7 @@ function genGroup(shape: SweepShape): DivergenceGroup {
       change_id: `D${i}`, commit_id: `desc${i}`,
       parent_commit_ids: [`L${d.parentLevel}c${d.parentCol}`],
       parent_change_ids: [changeIds[d.parentLevel]],
-      divergent: false, empty: d.empty,
+      divergent: false, empty: d.empty, bookmarks: d.held ? [`held${i}`] : [],
     })),
   })
 }
@@ -954,18 +1067,19 @@ function checkKeepPlanInvariants(shape: SweepShape, k: number): void {
   for (const level of g.versions)
     for (let i = 0; i < level.length; i++)
       if (i !== k) expect(plan.abandonCommitIds).toContain(level[i].commit_id)
-  // 4+5: descendants — keeper-column appear nowhere; loser-column XOR
-  // abandoned (empty) / pending-confirm (non-empty).
-  for (const d of g.descendants) {
+  // 4+5: descendants — keeper-column appear nowhere; loser-column exactly one
+  // of abandoned (empty, nothing on it) / rebased (empty, held) /
+  // pending-confirm (non-empty).
+  for (const [di, d] of g.descendants.entries()) {
     const inKeeper = d.parent_commit_ids.some(p => keeperColumn.has(p))
     const abandoned = plan.abandonCommitIds.includes(d.commit_id)
+    const rebased = plan.rebaseSources.some(r => r.source === d.commit_id)
     const pending = plan.nonEmptyDescendants.some(n => n.commit_id === d.commit_id)
     if (inKeeper) {
-      expect(abandoned).toBe(false)
-      expect(pending).toBe(false)
+      expect([abandoned, rebased, pending]).toEqual([false, false, false])
     } else {
-      expect(abandoned !== pending).toBe(true)
-      expect(abandoned).toBe(d.empty)
+      const held = shape.descendants[di].held ?? false
+      expect([abandoned, rebased, pending]).toEqual([d.empty && !held, d.empty && held, !d.empty])
     }
   }
   // 6: bookmark repoints target SAME-LEVEL keeper (not tip).
@@ -974,15 +1088,17 @@ function checkKeepPlanInvariants(shape: SweepShape, k: number): void {
     expect(repoint, `bookmark ${bm.name} must be repointed`).toBeDefined()
     expect(repoint!.targetCommitId).toBe(`L${bm.levelIdx}c${k}`)
   }
-  // 7: rebaseSources starts empty (pre-confirm).
-  expect(plan.rebaseSources).toEqual([])
-  // 8: nonEmptyDescendants rebase onto the keeper at the descendant's parent
-  // level (NOT always tip) — mid-stack branch-offs land at the right height.
+  // 7: pre-confirm, rebaseSources holds only the held empty descendants.
+  for (const r of plan.rebaseSources) expect(g.descendants.find(d => d.commit_id === r.source)?.empty).toBe(true)
+  // 8: descendants rebase onto the keeper at the descendant's parent level
+  // (NOT always tip) — mid-stack branch-offs land at the right height.
   for (let di = 0; di < shape.descendants.length; di++) {
     const sd = shape.descendants[di]
-    if (sd.parentCol === k || sd.empty) continue
-    const d = plan.nonEmptyDescendants.find(n => n.commit_id === `desc${di}`)
-    expect(d?.rebaseDests).toEqual([`L${sd.parentLevel}c${k}`])
+    if (sd.parentCol === k || (sd.empty && !sd.held)) continue
+    const dests = sd.empty
+      ? plan.rebaseSources.find(r => r.source === `desc${di}`)?.dests
+      : plan.nonEmptyDescendants.find(n => n.commit_id === `desc${di}`)?.rebaseDests
+    expect(dests).toEqual([`L${sd.parentLevel}c${k}`])
   }
 }
 
@@ -1004,6 +1120,8 @@ describe('buildKeepPlan — invariant sweep (named shapes)', () => {
       ] },
     { name: '2L×3C + desc on middle col', levels: 2, cols: 3,
       descendants: [{ parentLevel: 1, parentCol: 1, empty: true }] },
+    { name: '3L×2C + held empty desc mid-stack', levels: 3, cols: 2,
+      descendants: [{ parentLevel: 1, parentCol: 0, empty: true, held: true }] },
     { name: '3L×2C + bookmark at mid-level', levels: 3, cols: 2, descendants: [],
       bookmarksAtLevel: [{ name: 'mid', levelIdx: 1 }] },
     { name: '4L×2C + bookmarks at root AND tip', levels: 4, cols: 2, descendants: [],
@@ -1019,7 +1137,7 @@ describe('buildKeepPlan — property sweep (fast-check)', () => {
     levels: fc.integer({ min: 1, max: 5 }),
     cols: fc.integer({ min: 2, max: 4 }),
     descendants: fc.array(
-      fc.record({ parentLevel: fc.nat({ max: 4 }), parentCol: fc.nat({ max: 3 }), empty: fc.boolean() }),
+      fc.record({ parentLevel: fc.nat({ max: 4 }), parentCol: fc.nat({ max: 3 }), empty: fc.boolean(), held: fc.boolean() }),
       { maxLength: 3 },
     ),
     bookmarksAtLevel: fc.array(fc.nat({ max: 4 }), { maxLength: 2 }),

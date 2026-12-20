@@ -19,7 +19,7 @@ type DivergenceEntry struct {
 	WCReachable     bool     `json:"wc_reachable"` // contained_in("::working_copies()") — see doc for tautology guard
 	Bookmarks       []string `json:"bookmarks"`
 	Description     string   `json:"description"`
-	Empty           bool     `json:"empty"`           // for descendant confirm: empty descendants abandon silently, non-empty prompt
+	Empty           bool     `json:"empty"`           // for descendant confirm: non-empty prompt; empty ones abandon silently, or rebase if something hangs on them
 	IsWorkingCopy   bool     `json:"is_working_copy"` // @ IS this commit — tautology guard: if true anywhere in group, strip liveVersion hint
 }
 

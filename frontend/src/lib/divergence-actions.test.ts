@@ -216,6 +216,23 @@ describe('executeKeepPlan', () => {
       expect(err.stranded).toEqual([{ name: 'feat', at: [trunk] }])
     })
 
+    // feat's step ran, top's was refused: only top is where the abandon left it.
+    it('a bookmark whose step ran isn\'t named', async () => {
+      const trunk = id('7777')
+      mockBookmarkSet.mockResolvedValueOnce({ output: '' }).mockRejectedValueOnce(new ApiError('changed', 409, 'revision_changed'))
+      const err = await executeKeepPlan({
+        ...full(),
+        bookmarkRepoints: [{ name: 'feat', targetCommitId: keeper0 }, { name: 'top', targetCommitId: keeper1 }],
+        entries: [
+          e({ change_id: 'x', commit_id: loser0, parent_commit_ids: [trunk], bookmarks: ['feat'] }),
+          e({ change_id: 'y', commit_id: loser1, parent_commit_ids: [loser0], bookmarks: ['top'] }),
+        ],
+      }).catch(e => e)
+      expect(err).toBeInstanceOf(KeepStopped)
+      expect(err.done).toContain('moved bookmark feat')
+      expect(err.stranded).toEqual([{ name: 'top', at: [trunk] }])
+    })
+
     it('stopped before the abandon, no bookmark has moved', async () => {
       mockAbandon.mockRejectedValueOnce(new Error('jj exploded'))
       const err = await executeKeepPlan({ ...full(), entries: [e({ commit_id: loser0, parent_commit_ids: [id('7777')], bookmarks: ['feat'] })] }).catch(e => e)

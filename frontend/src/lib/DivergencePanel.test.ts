@@ -169,6 +169,45 @@ describe('DivergencePanel — confirm flow', () => {
     expect(plan.nonEmptyDescendants).toEqual([])
   })
 
+  // The megamerge workflow: an empty merge E on the dropped x0 (and B), the
+  // work F on top. Abandoning E moved F off the kept copy; E is rebased
+  // instead, and F follows. Nothing to ask: E holds no content.
+  const emptyWithWork = [
+    ...twoColumn,
+    e({ change_id: 'E', commit_id: 'mega', parent_commit_ids: ['x0', 'b'], parent_change_ids: ['X', 'B'], divergent: false, empty: true }),
+    e({ change_id: 'F', commit_id: 'work', parent_commit_ids: ['mega'], parent_change_ids: ['E'], divergent: false, description: 'the work' }),
+  ]
+
+  it('empty descendant with work on top → rebased onto the keeper, no confirm', async () => {
+    mockDivergence.mockResolvedValue(emptyWithWork)
+    const h = handlers()
+    const { container } = render(DivergencePanel, { props: { changeId: 'X', ...h } })
+    await settle()
+    await fireEvent.click(container.querySelectorAll('.keep-btn')[1])
+    expect(container.querySelector('.confirm-overlay')).toBeNull()
+    expect(h.onkeep).toHaveBeenCalledOnce()
+    const plan = h.onkeep.mock.calls[0][0]
+    expect(plan.rebaseSources).toEqual([{ source: 'mega', dests: ['x1', 'b'] }])
+    expect(plan.abandonCommitIds).toEqual(['x0'])
+  })
+
+  it('the confirm keeps it rebased, whichever way it goes', async () => {
+    mockDivergence.mockResolvedValue([...emptyWithWork, withDescendant[2]])
+    for (const [button, rebased] of [['.dp-btn-confirm', ['mega', 'desc']], ['.dp-btn-abandon', ['mega']]] as const) {
+      const h = handlers()
+      const { container, unmount } = render(DivergencePanel, { props: { changeId: 'X', ...h } })
+      await settle()
+      await fireEvent.click(container.querySelectorAll('.keep-btn')[1])
+      expect(container.textContent).toContain('user work')
+      expect(container.textContent).not.toContain('the work')
+      await fireEvent.click(container.querySelector(button)!)
+      const plan = h.onkeep.mock.calls[0][0]
+      expect(plan.rebaseSources.map((r: { source: string }) => r.source)).toEqual(rebased)
+      expect(plan.abandonCommitIds).not.toContain('mega')
+      unmount()
+    }
+  })
+
   it('confirmAbandon: descendants folded into abandonCommitIds', async () => {
     mockDivergence.mockResolvedValue(withDescendant)
     const h = handlers()

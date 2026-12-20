@@ -20,11 +20,12 @@ export interface DivergenceActionResult {
 // commands; this runs them.
 //
 // ORDER is load-bearing:
-//   1. Rebase — moves non-empty descendants to the keeper tip first.
+//   1. Rebase — moves descendants to the keeper first: the confirmed non-empty
+//      ones, and the empty ones something hangs on.
 //      If abandon ran first, jj would auto-rebase D onto the loser-stack's
 //      parent (trunk); our explicit rebase would then hit a twice-rebased
 //      tree. -s (not -r) so D's descendants follow.
-//   2. Abandon — losing columns + empty descendants. Stale stack now has
+//   2. Abandon — losing columns + empty descendants nothing hangs on. Stale stack now has
 //      no children pinning it visible.
 //   3. Bookmarks — per-change_id repoint, not stack tip.
 // Serial throughout: concurrent jj mutations → divergent op history.
