@@ -2124,7 +2124,7 @@
   // carry the server's message naming the file and where to change it instead.
   const configReadOnlyMessage: Message | null = $derived(config.readOnlyError ? {
     kind: 'warning' as const,
-    text: 'Config file is read-only — settings changed here last only until reload',
+    text: 'Config file is read-only — settings changed here are not saved to it',
     details: config.readOnlyError,
     action: { label: 'Dismiss', onClick: () => config.dismissReadOnly() },
   } : null)
@@ -2170,8 +2170,9 @@
     message
       ?? pollFailMessage
       ?? configErrorMessage
-      ?? configReadOnlyMessage
-      ?? (workspaceStale ? staleWCMessage : staleImmutableMessage),
+      // Below a stale working copy (which needs acting on), above the stale
+      // immutable notice (which can sit there for good and would hide it).
+      ?? (workspaceStale ? staleWCMessage : configReadOnlyMessage ?? staleImmutableMessage),
   )
 
   const handleOpUndo = (id: string) =>

@@ -210,7 +210,8 @@ function createConfig() {
   let lastError = $state<string | null>(null)
 
   // Set when a save was refused because config.json can't be written (a
-  // home-manager link into the Nix store): the change holds only until reload.
+  // home-manager link into the Nix store): the change isn't saved to the file,
+  // whose values win at the next load.
   // App shows it once; after the user dismisses it, later refused saves stay
   // quiet for the rest of the session — each one would say the same thing.
   let readOnlyError = $state<string | null>(null)
@@ -297,7 +298,11 @@ function createConfig() {
         lastError = msg
         if (msg === null) readOnlyError = null // saved: the file is writable now
       },
-      onReadOnly: msg => { if (!readOnlyDismissed) readOnlyError = msg },
+      onReadOnly: msg => {
+        if (gen !== saveGen) return
+        lastError = null // the file parsed: whatever syntax error it had is gone
+        if (!readOnlyDismissed) readOnlyError = msg
+      },
     })
       .then(accepted => {
         // A failed/indeterminate write keeps its keys dirty so they ride along

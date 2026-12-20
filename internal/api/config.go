@@ -47,14 +47,20 @@ func writeConfigWriteError(w http.ResponseWriter, path string, err error) {
 }
 
 // configReadOnlyMessage says which file can't be written and where the change
-// has to go instead. ro.path is config.json, its lock file, or — for a link —
-// the file it points to.
+// has to go instead. ro.path is config.json, its lock file (the whole directory
+// is read-only, or a lock file left by another user), or — for a link — the
+// file it points to.
 func configReadOnlyMessage(path string, ro *readOnlyError) string {
-	what := ro.Error()
-	if !strings.HasPrefix(ro.path, path) {
+	var what string
+	switch ro.path {
+	case path:
+		what = ro.Error()
+	case path + ".lock":
+		what = fmt.Sprintf("lightjj can't create or open %s next to it (%v), so it can't save %s", ro.path, ro.err, path)
+	default:
 		what = fmt.Sprintf("%s links to %s, which is read-only (%v)", path, ro.path, ro.err)
 	}
-	return what + ". Settings changed in lightjj last until you reload. To keep one, set it where this file is managed (your home-manager or dotfiles config), or make the file writable."
+	return what + ". Settings changed in lightjj aren't saved to it, and after a reload the file's values win. To keep one, set it where this file is managed (your home-manager or dotfiles config), or make it writable."
 }
 
 // Serializes read-merge-write. Two tabs writing simultaneously (panel resize +

@@ -98,7 +98,7 @@ Comments attached to **existing** keys are preserved across writes. The backend 
 
 ### Symlinked and read-only configs
 
-A `config.json` that is a symlink (stow, a dotfiles repo) is written through the link: the file it points to changes, and the link stays. A link into a place lightjj can't write — home-manager links it into the read-only Nix store — is read but never saved. lightjj leaves it alone at startup (no comment migration), and a setting changed in the app applies until you reload, when your declared values win again; the first such change shows a "Config file is read-only" notice naming the file. Change those settings in your home-manager (or other dotfiles) config instead.
+A `config.json` that is a symlink (stow, a dotfiles repo) is written through the link: the file it points to changes, and the link stays. A config lightjj can't write — home-manager links it into the read-only Nix store, or the file has no write permission — is read but never saved. lightjj leaves it alone at startup (no comment migration), and a setting changed in the app applies in that window but isn't saved to the file: after a reload, your declared values win again. The first such change shows a "Config file is read-only" notice naming the file. Change those settings in your home-manager (or other dotfiles) config instead.
 
 Saves are synced to disk before they replace the file, so a crash or power cut leaves either the old config or the new one, never an empty file.
 

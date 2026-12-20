@@ -303,7 +303,10 @@ func atomicWriteFile(path string, data []byte) error {
 		tmp.Close()
 		return err
 	}
-	if err := syncFile(tmp); err != nil {
+	// A filesystem that can't sync (EINVAL/ENOTSUP: some FUSE and network
+	// mounts) can't be helped by refusing the save; anything else is an I/O
+	// error, and the old file is better kept than replaced by a doubtful one.
+	if err := syncFile(tmp); err != nil && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.ENOTSUP) {
 		tmp.Close()
 		return err
 	}
@@ -339,10 +342,19 @@ func syncDir(dir string) {
 // directory of path's write target (resolveWriteTarget), so the rename that
 // replaces the target stays on one filesystem. It returns the temp file and the
 // target.
+//
+// A target without its owner's write bit is refused as read-only before any
+// temp file exists. A rename needs only the directory's permission, so without
+// this check a file the user (or Nix: store files are 0444, and a single-user
+// install's store directory is the user's own) made read-only would be replaced
+// anyway — even by root.
 func createTempBeside(path string) (*os.File, string, error) {
 	target, err := resolveWriteTarget(path)
 	if err != nil {
 		return nil, "", err
+	}
+	if fi, err := os.Stat(target); err == nil && fi.Mode().Perm()&0o200 == 0 {
+		return nil, "", &readOnlyError{path: target, err: fs.ErrPermission}
 	}
 	dir := filepath.Dir(target)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -357,7 +369,8 @@ func createTempBeside(path string) (*os.File, string, error) {
 
 // checkWritable reports, as atomicWriteFile would, whether path can be
 // replaced: nil, or the error the write would fail with (a *readOnlyError for
-// a read-only location). It writes nothing.
+// a read-only location). It leaves nothing behind: the temp file it creates to
+// find out is removed.
 func checkWritable(path string) error {
 	tmp, _, err := createTempBeside(path)
 	if err != nil {

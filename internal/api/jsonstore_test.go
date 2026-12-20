@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/chronologos/lightjj/testutil"
@@ -393,4 +395,35 @@ func TestAtomicWriteFile_SyncFailureKeepsOldFile(t *testing.T) {
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)
 	assert.Len(t, entries, 1, "no temp file left behind")
+}
+
+// A file without its write bit is refused, not replaced — even where the
+// directory allows the rename, and even as root (sudo lightjj).
+func TestAtomicWriteFile_ReadOnlyFileKept(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	require.NoError(t, os.WriteFile(path, []byte("old"), 0o444))
+
+	err := atomicWriteFile(path, []byte("new"))
+	assert.True(t, isReadOnly(err), "got %v", err)
+	assert.ErrorIs(t, err, fs.ErrPermission)
+	data, rerr := os.ReadFile(path)
+	require.NoError(t, rerr)
+	assert.Equal(t, "old", string(data))
+	entries, rerr := os.ReadDir(dir)
+	require.NoError(t, rerr)
+	assert.Len(t, entries, 1, "no temp file left behind")
+}
+
+// A filesystem that can't sync at all (EINVAL/ENOTSUP) still saves.
+func TestAtomicWriteFile_UnsupportedSyncStillWrites(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	orig := syncFile
+	syncFile = func(*os.File) error { return &fs.PathError{Op: "sync", Path: "x", Err: syscall.EINVAL} }
+	t.Cleanup(func() { syncFile = orig })
+
+	require.NoError(t, atomicWriteFile(path, []byte("new")))
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, "new", string(data))
 }

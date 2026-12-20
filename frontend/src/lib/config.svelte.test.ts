@@ -169,6 +169,19 @@ describe('config read-only notice (409 config_read_only)', () => {
     expect(config.readOnlyError).toBeNull()
   })
 
+  it('a refused save clears a stale syntax-error warning: the file parsed', async () => {
+    let next = { status: 422, body: { error: 'syntax error at 1:2' } } as { status: number; body: unknown }
+    stubPosts(() => next)
+    const config = await loadConfig()
+    await change(config, 'dark')
+    expect(config.lastError).toBe('syntax error at 1:2')
+
+    next = readOnly
+    await change(config, 'light')
+    expect(config.lastError).toBeNull()
+    expect(config.readOnlyError).toBe(readOnly.body.error)
+  })
+
   it('a save that goes through clears the notice', async () => {
     let next = readOnly as { status: number; body: unknown }
     stubPosts(() => next)

@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -551,22 +552,29 @@ func TestHandleConfigSet_DuplicateKeySticks(t *testing.T) {
 	assert.Contains(t, string(data), "// mine")
 }
 
-// seedReadOnlyLink links config.json to a file in a directory that can't be
-// written, the way home-manager links it into the Nix store. Returns the target.
-func seedReadOnlyLink(t *testing.T, path, content string) string {
+// seedReadOnlyLink links config.json to a file in the Nix store, the way
+// home-manager does: the file is 0444, and in a multi-user install its directory
+// can't be written either (readOnlyDir). Returns the target, symlinks resolved
+// (macOS's temp dir sits under the /var → /private/var link).
+func seedReadOnlyLink(t *testing.T, path, content string, readOnlyDir bool) string {
 	t.Helper()
-	if os.Geteuid() == 0 {
-		t.Skip("root writes anywhere; a read-only directory can't be tested as root")
-	}
 	store := filepath.Join(t.TempDir(), "store")
 	target := filepath.Join(store, "config.json")
 	seedConfig(t, target, content)
-	require.NoError(t, os.Chmod(target, 0o444))
-	require.NoError(t, os.Chmod(store, 0o555))
-	t.Cleanup(func() { os.Chmod(store, 0o755) })
+	if readOnlyDir {
+		if os.Geteuid() == 0 {
+			t.Skip("root writes anywhere; a read-only directory can't be tested as root")
+		}
+		require.NoError(t, os.Chmod(store, 0o555))
+		t.Cleanup(func() { os.Chmod(store, 0o755) })
+	} else {
+		require.NoError(t, os.Chmod(target, 0o444))
+	}
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
 	require.NoError(t, os.Symlink(target, path))
-	return target
+	resolved, err := filepath.EvalSymlinks(target)
+	require.NoError(t, err)
+	return resolved
 }
 
 func decodeErrorBody(t *testing.T, w *httptest.ResponseRecorder) map[string]string {
@@ -578,9 +586,16 @@ func decodeErrorBody(t *testing.T, w *httptest.ResponseRecorder) map[string]stri
 
 // A save to a config.json linked into a read-only place says so — with a code
 // the frontend shows once, and the file the change has to go to — instead of a
-// 500 naming a random temp file. Both save endpoints; the link and its target
-// are left alone.
+// 500 naming a random temp file (read-only directory) or quietly replacing a
+// 0444 file (a rename needs only the directory's permission). Both save
+// endpoints; the link and its target are left alone.
 func TestHandleConfigSet_ReadOnlyLinkReturns409(t *testing.T) {
+	for _, readOnlyDir := range []bool{false, true} {
+		t.Run(fmt.Sprintf("readOnlyDir=%v", readOnlyDir), func(t *testing.T) { testReadOnlyLink(t, readOnlyDir) })
+	}
+}
+
+func testReadOnlyLink(t *testing.T, readOnlyDir bool) {
 	for _, tc := range []struct {
 		name string
 		req  func() *http.Request
@@ -594,7 +609,7 @@ func TestHandleConfigSet_ReadOnlyLinkReturns409(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := withConfigDir(t)
-			target := seedReadOnlyLink(t, path, `{"theme":"dark"}`)
+			target := seedReadOnlyLink(t, path, `{"theme":"dark"}`, readOnlyDir)
 			srv := NewServer(testutil.NewMockRunner(t), t.TempDir())
 
 			w := httptest.NewRecorder()
@@ -641,7 +656,7 @@ func TestHandleConfigSet_ReadOnlyDirReturns409(t *testing.T) {
 // is left alone at startup without a warning or a fresh backup each launch.
 func TestMigrateConfigIfNeeded_ReadOnlyLinkIsQuiet(t *testing.T) {
 	path := withConfigDir(t)
-	target := seedReadOnlyLink(t, path, `{"theme":"dark","openTabs":[]}`)
+	target := seedReadOnlyLink(t, path, `{"theme":"dark","openTabs":[]}`, false)
 	var logBuf bytes.Buffer
 	log.SetOutput(&logBuf)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
