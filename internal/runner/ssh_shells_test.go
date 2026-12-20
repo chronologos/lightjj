@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/chronologos/lightjj/internal/jj"
 	"github.com/stretchr/testify/assert"
@@ -448,6 +449,18 @@ func TestSSHRunner_RetriesCheckAfterConnectionFailure(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"-R", rm.repo, jjNoWrap, "log"}, parseDumps(t, out)[0].args)
 	assert.Equal(t, 3, rm.calls(t), "failed check, check again, command")
+}
+
+func TestSSHRunner_TimeoutIsNotARefusal(t *testing.T) {
+	// A check that runs out of time is a lost connection, not the remote's
+	// answer, wherever the killed process's exit status comes from.
+	rm := newRemote(t, mangle(t, "exec sleep 5"), "")
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_, err := rm.r.Run(ctx, []string{"log"})
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrRemoteRefused)
+	assert.NotErrorIs(t, err, ErrLoginShell)
 }
 
 func TestSSHRunner_ForRepoSharesTheCheck(t *testing.T) {

@@ -181,7 +181,8 @@ func (r *LocalRunner) runSeparate(ctx context.Context, args []string, stdin stri
 // exitError is a command's non-zero exit as runSeparate reports it: its
 // output when it printed any, else the command it ran, which ends at
 // maxErrorCmd bytes (an SSH command's script is kilobytes of octal escapes).
-// code is -1 when a signal ended the process (a cancelled context).
+// code is -1 when a signal ended the process (a cancelled context, on Unix;
+// Windows terminates it with exit code 1).
 type exitError struct {
 	code   int
 	output string // stderr, else stdout, trimmed

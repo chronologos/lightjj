@@ -332,8 +332,10 @@ func (r *SSHRunner) checkShell(ctx context.Context) error {
 		return nil
 	}
 	out, err := r.local.Run(ctx, r.sshArgv(probeScript))
+	// A refusal is the remote's own exit status: not ssh's 255, not a signal
+	// (-1), and not a context that ran out, which Windows reports as exit 1.
 	var exit *exitError
-	if errors.As(err, &exit) && exit.code >= 0 && exit.code != 255 {
+	if errors.As(err, &exit) && exit.code >= 0 && exit.code != 255 && ctx.Err() == nil {
 		output := exit.output
 		if output == "" {
 			output = "no output"

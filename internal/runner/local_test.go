@@ -98,11 +98,11 @@ func TestLocalRunner_Run_ExitSilentLongCommand(t *testing.T) {
 	// A silent failure names the command, but only its start: an SSH
 	// command's script is kilobytes of octal escapes. The cut keeps UTF-8 whole.
 	r := shRunner()
-	long := "exit 5 # " + strings.Repeat("日", 2000)
+	long := "exit 5 #  " + strings.Repeat("日", 2000) // byte 300 is inside a 日
 	_, err := r.Run(context.Background(), []string{"-c", long})
 	require.Error(t, err)
 	msg := err.Error()
-	assert.True(t, strings.HasPrefix(msg, "sh -c exit 5 # 日日"), msg)
+	assert.True(t, strings.HasPrefix(msg, "sh -c exit 5 #  日日"), msg)
 	assert.Contains(t, msg, "…: exit code 5 (no output)")
 	assert.Less(t, len(msg), maxErrorCmd+50)
 	assert.True(t, utf8.ValidString(msg))
