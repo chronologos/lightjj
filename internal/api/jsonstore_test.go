@@ -292,3 +292,54 @@ func TestJSONCollection_ZeroByteFileIsFresh(t *testing.T) {
 	backups, _ := filepath.Glob(path + ".corrupt-*")
 	assert.Empty(t, backups)
 }
+
+// A config.json symlinked from a dotfiles repo stays a symlink: the save goes
+// to the file it points to (comments and mode intact), not over the link.
+func TestMergeAndWriteConfig_WritesThroughSymlink(t *testing.T) {
+	path := withConfigDir(t)
+	dotfiles := filepath.Join(t.TempDir(), "dotfiles")
+	target := filepath.Join(dotfiles, "config.json")
+	seedConfig(t, target, "{\n  // mine\n  \"theme\": \"dark\"\n}\n")
+	require.NoError(t, os.Chmod(target, 0o640))
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	rel, err := filepath.Rel(filepath.Dir(path), target) // stow makes relative links
+	require.NoError(t, err)
+	require.NoError(t, os.Symlink(rel, path))
+
+	require.NoError(t, mergeAndWriteConfig(path, map[string]json.RawMessage{"theme": json.RawMessage(`"light"`)}))
+
+	fi, err := os.Lstat(path)
+	require.NoError(t, err)
+	assert.NotZero(t, fi.Mode()&os.ModeSymlink, "config.json is still the symlink")
+	data, err := os.ReadFile(target)
+	require.NoError(t, err)
+	assert.Equal(t, "{\n  // mine\n  \"theme\": \"light\"\n}\n", string(data))
+	fi, err = os.Stat(target)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o640), fi.Mode().Perm())
+	entries, err := os.ReadDir(dotfiles)
+	require.NoError(t, err)
+	assert.Len(t, entries, 1, "no temp file left beside the target")
+}
+
+// A link to a missing file is refused, not replaced by a regular file.
+func TestAtomicWriteFile_DanglingSymlink(t *testing.T) {
+	dir := t.TempDir()
+	link := filepath.Join(dir, "config.json")
+	require.NoError(t, os.Symlink(filepath.Join(dir, "gone", "config.json"), link))
+
+	assert.ErrorContains(t, atomicWriteFile(link, []byte("{}")), "symlink")
+	fi, err := os.Lstat(link)
+	require.NoError(t, err)
+	assert.NotZero(t, fi.Mode()&os.ModeSymlink)
+}
+
+// Rewriting a file keeps its permission bits.
+func TestAtomicWriteFile_KeepsMode(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	require.NoError(t, os.WriteFile(path, []byte("{}"), 0o644))
+	require.NoError(t, atomicWriteFile(path, []byte(`{"a":1}`)))
+	fi, err := os.Stat(path)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o644), fi.Mode().Perm())
+}
