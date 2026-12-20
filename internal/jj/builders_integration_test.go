@@ -23,6 +23,8 @@ import (
 // against the installed jj. The ids are bogus and most commands fail — all that
 // matters is HOW: the argument parser reports lowercase "error: …", jj itself
 // "Error: …". (Exit code 2 alone isn't it: `jj resolve` uses 2 for "no conflicts".)
+// Free-text values get a second row that begins with "-": as a separate
+// argument that is an option to the parser, so the builder must glue it on.
 func TestBuilders_AcceptedByInstalledJJ(t *testing.T) {
 	one := FromIDs([]string{"@"})
 	const op, file = "000000000000", "f.txt"
@@ -32,10 +34,10 @@ func TestBuilders_AcceptedByInstalledJJ(t *testing.T) {
 		"Version":                {Version()},
 		"LogGraph":               {LogGraph("@", 5)},
 		"New":                    {New(one)},
-		"CommitWorkingCopy":      {CommitWorkingCopy("m")},
+		"CommitWorkingCopy":      {CommitWorkingCopy("m"), CommitWorkingCopy("- m")},
 		"Edit":                   {Edit("@", true)},
 		"Split":                  {Split("@", []string{file}, true)},
-		"SplitWithTool":          {SplitWithTool("@", os.DevNull, "m")},
+		"SplitWithTool":          {SplitWithTool("@", os.DevNull, "m"), SplitWithTool("@", os.DevNull, "- m")},
 		"SetDescription":         {describe},
 		"GetDescription":         {GetDescription("@")},
 		"MetaeditUpdateChangeId": {MetaeditUpdateChangeId("@")},
@@ -55,7 +57,7 @@ func TestBuilders_AcceptedByInstalledJJ(t *testing.T) {
 		"BookmarkForget":         {BookmarkForget("b")},
 		"BookmarkTrack":          {BookmarkTrack("b", "origin")},
 		"BookmarkUntrack":        {BookmarkUntrack("b", "origin")},
-		"Squash":                 {Squash(one, "@-", []string{file}, true, true, "m"), Squash(one, "@-", nil, false, false, "")},
+		"Squash":                 {Squash(one, "@-", []string{file}, true, true, "m"), Squash(one, "@-", nil, false, false, ""), Squash(one, "@-", nil, false, false, "- m")},
 		"DiffRange":              {DiffRange("@-", "@", []string{file})},
 		"BookmarkList":           {BookmarkList("@")},
 		"BookmarkListAll":        {BookmarkListAll()},
@@ -82,7 +84,7 @@ func TestBuilders_AcceptedByInstalledJJ(t *testing.T) {
 		"FileLog":                {FileLog(file, 5, false), FileLog(file, 5, true)},
 		"IndexChangedPaths":      {IndexChangedPaths()},
 		"ConflictList":           {ConflictList("")},
-		"WorkspaceAdd":           {WorkspaceAdd("ws", "ws", "@"), WorkspaceAdd("ws2", "ws2", "")},
+		"WorkspaceAdd":           {WorkspaceAdd("ws", "ws", "@"), WorkspaceAdd("ws2", "ws2", ""), WorkspaceAdd("ws3", "-ws3", "")},
 		"WorkspaceForget":        {WorkspaceForget("nope")},
 		"WorkspaceRename":        {WorkspaceRename("renamed")},
 		"WorkspaceUpdateStale":   {WorkspaceUpdateStale()},

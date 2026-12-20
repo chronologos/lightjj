@@ -150,8 +150,12 @@ func TestSquash_AllFlags(t *testing.T) {
 func TestSquash_Message(t *testing.T) {
 	from := NewSelectedRevisions(&Commit{ChangeId: "abc"})
 	got := Squash(from, "def", nil, false, false, "combined desc")
-	assert.Equal(t, []string{"squash", "--from", "abc", "--into", "def", "-m", "combined desc"}, got)
+	assert.Equal(t, []string{"squash", "--from", "abc", "--into", "def", "--message=combined desc"}, got)
 	assert.NotContains(t, got, "--use-destination-message")
+	// A message that opens with a "- " bullet stays the flag's value: as a
+	// separate argument clap would read it as an option and jj would refuse.
+	got = Squash(from, "def", nil, false, false, "- fix typo\n- second")
+	assert.Equal(t, []string{"squash", "--from", "abc", "--into", "def", "--message=- fix typo\n- second"}, got)
 }
 
 func TestBookmarkSet(t *testing.T) {
@@ -266,12 +270,13 @@ func TestSplit_NoFilesNoMessage(t *testing.T) {
 
 func TestSplitWithTool(t *testing.T) {
 	got := SplitWithTool("abc", "/tmp/tool.toml", "fix: the bug")
-	want := []string{"split", "-r", "abc", "-m", "fix: the bug",
+	want := []string{"split", "-r", "abc", "--message=fix: the bug",
 		"--config-file", "/tmp/tool.toml", "--tool", "lightjj-hunks"}
 	assert.Equal(t, want, got)
-	// -m is load-bearing twice: suppresses $EDITOR (hang) AND preserves
+	// The message is load-bearing twice: suppresses $EDITOR (hang) AND preserves
 	// the description on the accepted-hunks commit (jj split -m sets the
 	// FIRST commit's message; second keeps original automatically).
+	assert.Contains(t, SplitWithTool("abc", "/tmp/tool.toml", "- fix typo"), "--message=- fix typo")
 }
 
 func TestUndo(t *testing.T) {
@@ -336,14 +341,18 @@ func TestDebugSnapshot(t *testing.T) {
 func TestWorkspaceAdd(t *testing.T) {
 	// No revision → @'s parents, passed explicitly (jj 0.48 changed the default).
 	assert.Equal(t,
-		CommandArgs{"workspace", "add", "/tmp/r-feat", "--name", "feat", "-r", "@-"},
+		CommandArgs{"workspace", "add", "/tmp/r-feat", "--name=feat", "-r", "@-"},
 		WorkspaceAdd("/tmp/r-feat", "feat", ""))
 	assert.Equal(t,
 		CommandArgs{"workspace", "add", "/tmp/r-feat", "-r", "@-"},
 		WorkspaceAdd("/tmp/r-feat", "", ""))
 	assert.Equal(t,
-		CommandArgs{"workspace", "add", "/tmp/r-feat", "--name", "feat", "-r", "xyz"},
+		CommandArgs{"workspace", "add", "/tmp/r-feat", "--name=feat", "-r", "xyz"},
 		WorkspaceAdd("/tmp/r-feat", "feat", "xyz"))
+	// The handler's name pattern admits a leading "-"; glued, it stays the name.
+	assert.Equal(t,
+		CommandArgs{"workspace", "add", "/tmp/r--x", "--name=-x", "-r", "@-"},
+		WorkspaceAdd("/tmp/r--x", "-x", ""))
 }
 
 func TestWorkspaceForget(t *testing.T) {
@@ -521,8 +530,10 @@ func TestBookmarkUntrack_NoRemote(t *testing.T) {
 }
 
 func TestCommitWorkingCopy(t *testing.T) {
-	assert.Equal(t, []string{"commit", "-m", ""}, CommitWorkingCopy(""))
-	assert.Equal(t, []string{"commit", "-m", "my message"}, CommitWorkingCopy("my message"))
+	assert.Equal(t, []string{"commit", "--message="}, CommitWorkingCopy(""))
+	assert.Equal(t, []string{"commit", "--message=my message"}, CommitWorkingCopy("my message"))
+	// A bullet-list message: as a separate argument, "- fix typo" is an option to clap.
+	assert.Equal(t, []string{"commit", "--message=- fix typo"}, CommitWorkingCopy("- fix typo"))
 }
 
 func TestRestore(t *testing.T) {

@@ -684,6 +684,39 @@ func TestIntegrationSquash(t *testing.T) {
 	assert.Contains(t, byPath, "b.txt", "parent should now have squashed b.txt")
 }
 
+// A description that opens with a "- " bullet must survive every path that
+// hands it to jj as an option value; as a separate argument jj's parser reads
+// it as an option and refuses the whole command.
+func TestIntegration_MessagesStartingWithDash(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	writeFile(t, r.RepoDir, "a.txt", "aaa")
+	srv := NewServer(r, "")
+	w := apiPost(t, srv, "/api/commit", map[string]any{"message": "- fix typo\n- add test"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	gw := apiGet(t, srv, "/api/description?revision=@-")
+	var resp map[string]string
+	require.NoError(t, json.Unmarshal(gw.Body.Bytes(), &resp))
+	assert.Equal(t, "- fix typo\n- add test", resp["description"])
+
+	// Squash in "source" mode passes the source's description as the message.
+	writeFile(t, r.RepoDir, "b.txt", "bbb")
+	jjExec("describe", "--message=- child bullet") // the same trap as the code under test
+	rows := getLogRows(t, srv, "")
+	child := findRow(t, rows, "- child bullet")
+	parent := findRow(t, rows, "- fix typo")
+	w = apiPost(t, srv, "/api/squash", map[string]any{
+		"revisions":        []string{child.Commit.ChangeId},
+		"destination":      parent.Commit.ChangeId,
+		"description_mode": "source",
+	})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	gw = apiGet(t, srv, "/api/description?revision="+parent.Commit.ChangeId)
+	require.NoError(t, json.Unmarshal(gw.Body.Bytes(), &resp))
+	assert.Equal(t, "- child bullet", resp["description"])
+}
+
 func TestIntegrationUndo(t *testing.T) {
 	r, jjExec := jjTestRepo(t)
 	t.Parallel()

@@ -132,8 +132,12 @@ func New(revisions SelectedRevisions) CommandArgs {
 	return args
 }
 
+// CommitWorkingCopy: the message is glued to its flag (`--message=…`), never a
+// separate argument — a separate one that begins with "-" (a "- fix typo" bullet
+// line) is parsed as a flag, and jj refuses the whole command. Same for every
+// free-text value below (SplitWithTool, Squash, WorkspaceAdd's name).
 func CommitWorkingCopy(message string) CommandArgs {
-	return []string{"commit", "-m", message}
+	return []string{"commit", "--message=" + message}
 }
 
 func Edit(changeId string, ignoreImmutable bool) CommandArgs {
@@ -167,7 +171,7 @@ func Split(revision string, files []string, parallel bool) CommandArgs {
 // accepted hunks — the work that matters — keep the message.
 // No --parallel: hunk-review produces parent→child (reviewing ≠ forking).
 func SplitWithTool(revision, configFile, description string) CommandArgs {
-	return []string{"split", "-r", revision, "-m", description,
+	return []string{"split", "-r", revision, "--message=" + description,
 		"--config-file", configFile, "--tool", "lightjj-hunks"}
 }
 
@@ -370,7 +374,7 @@ func Squash(from SelectedRevisions, destination string, files []string, keepEmpt
 	// the "Destination" mode (and the empty-result fallback): keep the
 	// destination's description, discard the source's.
 	if message != "" {
-		args = append(args, "-m", message)
+		args = append(args, "--message="+message) // see CommitWorkingCopy
 	} else {
 		args = append(args, "--use-destination-message")
 	}
@@ -790,7 +794,7 @@ func ParseConflictList(output string) []*ConflictEntry {
 func WorkspaceAdd(dest, name, revision string) CommandArgs {
 	args := []string{"workspace", "add", dest}
 	if name != "" {
-		args = append(args, "--name", name)
+		args = append(args, "--name="+name) // see CommitWorkingCopy: the add regex admits a leading "-"
 	}
 	if revision == "" {
 		revision = "@-"
