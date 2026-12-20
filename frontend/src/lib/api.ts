@@ -984,13 +984,14 @@ export function commitIdOperandsExpect(commits: readonly LogEntry['commit'][]): 
  *  checks, the cursor): each one's row in `rows` decides. The surfaces that
  *  hold an id hold the log too, so its row is there; should it be gone, an id
  *  shaped like a commit id came from a divergent or hidden row and is expected
- *  visible as it is. A change_id (k–z) never gets an entry. */
+ *  visible as it is (its first 12 characters, as commitsExpect: the server
+ *  compares jj's short id). A change_id (k–z) never gets an entry. */
 export function idOperandsExpect(rows: readonly LogEntry[], ids: readonly string[]): Expect {
   const expect: Expect = {}
   for (const id of ids) {
     const row = rows.find(r => effectiveId(r.commit) === id)
     if (row) Object.assign(expect, commitIdOperandsExpect([row.commit]))
-    else if (/^[0-9a-f]+$/.test(id)) expect[id] = id
+    else if (/^[0-9a-f]+$/.test(id)) expect[id] = id.slice(0, 12)
   }
   return expect
 }

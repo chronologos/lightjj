@@ -96,11 +96,11 @@
   // stash the plan and show a confirm. [Rebase onto keeper] is the default
   // (green, leftmost); [Abandon anyway] for throwaway content.
   //
-  // rebaseSources is safe from -s flattening: g.descendants is roots-only
-  // by classifier construction (divergence.ts:108 — only entries whose
-  // parent is in the divergent set). A D2-on-D1 chain has D2's parent = D1
-  // (non-divergent) → D2 never enters g.descendants → never in rebaseSources.
-  // `jj rebase -s D1` pulls D2 along. See divergence.test.ts pin test.
+  // g.descendants is the direct children of the versions (classify): a
+  // D2-on-D1 chain has D2's parent = D1 (non-divergent) → D2 never enters
+  // rebaseSources, and `jj rebase -s D1` pulls it along. A merge M of D1 and a
+  // loser IS a direct child, so it is a source too, after D1's rebase has
+  // already moved it: keepSteps names it by change id then (see there).
   let pendingPlan: KeepPlan | null = $state(null)
 
   // Version load runs exactly once per mount — {#if divergence.active} in
@@ -276,15 +276,15 @@
 
   function confirmRebaseDescendants() {
     if (!pendingPlan) return
-    // Descendants move to the keeper at their ORIGINAL parent's level; the
-    // stale stack is then abandoned with no children pinning it visible.
-    // executeKeepPlan groups by dest and runs one rebase per distinct target,
-    // BEFORE the abandon.
+    // Descendants move to the keeper at their ORIGINAL parent's level (a
+    // merge keeps its other parents); the stale stack is then abandoned with
+    // no children pinning it visible. keepSteps groups them by parent set and
+    // runs one rebase per distinct set, BEFORE the abandon.
     execute({
       ...pendingPlan,
       rebaseSources: pendingPlan.nonEmptyDescendants.map(d => ({
         source: d.commit_id,
-        dest: d.rebaseTarget,
+        dests: d.rebaseDests,
       })),
       nonEmptyDescendants: [],
     }, pendingKeeperIdx)

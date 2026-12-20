@@ -21,11 +21,18 @@ export function entry(over: Partial<DivergenceEntry>): DivergenceEntry {
 /** Minimal DivergenceGroup builder. Defaults to a 2-col same-parent single-
  *  change group. Used by buildKeepPlan tests and invariant sweeps. */
 export function group(over: Partial<DivergenceGroup>): DivergenceGroup {
-  return {
+  const g = {
     rootChangeId: 'X', changeIds: ['X'],
     versions: [[entry({ commit_id: 'v0' }), entry({ commit_id: 'v1' })]],
-    kind: 'same-parent', alignable: true, liveVersion: null,
+    kind: 'same-parent' as const, alignable: true, liveVersion: null,
     descendants: [], conflictedBookmarks: [],
     ...over,
   }
+  return { ...g, entries: over.entries ?? groupEntries(g) }
+}
+
+/** The entries a hand-built group stands for: its versions and descendants
+ *  (DivergenceGroup.entries, which classify fills with the whole response). */
+export function groupEntries(g: Pick<DivergenceGroup, 'versions' | 'descendants'>): DivergenceEntry[] {
+  return [...g.versions.flat(), ...g.descendants]
 }

@@ -35,8 +35,10 @@ type DivergenceEntry struct {
 // buildKeepPlan → executeKeepPlan. A short prefix is jj's disambiguating
 // minimum AT TEMPLATE TIME; new commits between fetch and Keep can make it
 // ambiguous. Parent commit_ids must match for the Set comparison in
-// classify()'s descendant filter, so they're full too. change_id stays .short()
-// (display-only grouping key, never used in commands).
+// classify()'s descendant filter, so they're full too. change_id stays .short():
+// the grouping key, and, for a non-divergent commit an earlier step of a Keep
+// rewrote, the name a later step uses (keepSteps, divergence.ts) — jj resolves
+// it as the log's ids, so an ambiguous prefix fails instead of picking one.
 const divergenceTemplate = `'{"change_id":' ++ json(change_id.short()) ++ ` +
 	`',"commit_id":' ++ json(stringify(commit_id)) ++ ` +
 	`',"divergent":' ++ json(divergent) ++ ` +

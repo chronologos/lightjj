@@ -99,7 +99,7 @@
   import GitModal from './lib/GitModal.svelte'
   import ContextMenu, { type ContextMenuItem } from './lib/ContextMenu.svelte'
   import DivergencePanel from './lib/DivergencePanel.svelte'
-  import { executeKeepPlan, splitIdentity, squashDivergent, abandonMutable, type DivergenceActionResult } from './lib/divergence-actions'
+  import { executeKeepPlan, KeepStopped, keepStoppedText, splitIdentity, squashDivergent, abandonMutable, type DivergenceActionResult } from './lib/divergence-actions'
   import { createRebaseMode, createSquashMode, createSplitMode, createMegamergeMode, createDivergenceMode, createFileSelection, targetModeLabel, type ModeKind } from './lib/modes.svelte'
   import { planRecoverAll, recoverAllMessage } from './lib/workspace-recovery'
   import { routeKeydown, isChord, type ActiveView } from './lib/keyboard-gate'
@@ -2425,7 +2425,16 @@
         setMessage(mutationMessage(text, { output: outputs, warnings: warnings || undefined }))
         await logSync.refresh()
       } catch (e) {
-        if (apiErrorCode(e) === 'revision_changed') {
+        if (e instanceof KeepStopped) {
+          // Some steps went through: the panel's plan no longer matches the
+          // repo, so it closes, saying what was done and what wasn't.
+          divergence.cancel()
+          const why = apiErrorCode(e.failure) === 'revision_changed'
+            ? 'A commit it acts on changed outside lightjj while it ran.'
+            : errorMessage(e.failure).text
+          const details = e.results.flatMap(r => [r.warnings, r.output]).filter(Boolean).join('\n') || undefined
+          setMessage({ kind: 'warning', text: keepStoppedText(e, why), details })
+        } else if (apiErrorCode(e) === 'revision_changed') {
           // Refused before anything ran (divergence-actions.ts): the panel's
           // commits were rewritten since it loaded, so a retry would be refused
           // again. Close it; opening it again loads the divergence as it is now.

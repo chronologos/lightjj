@@ -2609,8 +2609,9 @@ func TestIntegration_DivergentOneShotRewrittenOutside(t *testing.T) {
 		assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
 		assert.Equal(t, 2, copiesOfX(jjExec), "nothing abandoned")
 	})
-	// executeKeepPlan's steps, the first bound to the whole group, with the
-	// working copy on a descendant of the losing copy.
+	// executeKeepPlan's steps, the first bound to the whole group, each later
+	// one to what it names and the kept copy, with the working copy on a
+	// descendant of the losing copy.
 	t.Run("panel: a whole keep plan goes through step by step", func(t *testing.T) {
 		srv, jjExec, copies, _ := divergentX(t)
 		keeper, loser := full(jjExec, copies[0].Commit.CommitId), full(jjExec, copies[1].Commit.CommitId)
@@ -2627,13 +2628,269 @@ func TestIntegration_DivergentOneShotRewrittenOutside(t *testing.T) {
 		}
 		w := post(srv, "/api/rebase", map[string]any{"revisions": []string{desc}, "destination": keeper, "source_mode": "-s", "target_mode": "-d"}, bound(keeper, loser, desc))
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-		w = post(srv, "/api/abandon", map[string]any{"revisions": []string{loser}}, "")
+		w = post(srv, "/api/abandon", map[string]any{"revisions": []string{loser}}, bound(loser, keeper))
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-		w = post(srv, "/api/bookmark/set", map[string]any{"revision": keeper, "name": "feat"}, "")
+		w = post(srv, "/api/bookmark/set", map[string]any{"revision": keeper, "name": "feat"}, bound(keeper))
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 		assert.Equal(t, 1, copiesOfX(jjExec))
 		assert.Equal(t, keeper, strings.TrimSpace(jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "@-", "-T", "commit_id")))
 		assert.Equal(t, keeper, strings.TrimSpace(jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "feat", "-T", "commit_id")))
+	})
+}
+
+// keepPost sends one step of a divergence-panel Keep: body as the panel's api
+// call sends it, bound to ids as commitsExpect binds them (the full id as the
+// revision, its 12-character short id as the commit).
+func keepPost(srv *Server, path string, body map[string]any, bound ...string) *httptest.ResponseRecorder {
+	data, _ := json.Marshal(body)
+	req := httptest.NewRequest("POST", path, bytes.NewReader(data))
+	req.Header.Set("Content-Type", "application/json")
+	if len(bound) > 0 {
+		pairs := make([]string, len(bound))
+		for i, id := range bound {
+			pairs[i] = id + "=" + id[:12]
+		}
+		req.Header.Set(expectHeader, strings.Join(pairs, ","))
+	}
+	w := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(w, req)
+	return w
+}
+
+// divergenceEntries is the panel's /api/divergence, by first description line.
+// Each description must name one commit, except those listed in dup (the
+// copies of a divergent change), which map to every copy in jj's order.
+func divergenceEntries(t *testing.T, srv *Server) map[string][]jj.DivergenceEntry {
+	t.Helper()
+	var entries []jj.DivergenceEntry
+	require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/divergence").Body.Bytes(), &entries))
+	by := map[string][]jj.DivergenceEntry{}
+	for _, e := range entries {
+		by[e.Description] = append(by[e.Description], e)
+	}
+	return by
+}
+
+// The shape the review of #143 found: x→y is a divergent stack ("x one"→y kept,
+// "x two"→y dropped); on the dropped side sit D, a merge M of D and the dropped
+// y, and S, which shares D's destination and which jj lists first. The Keep's
+// first rebase (-s S -s D) also moves M. On main the next rebase named M by its
+// old commit id: it brought the hidden M back (two copies of M; on jj 0.40 the
+// abandon after it then failed) and set M's parents to y alone, dropping D
+// from its tree. keepSteps (divergence.ts) now names M, and its parent D, by
+// change id once lightjj has rewritten them, and keeps D among M's parents;
+// the requests below are the ones its test ("a collateral merge",
+// divergence-actions.test.ts) expects.
+func TestIntegration_KeepCollateralMerge(t *testing.T) {
+	type shape struct {
+		srv                     *Server
+		jjExec                  func(...string) string
+		x1, x2, y1, y2, d, m, s jj.DivergenceEntry
+	}
+	setup := func(t *testing.T) shape {
+		r, jjExec := jjTestRepo(t)
+		snap := func() { jjExec("log", "-r", "@", "--no-graph", "-T", "''") }
+		writeFile(t, r.RepoDir, "x.txt", "x\n")
+		jjExec("commit", "-m", "x")
+		writeFile(t, r.RepoDir, "y.txt", "y\n")
+		jjExec("commit", "-m", "y")
+		op := strings.TrimSpace(jjExec("op", "log", "--no-graph", "--limit", "1", "-T", "id.short()"))
+		jjExec("describe", "-r", `description(exact:"x\n")`, "-m", "x one")
+		jjExec("describe", "-r", `description(exact:"x\n")`, "-m", "x two", "--at-op", op) // concurrent: x and y divergent
+		jjExec("abandon", `mutable() & description(exact:"")`)                             // the empty @ commit left, so the dropped side holds only what's below
+		srv := NewServer(r, "")
+		by := divergenceEntries(t, srv)
+		x1, x2 := by["x one"][0], by["x two"][0]
+		pin := func(e jj.DivergenceEntry) string { return jj.PinRevision(e.CommitId) }
+		yOn := func(x jj.DivergenceEntry) string {
+			for _, y := range by["y"] {
+				if y.ParentCommitIds[0] == x.CommitId {
+					return y.CommitId
+				}
+			}
+			t.Fatalf("no y on %s", x.CommitId)
+			return ""
+		}
+		jjExec("new", pin(x2), "-m", "D")
+		writeFile(t, r.RepoDir, "d.txt", "d\n")
+		snap()
+		jjExec("new", "@", jj.PinRevision(yOn(x2)), "-m", "M")
+		writeFile(t, r.RepoDir, "m.txt", "m\n")
+		snap()
+		jjExec("new", pin(x2), "-m", "S")
+		writeFile(t, r.RepoDir, "s.txt", "s\n")
+		snap()
+		jjExec("new", "root()", "-m", "elsewhere")
+		by = divergenceEntries(t, srv)
+		for _, desc := range []string{"D", "M", "S"} {
+			require.Len(t, by[desc], 1, desc)
+		}
+		find := func(id string) jj.DivergenceEntry {
+			for _, e := range by["y"] {
+				if e.CommitId == id {
+					return e
+				}
+			}
+			t.Fatalf("no y %s", id)
+			return jj.DivergenceEntry{}
+		}
+		return shape{srv, jjExec, x1, x2, find(yOn(x1)), find(yOn(x2)), by["D"][0], by["M"][0], by["S"][0]}
+	}
+	// commits describes each visible mutable commit: "desc parents=a,b" (+ " divergent").
+	commits := func(jjExec func(...string) string) []string {
+		out := jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "mutable() ~ empty()", "-T",
+			`description.first_line() ++ " parents=" ++ parents.map(|p| p.description().first_line()).join(",") ++ if(divergent, " divergent") ++ "\n"`)
+		lines := strings.Split(strings.TrimSpace(out), "\n")
+		slices.Sort(lines)
+		return lines
+	}
+	ids := func(es ...jj.DivergenceEntry) []string {
+		out := make([]string, len(es))
+		for i, e := range es {
+			out[i] = e.CommitId
+		}
+		return out
+	}
+
+	t.Run("premise: main's steps bring the moved merge back", func(t *testing.T) {
+		sh := setup(t)
+		seen := ids(sh.x1, sh.x2, sh.y1, sh.y2, sh.s, sh.m, sh.d)
+		w := keepPost(sh.srv, "/api/rebase", map[string]any{"revisions": ids(sh.s, sh.d), "destination": sh.x1.CommitId, "source_mode": "-s", "target_mode": "-d"}, seen...)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		w = keepPost(sh.srv, "/api/rebase", map[string]any{"revisions": ids(sh.m), "destination": sh.y1.CommitId, "source_mode": "-s", "target_mode": "-d"})
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.Contains(t, commits(sh.jjExec), "M parents=D,y divergent", "jj no longer brings a rebased hidden commit back — revisit keepSteps")
+		assert.Contains(t, commits(sh.jjExec), "M parents=y divergent", "the old M, its parents set to y alone")
+	})
+
+	t.Run("keep's steps: one M, on D and the kept y, and no divergence left", func(t *testing.T) {
+		sh := setup(t)
+		seen := ids(sh.x1, sh.x2, sh.y1, sh.y2, sh.s, sh.m, sh.d)
+		w := keepPost(sh.srv, "/api/rebase", map[string]any{"revisions": ids(sh.s, sh.d), "destinations": ids(sh.x1), "source_mode": "-s", "target_mode": "-d"}, seen...)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		w = keepPost(sh.srv, "/api/rebase", map[string]any{"revisions": []string{sh.m.ChangeId}, "destinations": []string{sh.d.ChangeId, sh.y1.CommitId}, "source_mode": "-s", "target_mode": "-d"}, ids(sh.y1, sh.x1)...)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		w = keepPost(sh.srv, "/api/abandon", map[string]any{"revisions": ids(sh.x2, sh.y2)}, ids(sh.x2, sh.y2, sh.x1, sh.y1)...)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.Equal(t, []string{"D parents=x one", "M parents=D,y", "S parents=x one", "x one parents=", "y parents=x one"}, commits(sh.jjExec))
+		files := sh.jjExec("file", "list", "--ignore-working-copy", "-r", jj.PinRevision(sh.m.ChangeId))
+		assert.Equal(t, []string{"d.txt", "m.txt", "x.txt", "y.txt"}, strings.Fields(files), "M keeps D's content")
+	})
+}
+
+// executeKeepPlan's later steps, with a rewrite outside lightjj landing between
+// them. Each step binds the commits it names by id and the kept version
+// (keepSteps): before, only the first was bound, and a rewrite mid-plan
+// brought the old kept copy back, made the abandon skip the copy it was to
+// drop, or (the kept copy abandoned outside) dropped the change's last copy.
+// The requests are those keepSteps produces for this plan (its first test in
+// divergence.test.ts): rebase the descendant onto the kept copy, abandon the
+// other, move its bookmark.
+func TestIntegration_KeepOutsideRewriteBetweenSteps(t *testing.T) {
+	type plan struct {
+		srv                 *Server
+		jjExec              func(...string) string
+		keeper, loser, desc string
+	}
+	setup := func(t *testing.T) plan {
+		srv, jjExec, copies, _ := divergentX(t)
+		full := func(short string) string {
+			return strings.TrimSpace(jjExec("log", "--no-graph", "--ignore-working-copy", "-r", jj.PinRevision(short), "-T", "commit_id"))
+		}
+		keeper, loser := full(copies[0].Commit.CommitId), full(copies[1].Commit.CommitId)
+		jjExec("bookmark", "create", "-r", jj.PinRevision(loser), "feat")
+		jjExec("new", jj.PinRevision(loser), "-m", "on top")
+		writeFile(t, strings.TrimSpace(jjExec("root")), "d.txt", "d\n")
+		desc := strings.TrimSpace(jjExec("log", "--no-graph", "-r", "@", "-T", "commit_id")) // snapshots d.txt
+		p := plan{srv, jjExec, keeper, loser, desc}
+		w := keepPost(srv, "/api/rebase", map[string]any{"revisions": []string{desc}, "destinations": []string{keeper}, "source_mode": "-s", "target_mode": "-d"}, keeper, loser, desc)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		return p
+	}
+	abandon := func(p plan, bind bool) *httptest.ResponseRecorder {
+		var bound []string
+		if bind {
+			bound = []string{p.loser, p.keeper}
+		}
+		return keepPost(p.srv, "/api/abandon", map[string]any{"revisions": []string{p.loser}}, bound...)
+	}
+	bookmark := func(p plan, bind bool) *httptest.ResponseRecorder {
+		var bound []string
+		if bind {
+			bound = []string{p.keeper}
+		}
+		return keepPost(p.srv, "/api/bookmark/set", map[string]any{"revision": p.keeper, "name": "feat"}, bound...)
+	}
+	describe := func(p plan, id, msg string) { p.jjExec("describe", "-r", jj.PinRevision(id), "-m", msg) }
+
+	t.Run("unchanged: every bound step goes through", func(t *testing.T) {
+		p := setup(t)
+		require.Equal(t, http.StatusOK, abandon(p, true).Code)
+		require.Equal(t, http.StatusOK, bookmark(p, true).Code)
+		assert.Equal(t, 1, copiesOfX(p.jjExec))
+		assert.Equal(t, p.keeper, strings.TrimSpace(p.jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "feat", "-T", "commit_id")))
+	})
+
+	cases := []struct {
+		name    string
+		outside func(p plan) // lands after the rebase
+		// Copies of x after main's unbound abandon and bookmark steps, and
+		// after the bound abandon, which is refused.
+		afterAbandon, afterBookmark, bound int
+	}{
+		// The bookmark brings the old kept copy back: still divergent.
+		{"kept copy rewritten before the abandon", func(p plan) { describe(p, p.keeper, "x one, rewritten outside") }, 1, 2, 2},
+		// The abandon skips the rewritten copy: still divergent.
+		{"dropped copy rewritten before the abandon", func(p plan) { describe(p, p.loser, "x two, rewritten outside") }, 2, 2, 2},
+		// The abandon drops the change's last copy; the bookmark then brings
+		// back the one abandoned outside.
+		{"kept copy abandoned before the abandon", func(p plan) { p.jjExec("abandon", jj.PinRevision(p.keeper)) }, 0, 1, 1},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Run("premise: unbound, the plan goes on regardless", func(t *testing.T) {
+				p := setup(t)
+				c.outside(p)
+				require.Equal(t, http.StatusOK, abandon(p, false).Code)
+				assert.Equal(t, c.afterAbandon, copiesOfX(p.jjExec))
+				bookmark(p, false) // jj 0.40 refuses the sideways move after the dropped copy was rewritten
+				assert.Equal(t, c.afterBookmark, copiesOfX(p.jjExec))
+			})
+			t.Run("bound: the abandon is refused, and nothing more changes", func(t *testing.T) {
+				p := setup(t)
+				c.outside(p)
+				w := abandon(p, true)
+				assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+				assert.Contains(t, w.Body.String(), codeRevisionChanged)
+				assert.Equal(t, c.bound, copiesOfX(p.jjExec))
+			})
+		})
+	}
+
+	t.Run("kept copy rewritten before the bookmark", func(t *testing.T) {
+		t.Run("premise: unbound, the bookmark brings the old kept copy back", func(t *testing.T) {
+			p := setup(t)
+			require.Equal(t, http.StatusOK, abandon(p, true).Code)
+			describe(p, p.keeper, "x one, rewritten outside")
+			require.Equal(t, http.StatusOK, bookmark(p, false).Code)
+			assert.Equal(t, 2, copiesOfX(p.jjExec))
+		})
+		// The bookmark stays where the abandon (--retain-bookmarks) left it:
+		// on the dropped copy's parent, which the stopped message names
+		// (keepSteps' leftOn).
+		t.Run("bound: the bookmark step is refused, and the bookmark is on the dropped copy's parent", func(t *testing.T) {
+			p := setup(t)
+			logId := func(revset string) string {
+				return strings.TrimSpace(p.jjExec("log", "--no-graph", "--ignore-working-copy", "-r", revset, "-T", `commit_id ++ "\n"`))
+			}
+			parent := logId(jj.PinRevision(p.loser) + "-")
+			require.Equal(t, http.StatusOK, abandon(p, true).Code)
+			describe(p, p.keeper, "x one, rewritten outside")
+			w := bookmark(p, true)
+			assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+			assert.Equal(t, 1, copiesOfX(p.jjExec))
+			assert.Equal(t, parent, logId("feat"))
+		})
 	})
 }
 
