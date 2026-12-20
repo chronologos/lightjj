@@ -78,7 +78,7 @@ describe('startEdit — post-await identity guards', () => {
 
     const p = fa.startEdit('a.go')
     await flush() // content read first; suspended in edit
-    expect(mockApi.edit).toHaveBeenCalledWith('ch-A')
+    expect(mockApi.edit).toHaveBeenCalledWith('ch-A', false, {})
 
     liveTarget = target('co-B', 'ch-B') // j/k nav while edit pending
     d.resolve({ output: '' })
@@ -224,14 +224,14 @@ describe('discardFile', () => {
     onFileSaved = vi.fn()
     const fa = createFileActions(deps)
     await fa.discardFile('a.go')
-    expect(mockApi.restore).toHaveBeenCalledWith('ch-A', ['a.go'])
+    expect(mockApi.restore).toHaveBeenCalledWith('ch-A', ['a.go'], {})
     expect(onFileSaved).toHaveBeenCalledOnce()
   })
 
   it('rename → both source and dest paths passed to restore', async () => {
     const fa = createFileActions(deps)
     await fa.discardFile('new.go', 'old.go')
-    expect(mockApi.restore).toHaveBeenCalledWith('ch-A', ['old.go', 'new.go'])
+    expect(mockApi.restore).toHaveBeenCalledWith('ch-A', ['old.go', 'new.go'], {})
   })
 
   it('navigation during restore await → onfilesaved NOT called', async () => {
@@ -420,7 +420,7 @@ describe('quickResolve — conflict resolution strategy', () => {
 
     expect(mockApi.edit).not.toHaveBeenCalled()
     expect(mockApi.fileWrite).not.toHaveBeenCalled()
-    expect(mockApi.mergeResolve).toHaveBeenCalledWith('ch-A', 'a.go', 'OURS', { baseCommitId: 'co-A' })
+    expect(mockApi.mergeResolve).toHaveBeenCalledWith('ch-A', 'a.go', 'OURS', { baseCommitId: 'co-A' }, {})
     expect(onFileSaved).toHaveBeenCalled()
   })
 
@@ -430,7 +430,7 @@ describe('quickResolve — conflict resolution strategy', () => {
     const fa = createFileActions(deps)
     await fa.quickResolve('a.go', 'ours')
 
-    expect(mockApi.edit).toHaveBeenCalledWith('ch-A')
+    expect(mockApi.edit).toHaveBeenCalledWith('ch-A', false, {})
     expect(mockApi.fileWrite).toHaveBeenCalledWith('a.go', 'OURS', { expectChangeId: 'ch-A', baseCommitId: 'co-A' })
     expect(fa.editError).toContain('working copy moved')
     expect(onFileSaved).toHaveBeenCalled()
@@ -588,12 +588,12 @@ describe('startMerge / saveMerge', () => {
     liveTarget = target('co-A2', 'ch-A')
     mockApi.mergeResolve.mockRejectedValueOnce(new ApiError('a.go changed since you opened it', 409, 'content_changed'))
     await fa.saveMerge('resolved content')
-    expect(mockApi.mergeResolve).toHaveBeenLastCalledWith('ch-A', 'a.go', 'resolved content', { baseCommitId: 'co-A' })
+    expect(mockApi.mergeResolve).toHaveBeenLastCalledWith('ch-A', 'a.go', 'resolved content', { baseCommitId: 'co-A' }, {})
     expect(mockApi.fileWrite).not.toHaveBeenCalled()
     expect(fa.mergingPath).toBe('a.go')
     expect(fa.editError).toBe('Not saved — a.go changed since you opened it. Save again to overwrite it (the other version stays in jj evolog).')
     await fa.saveMerge('resolved content')
-    expect(mockApi.mergeResolve).toHaveBeenLastCalledWith('ch-A', 'a.go', 'resolved content', { baseCommitId: undefined })
+    expect(mockApi.mergeResolve).toHaveBeenLastCalledWith('ch-A', 'a.go', 'resolved content', { baseCommitId: undefined }, {})
     expect(fa.mergingPath).toBeNull()
   })
 
@@ -785,5 +785,85 @@ describe('reset / clearPreviews lifecycle', () => {
 
     expect(fa.previewContents.has('A.md')).toBe(false)
     expect(fa.previewContents.get('B.md')).toBe('# B') // B still landed
+  })
+})
+
+// A divergent target is named by its commit_id, which names that commit even
+// once a rewrite outside has hidden it — and jj restore/edit/resolve on a
+// hidden commit brings it back as one more copy of the change. Every write
+// on such a target carries it as an expectation (targetExpect); the server
+// refuses with revision_changed, which App reports (the row is gone).
+describe('a divergent target is bound to its commit_id', () => {
+  const D = '0123456789ab'
+  const bound = { [D]: D }
+  beforeEach(() => { liveTarget = target(D, D, { divergent: true }) })
+
+  it('Restore', async () => {
+    const fa = createFileActions(deps)
+    await fa.discardFile('a.go')
+    expect(mockApi.restore).toHaveBeenCalledWith(D, ['a.go'], bound)
+  })
+
+  it("Edit's jj edit", async () => {
+    const fa = createFileActions(deps)
+    await fa.startEdit('a.go')
+    expect(mockApi.edit).toHaveBeenCalledWith(D, false, bound)
+  })
+
+  it('a conflict resolution, and the SSH fallback that moves @', async () => {
+    mockApi.fileShow.mockResolvedValue({ content: conflictContent })
+    const fa = createFileActions(deps)
+    await fa.quickResolve('a.go', 'ours')
+    expect(mockApi.mergeResolve).toHaveBeenLastCalledWith(D, 'a.go', 'OURS', { baseCommitId: D }, bound)
+
+    mockApi.mergeResolve.mockRejectedValue(new Error('merge-resolve requires local mode'))
+    await fa.quickResolve('a.go', 'ours')
+    expect(mockApi.edit).toHaveBeenCalledWith(D, false, bound)
+  })
+
+  it('a hidden row (divergent false) is not bound: its commit cannot change', async () => {
+    liveTarget = target(D, D)
+    const fa = createFileActions(deps)
+    await fa.discardFile('a.go')
+    expect(mockApi.restore).toHaveBeenCalledWith(D, ['a.go'], {})
+  })
+
+  it('refused as changed: reported through onRevisionChanged, not the banner', async () => {
+    const refused = new ApiError(`${D.slice(0, 8)} changed since you opened it`, 409, 'revision_changed')
+    const onRevisionChanged = vi.fn()
+    const fa = createFileActions({ ...deps, getOnRevisionChanged: () => onRevisionChanged })
+    mockApi.restore.mockRejectedValueOnce(refused)
+    await fa.discardFile('a.go')
+    mockApi.edit.mockRejectedValueOnce(refused)
+    await fa.startEdit('a.go')
+    mockApi.fileShow.mockResolvedValue({ content: conflictContent })
+    mockApi.mergeResolve.mockRejectedValueOnce(refused)
+    await fa.quickResolve('a.go', 'ours')
+    expect(onRevisionChanged).toHaveBeenCalledTimes(3)
+    expect(onRevisionChanged).toHaveBeenCalledWith(refused)
+    expect(fa.editError).toBe('')
+    expect(fa.editingFiles.has('a.go')).toBe(false)
+  })
+
+  it('refused while the 3-pane merge holds a result: the banner says so, nothing goes to App', async () => {
+    // The diff is held on the revision while the merge buffer is unsaved, so
+    // the banner stays visible; App's reload would only call the edits kept.
+    const onRevisionChanged = vi.fn()
+    const fa = createFileActions({ ...deps, getOnRevisionChanged: () => onRevisionChanged })
+    mockApi.fileShow.mockResolvedValue({ content: conflictContent })
+    await fa.startMerge('a.go')
+    expect(fa.mergingPath).toBe('a.go')
+    mockApi.mergeResolve.mockRejectedValueOnce(new ApiError(`${D.slice(0, 8)} changed since you opened it`, 409, 'revision_changed'))
+    expect(await fa.saveMerge('mine')).toBe(false)
+    expect(onRevisionChanged).not.toHaveBeenCalled()
+    expect(fa.editError).toContain('Saving again would be refused')
+    expect(fa.mergingPath).toBe('a.go')
+  })
+
+  it('refused with no host hook (test mounts): the banner shows it', async () => {
+    mockApi.restore.mockRejectedValueOnce(new ApiError('changed since you opened it', 409, 'revision_changed'))
+    const fa = createFileActions(deps)
+    await fa.discardFile('a.go')
+    expect(fa.editError).toBe('Discard failed: changed since you opened it')
   })
 })

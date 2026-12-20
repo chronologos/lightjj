@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -178,6 +179,9 @@ func TestApplyHunkSpec_RevertPreservesMode_Create(t *testing.T) {
 	// dropped, restored executables lose +x — jj commits a script that
 	// won't run. TestApplyHunkSpec_PreservesMode covers the TRUNCATE path;
 	// this covers the CREATE path.
+	if runtime.GOOS == "windows" {
+		t.Skip("no execute or group bits to preserve: Windows keeps only a read-only flag, which Go reports as 0444 or 0666")
+	}
 	dir := t.TempDir()
 	leftDir := filepath.Join(dir, "left")
 	rightDir := filepath.Join(dir, "right")
@@ -404,7 +408,7 @@ func TestApplyHunkSpec_PreservesMode(t *testing.T) {
 	}
 
 	fi, _ := os.Stat(target)
-	if fi.Mode().Perm() != 0755 {
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0755 { // Windows keeps only a read-only flag, which Go reports as 0444 or 0666
 		t.Errorf("mode = %v, want 0755", fi.Mode().Perm())
 	}
 	if got := readFile(t, target); got != "#!/bin/sh\necho new\n" {
@@ -420,6 +424,9 @@ func TestApplyHunkSpec_PathEscape(t *testing.T) {
 		"../etc/passwd",
 		"/etc/passwd",
 		"a/../../etc/passwd",
+	}
+	if runtime.GOOS == "windows" {
+		cases = append(cases, `\etc\passwd`, `C:\x`, "C:x", `\\srv\share\x`)
 	}
 	for _, bad := range cases {
 		t.Run(bad, func(t *testing.T) {

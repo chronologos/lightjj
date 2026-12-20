@@ -1072,8 +1072,20 @@ export type DiffTarget =
   // the "before" tree by a stable, immutable-cacheable id instead of the
   // child-keyed `<commitId>-` revset (binary image diff). Optional so older
   // constructors/tests stay valid; NOT part of diffTargetKey.
-  | { kind: 'single'; commitId: string; changeId: string; isWorkingCopy: boolean; immutable: boolean; parentIds?: string[] }
+  // divergent: a visible divergent row. Its changeId is then its commit_id
+  // (effectiveId), which names that commit even once a rewrite has hidden it,
+  // so a write on the target binds it (targetExpect).
+  | { kind: 'single'; commitId: string; changeId: string; isWorkingCopy: boolean; immutable: boolean; parentIds?: string[]; divergent?: boolean }
   | { kind: 'multi'; revset: string; commitIds: string[] }
+
+/** commitIdOperandsExpect for a single diff target: the diff panel's actions
+ *  on it (restore, the editor's `jj edit`, a conflict resolution) name a
+ *  divergent target by its commit_id, so they must not run once that commit
+ *  was rewritten outside — jj would bring the hidden commit back as one more
+ *  copy of the change. Every other target is named by its change_id. */
+export function targetExpect(t: Extract<DiffTarget, { kind: 'single' }>): Expect {
+  return t.divergent ? { [t.commitId]: t.commitId } : {}
+}
 
 /** Stable cache key for a DiffTarget. commit_id for single-rev
  *  (content-addressed, self-invalidating); revset string for multi-check
@@ -1269,11 +1281,14 @@ export const api = {
    *  `baseCommitId` (the commit the conflict was read from) it is refused
    *  (409 content_changed) if the file there has changed since, and with
    *  revision_changed if the revision is gone or hidden. Returns the
-   *  revision's commit after the resolve — the next write's base. */
-  mergeResolve: (revision: string, path: string, content: string, guard?: { baseCommitId?: string }) =>
+   *  revision's commit after the resolve — the next write's base.
+   *  expect: a revision named by commit_id (a divergent one) is bound with it,
+   *  as on every one-shot action, so a base-less overwrite can't bring a
+   *  rewritten copy back either. */
+  mergeResolve: (revision: string, path: string, content: string, guard?: { baseCommitId?: string }, expect?: Expect) =>
     post<MutationResult & { commit_id?: string }>('/api/merge-resolve', {
       revision, path, content, base_commit_id: guard?.baseCommitId,
-    }),
+    }, expect),
 
   remotes: () => _remotes ??= request<RemotesResponse>('/api/remotes').catch(e => { _remotes = undefined; throw e }),
 
@@ -1363,8 +1378,9 @@ export const api = {
   metaeditChangeId: (revision: string, expect?: Expect) =>
     post<MutationResult>('/api/metaedit-change-id', { revision }, expect),
 
-  restore: (revision: string, files: string[]) =>
-    post<MutationResult>('/api/restore', { revision, files }),
+  // expect: a divergent target (named by commit_id), targetExpect.
+  restore: (revision: string, files: string[], expect?: Expect) =>
+    post<MutationResult>('/api/restore', { revision, files }, expect),
 
   /** baseCommitId: the commit the editor read the description from. The
    *  write is refused (409 content_changed) if the description changed
@@ -1415,8 +1431,9 @@ export const api = {
 
   opRestore: (id: string) => post<MutationResult>('/api/op/restore', { id }),
 
-  restoreFrom: (from: string, to: string) =>
-    post<MutationResult>('/api/restore-from', { from, to }),
+  // expect: `to` must still be the version the evolog showed as current.
+  restoreFrom: (from: string, to: string, expect?: Expect) =>
+    post<MutationResult>('/api/restore-from', { from, to }, expect),
 
   openFile: (path: string, line?: number) =>
     post<MutationResult>('/api/open-file', { path, line }),

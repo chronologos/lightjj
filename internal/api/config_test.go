@@ -514,9 +514,7 @@ func TestHandleConfigGetRaw_PermissionErrorReturns500(t *testing.T) {
 	// Create a file then chmod 0 so os.ReadFile returns EACCES. Verify the
 	// handler returns 500 rather than silently serving the template (which
 	// would let the user accidentally clobber their real file on save).
-	if os.Geteuid() == 0 {
-		t.Skip("cannot test permission errors as root")
-	}
+	skipUnlessChmodDenies(t)
 	path := withConfigDir(t)
 	seedConfig(t, path, `{"theme":"dark"}`)
 	require.NoError(t, os.Chmod(path, 0))
@@ -562,9 +560,7 @@ func seedReadOnlyLink(t *testing.T, path, content string, readOnlyDir bool) stri
 	target := filepath.Join(store, "config.json")
 	seedConfig(t, target, content)
 	if readOnlyDir {
-		if os.Geteuid() == 0 {
-			t.Skip("root writes anywhere; a read-only directory can't be tested as root")
-		}
+		skipUnlessChmodDenies(t)
 		require.NoError(t, os.Chmod(store, 0o555))
 		t.Cleanup(func() { os.Chmod(store, 0o755) })
 	} else {
@@ -636,9 +632,7 @@ func testReadOnlyLink(t *testing.T, readOnlyDir bool) {
 // ~/.config/lightjj), the lock file is what can't be written; that's the same
 // answer.
 func TestHandleConfigSet_ReadOnlyDirReturns409(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root writes anywhere; a read-only directory can't be tested as root")
-	}
+	skipUnlessChmodDenies(t)
 	path := withConfigDir(t)
 	seedConfig(t, path, `{"theme":"dark"}`)
 	require.NoError(t, os.Chmod(filepath.Dir(path), 0o555))
@@ -656,9 +650,7 @@ func TestHandleConfigSet_ReadOnlyDirReturns409(t *testing.T) {
 // warning), so a broken file in a read-only directory is still a 422: the lock
 // file failing first mustn't hide the syntax error behind the read-only notice.
 func TestHandleConfigSet_ReadOnlyDirUnparseableReturns422(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root writes anywhere; a read-only directory can't be tested as root")
-	}
+	skipUnlessChmodDenies(t)
 	path := withConfigDir(t)
 	seedConfig(t, path, `{"theme":`)
 	require.NoError(t, os.Chmod(filepath.Dir(path), 0o555))

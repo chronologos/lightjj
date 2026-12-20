@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { api, isCached, getCached, onStale, onStaleWC, onPollFail, onTabsChanged, wireAutoRefresh, multiRevset, computeConnectedCommitIds, prefetchRevision, setActiveTab, listTabs, MAX_CACHE_SIZE, _testInternals, effectiveId, idRevset, pinRevision, imageBaseRevision, prLabel, guardEffectiveIdCollisions, commitIdOperandsExpect, idOperandsExpect, commitsExpect, type LogEntry, type DiffTarget } from './api'
+import { api, isCached, getCached, onStale, onStaleWC, onPollFail, onTabsChanged, wireAutoRefresh, multiRevset, computeConnectedCommitIds, prefetchRevision, setActiveTab, listTabs, MAX_CACHE_SIZE, _testInternals, effectiveId, idRevset, pinRevision, imageBaseRevision, prLabel, guardEffectiveIdCollisions, commitIdOperandsExpect, idOperandsExpect, commitsExpect, targetExpect, type LogEntry, type DiffTarget } from './api'
 
 // Mock fetch globally
 const mockFetch = vi.fn()
@@ -1130,6 +1130,18 @@ describe('idOperandsExpect', () => {
   })
 })
 
+describe('targetExpect', () => {
+  const single = (over: Partial<Extract<DiffTarget, { kind: 'single' }>> = {}) =>
+    ({ kind: 'single' as const, commitId: '0123456789ab', changeId: 'kxyzwvutsrqp', isWorkingCopy: false, immutable: false, ...over })
+  it('a divergent target is bound to its commit_id', () => {
+    expect(targetExpect(single({ changeId: '0123456789ab', divergent: true }))).toEqual({ '0123456789ab': '0123456789ab' })
+  })
+  it('a target named by change_id, or a hidden one, is not', () => {
+    expect(targetExpect(single())).toEqual({})
+    expect(targetExpect(single({ changeId: '0123456789ab' }))).toEqual({})
+  })
+})
+
 describe('commitsExpect', () => {
   it('a full commit id goes in as the revision, its 12-character short id as the commit', () => {
     const full = '0123456789abcdef0123456789abcdef01234567'
@@ -1150,6 +1162,9 @@ describe('one-shot mutations carry their expectation', () => {
     ['bookmarkMove', () => api.bookmarkMove('bm', 'k1', { k1: 'k1' })],
     ['bookmarkAdvance', () => api.bookmarkAdvance('bm', 'k1', { k1: 'k1' })],
     ['workspaceAdd', () => api.workspaceAdd('ws', 'k1', { k1: 'k1' })],
+    ['restore', () => api.restore('k1', ['a.go'], { k1: 'k1' })],
+    ['restoreFrom', () => api.restoreFrom('k0', 'k1', { k1: 'k1' })],
+    ['mergeResolve', () => api.mergeResolve('k1', 'a.go', 'x', { baseCommitId: 'k1' }, { k1: 'k1' })],
   ] as const)('%s sends X-JJ-Expect', async (_, call) => {
     await call()
     expect(header()).toBe('k1=k1')

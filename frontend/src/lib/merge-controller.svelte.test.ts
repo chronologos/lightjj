@@ -188,14 +188,14 @@ describe('save()', () => {
     mc.selectFile(item('a.go', 'aaa'))
     await flush()
     expect(await mc.save('fixed')).toBe(false)
-    expect(mockApi.mergeResolve).toHaveBeenLastCalledWith('aaa', 'a.go', 'fixed', { baseCommitId: 'c_a.go' })
+    expect(mockApi.mergeResolve).toHaveBeenLastCalledWith('aaa', 'a.go', 'fixed', { baseCommitId: 'c_a.go' }, undefined)
     expect(onError).toHaveBeenCalledWith(expect.objectContaining({
       message: 'Not saved — a.go changed since you opened it. Save again to overwrite it (the other version stays in jj evolog).',
     }))
     expect(mc.resolved.has('c_a.go:a.go')).toBe(false)
     expect(mockApi.fileWrite).not.toHaveBeenCalled()
     expect(await mc.save('fixed')).toBe(true)
-    expect(mockApi.mergeResolve).toHaveBeenLastCalledWith('aaa', 'a.go', 'fixed', { baseCommitId: undefined })
+    expect(mockApi.mergeResolve).toHaveBeenLastCalledWith('aaa', 'a.go', 'fixed', { baseCommitId: undefined }, undefined)
   })
 
   it('re-selecting an item reads it afresh and guards its Save again', async () => {
@@ -234,7 +234,7 @@ describe('save()', () => {
     const ok = await mc.save('fixed')
     expect(ok).toBe(true)
     expect(mockApi.fileWrite).not.toHaveBeenCalled()
-    expect(mockApi.mergeResolve).toHaveBeenCalledWith('aaa', 'a.go', 'fixed', { baseCommitId: 'c_a.go' })
+    expect(mockApi.mergeResolve).toHaveBeenCalledWith('aaa', 'a.go', 'fixed', { baseCommitId: 'c_a.go' }, undefined)
   })
 
   it('non-@ SSH 501 → explicit jj-edit fallback: resolves, warns "working copy moved"', async () => {
@@ -250,7 +250,7 @@ describe('save()', () => {
     await flush()
     const ok = await mc.save('fixed')
     expect(ok).toBe(true)
-    expect(mockApi.edit).toHaveBeenCalledWith('aaa')
+    expect(mockApi.edit).toHaveBeenCalledWith('aaa', false, undefined)
     expect(mockApi.fileWrite).toHaveBeenCalledWith('a.go', 'fixed', { expectChangeId: 'aaa', baseCommitId: 'c_a.go' })
     expect(onError).not.toHaveBeenCalled()
     expect(onWarning).toHaveBeenCalledWith(expect.stringContaining('working copy moved'))
@@ -323,7 +323,7 @@ describe('save()', () => {
 
     const savePromise = mc.save('fixed')
     await flush()  // mergeResolve 501s → isStale passes → edit runs → fileWrite pending
-    expect(mockApi.edit).toHaveBeenCalledWith('aaa')  // @ has already moved
+    expect(mockApi.edit).toHaveBeenCalledWith('aaa', false, undefined)  // @ has already moved
 
     mc.selectFile(item('b.go', 'bbb'))  // supersede AFTER the point of no return
     await flush()
@@ -395,7 +395,7 @@ describe('save()', () => {
     ])
     mockApi.mergeResolve.mockResolvedValueOnce({ output: '', commit_id: 'C1' })
     expect(await mc.save('fixed-a')).toBe(true)
-    expect(mockApi.mergeResolve).toHaveBeenCalledWith('aaa', 'a.go', 'fixed-a', { baseCommitId: 'C0' })
+    expect(mockApi.mergeResolve).toHaveBeenCalledWith('aaa', 'a.go', 'fixed-a', { baseCommitId: 'C0' }, undefined)
     // Queue refreshed → b.go now carries C1. ConflictQueue derives flat from
     // this; the next click hands selectFile a C1 item, not stale C0.
     expect(mc.queue).toHaveLength(1)
@@ -407,7 +407,7 @@ describe('save()', () => {
     // …so re-saving the same item must not operate on C0, now hidden.
     expect(await mc.save('fixed-a again')).toBe(true)
     // …and is guarded by the commit the first save produced, not refused against C0.
-    expect(mockApi.mergeResolve).toHaveBeenLastCalledWith('aaa', 'a.go', 'fixed-a again', { baseCommitId: 'C1' })
+    expect(mockApi.mergeResolve).toHaveBeenLastCalledWith('aaa', 'a.go', 'fixed-a again', { baseCommitId: 'C1' }, undefined)
   })
 
   it('a divergent change_id in the queue resolves by commit_id', async () => {
@@ -421,7 +421,70 @@ describe('save()', () => {
     mc.selectFile({ commitId: 'D2', changeId: 'ddd', path: 'a.go', sides: 2 })
     await flush()
     await mc.save('x')
-    expect(mockApi.mergeResolve).toHaveBeenCalledWith('D2', 'a.go', 'x', { baseCommitId: 'D2' })
+    expect(mockApi.mergeResolve).toHaveBeenCalledWith('D2', 'a.go', 'x', { baseCommitId: 'D2' }, { D2: 'D2' })
+  })
+
+  it('a divergent copy is bound to its commit_id: the SSH fallback edit too, and a refusal reloads the list', async () => {
+    // The commit_id names its commit even once a rewrite outside has hidden it;
+    // `jj resolve -r` or `jj edit` on it would bring it back as a third copy.
+    const mc = createMergeController(deps)
+    const files = [{ path: 'a.go', sides: 2 }]
+    mockApi.conflicts.mockResolvedValue([
+      { commit_id: 'D1', change_id: 'ddd', description: '', files },
+      { commit_id: 'D2', change_id: 'ddd', description: '', files },
+    ])
+    await mc.enter()
+    mc.selectFile({ commitId: 'D2', changeId: 'ddd', path: 'a.go', sides: 2 })
+    await flush()
+    mockApi.mergeResolve.mockRejectedValueOnce(new Error('501: merge-resolve requires local mode'))
+    await mc.save('x')
+    expect(mockApi.edit).toHaveBeenCalledWith('D2', false, { D2: 'D2' })
+
+    mockApi.conflicts.mockClear()
+    mockApi.mergeResolve.mockRejectedValueOnce(new ApiError('D2 changed since you opened it', 409, 'revision_changed'))
+    expect(await mc.save('x')).toBe(false)
+    expect(onError).toHaveBeenLastCalledWith(expect.objectContaining({
+      message: 'Not saved — D2 changed since you opened it. The list now shows its conflicts as they are; saving this panel again would be refused.',
+    }))
+    expect(mockApi.conflicts).toHaveBeenCalledOnce()  // the list as it is now
+    expect(mc.current?.commitId).toBe('D2')            // the panel and its buffer stay
+  })
+
+  it('a refused save reloads the conflict list', async () => {
+    // Resolved by hand outside: the list still offered the file until the
+    // user re-entered the view.
+    const mc = createMergeController(deps)
+    mockApi.conflicts.mockResolvedValueOnce([{ commit_id: 'C0', change_id: 'aaa', description: '', files: [{ path: 'a.go', sides: 2 }] }])
+    await mc.enter()
+    mc.selectFile({ commitId: 'C0', changeId: 'aaa', path: 'a.go', sides: 2 })
+    await flush()
+    mockApi.mergeResolve.mockRejectedValueOnce(new ApiError('a.go changed since you opened it', 409, 'content_changed'))
+    mockApi.conflicts.mockResolvedValueOnce([])
+    expect(await mc.save('fixed')).toBe(false)
+    expect(mc.queue).toEqual([])
+    expect(mc.queueLoading).toBe(false)
+    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining('Save again to overwrite') }))
+    expect(reload).not.toHaveBeenCalled()
+  })
+
+  it('a refused save whose list reload fails keeps the refusal message', async () => {
+    const mc = createMergeController(deps)
+    mc.selectFile(item('a.go', 'aaa'))
+    await flush()
+    mockApi.mergeResolve.mockRejectedValueOnce(new ApiError('a.go changed since you opened it', 409, 'content_changed'))
+    mockApi.conflicts.mockRejectedValueOnce(new Error('network'))
+    expect(await mc.save('fixed')).toBe(false)
+    expect(onError).toHaveBeenCalledOnce()
+    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining('Not saved') }))
+  })
+
+  it('any other failure leaves the list alone', async () => {
+    const mc = createMergeController(deps)
+    mc.selectFile(item('a.go', 'aaa'))
+    await flush()
+    mockApi.mergeResolve.mockRejectedValueOnce(new Error('jj: internal error'))
+    expect(await mc.save('fixed')).toBe(false)
+    expect(mockApi.conflicts).not.toHaveBeenCalled()
   })
 
   it('issue #24: nav during post-save queue refresh → stale queue write bounces, queueLoading clears', async () => {

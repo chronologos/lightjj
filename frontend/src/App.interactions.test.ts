@@ -1045,7 +1045,70 @@ describe('App write targets', () => {
     })
     await fireEvent.click(item)
     await waitFor(() => writes().length === 1)
-    expect(writes()[0]).toMatchObject({ method: 'restoreFrom', args: ['kmidold', 'cmid'] })
+    // Bound to the version the list showed as current, not whatever cmid is by now.
+    expect(writes()[0]).toMatchObject({ method: 'restoreFrom', args: ['kmidold', 'cmid', { cmid: 'kmid' }] })
+  })
+
+  it('evolog restore refused as changed: says so and reloads', async () => {
+    // A snapshot or a rewrite outside since the list loaded — or the divergent
+    // copy it was loaded for rewritten, which `jj restore --to` would bring back.
+    const entry = (id: string) => ({ commit_id: id, time: '2026-01-01T00:00:00', operation: 'snapshot', predecessor_ids: ['p'], diff: '' })
+    setEvologHandler(() => Promise.resolve([entry('kmid'), entry('kmidold')]))
+    setMutationError('restoreFrom', new ApiError('cmid changed since you opened it', 409, 'revision_changed'))
+    await mountApp()
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await press('5')
+    await waitFor(() => document.querySelectorAll('.evolog-entry').length === 2)
+    const logsBefore = calls.filter(c => c.method === 'log').length
+    await fireEvent.contextMenu(document.querySelectorAll('.evolog-entry')[1])
+    const item = await vi.waitFor(() => {
+      const el = [...document.querySelectorAll('.ctx-item')].find(b => b.textContent?.includes('Restore this version'))
+      expect(el).toBeTruthy()
+      return el!
+    })
+    await fireEvent.click(item)
+    await waitFor(() => qs('.message-text')?.textContent?.includes('revision changed underneath') === true)
+    await waitFor(() => calls.filter(c => c.method === 'log').length > logsBefore)
+  })
+
+  // The diff panel's Discard on a divergent row names it by commit id; once
+  // that copy is rewritten outside, `jj restore` would bring it back.
+  async function discardOnDivergentRow(): Promise<Element> {
+    const f = defaultFixtures()
+    setFixtures({
+      revisions: [f.revisions[0],
+        mkRevision({ change_id: 'cmid', commit_id: 'kmid2', divergent: true }),
+        mkRevision({ change_id: 'cmid', commit_id: 'kmid3', divergent: true }), f.revisions[2]],
+      files: { ...f.files, kmid2: [mkFileChange({ path: 'a.ts' })] },
+      diffs: { ...f.diffs, kmid2: 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b\n' },
+    })
+    render(App)
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 4)
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    const discard = await vi.waitFor(() => {
+      const el = [...document.querySelectorAll('.diff-file button')].find(b => b.textContent?.trim() === 'Discard')
+      expect(el).toBeTruthy()
+      return el!
+    })
+    return discard
+  }
+
+  it("the diff panel's Discard on a divergent row sends its commit", async () => {
+    await fireEvent.click(await discardOnDivergentRow())
+    await waitFor(() => calls.some(c => c.method === 'restore'))
+    expect(calls.find(c => c.method === 'restore')!.args).toEqual(['kmid2', ['a.ts'], { kmid2: 'kmid2' }])
+  })
+
+  it("the diff panel's Discard refused as changed: App says so and reloads", async () => {
+    setMutationError('restore', new ApiError('kmid2 changed since you opened it', 409, 'revision_changed'))
+    const discard = await discardOnDivergentRow()
+    const logsBefore = calls.filter(c => c.method === 'log').length
+    await fireEvent.click(discard)
+    await waitFor(() => qs('.message-text')?.textContent?.includes('revision changed underneath') === true)
+    await waitFor(() => calls.filter(c => c.method === 'log').length > logsBefore)
+    expect(qs('.edit-error-banner')).toBeNull()
   })
 
   it('squashing part of a commit with a rename moves both halves of the rename', async () => {

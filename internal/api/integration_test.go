@@ -2200,6 +2200,25 @@ func TestIntegration_MergeResolveBase(t *testing.T) {
 		assert.Equal(t, codeRevisionChanged, resp(w)["code"])
 		assert.Contains(t, fileAt(r, r.merge), "<<<<<<<")
 	})
+	// The check's own snapshot is what sees a file edited on disk at @ with no jj
+	// command run since: without it, the identity read (--ignore-working-copy)
+	// finds the commit the conflict was read at, and jj resolve then snapshots
+	// the edit itself and replaces it.
+	t.Run("@ edited on disk only, markers kept: refused and kept", func(t *testing.T) {
+		r := setup(t)
+		r.jjExec("edit", r.merge)
+		r.read = ident(r.jjExec, "@").CommitId // the edit leaves the merge's commit as it was
+		onDisk := strings.Replace(fileAt(r, r.merge), "left\n", "left, by hand\n", 1)
+		require.Contains(t, onDisk, "left, by hand")
+		writeFile(t, r.srv.RepoDir, "f.txt", onDisk)
+		w := resolve(t, r, r.read)
+		assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+		assert.Equal(t, codeContentChanged, resp(w)["code"])
+		got, err := os.ReadFile(filepath.Join(r.srv.RepoDir, "f.txt"))
+		require.NoError(t, err)
+		assert.Contains(t, string(got), "left, by hand")
+		assert.Contains(t, fileAt(r, r.merge), "left, by hand", "the check's snapshot recorded the edit")
+	})
 	t.Run("abandoned outside: refused as changed", func(t *testing.T) {
 		r := setup(t)
 		r.jjExec("abandon", r.merge)
@@ -2520,6 +2539,11 @@ func TestIntegration_DivergentOneShotRewrittenOutside(t *testing.T) {
 		}, true, false},
 		{"workspace add", "/api/workspace/add", func(seen, _ string) map[string]any { return map[string]any{"name": "ws", "revision": seen} }, true, true},
 		{"abandon", "/api/abandon", func(seen, _ string) map[string]any { return map[string]any{"revisions": []string{seen}} }, false, false},
+		// The diff panel's Discard and the evolog's restore (its target).
+		{"restore", "/api/restore", func(seen, _ string) map[string]any {
+			return map[string]any{"revision": seen, "files": []string{"x.txt"}}
+		}, true, false},
+		{"restore from", "/api/restore-from", func(seen, other string) map[string]any { return map[string]any{"from": other, "to": seen} }, true, false},
 	}
 	hidden := func(jjExec func(...string) string, id string) string {
 		return strings.TrimSpace(jjExec("log", "--no-graph", "--ignore-working-copy", "-r", jj.PinRevision(id), "-T", "self.hidden()"))

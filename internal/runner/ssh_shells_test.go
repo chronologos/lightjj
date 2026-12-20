@@ -127,6 +127,11 @@ func (rm *remote) calls(t *testing.T) int {
 // shell; innerSh, if set, is what `sh` on the remote PATH runs.
 func newRemote(t *testing.T, loginShell, innerSh string) *remote {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		// lightjj's SSH remotes are POSIX hosts; this one can't be stood up
+		// on Windows.
+		t.Skip("the stand-in ssh is a shell script, and the repo path holds characters Windows can't put in a file name")
+	}
 	root := t.TempDir()
 	bin := filepath.Join(root, "bin")
 	home := filepath.Join(root, "home")
@@ -513,23 +518,47 @@ func TestSSHRunner_NULIsRefused(t *testing.T) {
 // legacyLocales are multibyte locales in which a byte above 0x80 can take the
 // byte after it, a quote or a backslash, into one character. alters names the
 // shells that change words there when they read a script in the locale
-// (glibc's locales; other platforms' may differ).
-var legacyLocales = []struct {
-	name, source, charmap string
-	alters                []string
-}{
-	{"zh_CN.GB18030", "zh_CN", "GB18030", []string{"bash", "ksh"}},
-	{"zh_CN.GBK", "zh_CN", "GBK", []string{"ksh"}},
-	{"zh_TW.BIG5", "zh_TW", "BIG5", []string{"ksh"}},
-	{"ja_JP.SJIS", "ja_JP", "SHIFT_JIS", []string{"ksh"}},
-	{"zh_TW.EUC-TW", "zh_TW", "EUC-TW", []string{"bash"}},
+// (glibc's locales; other platforms' may differ). macOS is what `locale
+// charmap` reports for macOS's own locale of that name, "" where macOS has
+// none: it ships four of them, and its localedef has no sources to build
+// any (fopen fails), so EUC-TW can't be had there.
+var legacyLocales = []legacyLocale{
+	{"zh_CN.GB18030", "zh_CN", "GB18030", "GB18030", []string{"bash", "ksh"}},
+	{"zh_CN.GBK", "zh_CN", "GBK", "GBK", []string{"ksh"}},
+	{"zh_TW.BIG5", "zh_TW", "BIG5", "BIG5", []string{"ksh"}},
+	{"ja_JP.SJIS", "ja_JP", "SHIFT_JIS", "SJIS", []string{"ksh"}},
+	{"zh_TW.EUC-TW", "zh_TW", "EUC-TW", "", []string{"bash"}},
+}
+
+type legacyLocale struct {
+	name, source, charmap, macOS string
+	alters                       []string
+}
+
+// loaded reports whether `locale charmap` said this locale is in effect.
+func (l legacyLocale) loaded(said string) bool {
+	return said == l.charmap || (runtime.GOOS == "darwin" && l.macOS != "" && said == l.macOS)
+}
+
+// onCI reports whether a CI runner must have this locale, so that an image
+// without it can't drop the coverage unnoticed: every one on Linux, where
+// test.yml installs them with glibc's localedef, and the ones macOS ships.
+func (l legacyLocale) onCI() bool {
+	switch runtime.GOOS {
+	case "linux":
+		return true
+	case "darwin":
+		return l.macOS != ""
+	}
+	return false
 }
 
 // findLocale returns the LOCPATH under which locale name works: "" if it is
 // installed, else dir, after building it there with localedef (no root
 // needed). ok is false where neither works.
-func findLocale(t *testing.T, dir, name, source, charmap string) (locpath string, ok bool) {
+func findLocale(t *testing.T, dir string, loc legacyLocale) (locpath string, ok bool) {
 	t.Helper()
+	name, source, charmap := loc.name, loc.source, loc.charmap
 	tool, err := exec.LookPath("locale")
 	if err != nil {
 		return "", false
@@ -550,7 +579,7 @@ func findLocale(t *testing.T, dir, name, source, charmap string) (locpath string
 		cmd.Env = env
 		out, err := cmd.CombinedOutput()
 		said := strings.TrimSpace(string(out))
-		return err == nil && said == charmap, fmt.Sprintf("%q (%v)", said, err)
+		return err == nil && loc.loaded(said), fmt.Sprintf("%q (%v)", said, err)
 	}
 	if ok, _ := works(""); ok {
 		return "", true
@@ -581,11 +610,9 @@ func TestSSHRunner_LegacyLocales(t *testing.T) {
 	shs := shellsToTest([]string{"bash", "ksh", "dash", "zsh", "mksh", "posh", "busybox"}, "")
 	tested := 0
 	for _, loc := range legacyLocales {
-		locpath, ok := findLocale(t, dir, loc.name, loc.source, loc.charmap)
+		locpath, ok := findLocale(t, dir, loc)
 		if !ok {
-			// CI has localedef and glibc's sources: don't let a runner
-			// image without them drop this coverage unnoticed.
-			if ci := os.Getenv("CI"); ci != "" && ci != "false" {
+			if ci := os.Getenv("CI"); ci != "" && ci != "false" && loc.onCI() {
 				t.Errorf("%s: not installed, and localedef couldn't build it", loc.name)
 			} else {
 				t.Logf("%s: not installed, and localedef couldn't build it", loc.name)

@@ -115,7 +115,7 @@ describe('DiffPanel', () => {
       expect(btn).toBeDefined()
       await fireEvent.click(btn!)
       await settle() // content is read first
-      expect(mockEdit).toHaveBeenCalledWith('ch-A')
+      expect(mockEdit).toHaveBeenCalledWith('ch-A', false, {})
 
       // User navigates to B while edit is pending.
       await rerender(props({
@@ -225,7 +225,7 @@ describe('DiffPanel', () => {
       await fireEvent.click(headerBtn(container, 'Discard')!)
       await settle()
 
-      expect(mockRestore).toHaveBeenCalledWith('ch-A', ['a.go'])
+      expect(mockRestore).toHaveBeenCalledWith('ch-A', ['a.go'], {})
       expect(onfilesaved).toHaveBeenCalledOnce()
     })
 
@@ -1319,7 +1319,7 @@ describe('DiffPanel', () => {
 
       expect(mockEdit).not.toHaveBeenCalled()                 // @ untouched
       expect(mockFileWrite).not.toHaveBeenCalled()
-      expect(mockMergeResolve).toHaveBeenCalledWith('ch-A', 'a.go', 'OURS', { baseCommitId: 'co-A' })  // follows rewrites; guarded by what was read
+      expect(mockMergeResolve).toHaveBeenCalledWith('ch-A', 'a.go', 'OURS', { baseCommitId: 'co-A' }, {})  // follows rewrites; guarded by what was read
       expect(onfilesaved).toHaveBeenCalled()
     })
 
@@ -1336,7 +1336,7 @@ describe('DiffPanel', () => {
       await fireEvent.click(quickBtn(container, '◀ Ours')!)
       await settle()
 
-      expect(mockEdit).toHaveBeenCalledWith('ch-A')            // fallback moves @ ...
+      expect(mockEdit).toHaveBeenCalledWith('ch-A', false, {})            // fallback moves @ ...
       expect(mockFileWrite).toHaveBeenCalledWith('a.go', 'OURS', { expectChangeId: 'ch-A', baseCommitId: 'co-A' })
       expect(onfilesaved).toHaveBeenCalled()
       // ... and surfaces it — never silent.

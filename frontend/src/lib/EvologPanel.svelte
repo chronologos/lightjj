@@ -40,9 +40,11 @@
     e.preventDefault()
     cursor.moveTo(i)
     // Gate restore: i===0 is the current version (no-op); divergent change_id
-    // means restore --to change_id is ambiguous (which /N?). jj undo recovers
-    // from a fat-finger so no confirm gate — explicit wording is enough.
-    const canRestore = i > 0 && onrestoreversion && !selectedRevision?.commit.divergent
+    // means restore --to change_id is ambiguous (which /N?); a hidden row would
+    // come back as another copy of its change (App binds the target too, and
+    // the server refuses that). jj undo recovers from a fat-finger so no
+    // confirm gate — explicit wording is enough.
+    const canRestore = i > 0 && onrestoreversion && !selectedRevision?.commit.divergent && !selectedRevision?.commit.hidden
     oncontextmenu([
       { label: `Copy commit ID (${entry.commit_id})`, action: () => navigator.clipboard.writeText(entry.commit_id) },
       { separator: true },

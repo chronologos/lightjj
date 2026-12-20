@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -154,12 +155,23 @@ func TestLocalRunner_RunRaw_HonorsRepoDir(t *testing.T) {
 	// gh infers owner/repo from cwd. If RunRaw doesn't propagate RepoDir
 	// to cmd.Dir, gh runs wherever lightjj was started and returns PRs
 	// for the wrong repo (or none).
+	// The tool is this test binary, which prints its cwd (TestMain): a shell's
+	// pwd prints Git Bash's /tmp/... view of the directory on Windows.
 	dir := t.TempDir()
-	want, _ := filepath.EvalSymlinks(dir) // darwin: /var → /private/var
-	r := &LocalRunner{Binary: "jj", RepoDir: dir}
-	out, err := r.RunRaw(context.Background(), []string{"pwd", "-P"})
+	self, err := os.Executable()
 	require.NoError(t, err)
-	assert.Equal(t, want, string(out))
+	t.Setenv(argvDumpEnv, "1")
+	r := &LocalRunner{Binary: "jj", RepoDir: dir}
+	out, err := r.RunRaw(context.Background(), []string{self})
+	require.NoError(t, err)
+	ds := parseDumps(t, out)
+	require.Len(t, ds, 1)
+	// SameFile, not the names: darwin's TMPDIR is a symlink (/var → /private/var).
+	want, err := os.Stat(dir)
+	require.NoError(t, err)
+	got, err := os.Stat(ds[0].cwd)
+	require.NoError(t, err, "cwd %q", ds[0].cwd)
+	assert.True(t, os.SameFile(want, got), "ran in %q, want %q", ds[0].cwd, dir)
 }
 
 func TestLocalRunner_Run_TrimsTrailingNewlines(t *testing.T) {
@@ -185,7 +197,9 @@ func TestLocalRunner_ReadBytes_PreservesCRLF(t *testing.T) {
 	// \r — which CM6 normalizes to \n (phantom line) while JS split('\n')
 	// doesn't. ReadBytes must not touch it.
 	r := shRunner()
-	out, err := r.ReadBytes(context.Background(), []string{"-c", "printf 'line\r\n'"})
+	// printf makes the CR: a literal CR in the script is dropped by Git
+	// Bash's sh on Windows, which reads scripts as text.
+	out, err := r.ReadBytes(context.Background(), []string{"-c", `printf 'line\r\n'`})
 	require.NoError(t, err)
 	assert.Equal(t, "line\r\n", string(out))
 }
@@ -225,6 +239,9 @@ func TestLocalRunner_prependJJFlags(t *testing.T) {
 // duration of the test.
 func fakeJJOnPath(t *testing.T, script string) {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in jj is a shell script, which Windows won't run as jj")
+	}
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "jj"), []byte("#!/bin/sh\n"+script), 0o755))
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
