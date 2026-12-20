@@ -50,7 +50,8 @@ type CommandRunner interface {
 
 	// WriteFile writes content to relPath under the repo root. relPath is
 	// ASSUMED lexically-validated (the handler does `..`/`.jj`/absolute
-	// checks). Local does symlink-escape hardening + os.WriteFile; SSH
+	// checks). Local checks where the write really lands (no escape from
+	// the repo, no .git/.jj at any depth, by identity) + os.WriteFile; SSH
 	// pipes content to `cat` with stdout pointed at <path> under the repo
 	// — symlink checks are omitted in SSH mode (same trust boundary as
 	// having remote shell).

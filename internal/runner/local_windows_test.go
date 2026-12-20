@@ -1,0 +1,51 @@
+package runner
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"syscall"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func init() { otherNames = shortName }
+
+// shortName returns the other name Windows keeps for path, if it keeps one
+// that differs.
+func shortName(path string) []string {
+	long, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return nil
+	}
+	buf := make([]uint16, syscall.MAX_PATH)
+	n, err := syscall.GetShortPathName(long, &buf[0], uint32(len(buf)))
+	if err != nil || n == 0 || int(n) > len(buf) {
+		return nil
+	}
+	short := filepath.Base(syscall.UTF16ToString(buf[:n]))
+	if short == filepath.Base(path) {
+		return nil
+	}
+	return []string{short}
+}
+
+func TestLocalRunner_WriteFile_RefusesNamesThatAreNotFiles(t *testing.T) {
+	// A name with a colon is a stream inside another file, and NUL is a
+	// device. Neither is a working-copy file, and refusing one may leave
+	// nothing behind.
+	dir := t.TempDir()
+	mkdirs(t, dir, "plain")
+	r := &LocalRunner{RepoDir: dir}
+
+	for _, p := range []string{`plain\notes.txt:extra`, `plain\nul`, `nul`} {
+		err := r.WriteFile(context.Background(), p, []byte("x"))
+		require.Error(t, err, p)
+		assert.Contains(t, err.Error(), "invalid path")
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, "plain"))
+	require.NoError(t, err)
+	assert.Empty(t, entries)
+}

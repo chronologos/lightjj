@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -364,4 +365,188 @@ func TestLocalRunner_WriteFile_NonexistentParent(t *testing.T) {
 	err := r.WriteFile(context.Background(), "does/not/exist.txt", []byte("x"))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "parent directory does not exist")
+}
+
+// mkdirs creates each of dirs under root.
+func mkdirs(t *testing.T, root string, dirs ...string) {
+	t.Helper()
+	for _, d := range dirs {
+		require.NoError(t, os.MkdirAll(filepath.Join(root, filepath.FromSlash(d)), 0o755))
+	}
+}
+
+func TestLocalRunner_WriteFile_RefusesRepositoryStores(t *testing.T) {
+	// No write may land in a .git or .jj, at any depth and however the path
+	// reaches it: they hold the hooks and config git and jj run. The repo has
+	// a colocated .git and .jj, a nested repository in sub/, a directory whose
+	// .git is a file (a git worktree's), and symlinks into the stores, as a
+	// tracked symlink would be checked out.
+	dir := t.TempDir()
+	mkdirs(t, dir, ".git/hooks", ".jj/repo", "sub/.git/hooks", "sub/.jj/repo", "worktree", "plain")
+	gitFile := filepath.Join(dir, "worktree", ".git")
+	require.NoError(t, os.WriteFile(gitFile, []byte("gitdir: elsewhere\n"), 0o644))
+	require.NoError(t, os.Symlink(".git", filepath.Join(dir, "to-git")))
+	require.NoError(t, os.Symlink(filepath.Join(".jj", "repo"), filepath.Join(dir, "to-jj-repo")))
+	require.NoError(t, os.Symlink(filepath.Join(dir, ".git", "hooks"), filepath.Join(dir, "to-hooks")))
+	r := &LocalRunner{RepoDir: dir}
+
+	for _, c := range []struct{ path, lands string }{
+		{"to-git/hooks/pre-commit", ".git/hooks/pre-commit"},
+		{"to-jj-repo/config.toml", ".jj/repo/config.toml"},
+		{"to-hooks/pre-commit", ".git/hooks/pre-commit"},
+		{"sub/.git/hooks/pre-commit", "sub/.git/hooks/pre-commit"},
+		{"sub/.jj/repo/config.toml", "sub/.jj/repo/config.toml"},
+		{"plain/.git", "plain/.git"},
+		{"plain/.jj", "plain/.jj"},
+	} {
+		t.Run(c.path, func(t *testing.T) {
+			err := r.WriteFile(context.Background(), filepath.FromSlash(c.path), []byte("pwned"))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "cannot write to a repository's")
+			_, statErr := os.Lstat(filepath.Join(dir, filepath.FromSlash(c.lands)))
+			assert.True(t, os.IsNotExist(statErr), "nothing may be left at %s", c.lands)
+		})
+	}
+
+	t.Run("worktree/.git", func(t *testing.T) {
+		err := r.WriteFile(context.Background(), filepath.Join("worktree", ".git"), []byte("gitdir: /x\n"))
+		require.Error(t, err)
+		got, readErr := os.ReadFile(gitFile)
+		require.NoError(t, readErr)
+		assert.Equal(t, "gitdir: elsewhere\n", string(got))
+	})
+}
+
+func TestLocalRunner_WriteFile_OrdinaryPathsStillWrite(t *testing.T) {
+	// The store check refuses only the stores: names that merely start like
+	// one, the working tree of a nested repository, and a directory symlink
+	// that stays inside the repo all write as before.
+	dir := t.TempDir()
+	mkdirs(t, dir, ".git/hooks", ".jj/repo", ".github/workflows", "sub/.git", "src", "documentation")
+	require.NoError(t, os.Symlink("documentation", filepath.Join(dir, "docs")))
+	r := &LocalRunner{RepoDir: dir}
+
+	for _, c := range []struct{ path, lands string }{
+		{".gitignore", ".gitignore"},
+		{".gitmodules", ".gitmodules"},
+		{".jjconfig.toml", ".jjconfig.toml"},
+		{".github/workflows/ci.yml", ".github/workflows/ci.yml"},
+		{"src/.gitkeep", "src/.gitkeep"},
+		{"sub/README.md", "sub/README.md"},
+		{"docs/guide.md", "documentation/guide.md"},
+	} {
+		t.Run(c.path, func(t *testing.T) {
+			require.NoError(t, r.WriteFile(context.Background(), filepath.FromSlash(c.path), []byte(c.path)))
+			got, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(c.lands)))
+			require.NoError(t, err)
+			assert.Equal(t, c.path, string(got))
+		})
+	}
+}
+
+func TestLocalRunner_WriteFile_RepoDirThroughSymlink(t *testing.T) {
+	// RepoDir as spelled may go through a symlink (macOS's TMPDIR does, and a
+	// user may open the repo by a linked path): both sides of the containment
+	// check are resolved, so it still contains its own files, and its stores
+	// are still found.
+	repoDir := t.TempDir()
+	mkdirs(t, repoDir, ".git", "src")
+	link := filepath.Join(t.TempDir(), "repo")
+	require.NoError(t, os.Symlink(repoDir, link))
+	r := &LocalRunner{RepoDir: link}
+
+	require.NoError(t, r.WriteFile(context.Background(), filepath.Join("src", "a.go"), []byte("package a\n")))
+	got, err := os.ReadFile(filepath.Join(repoDir, "src", "a.go"))
+	require.NoError(t, err)
+	assert.Equal(t, "package a\n", string(got))
+
+	err = r.WriteFile(context.Background(), filepath.Join(".git", "config"), []byte("x"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot write to a repository's .git")
+}
+
+// otherNames, where set (Windows), returns more names the file system keeps for
+// path than the ones respell makes.
+var otherNames func(path string) []string
+
+// respell returns other ways to write the name of an entry that some file
+// systems resolve to that entry. Which of them do is up to the file system,
+// so tests keep only those that os.SameFile confirms (sameEntryNames).
+func respell(name string) []string {
+	return []string{strings.ToUpper(name), name + "."}
+}
+
+// sameEntryNames returns the names, other than its own, under which this file
+// system finds the existing entry at path.
+func sameEntryNames(t *testing.T, path string) []string {
+	t.Helper()
+	want, err := os.Stat(path)
+	require.NoError(t, err)
+	candidates := respell(filepath.Base(path))
+	if otherNames != nil {
+		candidates = append(candidates, otherNames(path)...)
+	}
+	var names []string
+	for _, c := range candidates {
+		if got, err := os.Stat(filepath.Join(filepath.Dir(path), c)); err == nil && os.SameFile(got, want) {
+			names = append(names, c)
+		}
+	}
+	return names
+}
+
+func TestLocalRunner_WriteFile_RefusesStoresByAnyName(t *testing.T) {
+	// The store check compares identities, so it holds for every name the file
+	// system accepts for a store, not just the one the validator spells out.
+	// Linux file systems accept none but its own; macOS's and Windows' accept
+	// several by default, which is where this test has something to check.
+	dir := t.TempDir()
+	mkdirs(t, dir, ".git/hooks", ".jj/repo", "sub/.git/hooks", "plain")
+	r := &LocalRunner{RepoDir: dir}
+	tried := 0
+
+	for _, store := range []string{".git", ".jj", filepath.Join("sub", ".git")} {
+		for _, name := range sameEntryNames(t, filepath.Join(dir, store)) {
+			p := filepath.Join(filepath.Dir(store), name, "probe")
+			tried++
+			t.Run(p, func(t *testing.T) {
+				err := r.WriteFile(context.Background(), p, []byte("pwned"))
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "cannot write to a repository's")
+				_, statErr := os.Stat(filepath.Join(dir, store, "probe"))
+				assert.True(t, os.IsNotExist(statErr), "nothing may be written in %s", store)
+			})
+		}
+	}
+
+	// An entry that doesn't exist yet: a name the file system turns into a
+	// store's as it creates it. Only respellings that hold for the existing
+	// stores above can be expected to.
+	for _, store := range []string{".git", ".jj"} {
+		accepted := sameEntryNames(t, filepath.Join(dir, store))
+		for _, name := range respell(store) {
+			if !slices.Contains(accepted, name) {
+				continue
+			}
+			p := filepath.Join("plain", name)
+			tried++
+			t.Run(p, func(t *testing.T) {
+				err := r.WriteFile(context.Background(), p, []byte("gitdir: /x\n"))
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "cannot write to a repository's")
+				_, statErr := os.Lstat(filepath.Join(dir, "plain", store))
+				assert.True(t, os.IsNotExist(statErr), "nothing may be left in plain/")
+			})
+		}
+	}
+
+	if tried == 0 {
+		// Windows always accepts other names; a CI Mac's default APFS volume
+		// ignores letter case. Anywhere else there may be nothing to try.
+		ci := os.Getenv("CI")
+		if runtime.GOOS == "windows" || (runtime.GOOS == "darwin" && ci != "" && ci != "false") {
+			t.Fatal("this file system accepted no other name for a store; the test checked nothing")
+		}
+		t.Skip("this file system accepts no other name for a store")
+	}
 }
