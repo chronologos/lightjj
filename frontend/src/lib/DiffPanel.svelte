@@ -267,7 +267,7 @@
   }
   // Set while a picker is mounted, nulled when it unmounts (Svelte's bind:this).
   let comparePicker: FileComparePicker | undefined = $state()
-  /** App's Escape fallback (handleEscapeStack): the picker closes itself on
+  /** App's Escape fallback (closeDiffLayer): the picker closes itself on
    *  Escape only while it holds focus, so after a click elsewhere in the diff
    *  nothing else would. False unless a picker is mounted: the path outlives
    *  the markup whenever another branch replaces the diff (⧉ Merge, the
@@ -560,15 +560,22 @@
 
   // The mounted composer, inline or popup (one at a time); nulled on unmount.
   let commentBubble: AnnotationBubble | undefined = $state()
-  /** App's Escape fallback (handleEscapeStack): the composer closes itself on
-   *  Escape only while it holds focus, and a click elsewhere (a graph row, the
-   *  diff text) moves focus out. Asks first when text was typed. False unless
-   *  a composer is open AND mounted — the open flag outlives the markup while
+  /** App's Escape fallback (closeDiffLayer for the inline composer,
+   *  closeUnfocusedModal for the popup): the composer closes itself on Escape
+   *  only while it holds focus, and a click elsewhere (a graph row, the diff
+   *  text) moves focus out. Asks first when text was typed. False unless a
+   *  composer is open AND mounted — the open flag outlives the markup while
    *  another branch replaces the diff. */
   export function closeCommentComposer(): boolean {
     if (!annBubble.open || !commentBubble) return false
     commentBubble.requestClose()
     return true
+  }
+  /** The composer is the popup, not an inline row: a dialog with a backdrop over
+   *  the whole app, so App counts it in anyModalOpen and no key reaches what is
+   *  behind it. Reactive (reads annBubble and composerInline). */
+  export function commentPopupOpen(): boolean {
+    return annBubble.open && !composerInline
   }
 
   function openAnnotationBubble(filePath: string, lineNum: number, lineContent: string, x: number, y: number, editingId?: string, side: DiffSide = 'new') {

@@ -31,7 +31,7 @@ import {
   setFixtures, defaultFixtures, mkRevision, setLogHandler, setEvologHandler, setMutationError, setApiDelay, setApiHandler, mkInfo, mkFileChange,
 } from './testutil/mock-api'
 import type { LogEntry } from './lib/api'
-import { waitFor } from './testutil/wait-for'
+import { waitFor, waitForFrame } from './testutil/wait-for'
 import { EditorView } from '@codemirror/view'
 import { ApiError } from './lib/api-error'
 import { config } from './lib/config.svelte'
@@ -1444,6 +1444,129 @@ describe('App unsaved edits', () => {
     })
   })
 
+  // Squash, split and Edit parents keep the diff on their source while the
+  // cursor sits elsewhere. Ending one moves the diff to the cursor, which
+  // unmounts the source's review comment and file editors. Enter (the refresh
+  // after the squash, split or rebase) and Escape (with no diff-panel layer
+  // open to close first) did that without asking, and Edit config from the
+  // palette cancelled the mode outright, leaving the next refresh to do it.
+  describe('leaving squash, split or Edit parents', () => {
+    const TWO = 'diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -1,2 +1,2 @@\n-a\n-c\n+bee\n+dee\n'
+    const ta = () => qs('.annotation-bubble textarea') as HTMLTextAreaElement | null
+    const line = (t: string) => [...document.querySelectorAll('.diff-line')].find(l => l.textContent?.includes(t))
+    const modeBadge = () => qs('.mode-badge')
+    const writes = () => calls.filter(c => ['squash', 'split', 'rebase'].includes(c.method)).map(c => c.method)
+    async function mountWithDiff() {
+      const f = defaultFixtures()
+      setFixtures({ diffs: { ...f.diffs, kwc: TWO }, files: { ...f.files, kwc: [mkFileChange({ path: 'x.ts' }), mkFileChange({ path: 'y.ts' })] } })
+      await mountApp()
+      await waitFor(() => line('bee') !== undefined)
+    }
+    async function enterMode(key: string) {
+      await press(key)
+      await waitFor(() => modeBadge() !== null)
+      await waitFor(() => line('bee') !== undefined)
+    }
+    // A comment typed on the source's diff, then focus leaves it (a click
+    // elsewhere), so Enter reaches the mode.
+    async function typeComment() {
+      await fireEvent.click(line('bee')!, { altKey: true })
+      await waitFor(() => ta() !== null)
+      await fireEvent.input(ta()!, { target: { value: 'half a thought' } })
+      ;(document.activeElement as HTMLElement | null)?.blur()
+    }
+    // Each mode set up so that Enter runs it with the cursor off the source.
+    const modes: [string, () => Promise<unknown>, string][] = [
+      ['squash into the parent', () => enterMode('S'), 'squash'],
+      ['split after a click on another row', async () => {
+        await enterMode('s')
+        await fireEvent.click(document.querySelectorAll('.file-select-row')[0]) // keep one file
+        await fireEvent.click(row(1))
+      }, 'split'],
+      ['Edit parents with a parent added', async () => {
+        await enterMode('M')
+        await press('j'); await press('j'); await press(' ')
+      }, 'rebase'],
+    ]
+
+    it.each(modes)('%s: Enter asks first; declining runs nothing and keeps the comment and the mode', async (_, setup) => {
+      await mountWithDiff()
+      await setup()
+      await typeComment()
+      await press('Enter')
+      await sleep(100)
+      expect(confirmSpy).toHaveBeenCalledTimes(1)
+      expect(confirmSpy).toHaveBeenCalledWith('Discard unsaved changes to the review comment?')
+      expect(writes()).toEqual([])
+      expect(ta()?.value).toBe('half a thought')
+      expect(modeBadge()).not.toBeNull()
+    })
+
+    it.each(modes)('%s: accepting runs it, then the diff follows the cursor', async (_, setup, method) => {
+      confirmSpy.mockReturnValue(true as never)
+      await mountWithDiff()
+      await setup()
+      await typeComment()
+      await press('Enter')
+      await waitFor(() => writes().length === 1)
+      expect(writes()).toEqual([method])
+      await waitFor(() => ta() === null)
+      expect(confirmSpy).toHaveBeenCalledTimes(1)
+    })
+
+    // Control: the split keeps its change, and the cursor stayed on it, so the
+    // diff doesn't move and there is nothing to ask about.
+    it('split with the cursor still on its source asks nothing and keeps the comment', async () => {
+      await mountWithDiff()
+      await enterMode('s')
+      await fireEvent.click(document.querySelectorAll('.file-select-row')[0])
+      await typeComment()
+      await press('Enter')
+      await waitFor(() => writes().length === 1)
+      await sleep(100)
+      expect(confirmSpy).not.toHaveBeenCalled()
+      expect(ta()?.value).toBe('half a thought')
+    })
+
+    it('Escape from squash with a changed file editor asks first; declining keeps both', async () => {
+      await openEditor()
+      ;(document.activeElement as HTMLElement | null)?.blur()
+      const el = cm()
+      await press('S')
+      await waitFor(() => modeBadge() !== null)
+      await press('Escape')
+      await sleep(100)
+      expect(confirmSpy).toHaveBeenCalledTimes(1)
+      expect(confirmSpy).toHaveBeenCalledWith('Discard unsaved changes to x.ts?')
+      expect(cm()).toBe(el)
+      expect(text()).toBe('MINE')
+      expect(modeBadge()).not.toBeNull()
+
+      confirmSpy.mockReturnValue(true as never)
+      await press('Escape')
+      await waitFor(() => modeBadge() === null)
+      await waitFor(() => cm() === null) // the diff went back to the cursor
+      expect(selectedEntry()).toBe('1')
+    })
+
+    it('Edit config from the palette leaves the squash and the comment in place', async () => {
+      await mountWithDiff()
+      await enterMode('S')
+      await typeComment()
+      await fireEvent.keyDown(document.body, { key: 'k', metaKey: true })
+      await waitFor(() => qs('.palette') !== null)
+      const input = qs('.palette-input') as HTMLInputElement
+      input.value = 'Edit config (JSON)'
+      await fireEvent.input(input)
+      await waitFor(() => qs('.palette-item') !== null)
+      await fireEvent.keyDown(input, { key: 'Enter' })
+      await waitFor(() => qs('.config-modal') !== null)
+      expect(modeBadge()).not.toBeNull()
+      expect(ta()?.value).toBe('half a thought')
+      expect(confirmSpy).not.toHaveBeenCalled()
+    })
+  })
+
   // The divergence panel takes the diff's place, so opening it unmounts every
   // editor there. All three ways in used to drop a dirty editor without asking.
   describe('opening the divergence panel', () => {
@@ -1629,6 +1752,9 @@ describe('App revset input', () => {
     giveDesc()
     const ta = () => qs('.desc-editor textarea')
     await waitFor(() => ta() !== null && document.activeElement === ta())
+    // focusDescEditor's rAF focus runs first: landing before it, its late
+    // .focus() would undo a wrong blur and the test would pass on main.
+    await waitForFrame()
     land()
     await sleep(30)
     expect(document.activeElement).toBe(ta())
@@ -2075,6 +2201,89 @@ describe('App Escape closes one layer', () => {
       await press('Escape')
       await waitFor(() => modeBadge() === null)
     })
+  })
+})
+
+// Where a line has no row for the inline composer (split view, a rendered
+// preview), the review comment opens as a popup with a backdrop over the whole
+// app. App didn't count it as a modal, so keys went to what was behind it:
+// Ctrl+F opened the diff search and took focus out of the comment, j moved to
+// another revision, and Enter ran a squash pending underneath.
+describe('App review comment popup', () => {
+  const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
+  const TWO = 'diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -1,2 +1,2 @@\n-a\n-c\n+bee\n+dee\n'
+  const bubble = () => qs('.annotation-bubble') as HTMLElement | null
+  const ta = () => (bubble()?.querySelector('textarea') ?? null) as HTMLTextAreaElement | null
+  const line = (t: string) => [...document.querySelectorAll('.diff-line')].find(l => l.textContent?.includes(t))
+  const modeBadge = () => qs('.mode-badge')
+  const writes = () => calls.filter(c => ['squash', 'split', 'rebase'].includes(c.method))
+  let confirmSpy: ReturnType<typeof vi.spyOn>
+  beforeEach(() => { confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false) as never })
+  afterEach(() => { confirmSpy.mockRestore(); config.splitView = false })
+
+  async function openPopup(modeKey?: string) {
+    config.splitView = true
+    const f = defaultFixtures()
+    setFixtures({ diffs: { ...f.diffs, kwc: TWO }, files: { ...f.files, kwc: [mkFileChange({ path: 'x.ts' })] } })
+    await mountApp()
+    await waitFor(() => line('bee') !== undefined)
+    if (modeKey) {
+      await press(modeKey)
+      await waitFor(() => modeBadge() !== null)
+      await waitFor(() => line('bee') !== undefined)
+    }
+    await fireEvent.click(line('bee')!, { altKey: true })
+    await waitFor(() => document.activeElement === ta() && ta() !== null)
+    expect(bubble()!.classList.contains('inline')).toBe(false) // the popup, not the inline row
+    await fireEvent.input(ta()!, { target: { value: 'half a thought' } })
+  }
+  // A click on the popup's header moves focus onto its body (tabindex=-1).
+  const focusBody = () => bubble()!.focus()
+
+  it('Ctrl+F in its text stays in the comment and is left to the browser', async () => {
+    await openPopup()
+    expect(await fireEvent.keyDown(ta()!, { key: 'f', ctrlKey: true })).toBe(true) // not preventDefault'ed
+    await sleep(50)
+    expect(qs('.search-input')).toBeNull()
+    expect(document.activeElement).toBe(ta())
+  })
+
+  it('j on its body moves nothing behind it', async () => {
+    await openPopup()
+    focusBody()
+    await fireEvent.keyDown(bubble()!, { key: 'j' })
+    await sleep(100)
+    expect(selectedEntry()).toBe('0')
+    expect(confirmSpy).not.toHaveBeenCalled()
+    expect(ta()?.value).toBe('half a thought')
+  })
+
+  it('Enter on its body does not run the squash beneath', async () => {
+    await openPopup('S')
+    focusBody()
+    await fireEvent.keyDown(bubble()!, { key: 'Enter' })
+    await sleep(100)
+    expect(writes()).toEqual([])
+    expect(confirmSpy).not.toHaveBeenCalled()
+    expect(ta()?.value).toBe('half a thought')
+    expect(modeBadge()).not.toBeNull()
+  })
+
+  // Control for the modal gate: once focus has left the popup, Escape still
+  // closes it (asking about the typed text) and only it.
+  it('Escape after focus left it asks, then closes the popup and not the squash beneath', async () => {
+    await openPopup('S')
+    ;(document.activeElement as HTMLElement | null)?.blur()
+    await press('Escape')
+    await sleep(50)
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    expect(ta()?.value).toBe('half a thought')
+    confirmSpy.mockReturnValue(true as never)
+    await press('Escape')
+    await waitFor(() => bubble() === null)
+    expect(modeBadge()).not.toBeNull() // one Escape, one layer
+    await press('Escape')
+    await waitFor(() => modeBadge() === null)
   })
 })
 
