@@ -222,6 +222,32 @@ describe('DivergencePanel — confirm flow', () => {
     expect(plan.rebaseSources).toEqual([])  // NOT in rebase — mutual exclusion
   })
 
+  // The review of #151, finding 2: "Abandon anyway" also moved the work on
+  // top of the listed commits (to trunk, here p) without the confirm saying so.
+  it('the confirm names what Abandon anyway moves, and where', async () => {
+    mockDivergence.mockResolvedValue([
+      ...withDescendant,
+      e({ change_id: 'W', commit_id: 'onTop', parent_commit_ids: ['desc', 'z'], parent_change_ids: ['D', 'Z'], divergent: false, description: 'more work' }),
+    ])
+    const h = handlers()
+    const { container } = render(DivergencePanel, { props: { changeId: 'X', ...h } })
+    await settle()
+    await fireEvent.click(container.querySelectorAll('.keep-btn')[1])
+    const carried = [...container.querySelectorAll('.confirm-carried')].map(el => el.textContent?.replace(/\s+/g, ' ').trim())
+    expect(carried).toEqual(['onTop more work → p, z'])
+    expect(container.querySelector('.confirm-overlay')?.textContent).toContain('Abandon anyway keeps the commit on top of them, moved onto what they sat on:')
+  })
+
+  it('the confirm names nothing more when nothing sits on them', async () => {
+    mockDivergence.mockResolvedValue(withDescendant)
+    const { container } = render(DivergencePanel, { props: { changeId: 'X', ...handlers() } })
+    await settle()
+    await fireEvent.click(container.querySelectorAll('.keep-btn')[1])
+    expect(container.querySelector('.confirm-overlay')).not.toBeNull()
+    expect(container.querySelector('.confirm-carried')).toBeNull()
+    expect(container.querySelector('.confirm-overlay')?.textContent).not.toContain('on top of them')
+  })
+
   // The review of #149, finding 2: an empty E (on x0) that only the
   // abandoned desc sits on is abandoned with it — patched into the asked-for
   // plan, E was still rebased onto the keeper and stayed there, empty.

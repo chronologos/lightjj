@@ -785,8 +785,10 @@
   // `undefined` when the button shouldn't render — DiffFileView's
   // `{#if ondiscard}` then hides it. Gates: single-rev only (multi-check
   // diff = which commit would we restore into?), mutable only (jj rejects
-  // restore on immutable; hide, don't invite the error).
-  let canMutateFiles = $derived(diffTarget?.kind === 'single' && !diffTarget.immutable)
+  // restore on immutable; hide, don't invite the error), visible only (a
+  // hidden row's commit id still names it, and `jj restore`/`jj edit`/
+  // `jj resolve` on it would bring it back as one more copy of the change).
+  let canMutateFiles = $derived(diffTarget?.kind === 'single' && !diffTarget.immutable && !diffTarget.hidden)
 
   function toggleSplitView() {
     splitView = !splitView

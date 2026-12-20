@@ -465,6 +465,7 @@
     withMutation,
     reload: async () => { await logSync.refresh() },
     getWorkingCopyChangeId: () => workingCopyEntry?.commit.change_id,
+    getWorkingCopyCommitId: () => workingCopyEntry?.commit.commit_id,
   })
 
   // File history overlay — right-click file → "View history". Null = closed.
@@ -2002,7 +2003,7 @@
   async function runMutation(
     fn: () => Promise<MutationResult>,
     successMsg: string,
-    opts?: { before?: () => void, after?: () => void },
+    opts?: { before?: () => void, after?: () => void, changedText?: string },
   ) {
     return withMutation(async () => {
       try {
@@ -2011,7 +2012,7 @@
         setMessage(mutationMessage(successMsg, result))
         opts?.after?.()
         await logSync.refresh()
-      } catch (e) { showChangedUnderneathError(e, { modeOpen: false }) }
+      } catch (e) { showChangedUnderneathError(e, { modeOpen: false, text: opts?.changedText }) }
     })
   }
 
@@ -2192,11 +2193,17 @@
    *  outside — is refused, and so is a target named by a commit_id that was
    *  rewritten since (a divergent row), which `jj restore --to` would bring
    *  back as one more copy of the change. The evolog reloads after every log
-   *  load, so the refusal's reload shows the list as it is now. */
+   *  load, so the refusal's reload shows the list as it is now. On the working
+   *  copy the refusal is a snapshot of edits the list didn't show yet, and it
+   *  repeats while something keeps writing there (a dev server, an agent), so
+   *  its message says that instead of "review it again". */
   function handleRestoreVersion(fromCommitId: string) {
     const { id: to, entries } = evolog.value
     if (!to || entries.length === 0) return
-    runMutation(() => api.restoreFrom(fromCommitId, to, { [to]: entries[0].commit_id }), `Restored version ${fromCommitId.slice(0, 8)}`)
+    const changedText = evologRevision?.commit.is_working_copy
+      ? 'Not restored — the working copy changed since its history was listed. The list now shows it as it is: restore again. If it keeps changing, stop whatever is writing to it first.'
+      : undefined
+    runMutation(() => api.restoreFrom(fromCommitId, to, { [to]: entries[0].commit_id }), `Restored version ${fromCommitId.slice(0, 8)}`, { changedText })
   }
 
   function handleOpenFile(path: string, line?: number) {
@@ -2905,10 +2912,10 @@
    *  Rebase mode closes before its request is sent, so by the answer another
    *  mode may be open, which isn't the rebase's to end: modeOpen false, as for
    *  every one-shot action. */
-  function showChangedUnderneathError(e: unknown, { modeOpen = true } = {}) {
+  function showChangedUnderneathError(e: unknown, { modeOpen = true, text = 'Cancelled — the revision changed underneath. Review it again.' }: { modeOpen?: boolean, text?: string } = {}) {
     if (apiErrorCode(e) !== 'revision_changed') return showError(e)
     if (modeOpen) cancelInlineModes()
-    setMessage({ kind: 'warning', text: 'Cancelled — the revision changed underneath. Review it again.' })
+    setMessage({ kind: 'warning', text })
     void logSync.refresh()
   }
 

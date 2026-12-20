@@ -1076,7 +1076,10 @@ export type DiffTarget =
   // divergent: a visible divergent row. Its changeId is then its commit_id
   // (effectiveId), which names that commit even once a rewrite has hidden it,
   // so a write on the target binds it (targetExpect).
-  | { kind: 'single'; commitId: string; changeId: string; isWorkingCopy: boolean; immutable: boolean; parentIds?: string[]; divergent?: boolean }
+  // hidden: a hidden row (a rewritten commit the revset names by id). Read-only
+  // like an immutable one: `jj restore`, `jj edit` or `jj resolve` on it would
+  // bring it back as one more copy of the change.
+  | { kind: 'single'; commitId: string; changeId: string; isWorkingCopy: boolean; immutable: boolean; parentIds?: string[]; divergent?: boolean; hidden?: boolean }
   | { kind: 'multi'; revset: string; commitIds: string[] }
 
 /** commitIdOperandsExpect for a single diff target: the diff panel's actions

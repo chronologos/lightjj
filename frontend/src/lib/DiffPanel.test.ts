@@ -175,6 +175,21 @@ describe('DiffPanel', () => {
     })
   })
 
+  // `jj restore`, `jj edit` and `jj resolve` on a hidden commit bring it back
+  // as one more copy of the change (jj 0.40 and 0.48): a hidden row is
+  // read-only, as an immutable one is.
+  it.each([false, true])('a hidden row offers no Edit, Discard or resolution (conflicted: %s)', async (conflict) => {
+    const files = [mkFile('a.go', conflict ? { conflict: true, conflict_sides: 2 } : {})]
+    const { container, rerender } = render(DiffPanel, { props: props({ changedFiles: files }) })
+    await settle()
+    const labels = () => [...container.querySelectorAll('.diff-file-header button')].map(b => b.textContent?.trim())
+    const writes = conflict ? ['◀ Ours', 'Theirs ▶', '⧉ Merge'] : ['Edit', 'Discard']
+    expect(labels()).toEqual(expect.arrayContaining(writes))
+    await rerender(props({ changedFiles: files, diffTarget: target('co-H', 'co-H', { hidden: true }) }))
+    await settle()
+    for (const w of writes) expect(labels()).not.toContain(w)
+  })
+
   describe('discardFile busy-guard — file-actions.svelte.ts editBusy hold', () => {
     // The race documented at discardFile in file-actions.svelte.ts: startEdit
     // releases the mutation lock after api.edit resolves, then awaits fileShow
