@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { config } from './config.svelte'
+  import { config, readConfigError } from './config.svelte'
   import type FileEditor from './FileEditor.svelte'
 
   interface Props {
@@ -59,7 +59,9 @@
         headers: { 'Content-Type': 'text/plain' },
         body: text,
       })
-      if (!res.ok) throw new Error(await res.text() || `HTTP ${res.status}`)
+      // The server's message, not its JSON: for a read-only config it names
+      // the file and where to make the change instead.
+      if (!res.ok) throw new Error((await readConfigError(res)).error)
       // Apply known keys to reactive state so theme/fontSize/etc take effect
       // immediately. The config save-effect then echoes to localStorage. Unknown
       // keys in `parsed` are ignored by applyPartial.

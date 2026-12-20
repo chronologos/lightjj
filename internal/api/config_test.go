@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -548,4 +549,109 @@ func TestHandleConfigSet_DuplicateKeySticks(t *testing.T) {
 	assert.Equal(t, "light", got["theme"])
 	data, _ := os.ReadFile(path)
 	assert.Contains(t, string(data), "// mine")
+}
+
+// seedReadOnlyLink links config.json to a file in a directory that can't be
+// written, the way home-manager links it into the Nix store. Returns the target.
+func seedReadOnlyLink(t *testing.T, path, content string) string {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("root writes anywhere; a read-only directory can't be tested as root")
+	}
+	store := filepath.Join(t.TempDir(), "store")
+	target := filepath.Join(store, "config.json")
+	seedConfig(t, target, content)
+	require.NoError(t, os.Chmod(target, 0o444))
+	require.NoError(t, os.Chmod(store, 0o555))
+	t.Cleanup(func() { os.Chmod(store, 0o755) })
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	require.NoError(t, os.Symlink(target, path))
+	return target
+}
+
+func decodeErrorBody(t *testing.T, w *httptest.ResponseRecorder) map[string]string {
+	t.Helper()
+	var resp map[string]string
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	return resp
+}
+
+// A save to a config.json linked into a read-only place says so — with a code
+// the frontend shows once, and the file the change has to go to — instead of a
+// 500 naming a random temp file. Both save endpoints; the link and its target
+// are left alone.
+func TestHandleConfigSet_ReadOnlyLinkReturns409(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		req  func() *http.Request
+	}{
+		{"typed", func() *http.Request { return jsonPost("/api/config", []byte(`{"theme":"light"}`)) }},
+		{"raw", func() *http.Request {
+			req := httptest.NewRequest("POST", "/api/config/raw", strings.NewReader(`{"theme":"light"}`))
+			req.Header.Set("Content-Type", "text/plain")
+			return req
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := withConfigDir(t)
+			target := seedReadOnlyLink(t, path, `{"theme":"dark"}`)
+			srv := NewServer(testutil.NewMockRunner(t), t.TempDir())
+
+			w := httptest.NewRecorder()
+			srv.Mux.ServeHTTP(w, tc.req())
+
+			assert.Equal(t, http.StatusConflict, w.Code)
+			resp := decodeErrorBody(t, w)
+			assert.Equal(t, codeConfigReadOnly, resp["code"])
+			assert.Contains(t, resp["error"], path+" links to "+target+", which is read-only")
+			assert.Contains(t, resp["error"], "home-manager")
+			assert.NotContains(t, resp["error"], ".tmp", "names the user's file, not the temp file")
+
+			data, err := os.ReadFile(target)
+			require.NoError(t, err)
+			assert.Equal(t, `{"theme":"dark"}`, string(data))
+			fi, err := os.Lstat(path)
+			require.NoError(t, err)
+			assert.NotZero(t, fi.Mode()&os.ModeSymlink)
+		})
+	}
+}
+
+// When the whole config directory is read-only (home-manager linked all of
+// ~/.config/lightjj), the lock file is what can't be written; that's the same
+// answer.
+func TestHandleConfigSet_ReadOnlyDirReturns409(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes anywhere; a read-only directory can't be tested as root")
+	}
+	path := withConfigDir(t)
+	seedConfig(t, path, `{"theme":"dark"}`)
+	require.NoError(t, os.Chmod(filepath.Dir(path), 0o555))
+	t.Cleanup(func() { os.Chmod(filepath.Dir(path), 0o755) })
+	srv := NewServer(testutil.NewMockRunner(t), t.TempDir())
+
+	w := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(w, jsonPost("/api/config", []byte(`{"theme":"light"}`)))
+
+	assert.Equal(t, http.StatusConflict, w.Code)
+	assert.Equal(t, codeConfigReadOnly, decodeErrorBody(t, w)["code"])
+}
+
+// A read-only home-manager config (plain JSON, so the JSONC migration wants it)
+// is left alone at startup without a warning or a fresh backup each launch.
+func TestMigrateConfigIfNeeded_ReadOnlyLinkIsQuiet(t *testing.T) {
+	path := withConfigDir(t)
+	target := seedReadOnlyLink(t, path, `{"theme":"dark","openTabs":[]}`)
+	var logBuf bytes.Buffer
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	MigrateConfigIfNeeded()
+	MigrateStateIfNeeded()
+
+	assert.Empty(t, logBuf.String())
+	assert.NoFileExists(t, path+".pre-jsonc.bak")
+	data, err := os.ReadFile(target)
+	require.NoError(t, err)
+	assert.Equal(t, `{"theme":"dark","openTabs":[]}`, string(data))
 }

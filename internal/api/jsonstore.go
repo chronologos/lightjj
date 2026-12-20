@@ -4,12 +4,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -275,23 +278,22 @@ func atomicWriteJSON(path string, v any) error {
 // A rename replaces whatever is at the name, so a symlink is resolved first and
 // the file it points to is rewritten in place of the link: a config.json linked
 // from a dotfiles repo must stay linked, not turn into a detached copy. The
-// rewritten file keeps its permission bits (CreateTemp makes 0600).
+// rewritten file keeps its permission bits (CreateTemp makes 0600). A target
+// whose directory refuses writes (a home-manager link into the Nix store) fails
+// with a *readOnlyError.
+//
+// The temp file is synced before the rename and the directory after it. Without
+// the first, a power cut soon after a save can leave the new name pointing at a
+// file whose data never reached the disk — an empty config.json, which reads as
+// a fresh install. Without the second, the rename itself can be lost.
 func atomicWriteFile(path string, data []byte) error {
-	path, err := resolveWriteTarget(path)
-	if err != nil {
-		return err
-	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".lightjj-*.tmp")
+	tmp, target, err := createTempBeside(path)
 	if err != nil {
 		return err
 	}
 	tmpPath := tmp.Name()
 	defer os.Remove(tmpPath)
-	if fi, err := os.Stat(path); err == nil {
+	if fi, err := os.Stat(target); err == nil {
 		if err := tmp.Chmod(fi.Mode().Perm()); err != nil {
 			tmp.Close()
 			return err
@@ -301,10 +303,101 @@ func atomicWriteFile(path string, data []byte) error {
 		tmp.Close()
 		return err
 	}
+	if err := syncFile(tmp); err != nil {
+		tmp.Close()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpPath, path)
+	if err := os.Rename(tmpPath, target); err != nil {
+		return err
+	}
+	syncDir(filepath.Dir(target))
+	return nil
+}
+
+// syncFile is (*os.File).Sync; a var so tests can see when atomicWriteFile syncs.
+var syncFile = (*os.File).Sync
+
+// syncDir makes a rename in dir durable. Best-effort: the rename has already
+// happened, so the write is reported as done either way. Windows has no
+// directory fsync (NTFS journals the rename itself), so it is skipped there.
+func syncDir(dir string) {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	defer d.Close()
+	_ = syncFile(d)
+}
+
+// createTempBeside creates the temp file a write to path goes through, in the
+// directory of path's write target (resolveWriteTarget), so the rename that
+// replaces the target stays on one filesystem. It returns the temp file and the
+// target.
+func createTempBeside(path string) (*os.File, string, error) {
+	target, err := resolveWriteTarget(path)
+	if err != nil {
+		return nil, "", err
+	}
+	dir := filepath.Dir(target)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, "", readOnly(target, err)
+	}
+	tmp, err := os.CreateTemp(dir, ".lightjj-*.tmp")
+	if err != nil {
+		return nil, "", readOnly(target, err)
+	}
+	return tmp, target, nil
+}
+
+// checkWritable reports, as atomicWriteFile would, whether path can be
+// replaced: nil, or the error the write would fail with (a *readOnlyError for
+// a read-only location). It writes nothing.
+func checkWritable(path string) error {
+	tmp, _, err := createTempBeside(path)
+	if err != nil {
+		return err
+	}
+	tmp.Close()
+	return os.Remove(tmp.Name())
+}
+
+// readOnlyError is a write refused because the place a file lives can't be
+// written: a config.json that home-manager links into the read-only Nix store,
+// a read-only mount, a directory without write permission. The file can still
+// be read; changing it has to happen wherever it is managed.
+type readOnlyError struct {
+	path string // the file that couldn't be written (the link's target, for a link)
+	err  error  // the OS's reason: permission denied, read-only file system
+}
+
+func (e *readOnlyError) Error() string { return fmt.Sprintf("%s is read-only (%v)", e.path, e.err) }
+func (e *readOnlyError) Unwrap() error { return e.err }
+
+func isReadOnly(err error) bool {
+	var ro *readOnlyError
+	return errors.As(err, &ro)
+}
+
+// readOnly returns err as a *readOnlyError for path when the OS refused the
+// write for lack of permission or a read-only filesystem, and err unchanged
+// otherwise. The reason is kept without the OS error's own path, which names a
+// temp or lock file rather than the file the user knows.
+func readOnly(path string, err error) error {
+	if !errors.Is(err, fs.ErrPermission) && !errors.Is(err, syscall.EROFS) {
+		return err
+	}
+	reason := err
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		reason = pe.Err
+	}
+	return &readOnlyError{path: path, err: reason}
 }
 
 // resolveWriteTarget returns the file a write to path should replace: path

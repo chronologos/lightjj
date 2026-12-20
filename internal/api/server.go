@@ -359,9 +359,19 @@ func (s *Server) writeJSON(w http.ResponseWriter, r *http.Request, status int, v
 // writeJSONError writes an error response without fetching op-id (errors should be cheap).
 // Package-level so TabManager and package-level handlers (config) can use it.
 func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	writeJSONErrorCode(w, status, "", msg)
+}
+
+// writeJSONErrorCode is writeJSONError with a "code" the client branches on
+// (apiErrorCode in api.ts) instead of the message text. An empty code is left out.
+func writeJSONErrorCode(w http.ResponseWriter, status int, code, msg string) {
+	body := map[string]string{"error": msg}
+	if code != "" {
+		body["code"] = code
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	if err := json.NewEncoder(w).Encode(map[string]string{"error": msg}); err != nil {
+	if err := json.NewEncoder(w).Encode(body); err != nil {
 		log.Printf("writeJSONError encode error: %v", err)
 	}
 }
@@ -378,9 +388,7 @@ func (s *Server) writeConflict(w http.ResponseWriter, code, msg string) {
 	if op := s.getOpId(); op != "" {
 		w.Header().Set("X-JJ-Op-Id", op)
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusConflict)
-	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg, "code": code})
+	writeJSONErrorCode(w, http.StatusConflict, code, msg)
 }
 
 // refreshOpId fetches the current op-id, caches it, and returns it.
