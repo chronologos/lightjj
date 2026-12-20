@@ -588,7 +588,7 @@ func TestHandleWorkspaceAddFromSecondaryWorkspace(t *testing.T) {
 	// Issue #15: adding a workspace while a SECONDARY workspace tab is active
 	// must base the new dir on the DEFAULT workspace, not the current one —
 	// otherwise suffixes compound (repo-withclaude-withcodex).
-	parent := t.TempDir()
+	parent := physicalTempDir(t)
 	primary := filepath.Join(parent, "repo")
 	require.NoError(t, os.MkdirAll(filepath.Join(primary, ".jj", "repo"), 0o755))
 
