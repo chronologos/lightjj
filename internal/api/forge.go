@@ -70,7 +70,8 @@ type listedPR struct {
 // prListArgs builds the CLI invocation listing open requests. The explicit
 // repo lets the CLI skip git-dir discovery, so this works from secondary
 // workspaces (no .git/) and any cwd. f comes from the remote list, never from
-// a request (it flows to a remote shell via SSHRunner.wrapRaw).
+// a request: it becomes arguments of the CLI, which RunRaw runs on the remote
+// host in SSH mode.
 //
 // Two shapes, both issued per fetch (see handlePullRequests): mine=true is
 // `--author @me` — guaranteed to include the user's own PRs even on repos with

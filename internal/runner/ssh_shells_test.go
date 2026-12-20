@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/chronologos/lightjj/internal/jj"
 	"github.com/stretchr/testify/assert"
@@ -149,6 +151,10 @@ func newRemote(t *testing.T, loginShell, innerSh string) *remote {
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
 	t.Setenv(argvDumpEnv, "1")
+	// The stand-in remote starts this test binary as jj for every command. A
+	// race-enabled binary sleeps a second on exit by default, which takes
+	// `go test -race` on this package past its 10-minute timeout.
+	t.Setenv("GORACE", strings.TrimSpace(os.Getenv("GORACE")+" atexit_sleep_ms=0"))
 	t.Setenv("LIGHTJJ_LOGIN_SHELL", loginShell)
 	t.Setenv("LIGHTJJ_SSH_LOG", filepath.Join(root, "ssh.log"))
 	t.Setenv("LIGHTJJ_SSH_FAIL", "")
@@ -215,8 +221,8 @@ func exercise(t *testing.T, rm *remote) {
 	runJJ(words)
 	assert.Equal(t, 1+len(words)+1, rm.calls(t), "the login shell is checked once, before the first command")
 
-	// Each injection word right after a word that ends in a byte above 0x80
-	// and a digit or quote, and before another.
+	// Each injection word between two localeWords, which put a byte above
+	// 0x80 next to a digit, a quote or a backslash.
 	var mixed []string
 	for i, w := range inject {
 		mixed = append(mixed, localeWords[i%len(localeWords)], w)
@@ -396,17 +402,33 @@ func TestSSHRunner_RefusesShellThatChangesTheCommand(t *testing.T) {
 
 func TestSSHRunner_RefusesShellThatCannotRunIt(t *testing.T) {
 	// A login shell that fails the check outright (no sh, no -c): its own
-	// error is passed on.
+	// error is passed on, as a refusal, which main.go exits on at startup.
 	rm := newRemote(t, mangle(t, `echo "'sh' is not recognized as a command" >&2; exit 1`), "")
 	err := refused(t, rm)
+	assert.ErrorIs(t, err, ErrRemoteRefused)
 	assert.NotErrorIs(t, err, ErrLoginShell)
-	assert.Contains(t, err.Error(), "'sh' is not recognized")
+	assert.Contains(t, err.Error(), "exit code 1: 'sh' is not recognized")
+}
+
+func TestSSHRunner_RefusesRemoteWithoutSh(t *testing.T) {
+	// The login shell runs, but finds no sh (an rbash PATH or a ForceCommand
+	// gate fails the same way): a refusal, not a lost connection.
+	sh, err := exec.LookPath("sh")
+	require.NoError(t, err)
+	rm := newRemote(t, sh, "")
+	empty := t.TempDir()
+	t.Setenv("PATH", empty) // the stand-in ssh starts the login shell by its full path
+	err = refused(t, rm)
+	assert.ErrorIs(t, err, ErrRemoteRefused)
+	assert.Contains(t, err.Error(), "exit code 127")
 }
 
 func TestSSHRunner_RefusesXonsh(t *testing.T) {
 	// xonsh decodes Python escapes inside quotes, so sh would get the
 	// decoded text. Its refusal also shows the check is harmless there: the
-	// probe's backquote comes first, and sh won't parse an unclosed one.
+	// decoded probe puts raw quotes, parentheses and backquotes inside the
+	// trampoline's "$(printf "…")", and sh stops at a syntax error before
+	// running anything (see probeWords).
 	p, err := exec.LookPath("xonsh")
 	if err != nil {
 		t.Skip("xonsh not installed")
@@ -422,13 +444,59 @@ func TestSSHRunner_RetriesCheckAfterConnectionFailure(t *testing.T) {
 	_, err = rm.r.Run(context.Background(), []string{"log"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "Connection refused")
-	assert.False(t, errors.Is(err, ErrLoginShell))
+	assert.NotErrorIs(t, err, ErrLoginShell)
+	assert.NotErrorIs(t, err, ErrRemoteRefused, "ssh's own 255 is a lost connection")
 
 	t.Setenv("LIGHTJJ_SSH_FAIL", "")
 	out, err := rm.r.Run(context.Background(), []string{"log"})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"-R", rm.repo, jjNoWrap, "log"}, parseDumps(t, out)[0].args)
 	assert.Equal(t, 3, rm.calls(t), "failed check, check again, command")
+}
+
+func TestSSHRunner_TimeoutIsNotARefusal(t *testing.T) {
+	// A check that runs out of time is a lost connection, not the remote's
+	// answer, wherever the killed process's exit status comes from.
+	rm := newRemote(t, mangle(t, "exec sleep 5"), "")
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_, err := rm.r.Run(ctx, []string{"log"})
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrRemoteRefused)
+	assert.NotErrorIs(t, err, ErrLoginShell)
+}
+
+func TestSSHRunner_ForRepoSharesTheCheck(t *testing.T) {
+	// Tabs on one host share one check: once any runner's has passed, the
+	// others skip it, and none skips it before then.
+	sh, err := exec.LookPath("sh")
+	require.NoError(t, err)
+	rm := newRemote(t, sh, "")
+	other := filepath.Join(t.TempDir(), "other repo")
+	tab := rm.r.ForRepo(other)
+	ctx := context.Background()
+
+	t.Setenv("LIGHTJJ_SSH_FAIL", "1")
+	_, err = rm.r.Run(ctx, []string{"log"})
+	require.Error(t, err)
+	_, err = tab.Run(ctx, []string{"log"})
+	require.Error(t, err)
+	assert.Equal(t, 2, rm.calls(t), "a failed check is shared with no one")
+
+	t.Setenv("LIGHTJJ_SSH_FAIL", "")
+	out, err := tab.Run(ctx, []string{"log"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"-R", other, jjNoWrap, "log"}, parseDumps(t, out)[0].args)
+	assert.Equal(t, 4, rm.calls(t), "check, then the tab's command")
+
+	out, err = rm.r.Run(ctx, []string{"log"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"-R", rm.repo, jjNoWrap, "log"}, parseDumps(t, out)[0].args)
+	assert.Equal(t, 5, rm.calls(t), "the tab's check counts for the first runner")
+	newTab := rm.r.ForRepo(other)
+	_, err = newTab.Run(ctx, []string{"log"})
+	require.NoError(t, err)
+	assert.Equal(t, 6, rm.calls(t), "and for a tab opened after it")
 }
 
 func TestSSHRunner_NULIsRefused(t *testing.T) {
@@ -443,12 +511,18 @@ func TestSSHRunner_NULIsRefused(t *testing.T) {
 }
 
 // legacyLocales are multibyte locales in which a byte above 0x80 can take the
-// byte after it, a quote or a backslash, into one character.
-var legacyLocales = []struct{ name, source, charmap string }{
-	{"zh_CN.GB18030", "zh_CN", "GB18030"},
-	{"zh_CN.GBK", "zh_CN", "GBK"},
-	{"zh_TW.BIG5", "zh_TW", "BIG5"},
-	{"ja_JP.SJIS", "ja_JP", "SHIFT_JIS"},
+// byte after it, a quote or a backslash, into one character. alters names the
+// shells that change words there when they read a script in the locale
+// (glibc's locales; other platforms' may differ).
+var legacyLocales = []struct {
+	name, source, charmap string
+	alters                []string
+}{
+	{"zh_CN.GB18030", "zh_CN", "GB18030", []string{"bash", "ksh"}},
+	{"zh_CN.GBK", "zh_CN", "GBK", []string{"ksh"}},
+	{"zh_TW.BIG5", "zh_TW", "BIG5", []string{"ksh"}},
+	{"ja_JP.SJIS", "ja_JP", "SHIFT_JIS", []string{"ksh"}},
+	{"zh_TW.EUC-TW", "zh_TW", "EUC-TW", []string{"bash"}},
 }
 
 // findLocale returns the LOCPATH under which locale name works: "" if it is
@@ -460,7 +534,8 @@ func findLocale(t *testing.T, dir, name, source, charmap string) (locpath string
 	if err != nil {
 		return "", false
 	}
-	works := func(locpath string) bool {
+	// works reports whether the locale loads, and what `locale charmap` said.
+	works := func(locpath string) (bool, string) {
 		var env []string
 		for _, kv := range os.Environ() {
 			if !strings.HasPrefix(kv, "LOCPATH=") && !strings.HasPrefix(kv, "LC_ALL=") {
@@ -473,25 +548,28 @@ func findLocale(t *testing.T, dir, name, source, charmap string) (locpath string
 		}
 		cmd := exec.Command(tool, "charmap")
 		cmd.Env = env
-		out, err := cmd.Output()
-		return err == nil && strings.TrimSpace(string(out)) == charmap
+		out, err := cmd.CombinedOutput()
+		said := strings.TrimSpace(string(out))
+		return err == nil && said == charmap, fmt.Sprintf("%q (%v)", said, err)
 	}
-	if works("") {
+	if ok, _ := works(""); ok {
 		return "", true
 	}
 	if def, err := exec.LookPath("localedef"); err == nil {
 		// Exit status 1 is only warnings (Shift_JIS's yen sign); check the result instead.
-		_ = exec.Command(def, "-i", source, "-f", charmap, filepath.Join(dir, name)).Run()
-		if works(dir) {
+		out, _ := exec.Command(def, "-i", source, "-f", charmap, filepath.Join(dir, name)).CombinedOutput()
+		ok, said := works(dir)
+		if ok {
 			return dir, true
 		}
+		t.Logf("localedef -i %s -f %s: %s; then locale charmap: %s", source, charmap, bytes.TrimSpace(out), said)
 	}
 	return "", false
 }
 
 // TestSSHRunner_LegacyLocales runs the exercise with the remote's shells in
-// those locales. bash merges words there in GB18030 and ksh93 in all four
-// when they read the script in the locale; sh reads it in the C locale, so
+// those locales. bash and ksh93 change words in some of them when they read
+// the script in the locale (alters); sh reads it in the C locale, so
 // every sh must deliver every argument exactly, and the command must still
 // get the caller's locale.
 func TestSSHRunner_LegacyLocales(t *testing.T) {
@@ -505,7 +583,13 @@ func TestSSHRunner_LegacyLocales(t *testing.T) {
 	for _, loc := range legacyLocales {
 		locpath, ok := findLocale(t, dir, loc.name, loc.source, loc.charmap)
 		if !ok {
-			t.Logf("%s: not installed, and localedef couldn't build it", loc.name)
+			// CI has localedef and glibc's sources: don't let a runner
+			// image without them drop this coverage unnoticed.
+			if ci := os.Getenv("CI"); ci != "" && ci != "false" {
+				t.Errorf("%s: not installed, and localedef couldn't build it", loc.name)
+			} else {
+				t.Logf("%s: not installed, and localedef couldn't build it", loc.name)
+			}
 			continue
 		}
 		setLocale := func(t *testing.T, lcAll bool) {
@@ -541,11 +625,10 @@ func TestSSHRunner_LegacyLocales(t *testing.T) {
 		// An sh that ignored the trampoline's LC_ALL=C would read the script
 		// in the locale. The check must refuse it rather than let a command
 		// through altered: a login shell that drops the assignment stands in
-		// for one, in front of the two that alter words without it (glibc's
-		// locales; other platforms' may differ).
-		for _, name := range []string{"bash", "ksh"} {
+		// for one, in front of the shells that alter words without it.
+		for _, name := range loc.alters {
 			sh, ok := shs[name]
-			if !ok || runtime.GOOS != "linux" || name == "bash" && loc.charmap != "GB18030" {
+			if !ok || runtime.GOOS != "linux" {
 				continue
 			}
 			t.Run(loc.name+"/without the C locale/"+name, func(t *testing.T) {

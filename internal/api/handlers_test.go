@@ -3781,8 +3781,9 @@ func TestHandleFileWrite(t *testing.T) {
 	})
 
 	// SSH mode (RepoDir == "") now works — handler delegates to
-	// Runner.WriteFile, which SSHRunner implements via `cat > path` over
-	// stdin. Regression pin for the "file writing is not supported" error.
+	// Runner.WriteFile, which SSHRunner implements by piping stdin to `cat`
+	// with stdout pointed at the path. Regression pin for the "file writing
+	// is not supported" error.
 	t.Run("ssh mode succeeds (no RepoDir guard)", func(t *testing.T) {
 		srv := newFileWriteSrv(t, "") // empty RepoDir = SSH mode
 
