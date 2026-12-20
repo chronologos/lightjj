@@ -99,8 +99,8 @@ func TestBuilders_AcceptedByInstalledJJ(t *testing.T) {
 		"RevisionMeta":           {RevisionMeta("@"), RevisionMeta(chg)},
 		"FileList":               {FileList("@"), FileList(cmt)},
 		"ResolveCommitId":        {ResolveCommitId("@"), ResolveCommitId(chg)},
-		"Identity":               {Identity("@"), Identity(cmt)},
 		"SnapshotIdentity":       {SnapshotIdentity("@"), SnapshotIdentity(chg)},
+		"ExpectedIdentities":     {ExpectedIdentities([]Expectation{{"@", cmt}, {chg, cmt}, {cmt, cmt}})},
 	}
 
 	for _, name := range builderNames(t) {

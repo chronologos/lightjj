@@ -45,9 +45,9 @@ func TestBuilders_IdShadowedByTagAndBookmark(t *testing.T) {
 
 	runArgs := func(args jj.CommandArgs) string { return run(args...) }
 	for _, id := range []string{chg, cmt, fullChg, fullCmt} {
-		got, ok := jj.ParseIdentity(runArgs(jj.Identity(id)))
+		got, ok := jj.ParseIdentity(runArgs(jj.SnapshotIdentity(id)))
 		require.True(t, ok, id)
-		assert.Equal(t, cmt, got.CommitId, "Identity(%s)", id)
+		assert.Equal(t, cmt, got.CommitId, "SnapshotIdentity(%s)", id)
 		assert.Equal(t, "target\n", runArgs(jj.FileShow(id, "f", false)), "FileShow(%s)", id)
 		assert.Equal(t, "target\n", runArgs(jj.GetDescription(id)), "GetDescription(%s)", id)
 		diff := runArgs(jj.Diff(id, "", "never"))

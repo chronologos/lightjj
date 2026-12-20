@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -2034,7 +2035,7 @@ func TestIntegration_FileWritePreconditions(t *testing.T) {
 		jjExec("commit", "-m", "base")
 		writeFile(t, r.RepoDir, "f.txt", "two\n")
 		jjExec("util", "snapshot")
-		id, ok := jj.ParseIdentity(jjExec(jj.Identity("@")...))
+		id, ok := jj.ParseIdentity(jjExec(jj.SnapshotIdentity("@")...))
 		require.True(t, ok)
 		return NewServer(r, ""), r.RepoDir, jjExec, id
 	}
@@ -2109,7 +2110,7 @@ func TestIntegration_DescriptionBase(t *testing.T) {
 	setup := func(t *testing.T) (*Server, string, func(...string) string, string) {
 		r, jjExec := jjTestRepo(t)
 		jjExec("describe", "-m", "opened with")
-		id, ok := jj.ParseIdentity(jjExec(jj.Identity("@")...))
+		id, ok := jj.ParseIdentity(jjExec(jj.SnapshotIdentity("@")...))
 		require.True(t, ok)
 		return NewServer(r, ""), r.RepoDir, jjExec, id.CommitId
 	}
@@ -2175,7 +2176,7 @@ func TestIntegration_ExpectHeader(t *testing.T) {
 	writeFile(t, r.RepoDir, "b.txt", "b\n")
 	jjExec("util", "snapshot")
 	srv := NewServer(r, "")
-	seen, ok := jj.ParseIdentity(jjExec(jj.Identity("@")...))
+	seen, ok := jj.ParseIdentity(jjExec(jj.SnapshotIdentity("@")...))
 	require.True(t, ok)
 	expect := seen.ChangeId + "=" + seen.CommitId
 
@@ -2185,17 +2186,178 @@ func TestIntegration_ExpectHeader(t *testing.T) {
 	assert.Equal(t, http.StatusConflict, w.Code)
 	assert.Contains(t, w.Body.String(), codeRevisionChanged)
 	assert.NotEmpty(t, w.Header().Get("X-JJ-Op-Id"), "tells the client to reload")
-	now, _ := jj.ParseIdentity(jjExec(jj.Identity("@")...))
+	now, _ := jj.ParseIdentity(jjExec(jj.SnapshotIdentity("@")...))
 	assert.Equal(t, seen.ChangeId, now.ChangeId, "nothing was split")
 
 	// The superseded commit id still resolves — as a hidden commit.
 	assert.Equal(t, http.StatusConflict, post(srv, seen.CommitId+"="+seen.CommitId, "a.txt").Code)
+	// The commit as the log showed it, whole: a prefix of it is not what was seen.
+	// (Before the split below, which rewrites @: after it, any stale entry is refused.)
+	assert.Equal(t, http.StatusConflict, post(srv, now.ChangeId+"="+now.CommitId[:4], "a.txt").Code)
 	// Looked at what's there now → goes through.
 	assert.Equal(t, http.StatusOK, post(srv, now.ChangeId+"="+now.CommitId, "a.txt").Code)
-	// Malformed or revset-shaped → 400, nothing runs.
-	for _, bad := range []string{"@=" + now.CommitId, "all()=abc", "abc", strings.Repeat("a=b,", 40)} {
+	// Malformed, revset-shaped or more than the log ever serves → 400, nothing runs.
+	over := strings.TrimSuffix(strings.Repeat(now.ChangeId+"="+now.CommitId+",", maxExpect+1), ",")
+	long := strings.Repeat("k", 64) + "=" + strings.Repeat("a", 64) + ","
+	for _, bad := range []string{"@=" + now.CommitId, "all()=abc", "abc", "a=b,", over, strings.Repeat(long, 300)} {
 		assert.Equal(t, http.StatusBadRequest, post(srv, bad, "a.txt").Code, bad)
 	}
+}
+
+// A squash of many revisions sends one entry per source. Every entry is checked
+// (one jj call, not one per entry), well past the 32 the header once took: a
+// source rewritten anywhere in the list refuses the whole squash.
+func TestIntegration_ExpectHeaderManyRevisions(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+	const n = 40
+	for i := range n {
+		writeFile(t, r.RepoDir, fmt.Sprintf("f%d.txt", i), "x\n")
+		jjExec("commit", "-m", fmt.Sprintf("c%d", i))
+	}
+	srv := NewServer(r, "")
+	rows := getLogRows(t, srv, "revset="+url.QueryEscape("mutable() & ~@"))
+	require.Len(t, rows, n)
+	var sources, expect []string
+	for _, row := range rows {
+		sources = append(sources, row.Commit.ChangeId)
+		expect = append(expect, row.Commit.ChangeId+"="+row.Commit.CommitId)
+	}
+	post2 := func(header string, revs []string, dest string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(squashRequest{Revisions: revs, Destination: dest})
+		req := httptest.NewRequest("POST", "/api/squash", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(expectHeader, header)
+		w := httptest.NewRecorder()
+		srv.Mux.ServeHTTP(w, req)
+		return w
+	}
+	post := func(dest string) *httptest.ResponseRecorder {
+		return post2(strings.Join(expect[1:], ","), sources[1:], dest)
+	}
+	files := func(rev string) string {
+		return jjExec("log", "--no-graph", "--ignore-working-copy", "-r", rev, "-T", `self.diff().files().map(|f| f.path()).join(" ")`)
+	}
+	oldest := sources[n-1]
+
+	// Only the last entry is stale: it names another source's commit.
+	last := expect[n-1]
+	expect[n-1] = oldest + "=" + rows[n-2].Commit.CommitId
+	w := post(sources[0])
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	expect[n-1] = last
+	// Up to the cap, all of one request is checked, a command line's worth of
+	// entries per jj call: a stale entry in the last call refuses it too.
+	full := strings.TrimSuffix(strings.Repeat(expect[1]+",", maxExpect), ",")
+	staleLast := strings.TrimSuffix(full, expect[1]) + sources[1] + "=" + rows[2].Commit.CommitId
+	rev, cmt, _ := strings.Cut(expect[1], "=")
+	require.Greater(t, len(jj.BatchExpectations(slices.Repeat([]jj.Expectation{{Rev: rev, CommitId: cmt}}, maxExpect), jj.ExpectRevsetBudget)), 1, "the cap takes more than one jj call")
+	w = post2(staleLast, sources[1:2], sources[0])
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	w = post2(full, sources[1:2], sources[0])
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	rows = getLogRows(t, srv, "revset="+url.QueryEscape("mutable() & ~@"))
+	require.Len(t, rows, n-1, "that squash ran")
+	sources, expect = sources[:0], expect[:0]
+	for _, row := range rows {
+		sources = append(sources, row.Commit.ChangeId)
+		expect = append(expect, row.Commit.ChangeId+"="+row.Commit.CommitId)
+	}
+	oldest = sources[len(sources)-1]
+
+	// The oldest source is rewritten outside after the user looked.
+	jjExec("describe", "-r", jj.PinRevision(oldest), "-m", "rewritten outside")
+	w = post(sources[0])
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), codeRevisionChanged)
+	assert.Contains(t, w.Body.String(), fmt.Sprintf("one of %d revisions", len(sources)-1))
+	assert.Equal(t, "f38.txt f39.txt", files(jj.PinRevision(sources[0])), "nothing more was squashed")
+
+	// Looked again: all entries hold, and the squash goes through.
+	rows = getLogRows(t, srv, "revset="+url.QueryEscape("mutable() & ~@"))
+	expect = expect[:0]
+	for _, row := range rows {
+		expect = append(expect, row.Commit.ChangeId+"="+row.Commit.CommitId)
+	}
+	w = post(sources[0])
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Len(t, strings.Fields(files(jj.PinRevision(sources[0]))), n, "every source's file moved")
+}
+
+// A divergent revision is sent by commit id, which names that commit even after
+// a rewrite hides it — and rebasing a hidden commit, or onto one, brings it
+// back: one more copy of the change, which the user never saw. The rebase mode
+// sends those operands as expectations; the server refuses once one is hidden.
+func TestIntegration_RebaseDivergentOperandRewrittenOutside(t *testing.T) {
+	// x is divergent ("x one", "x two"); "other" sits on root, out of its way.
+	setup := func(t *testing.T) (srv *Server, jjExec func(...string) string, copies []parser.GraphRow, other string) {
+		r, jjExec := jjTestRepo(t)
+		writeFile(t, r.RepoDir, "x.txt", "x\n")
+		jjExec("commit", "-m", "x")
+		op := strings.TrimSpace(jjExec("op", "log", "--no-graph", "--limit", "1", "-T", "id.short()"))
+		jjExec("describe", "-r", "@-", "-m", "x one")
+		jjExec("describe", "-r", "@-", "-m", "x two", "--at-op", op) // concurrent: x is divergent
+		jjExec("new", "root()", "-m", "other")
+		srv = NewServer(r, "")
+		rows := getLogRows(t, srv, "revset=all()")
+		copies = []parser.GraphRow{findRow(t, rows, "x one"), findRow(t, rows, "x two")}
+		require.True(t, copies[0].Commit.Divergent)
+		return srv, jjExec, copies, findRow(t, rows, "other").Commit.ChangeId
+	}
+	rebase := func(srv *Server, rev, dest, expect string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(rebaseRequest{Revisions: []string{rev}, Destination: dest, SourceMode: "-r", TargetMode: "-d"})
+		req := httptest.NewRequest("POST", "/api/rebase", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if expect != "" {
+			req.Header.Set(expectHeader, expect)
+		}
+		w := httptest.NewRecorder()
+		srv.Mux.ServeHTTP(w, req)
+		return w
+	}
+	copiesOfX := func(jjExec func(...string) string) int {
+		out := jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "description(substring:'x ')", "-T", `commit_id ++ "\n"`)
+		return strings.Count(out, "\n")
+	}
+
+	t.Run("premise: unguarded, the hidden source comes back", func(t *testing.T) {
+		srv, jjExec, copies, other := setup(t)
+		seen := copies[0].Commit.CommitId
+		jjExec("describe", "-r", jj.PinRevision(seen), "-m", "x one, rewritten outside")
+		require.Equal(t, 2, copiesOfX(jjExec))
+		require.Equal(t, http.StatusOK, rebase(srv, seen, other, "").Code)
+		assert.Equal(t, 3, copiesOfX(jjExec), "jj no longer revives a hidden commit named by id — revisit the rebase mode's expect")
+	})
+	t.Run("premise: unguarded, the hidden destination comes back", func(t *testing.T) {
+		srv, jjExec, copies, other := setup(t)
+		dest := copies[1].Commit.CommitId
+		jjExec("describe", "-r", jj.PinRevision(dest), "-m", "x two, rewritten outside")
+		require.Equal(t, http.StatusOK, rebase(srv, other, dest, "").Code)
+		assert.Equal(t, 3, copiesOfX(jjExec))
+	})
+	t.Run("source rewritten outside: refused", func(t *testing.T) {
+		srv, jjExec, copies, other := setup(t)
+		seen := copies[0].Commit.CommitId
+		jjExec("describe", "-r", jj.PinRevision(seen), "-m", "x one, rewritten outside")
+		w := rebase(srv, seen, other, seen+"="+seen)
+		assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+		assert.Contains(t, w.Body.String(), codeRevisionChanged)
+		assert.Equal(t, 2, copiesOfX(jjExec))
+	})
+	t.Run("destination rewritten outside: refused", func(t *testing.T) {
+		srv, jjExec, copies, other := setup(t)
+		dest := copies[1].Commit.CommitId
+		jjExec("describe", "-r", jj.PinRevision(dest), "-m", "x two, rewritten outside")
+		w := rebase(srv, other, dest, dest+"="+dest)
+		assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+		assert.Equal(t, 2, copiesOfX(jjExec))
+	})
+	t.Run("unchanged: goes through", func(t *testing.T) {
+		srv, jjExec, copies, other := setup(t)
+		seen := copies[0].Commit.CommitId
+		assert.Equal(t, http.StatusOK, rebase(srv, seen, other, seen+"="+seen).Code)
+		assert.Equal(t, 2, copiesOfX(jjExec))
+	})
 }
 
 // A tag or bookmark named like a change or commit id must not redirect what
