@@ -1,6 +1,6 @@
 <script lang="ts">
   import { api } from './api'
-  import { classify, buildKeepPlan, computeRefinedKind, findCrossColumnMerge, type DivergenceGroup, type KeepPlan, type RefinedKind } from './divergence'
+  import { classify, buildKeepPlan, carriedOff, computeRefinedKind, findCrossColumnMerge, type DivergenceGroup, type KeepPlan, type RefinedKind } from './divergence'
   import { createLoader } from './loader.svelte'
   import { recommend, immutableSiblingCopy, type Strategy } from './divergence-strategy'
   import { parseDiffContent } from './diff-parser'
@@ -270,9 +270,14 @@
   // other parents), next to the plan's own rebaseSources (empty descendants
   // something hangs on); keepSteps runs one rebase per distinct parent set,
   // BEFORE the abandon.
+  // "Abandon anyway"'s plan, built while the confirm is open: it names what
+  // the abandon moves besides (carriedOff), and the button runs this plan.
+  let abandonAnywayPlan = $derived(pendingPlan && group ? buildKeepPlan(group, pendingKeeperIdx, 'abandon') : null)
+  let carried = $derived(abandonAnywayPlan ? carriedOff(abandonAnywayPlan) : [])
+
   function confirmAbandonDescendants() {
-    if (!pendingPlan || !group) return
-    execute(buildKeepPlan(group, pendingKeeperIdx, 'abandon'), pendingKeeperIdx)
+    if (!abandonAnywayPlan) return
+    execute(abandonAnywayPlan, pendingKeeperIdx)
   }
 
   function confirmRebaseDescendants() {
@@ -377,6 +382,16 @@
               </div>
             {/each}
             <div class="confirm-hint">Rebase moves them (and their descendants) onto the keeper. Abandon discards their content.</div>
+            {#if carried.length > 0}
+              <div class="confirm-hint">Abandon anyway keeps the {carried.length === 1 ? 'commit' : `${carried.length} commits`} on top of them, moved onto what they sat on:</div>
+              {#each carried as c}
+                <div class="confirm-item confirm-carried">
+                  <span class="confirm-id">{c.entry.commit_id.slice(0, 8)}</span>
+                  <span class="confirm-desc">{c.entry.description || '(no description)'}</span>
+                  <span class="confirm-onto">→ {c.onto.map(id => /^0+$/.test(id) ? 'root' : id.slice(0, 8)).join(', ')}</span>
+                </div>
+              {/each}
+            {/if}
             <div class="confirm-actions">
               <button class="dp-btn-confirm" onclick={confirmRebaseDescendants}
                 title="jj rebase -s onto keeper at the same stack level — keeps their content, moves them to the winning stack">
@@ -775,6 +790,7 @@
   }
   .confirm-id { color: var(--subtext0); }
   .confirm-desc { color: var(--text); }
+  .confirm-onto { color: var(--text-faint); }
   .confirm-hint { margin-top: 10px; font-size: var(--fs-sm); color: var(--overlay0); }
   .confirm-actions { display: flex; gap: 8px; margin-top: 14px; }
   .dp-btn-confirm {

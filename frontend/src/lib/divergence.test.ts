@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import fc from 'fast-check'
-import { classify, refineRebaseKind, buildKeepPlan, keepSteps, computeRefinedKind, findCrossColumnMerge, type DivergenceGroup, type RefinedKind } from './divergence'
+import { classify, refineRebaseKind, buildKeepPlan, keepSteps, carriedOff, computeRefinedKind, findCrossColumnMerge, type DivergenceGroup, type RefinedKind } from './divergence'
 import type { DivergenceEntry } from './api'
 import { entry as e, group as g, groupEntries } from './divergence.fixtures'
 
@@ -734,6 +734,23 @@ describe('buildKeepPlan — a merge descendant keeps its other parents', () => {
     expect(plan.abandonCommitIds).toContain('p')
     expect(plan.nonEmptyDescendants[0].rebaseDests).toEqual(['a1', 'other'])
   })
+  // P, dropped because the kept a1 sits on it, merges a0 with a branch b. M,
+  // on P and a0, goes onto a1 alone: a1 already has b below it (through P),
+  // so b as a second destination would be a redundant parent. leadsTo keeps
+  // only the keeper for a descendant a kept version sits on. Classified from
+  // the entries, as the panel does; TestIntegration_KeepAbandonAnyway runs
+  // the plan on real jj.
+  it('a dropped descendant a kept version sits on leads to the keeper alone', () => {
+    const [grp] = classify([
+      e({ change_id: 'A', commit_id: 'a0', parent_commit_ids: ['trunk'] }),
+      e({ change_id: 'A', commit_id: 'a1', parent_commit_ids: ['p'] }),
+      e({ change_id: 'P', commit_id: 'p', parent_commit_ids: ['a0', 'b'], divergent: false, empty: true }),
+      e({ change_id: 'M', commit_id: 'm', parent_commit_ids: ['p', 'a0'], divergent: false }),
+    ])
+    const plan = buildKeepPlan(grp, 1)
+    expect(plan.abandonCommitIds).toEqual(['a0', 'p'])
+    expect(plan.nonEmptyDescendants.map(d => [d.commit_id, d.rebaseDests])).toEqual([['m', ['a1']]])
+  })
 })
 
 // An empty descendant holds no content, but it can hold work up. Abandoned,
@@ -848,6 +865,51 @@ describe('buildKeepPlan — an empty descendant something hangs on', () => {
     }), 1)
     expect(p.abandonCommitIds).toEqual(['x0', 'p'])
     expect(p.rebaseSources).toEqual([])
+  })
+})
+
+// "Abandon anyway" abandons the non-empty descendants, and jj's abandon moves
+// what sits on them onto what they sat on (trunk, for a stack's root). Their
+// content is kept, but they leave the stack: the confirm names them, and where
+// they go. The review of #151, finding 2.
+describe('carriedOff — what an abandon moves without the plan naming it', () => {
+  const x = (o: Partial<DivergenceEntry>) => e({ change_id: 'X', ...o })
+  const plan = (more: DivergenceEntry[], choice: 'abandon' | 'rebase' = 'abandon') => {
+    const grp = mkGroup({
+      changeIds: ['X'],
+      versions: [[x({ commit_id: 'x0', parent_commit_ids: ['trunk'] }), x({ commit_id: 'x1', parent_commit_ids: ['trunk'] })]],
+      descendants: [e({ change_id: 'D', commit_id: 'd', parent_commit_ids: ['x0'], divergent: false, description: 'listed' })],
+    })
+    return buildKeepPlan({ ...grp, entries: [...grp.entries, ...more] }, 1, choice)
+  }
+  const w = (o: Partial<DivergenceEntry>) => e({ change_id: 'W', commit_id: 'w', parent_commit_ids: ['d'], divergent: false, description: 'on top', ...o })
+
+  it('a commit on an abandoned descendant goes where the abandon leaves it', () => {
+    expect(carriedOff(plan([w({})])).map(c => [c.entry.commit_id, c.onto])).toEqual([['w', ['trunk']]])
+  })
+
+  it('a merge keeps its other parents', () => {
+    expect(carriedOff(plan([w({ parent_commit_ids: ['d', 'z'] })])).map(c => c.onto)).toEqual([['trunk', 'z']])
+  })
+
+  it('only the first commit on top is named; what sits on it goes with it', () => {
+    expect(carriedOff(plan([w({}), e({ change_id: 'V', commit_id: 'v', parent_commit_ids: ['w'], divergent: false })])).map(c => c.entry.commit_id)).toEqual(['w'])
+  })
+
+  it('nothing on top, or rebased onto the keeper (it follows): nothing to name', () => {
+    expect(carriedOff(plan([]))).toEqual([])
+    expect(carriedOff(plan([w({})], 'rebase'))).toEqual([])
+  })
+
+  // The kept version sitting on a dropped descendant moves too, but it is
+  // what the user chose to keep.
+  it('a kept version is not named', () => {
+    const grp = mkGroup({
+      changeIds: ['X'],
+      versions: [[x({ commit_id: 'x0', parent_commit_ids: ['trunk'] }), x({ commit_id: 'x1', parent_commit_ids: ['p'] })]],
+      descendants: [e({ change_id: 'P', commit_id: 'p', parent_commit_ids: ['x0'], divergent: false, empty: true })],
+    })
+    expect(carriedOff(buildKeepPlan(grp, 1, 'abandon'))).toEqual([])
   })
 })
 

@@ -157,6 +157,14 @@ describe('progressive load', () => {
     expect(mk().singleTarget({ ...mkCommit('D'), divergent: true, hidden: true }).divergent).toBe(false)
     expect(mk().singleTarget(mkCommit('A')).divergent).toBe(false)
   })
+
+  // A hidden row (a rewritten commit named by its id in the revset) can't be
+  // written to: `jj restore`, `jj edit` or `jj resolve` on it brings it back
+  // as one more copy of the change. The diff panel offers no write on it.
+  it('singleTarget marks a hidden row', () => {
+    expect(mk().singleTarget({ ...mkCommit('H'), hidden: true }).hidden).toBe(true)
+    expect(mk().singleTarget(mkCommit('A')).hidden).toBe(false)
+  })
 })
 
 describe('same-change refresh keeps content on screen', () => {

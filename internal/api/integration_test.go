@@ -3034,3 +3034,108 @@ func TestIntegration_IdShadowedByTagOrBookmark(t *testing.T) {
 		assert.NotEqual(t, "renamed", row.Description)
 	}
 }
+
+// "Abandon anyway" on the dropped copy's work, with more work on top. x is
+// divergent on a trunk T ("x one" kept, "x two" dropped); D, the work on
+// "x two", is the descendant the confirm lists; W, a merge of D and a branch
+// Z, sits on it. The Keep abandons "x two" and D, and jj's abandon moves W
+// onto what they sat on, keeping Z: carriedOff (divergence.ts) says so in the
+// confirm, and its test ("a merge keeps its other parents") expects this.
+// A second shape pins buildKeepPlan's leadsTo filter: the kept version sits on
+// P, an empty merge of "x two" and a branch B, and M, a merge of P and "x
+// two", moves onto the kept version alone (its test: "a dropped descendant a
+// kept version sits on leads to the keeper alone"), with B still in its tree.
+func TestIntegration_KeepAbandonAnyway(t *testing.T) {
+	type shape struct {
+		srv         *Server
+		jjExec      func(...string) string
+		dir, x1, x2 string
+	}
+	setup := func(t *testing.T) shape {
+		r, jjExec := jjTestRepo(t)
+		writeFile(t, r.RepoDir, "t.txt", "t\n")
+		jjExec("commit", "-m", "T")
+		writeFile(t, r.RepoDir, "x.txt", "x\n")
+		jjExec("commit", "-m", "x")
+		op := strings.TrimSpace(jjExec("op", "log", "--no-graph", "--limit", "1", "-T", "id.short()"))
+		jjExec("describe", "-r", `description(exact:"x\n")`, "-m", "x one")
+		jjExec("describe", "-r", `description(exact:"x\n")`, "-m", "x two", "--at-op", op)
+		jjExec("abandon", `mutable() & description(exact:"")`)
+		srv := NewServer(r, "")
+		by := divergenceEntries(t, srv)
+		require.Len(t, by["x one"], 1)
+		require.Len(t, by["x two"], 1)
+		return shape{srv, jjExec, r.RepoDir, by["x one"][0].CommitId, by["x two"][0].CommitId}
+	}
+	snap := func(sh shape) string {
+		return strings.TrimSpace(sh.jjExec("log", "-r", "@", "--no-graph", "-T", "commit_id"))
+	}
+	files := func(sh shape, rev string) []string {
+		return strings.Fields(sh.jjExec("file", "list", "--ignore-working-copy", "-r", rev))
+	}
+	parents := func(sh shape, rev string) string {
+		return strings.TrimSpace(sh.jjExec("log", "--no-graph", "--ignore-working-copy", "-r", rev, "-T", `parents.map(|p| p.description().first_line()).join(",")`))
+	}
+	noDivergence := func(t *testing.T, sh shape) {
+		assert.Empty(t, strings.TrimSpace(sh.jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "divergent()", "-T", "commit_id")))
+	}
+
+	t.Run("the work on top of an abandoned descendant goes onto trunk, keeping its other parent", func(t *testing.T) {
+		sh := setup(t)
+		sh.jjExec("new", jj.PinRevision(sh.x2), "-m", "D")
+		writeFile(t, sh.dir, "d.txt", "d\n")
+		d := snap(sh)
+		sh.jjExec("new", "root()", "-m", "Z")
+		writeFile(t, sh.dir, "z.txt", "z\n")
+		z := snap(sh)
+		sh.jjExec("new", jj.PinRevision(d), jj.PinRevision(z), "-m", "W")
+		writeFile(t, sh.dir, "w.txt", "w\n")
+		snap(sh)
+		sh.jjExec("new", "@", "-m", "V")
+		sh.jjExec("new", "root()", "-m", "elsewhere")
+
+		w := keepPost(sh.srv, "/api/abandon", map[string]any{"revisions": []string{sh.x2, d}}, sh.x2, d, sh.x1)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.Equal(t, "T,Z", parents(sh, `description(exact:"W\n")`))
+		assert.Equal(t, []string{"t.txt", "w.txt", "z.txt"}, files(sh, `description(exact:"W\n")`), "W keeps its own change; D's and x's leave with them")
+		assert.Equal(t, "W", parents(sh, `description(exact:"V\n")`), "what sits on W goes with it")
+		noDivergence(t, sh)
+	})
+
+	t.Run("work on an empty merge the kept version sits on moves onto the kept version alone", func(t *testing.T) {
+		sh := setup(t)
+		// "x one" with a change of its own: on P, which holds "x two"'s x.txt,
+		// it would be empty.
+		sh.jjExec("edit", jj.PinRevision(sh.x1))
+		writeFile(t, sh.dir, "one.txt", "one\n")
+		x1 := snap(sh)
+		sh.jjExec("new", "root()", "-m", "B")
+		writeFile(t, sh.dir, "b.txt", "b\n")
+		b := snap(sh)
+		sh.jjExec("new", jj.PinRevision(sh.x2), jj.PinRevision(b), "-m", "P")
+		p := snap(sh)
+		// Without --keep-divergent jj drops the copy as already in the destination.
+		sh.jjExec("rebase", "-r", jj.PinRevision(x1), "-d", jj.PinRevision(p), "--keep-divergent")
+		sh.jjExec("new", jj.PinRevision(p), jj.PinRevision(sh.x2), "-m", "M") // a child of a version: one the Keep moves
+		writeFile(t, sh.dir, "m.txt", "m\n")
+		snap(sh)
+		sh.jjExec("new", "root()", "-m", "elsewhere")
+		by := divergenceEntries(t, sh.srv)
+		require.Len(t, by["x one"], 1)
+		x1 = by["x one"][0].CommitId
+		require.Equal(t, []string{p}, by["x one"][0].ParentCommitIds)
+		m := by["M"][0].CommitId
+
+		premise := sh.jjExec("rebase", "-s", jj.PinRevision(m), "-d", jj.PinRevision(x1), "-d", jj.PinRevision(b))
+		assert.Equal(t, "x one,B", parents(sh, `description(exact:"M\n")`), "jj keeps a redundant parent — leadsTo's filter is what leaves it out (%s)", premise)
+		sh.jjExec("undo")
+
+		w := keepPost(sh.srv, "/api/rebase", map[string]any{"revisions": []string{m}, "destinations": []string{x1}, "source_mode": "-s", "target_mode": "-d"}, sh.x2, x1, p, m)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		w = keepPost(sh.srv, "/api/abandon", map[string]any{"revisions": []string{sh.x2, p}}, sh.x2, p, x1)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.Equal(t, "x one", parents(sh, `description(exact:"M\n")`))
+		assert.Equal(t, []string{"b.txt", "m.txt", "one.txt", "t.txt"}, files(sh, `description(exact:"M\n")`), "B's content is still below M, through the kept version")
+		noDivergence(t, sh)
+	})
+}

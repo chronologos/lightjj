@@ -1072,6 +1072,32 @@ describe('App write targets', () => {
     await waitFor(() => calls.filter(c => c.method === 'log').length > logsBefore)
   })
 
+  // On @ the refusal is usually a snapshot of edits the list didn't show yet,
+  // and it repeats for as long as something keeps writing to the working copy
+  // (a dev server, an agent): the message says so instead of "review it again".
+  it('evolog restore on the working copy refused as changed: says the working copy is changing', async () => {
+    const entry = (id: string) => ({ commit_id: id, time: '2026-01-01T00:00:00', operation: 'snapshot', predecessor_ids: ['p'], diff: '' })
+    setEvologHandler(() => Promise.resolve([entry('kwc'), entry('kwcold')]))
+    setMutationError('restoreFrom', new ApiError('cwc changed since you opened it', 409, 'revision_changed'))
+    await mountApp()
+    await fireEvent.click(row(0))
+    await waitFor(() => selectedEntry() === '0')
+    await press('5')
+    await waitFor(() => document.querySelectorAll('.evolog-entry').length === 2)
+    const logsBefore = calls.filter(c => c.method === 'log').length
+    await fireEvent.contextMenu(document.querySelectorAll('.evolog-entry')[1])
+    const item = await vi.waitFor(() => {
+      const el = [...document.querySelectorAll('.ctx-item')].find(b => b.textContent?.includes('Restore this version'))
+      expect(el).toBeTruthy()
+      return el!
+    })
+    await fireEvent.click(item)
+    expect(writes()[0]).toMatchObject({ method: 'restoreFrom', args: ['kwcold', 'cwc', { cwc: 'kwc' }] })
+    await waitFor(() => qs('.message-text')?.textContent?.includes('working copy changed') === true)
+    expect(qs('.message-text')?.textContent).toBe('Not restored — the working copy changed since its history was listed. The list now shows it as it is: restore again. If it keeps changing, stop whatever is writing to it first.')
+    await waitFor(() => calls.filter(c => c.method === 'log').length > logsBefore)
+  })
+
   // The diff panel's Discard on a divergent row names it by commit id; once
   // that copy is rewritten outside, `jj restore` would bring it back.
   async function discardOnDivergentRow(): Promise<Element> {

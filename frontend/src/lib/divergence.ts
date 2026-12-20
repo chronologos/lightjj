@@ -521,6 +521,24 @@ export function buildKeepPlan(g: DivergenceGroup, keeperIdx: number, nonEmpty: N
   }
 }
 
+// What the plan's abandon moves without naming it: the commits that sit on
+// one it abandons and that it neither abandons, keeps nor rebases — the work
+// on top of the descendants "Abandon anyway" abandons. jj's abandon keeps
+// them, moved onto what the abandoned commits sat on (`onto`: each abandoned
+// parent replaced by its nearest ancestors the plan doesn't abandon, trunk
+// for a stack's root; the other parents kept), with what sits on them. Their
+// content stays, but they leave the stack, so the confirm names them.
+export function carriedOff(plan: KeepPlan): { entry: DivergenceEntry; onto: string[] }[] {
+  const byId = new Map(plan.entries.map(e => [e.commit_id, e]))
+  const abandoned = new Set(plan.abandonCommitIds)
+  const stays = new Set([...plan.keptCommitIds, ...plan.rebaseSources.map(r => r.source)])
+  const survivors = (id: string): string[] =>
+    abandoned.has(id) ? (byId.get(id)?.parent_commit_ids ?? []).flatMap(survivors) : [id]
+  return plan.entries
+    .filter(e => !abandoned.has(e.commit_id) && !stays.has(e.commit_id) && e.parent_commit_ids.some(p => abandoned.has(p)))
+    .map(entry => ({ entry, onto: [...new Set(entry.parent_commit_ids.flatMap(survivors))] }))
+}
+
 // One jj command of a Keep. Every id is as sent: a commit id, or a change id
 // for a commit an earlier step rewrote. `bound` lists the commit ids the step
 // expects still there, visible (commitsExpect). A bookmark step's `leftOn` is

@@ -32,13 +32,16 @@ const onWarning = vi.fn()
 const withMutation = vi.fn((fn: () => Promise<unknown>) => fn()) as MergeControllerDeps['withMutation'] & ReturnType<typeof vi.fn>
 const reload = vi.fn().mockResolvedValue(undefined)
 let wcChangeId: string | undefined
+let wcCommitId: string | undefined
 const deps: MergeControllerDeps = {
   onError, onWarning, withMutation, reload,
   getWorkingCopyChangeId: () => wcChangeId,
+  getWorkingCopyCommitId: () => wcCommitId,
 }
 
 beforeEach(() => {
   wcChangeId = 'zzz'
+  wcCommitId = undefined
   onError.mockClear()
   onWarning.mockClear()
   withMutation.mockClear()
@@ -448,6 +451,54 @@ describe('save()', () => {
     }))
     expect(mockApi.conflicts).toHaveBeenCalledOnce()  // the list as it is now
     expect(mc.current?.commitId).toBe('D2')            // the panel and its buffer stay
+  })
+
+  // Whether an item goes by commit id is decided when its panel opens, from
+  // the list the user picked it in. Decided at Save from a list reloaded by a
+  // refusal, a copy abandoned outside left one copy in it: Save again went by
+  // change id and resolved the other copy, against the message's "saving
+  // this panel again would be refused".
+  it('a divergent item stays bound to its copy after a refusal reloads the list with one copy', async () => {
+    const mc = createMergeController(deps)
+    const files = [{ path: 'a.go', sides: 2 }]
+    mockApi.conflicts.mockResolvedValueOnce([
+      { commit_id: 'D1', change_id: 'ddd', description: '', files },
+      { commit_id: 'D2', change_id: 'ddd', description: '', files },
+    ])
+    await mc.enter()
+    mc.selectFile({ commitId: 'D2', changeId: 'ddd', path: 'a.go', sides: 2 })
+    await flush()
+    mockApi.mergeResolve.mockRejectedValue(new ApiError('D2 changed since you opened it', 409, 'revision_changed'))
+    mockApi.conflicts.mockResolvedValueOnce([{ commit_id: 'D1', change_id: 'ddd', description: '', files }])
+    expect(await mc.save('x')).toBe(false)
+    expect(mc.queue).toHaveLength(1)
+    expect(await mc.save('x')).toBe(false)
+    expect(mockApi.mergeResolve).toHaveBeenLastCalledWith('D2', 'a.go', 'x', { baseCommitId: 'D2' }, { D2: 'D2' })
+  })
+
+  // `@` is one copy of a divergent change and the conflict is in the other:
+  // their change ids match, but the resolution belongs to the copy it was
+  // read from, not to `@`.
+  it('a divergent item is `@` only if it is the working copy\'s own commit', async () => {
+    const mc = createMergeController(deps)
+    const files = [{ path: 'a.go', sides: 2 }]
+    mockApi.conflicts.mockResolvedValue([
+      { commit_id: 'D1', change_id: 'ddd', description: '', files },
+      { commit_id: 'D2', change_id: 'ddd', description: '', files },
+    ])
+    wcChangeId = 'ddd'
+    wcCommitId = 'D1'
+    await mc.enter()
+    mc.selectFile({ commitId: 'D2', changeId: 'ddd', path: 'a.go', sides: 2 })
+    await flush()
+    await mc.save('x')
+    expect(mockApi.fileWrite).not.toHaveBeenCalled()
+    expect(mockApi.mergeResolve).toHaveBeenCalledWith('D2', 'a.go', 'x', { baseCommitId: 'D2' }, { D2: 'D2' })
+
+    mc.selectFile({ commitId: 'D1', changeId: 'ddd', path: 'a.go', sides: 2 })
+    await flush()
+    await mc.save('y')
+    expect(mockApi.fileWrite).toHaveBeenCalledWith('a.go', 'y', { expectChangeId: 'ddd', baseCommitId: 'D1' })
   })
 
   it('a refused save reloads the conflict list', async () => {

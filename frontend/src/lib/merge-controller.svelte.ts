@@ -50,7 +50,10 @@ export interface MergeController {
    * non-@ → api.mergeResolve (`jj resolve --tool cp`, does NOT move @);
    * non-@ in SSH mode (501) → explicit jj-edit + fileWrite fallback, surfaced
    * as a warning ("working copy moved"). The @-branch compares change_id,
-   * NOT commit_id (bug_040: fileWrite snapshots @ → new commit_id).
+   * NOT commit_id (bug_040: fileWrite snapshots @ → new commit_id) — except
+   * for a divergent item, whose change_id `@` may share as another copy: it
+   * is `@` only as the working copy's own commit, and goes by commit_id,
+   * bound, as decided when its panel opened (selectFile).
    * Returns false on error/skip so caller can leave the panel open.
    * `written` is called as soon as the content has landed, BEFORE the
    * post-save refresh: the panel marks its buffer clean there, so the refresh
@@ -66,6 +69,9 @@ export interface MergeControllerDeps {
   withMutation: <T>(fn: () => Promise<T>) => Promise<T | undefined>
   reload: () => Promise<void>
   getWorkingCopyChangeId: () => string | undefined
+  /** The working copy's commit_id: decides whether a divergent item, which
+   *  shares its change_id with the other copies, is `@`. */
+  getWorkingCopyCommitId: () => string | undefined
 }
 
 export function createMergeController(deps: MergeControllerDeps): MergeController {
@@ -73,6 +79,11 @@ export function createMergeController(deps: MergeControllerDeps): MergeControlle
   let queue = $state<ConflictEntry[]>([])
   let queueLoading = $state(false)
   let current = $state<MergeQueueItem | null>(null)
+  // Whether `current` goes by commit_id: its change was divergent in the list
+  // it was picked from. Decided when the panel opens, not at Save: a refusal
+  // reloads the list, and a copy abandoned outside leaves one copy there, so a
+  // Save decided from that list went by change_id and resolved the other copy.
+  let currentByCommitId = false
   let sides = $state<MergeSides | null>(null)
   let busy = $state(false)
   let resolved = $state(new Set<string>())
@@ -122,6 +133,7 @@ export function createMergeController(deps: MergeControllerDeps): MergeControlle
 
   async function selectFile(item: MergeQueueItem) {
     current = item
+    currentByCommitId = queue.filter(e => e.change_id === item.changeId).length > 1
     // A fresh read: its panel's first Save is based on what it reads, whatever an
     // earlier panel on this item saved or was told it may overwrite.
     writeBases.delete(`${item.commitId}:${item.path}`)
@@ -161,7 +173,7 @@ export function createMergeController(deps: MergeControllerDeps): MergeControlle
     if (!cur) return false
     const key = `${cur.commitId}:${cur.path}`
     const base = writeBases.has(key) ? writeBases.get(key) : cur.commitId
-    const byCommitId = queue.filter(e => e.change_id === cur.changeId).length > 1
+    const byCommitId = currentByCommitId
     // bug_048/051: shared gen + withMutation mutex.
     const g = ++gen
     const result = await deps.withMutation(async () => {
@@ -173,7 +185,13 @@ export function createMergeController(deps: MergeControllerDeps): MergeControlle
         const outcome = await resolveConflictFile(
           {
             api: { fileWrite: api.fileWrite, mergeResolve: api.mergeResolve, edit: api.edit },
-            getWorkingCopyChangeId: deps.getWorkingCopyChangeId,
+            // A divergent item shares its change_id with the other copies, one
+            // of which may be `@`: it is `@` only as the working copy's own
+            // commit. One a snapshot has rewritten since the list loaded goes
+            // the non-@ way, bound, and is refused rather than written to @.
+            getWorkingCopyChangeId: byCommitId
+              ? () => deps.getWorkingCopyCommitId() === cur.commitId ? cur.changeId : undefined
+              : deps.getWorkingCopyChangeId,
             // Shared-gen staleness: a selectFile/enter during this save's
             // await means the SSH fallback must NOT move @ for a stale target.
             isStale: () => g !== gen,
