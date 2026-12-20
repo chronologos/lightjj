@@ -1924,10 +1924,11 @@ func TestHandleAbandon_RunnerError(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, w.Code)
 }
 
-// A pinned id that no longer names one revision (the change became divergent,
-// or is gone, since the client read it) is refused as changed, the 409 the
-// client already handles, not jj's raw error as a 500.
-func TestRunMutation_NotOneRevisionIsRevisionChanged(t *testing.T) {
+// A pinned id that doesn't name exactly one revision (a divergent change, or
+// one that is gone) is a 409 with its own code, not jj's raw error as a 500,
+// and not revision_changed: the id may be one a person typed, where nothing
+// changed.
+func TestRunMutation_NotOneRevision(t *testing.T) {
 	for _, msg := range []string{
 		"exit code 1: Error: The revset has more than the expected 1 revisions",
 		"exit code 1: Error: The revset has fewer than the expected 1 revisions (got 0)",
@@ -1944,7 +1945,8 @@ func TestRunMutation_NotOneRevisionIsRevisionChanged(t *testing.T) {
 		assert.Equal(t, http.StatusConflict, w.Code, msg)
 		var m map[string]string
 		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &m))
-		assert.Equal(t, codeRevisionChanged, m["code"], msg)
+		assert.Equal(t, codeNotOneRevision, m["code"], msg)
+		assert.Contains(t, m["error"], "divergent, or gone", msg)
 	}
 }
 

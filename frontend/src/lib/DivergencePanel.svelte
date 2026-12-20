@@ -411,7 +411,7 @@
               {/each}
             {/if}
             {#if movedBookmarks.length > 0}
-              <div class="confirm-hint">Abandon anyway moves {movedBookmarks.length === 1 ? 'the bookmark' : 'the bookmarks'} on them to the kept version they sat on (a push moves the remote {movedBookmarks.length === 1 ? 'branch' : 'branches'} there too):</div>
+              <div class="confirm-hint">Abandon anyway moves {movedBookmarks.length === 1 ? 'the bookmark' : 'the bookmarks'} on them to the kept copy of the commit they sat on (a push moves the remote {movedBookmarks.length === 1 ? 'branch' : 'branches'} there too):</div>
               {#each movedBookmarks as b}
                 <div class="confirm-item confirm-bookmark">
                   <span class="confirm-name">{b.name}</span>

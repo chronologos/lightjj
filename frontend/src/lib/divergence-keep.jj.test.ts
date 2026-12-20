@@ -48,7 +48,7 @@ import { join } from 'node:path'
 import { api } from './api'
 import { bindTab, setActiveBase } from './tab-scope'
 import { classify, buildKeepPlan, bookmarksOffAbandoned, carriedOff, type KeepPlan, type NonEmptyDescendantsChoice } from './divergence'
-import { executeKeepPlan, KeepStopped } from './divergence-actions'
+import { executeKeepPlan, KeepStopped, changedOutside } from './divergence-actions'
 import { apiErrorCode } from './api-error'
 
 declare const process: { env: Record<string, string | undefined> }
@@ -188,6 +188,9 @@ interface Scenario {
   /** The outside rewrite makes this description's change divergent. */
   hookDiverges?: string
   outcome: 'resolved' | 'stopped' | 'refused'
+  /** The code the step after the outside rewrite is refused with, when not
+   *  revision_changed (a bound commit id rewritten). */
+  stopCode?: 'not_one_revision'
   check?: (k: KeepRun) => Promise<unknown> | unknown
 }
 
@@ -335,8 +338,9 @@ const scenarios: Scenario[] = [
     await s143(r); hook(r, 1, 'describe', '-r', desc('M'), '-m', 'M edited outside')
   } },
   // Step 2 names the moved M by change id, which now names two commits: jj
-  // refuses it, and the server answers revision_changed, as for a bound id.
-  { name: 'mid_M_divergent: M described at an operation before the Keep, after step 1', outcome: 'stopped', hookDiverges: 'M',
+  // refuses it, the server answers not_one_revision, and the Keep reports a
+  // change outside (changedOutside), as for a bound id.
+  { name: 'mid_M_divergent: M described at an operation before the Keep, after step 1', outcome: 'stopped', hookDiverges: 'M', stopCode: 'not_one_revision',
     build: s143, then: async r => { hook(r, 1, 'describe', '-r', pin(r.v.M), '-m', 'M outside', '--at-op', await r.op()) } },
   { name: 'mid_x1_abandon: the kept x1 abandoned after step 2', outcome: 'stopped', build: async r => {
     await s143(r); hook(r, 2, 'abandon', pin(r.v.X1))
@@ -389,6 +393,23 @@ const scenarios: Scenario[] = [
     await trunkXY(r)
     r.v.D = await r.commit('D', 'd.txt', r.v.X2)
     await r.bookmark('wip', r.v.D)
+  } },
+  // From the review of #164: a merge of both levels goes to the kept y1 (the
+  // higher level, as its rebase would), not x1.
+  { name: 'bm_merge_levels: wip on D = merge(x2, y2), "Abandon anyway"', confirm: 'abandon', outcome: 'resolved', build: async r => {
+    await trunkXY(r)
+    r.v.D = await r.commit('D', 'd.txt', r.v.X2, r.v.Y2)
+    await r.bookmark('wip', r.v.D)
+  } },
+  // The kept x1 sits on an empty bookmarked E on x2: E is dropped, and its
+  // bookmark's step would name x1 after the abandon moved it. Refused before
+  // anything runs, not stranded on root.
+  { name: 'bm_kept_on_empty: the kept x1 on an empty bookmarked E on x2 (refused)', outcome: 'refused', build: async r => {
+    await x(r)
+    r.v.E = await r.commit('E', '', r.v.X2)
+    await r.bookmark('pr', r.v.E)
+    await r.jj('rebase', '--keep-divergent', '-r', pin(r.v.X1), '-d', pin(r.v.E))
+    await r.on(desc('x one'), r.v.E)
   } },
 
   // ---- Empty descendants something hangs on (#149) ----
@@ -681,7 +702,8 @@ async function runKeep(s: Scenario, i: number) {
         expect(requests, 'requests sent').toBeGreaterThan(r.hook.after)
         if (stopped) {
           expect(requests, 'stopped at the step after the rewrite').toBe(r.hook.after + 1)
-          expect(apiErrorCode(stopped.failure), String(stopped.failure)).toBe('revision_changed')
+          expect(apiErrorCode(stopped.failure), String(stopped.failure)).toBe(s.stopCode ?? 'revision_changed')
+          expect(changedOutside(stopped.failure), 'reported as a change outside').toBe(true)
         }
       } else expect(stopped, 'stopped with no outside rewrite').toBeUndefined()
       await checkKeep(s, run)
@@ -857,12 +879,14 @@ async function checkKeep(s: Scenario, k: KeepRun) {
     const changes = [...new Set(b.targets.map(changeOf))]
     if (resolved && b.targets.every(t => abandoned.has(t) && !versions.has(t))) {
       // On a descendant the plan abandoned ("Abandon anyway"): on the kept
-      // version that commit sat on, where the confirm says it goes.
+      // version that commit sat on (the highest level among its parents, as
+      // its rebase would), where the confirm says it goes.
       const sat = new Set(b.targets.flatMap(t => before.byId.get(t)!.parents).map(changeOf))
+      const keptUnder = plan.keptCommitIds.filter(id => sat.has(changeOf(id))).at(-1)
       const named = bookmarksOffAbandoned(plan).find(m => m.name === name)
       expect(named, `the confirm names bookmark ${name}`).toBeDefined()
       expect(now!.conflict, `bookmark ${name} is conflicted`).toBe(false)
-      expect([...sat].filter(c => groupChanges.has(c)), `bookmark ${name} on the kept version it sat on`).toContain(changeOf(now!.targets[0]))
+      expect(changeOf(now!.targets[0]), `bookmark ${name} on the kept version it sat on`).toBe(keptUnder && changeOf(keptUnder))
       expect(changeOf(now!.targets[0]), `bookmark ${name} where the confirm says`).toBe(changeOf(named!.onto.commit_id))
       continue
     }

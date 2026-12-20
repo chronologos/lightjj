@@ -1190,6 +1190,24 @@ describe('App write targets', () => {
     expect(qs('.statusbar.squash-active')).not.toBeNull()
   })
 
+  // A destination typed in the / box that names no single revision (a typo, a
+  // divergent change) is refused as not_one_revision. Nothing changed: the
+  // mode and its file selection stay for a retry, and the message is the
+  // server's, not "changed underneath" (review of #164).
+  it('a squash refused as not_one_revision keeps the mode and says why', async () => {
+    setMutationError('squash', new ApiError("an id it names doesn't name exactly one revision: that change is divergent, or gone", 409, 'not_one_revision'))
+    await mountApp()
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await sleep(120)
+    await press('S')
+    await waitFor(() => qs('.statusbar.squash-active') !== null)
+    await press('Enter')
+    await waitFor(() => qs('.message-text')?.textContent?.includes('divergent, or gone') === true)
+    expect(qs('.message-text')?.textContent).not.toContain('changed underneath')
+    expect(qs('.statusbar.squash-active')).not.toBeNull()
+  })
+
   it('split sends the commit it was opened on; revision_changed cancels the mode and refreshes', async () => {
     const f = defaultFixtures()
     setFixtures({ files: { ...f.files, kmid: [mkFileChange({ path: 'a.ts' }), mkFileChange({ path: 'b.ts' })] } })

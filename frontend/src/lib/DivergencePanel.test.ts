@@ -282,7 +282,7 @@ describe('DivergencePanel — confirm flow', () => {
     await fireEvent.click(container.querySelectorAll('.keep-btn')[1])
     const rows = [...container.querySelectorAll('.confirm-bookmark')].map(el => el.textContent?.replace(/\s+/g, ' ').trim())
     expect(rows).toEqual(['wip → x1 x one'])
-    expect(container.querySelector('.confirm-overlay')?.textContent).toContain('Abandon anyway moves the bookmark on them to the kept version they sat on')
+    expect(container.querySelector('.confirm-overlay')?.textContent).toContain('Abandon anyway moves the bookmark on them to the kept copy of the commit they sat on')
     await fireEvent.click(container.querySelector('.dp-btn-abandon')!)  // "Abandon anyway"
     expect(h.onkeep.mock.calls[0][0].bookmarkRepoints).toEqual([{ name: 'wip', targetCommitId: 'x1', from: 'desc' }])
   })

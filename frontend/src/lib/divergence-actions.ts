@@ -8,6 +8,7 @@
 // wrapper stays in App (it owns withMutation/setMessage/loadLog closures).
 import { api as sharedApi, commitsExpect, type MutationResult } from './api'
 import { bindTab } from './tab-scope'
+import { apiErrorCode } from './api-error'
 import { keepSteps, type KeepPlan, type KeepStep } from './divergence'
 
 export interface DivergenceActionResult {
@@ -84,6 +85,17 @@ function stepLabel(s: KeepStep): { done: string; todo: string } {
     case 'bookmark':
       return { done: `moved bookmark ${s.name}`, todo: `move bookmark ${s.name}` }
   }
+}
+
+/** Whether a Keep was refused because the repo changed outside lightjj since
+ *  the panel loaded or while the plan ran: a commit id it binds was rewritten
+ *  (409 revision_changed), or a change id it names, for a commit its own
+ *  earlier step rewrote, became divergent or went away (409 not_one_revision:
+ *  every id a Keep sends is one lightjj read or rewrote, so here it means a
+ *  change outside, not a mistyped id). */
+export function changedOutside(e: unknown): boolean {
+  const code = apiErrorCode(e)
+  return code === 'revision_changed' || code === 'not_one_revision'
 }
 
 /** A Keep that failed after some of its steps went through. `done` and `left`

@@ -578,8 +578,8 @@ func TestIntegrationAbandon(t *testing.T) {
 
 // A change id the client read, made divergent outside before the mutation
 // runs: jj refuses the pinned id (exactly(…, 1)), and the server answers 409
-// revision_changed, as for a commit id the client bound. The divergence
-// panel's Keep names a commit its own earlier step rewrote this way.
+// not_one_revision. The divergence panel's Keep names a commit its own earlier
+// step rewrote this way, and treats the code as a change outside.
 func TestIntegrationMutation_ChangeIdMadeDivergent(t *testing.T) {
 	r, jjExec := jjTestRepo(t)
 	t.Parallel()
@@ -596,7 +596,45 @@ func TestIntegrationMutation_ChangeIdMadeDivergent(t *testing.T) {
 	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
 	var body map[string]string
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
-	assert.Equal(t, codeRevisionChanged, body["code"])
+	assert.Equal(t, codeNotOneRevision, body["code"])
+}
+
+// A destination typed in rebase or squash mode (the / box) is pinned too when
+// it looks like an id. One that names nothing, or a divergent change, is the
+// same refusal, and nothing changed: it must not read as revision_changed,
+// which ends squash mode and drops its file selection (review of #164).
+func TestIntegrationMutation_TypedDestinationNotOneRevision(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	writeFile(t, r.RepoDir, "a.txt", "a\n")
+	jjExec("describe", "-m", "src")
+	jjExec("new", "root()", "-m", "x")
+	jjExec("new", "root()")
+	srv := NewServer(r, "")
+	rows := getLogRows(t, srv, "")
+	src, x := findRow(t, rows, "src"), findRow(t, rows, "x")
+	jjExec("--at-op", "@", "describe", "-r", x.Commit.ChangeId, "-m", "x1")
+	jjExec("--at-op", "@-", "describe", "-r", x.Commit.ChangeId, "-m", "x2")
+
+	for _, dest := range []string{"kkkkkkkkkkkk", x.Commit.ChangeId} {
+		for _, req := range []struct {
+			path string
+			body any
+		}{
+			{"/api/rebase", map[string]any{"revisions": []string{src.Commit.ChangeId}, "destination": dest, "source_mode": "-r", "target_mode": "-d"}},
+			{"/api/squash", map[string]any{"revisions": []string{src.Commit.ChangeId}, "destination": dest}},
+		} {
+			w := apiPost(t, srv, req.path, req.body)
+			require.Equal(t, http.StatusConflict, w.Code, "%s → %s: %s", req.path, dest, w.Body.String())
+			var body map[string]string
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+			assert.Equal(t, codeNotOneRevision, body["code"], "%s → %s", req.path, dest)
+			assert.Contains(t, body["error"], "divergent, or gone")
+		}
+	}
+	// Nothing moved.
+	assert.Equal(t, src.Commit.CommitId, findRow(t, getLogRows(t, srv, ""), "src").Commit.CommitId)
 }
 
 func TestIntegrationRebase(t *testing.T) {

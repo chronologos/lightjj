@@ -5,9 +5,10 @@ name: jj latest
 # users who upgrade jj find it. test.yml pins the versions it tests (the
 # floor and a "newest" entry), so nothing there moves when jj ships; jj
 # releases roughly monthly and has changed CLI defaults and templates between
-# releases (0.48 changed where `jj workspace add` starts the new workspace). Kept out of test.yml for the
-# same reason govulncheck.yml is: an outside release should show up here, not
-# turn the Test gate red on pull requests that changed nothing.
+# releases (0.48 changed where `jj workspace add` starts the new workspace).
+# Kept out of test.yml for the same reason govulncheck.yml is: an outside
+# release should show up here, not turn the Test gate red on pull requests that
+# changed nothing.
 #
 # Green with a warning: a jj newer than test.yml's newest version passes on
 # Linux; bump that version in both of its entries, Linux and macOS (version
