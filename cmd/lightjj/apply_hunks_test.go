@@ -265,15 +265,53 @@ func TestApplyHunkSpec_SymlinkEscape(t *testing.T) {
 	// yet: the parent is missing, and MkdirAll would follow the link to create
 	// it outside $right. Both actions that create directories.
 	t.Run("symlinked ancestor of a missing directory", func(t *testing.T) {
-		leftDir := filepath.Join(dir, "left")
-		mkTree(t, leftDir, tree{"ancestor/newsub/f": "from-left"})
-		os.Symlink(escapeDir, filepath.Join(rightDir, "ancestor"))
 		for _, action := range []string{"write", "revert"} {
+			// A fresh pair per action, so neither leaves anything the other's
+			// check would catch instead of its own.
+			dir := t.TempDir()
+			leftDir, rightDir := filepath.Join(dir, "left"), filepath.Join(dir, "right")
+			mkTree(t, leftDir, tree{"ancestor/newsub/f": "from-left"})
+			mkTree(t, rightDir, tree{})
+			escapeDir := t.TempDir()
+			os.Symlink(escapeDir, filepath.Join(rightDir, "ancestor"))
 			spec := writeSpec(t, []hunkSpecFile{{Path: "ancestor/newsub/f", Action: action, Content: "pwned"}})
 			if err := applyHunkSpec(spec, leftDir, rightDir); err == nil {
 				t.Errorf("%s: expected parent-escape error", action)
 			}
 			assertAbsent(t, filepath.Join(escapeDir, "newsub"))
+		}
+	})
+
+	// The read side of revert: a symlinked directory in $left must not make
+	// it copy a file from outside $left into $right.
+	t.Run("revert through a symlinked directory in $left", func(t *testing.T) {
+		dir := t.TempDir()
+		leftDir, rightDir := filepath.Join(dir, "left"), filepath.Join(dir, "right")
+		mkTree(t, leftDir, tree{})
+		mkTree(t, rightDir, tree{"d/other": "x"})
+		outside := t.TempDir()
+		os.WriteFile(filepath.Join(outside, "f"), []byte("outside the repo"), 0644)
+		os.Symlink(outside, filepath.Join(leftDir, "d"))
+		spec := writeSpec(t, []hunkSpecFile{{Path: "d/f", Action: "revert"}})
+		if err := applyHunkSpec(spec, leftDir, rightDir); err == nil {
+			t.Error("expected parent-escape error")
+		}
+		assertAbsent(t, filepath.Join(rightDir, "d", "f"))
+	})
+
+	// A link that stays inside $left is fine to read through.
+	t.Run("revert through a symlinked directory inside $left", func(t *testing.T) {
+		dir := t.TempDir()
+		leftDir, rightDir := filepath.Join(dir, "left"), filepath.Join(dir, "right")
+		mkTree(t, leftDir, tree{"real/f": "from-left"})
+		mkTree(t, rightDir, tree{"d/other": "x"})
+		os.Symlink("real", filepath.Join(leftDir, "d"))
+		spec := writeSpec(t, []hunkSpecFile{{Path: "d/f", Action: "revert"}})
+		if err := applyHunkSpec(spec, leftDir, rightDir); err != nil {
+			t.Fatal(err)
+		}
+		if got := readFile(t, filepath.Join(rightDir, "d", "f")); got != "from-left" {
+			t.Errorf("d/f = %q", got)
 		}
 	})
 }

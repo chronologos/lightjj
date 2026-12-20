@@ -40,11 +40,15 @@ func applyHunkSpec(specPath, leftDir, rightDir string) error {
 		return fmt.Errorf("parse spec: %w", err)
 	}
 
-	// Resolve once — rightDir itself might be a symlink (macOS /tmp → /private/tmp).
-	// All per-file containment checks are against this.
+	// Resolve once — either dir might sit under a symlink (macOS /tmp →
+	// /private/tmp). All per-file containment checks are against these.
 	resolvedRight, err := filepath.EvalSymlinks(rightDir)
 	if err != nil {
 		return fmt.Errorf("resolve $right: %w", err)
+	}
+	resolvedLeft, err := filepath.EvalSymlinks(leftDir)
+	if err != nil {
+		return fmt.Errorf("resolve $left: %w", err)
 	}
 
 	for _, f := range spec.Files {
@@ -91,6 +95,12 @@ func applyHunkSpec(specPath, leftDir, rightDir string) error {
 			// case: undo a deletion — jj removed it from $right). Preserve
 			// $left's mode since we might be CREATING the target.
 			left := filepath.Join(leftDir, clean)
+			// The read must stay inside $left too: a symlinked directory on
+			// the way would make it read from wherever that link points. The
+			// leaf may be a symlink — copyPreserve restores it as one.
+			if err := parentWithin(left, resolvedLeft, "$left"); err != nil {
+				return fmt.Errorf("%s: %w", f.Path, err)
+			}
 			if err := copyPreserve(left, right); err != nil {
 				return fmt.Errorf("revert %s: %w", f.Path, err)
 			}
@@ -109,9 +119,24 @@ func applyHunkSpec(specPath, leftDir, rightDir string) error {
 	return nil
 }
 
-// checkContained verifies target doesn't escape root via symlinks. root must
-// already be EvalSymlinks-resolved (callers resolve once, check per-file).
+// checkContained verifies a write to target stays inside $right: its
+// directories resolve inside root, and target itself is not a symlink. root
+// must already be EvalSymlinks-resolved (callers resolve once, check per-file).
 func checkContained(target, root string) error {
+	if err := parentWithin(target, root, "$right"); err != nil {
+		return err
+	}
+	// Leaf: the file itself might be a symlink. Lstat not Stat — we want
+	// to detect the link, not follow it.
+	if fi, err := os.Lstat(target); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("target is a symlink")
+	}
+	return nil
+}
+
+// parentWithin verifies target's directories resolve inside root (resolved),
+// following any symlinks among them; name labels root in the error.
+func parentWithin(target, root, name string) error {
 	// The NEAREST EXISTING ancestor decides where the write lands: the
 	// directories below it don't exist yet, and MkdirAll creates them under
 	// it. A missing parent alone proves nothing — for `link/new/f` with
@@ -130,12 +155,7 @@ func checkContained(target, root string) error {
 	}
 	sep := string(filepath.Separator)
 	if resolved != root && !strings.HasPrefix(resolved+sep, root+sep) {
-		return fmt.Errorf("parent escapes $right")
-	}
-	// Leaf: the file itself might be a symlink. Lstat not Stat — we want
-	// to detect the link, not follow it.
-	if fi, err := os.Lstat(target); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("target is a symlink")
+		return fmt.Errorf("parent escapes %s", name)
 	}
 	return nil
 }
