@@ -467,6 +467,24 @@ func TestLocalRunner_WriteFile_RepoDirThroughSymlink(t *testing.T) {
 	assert.Contains(t, err.Error(), "cannot write to a repository's .git")
 }
 
+func TestCheckFile_RefusesALinkAsTheFile(t *testing.T) {
+	// checkWriteTarget refuses a symlink before it creates anything, but not
+	// one put there since, nor a junction (Windows), which isn't a symlink.
+	// The check on the existing file refuses any entry that leads elsewhere.
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	mkdirs(t, dir, "src", "docs")
+	src := filepath.Join(dir, "src")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "docs", "a"), []byte("a"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(src, "plain"), []byte("p"), 0o644))
+	require.NoError(t, os.Symlink(filepath.Join("..", "docs", "a"), filepath.Join(src, "link")))
+
+	err = checkFile(filepath.Join(src, "link"), src, src)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot write to a link")
+	assert.NoError(t, checkFile(filepath.Join(src, "plain"), src, src))
+}
+
 func TestLocalRunner_WriteFile_KeepsNamesEndingInASpaceOrPeriod(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows drops a trailing space or period; local_windows_test.go")
@@ -626,8 +644,10 @@ func TestLocalRunner_WriteFile_LandsInTheDirectoryItChecked(t *testing.T) {
 			{"sub/probe", []string{".git/sub/probe"}},
 		} {
 			p := filepath.Join("x ", filepath.FromSlash(c.path))
-			err := r.WriteFile(context.Background(), p, []byte("x"))
-			require.Error(t, err, p)
+			assert.Error(t, r.WriteFile(context.Background(), p, []byte("x")), p)
+			// On Windows WriteFile refuses the name itself first; the checks
+			// behind that must refuse the path too.
+			assert.Error(t, checkWriteTarget(dir, filepath.Join(dir, p)), p)
 			for _, at := range c.never {
 				_, statErr := os.Lstat(filepath.Join(dir, filepath.FromSlash(at)))
 				assert.True(t, os.IsNotExist(statErr), "nothing may be written at %s", at)

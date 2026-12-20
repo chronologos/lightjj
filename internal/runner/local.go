@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -263,6 +264,16 @@ func (r *LocalRunner) WriteFile(_ context.Context, relPath string, content []byt
 	if !filepath.IsLocal(relPath) {
 		return fmt.Errorf("invalid path")
 	}
+	// Windows drops a trailing space or period from a name, so a name spelled
+	// with one can name another entry than the one it spells (`a.` is `a`).
+	// No such name is a working-copy file there.
+	if runtime.GOOS == "windows" {
+		for _, name := range strings.Split(filepath.Clean(relPath), string(filepath.Separator)) {
+			if strings.HasSuffix(name, " ") || strings.HasSuffix(name, ".") {
+				return fmt.Errorf("invalid path: Windows drops a name's trailing space or period")
+			}
+		}
+	}
 	target := filepath.Join(r.RepoDir, relPath)
 	if err := checkWriteTarget(r.RepoDir, target); err != nil {
 		return err
@@ -288,7 +299,9 @@ func (r *LocalRunner) WriteFile(_ context.Context, relPath string, content []byt
 //     counts. A file that doesn't exist yet is created empty first, so the
 //     check sees the entry the file system really made, and removed again if
 //     refused (an error if that fails).
-//   - the file may not be a symlink (`link.txt → /etc/shadow`).
+//   - the file may not be a link of any kind (`link.txt → /etc/shadow`, or a
+//     junction): looked at as itself (os.Lstat) and through it (os.Stat), it
+//     must be one entry.
 func checkWriteTarget(root, target string) error {
 	resolvedRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
@@ -348,26 +361,47 @@ func checkWriteTarget(root, target string) error {
 	} else if !errors.Is(err, fs.ErrExist) {
 		return err
 	}
-	info, err := os.Stat(target)
-	if err == nil {
-		err = notStore(info, parent)
-	}
-	if err == nil {
-		// A name can read differently as the last in a path than inside one,
-		// so the directory check can't speak for the file's own directory.
-		// Lstat: the entry itself, not where a link there leads.
-		var same bool
-		same, err = sameEntry(os.Lstat, target, filepath.Join(dir, filepath.Base(target)))
-		if err == nil && !same {
-			err = fmt.Errorf("the file the write opens is not the one checked (it may have been replaced meanwhile)")
-		}
-	}
+	err = checkFile(target, parent, dir)
 	if err != nil && created {
 		if rmErr := removeFile(target); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
 			return fmt.Errorf("%w (and the empty file it created stays: %w)", err, rmErr)
 		}
 	}
 	return err
+}
+
+// checkFile holds target, which exists now, to checkWriteTarget's rules for
+// the file itself: parent is its resolved directory, dir the one the walk
+// reached.
+func checkFile(target, parent, dir string) error {
+	info, err := os.Stat(target)
+	if err != nil {
+		return err
+	}
+	// The symlink test before the create doesn't see a junction, and the
+	// entry may have changed since. Looked at as itself and through it, the
+	// file must be one entry.
+	self, err := os.Lstat(target)
+	if err != nil {
+		return err
+	}
+	if same, err := sameIdentity(self, info); err != nil {
+		return err
+	} else if !same {
+		return fmt.Errorf("cannot write to a link")
+	}
+	if err := notStore(info, parent); err != nil {
+		return err
+	}
+	// A name can read differently as the last in a path than inside one,
+	// so the directory check can't speak for the file's own directory.
+	// Lstat: the entry itself, not where a link there leads.
+	if same, err := sameEntry(os.Lstat, target, filepath.Join(dir, filepath.Base(target))); err != nil {
+		return err
+	} else if !same {
+		return fmt.Errorf("the file the write opens is not the one checked (it may have been replaced meanwhile)")
+	}
+	return nil
 }
 
 // removeFile is os.Remove; a var so tests can make the removal fail.
@@ -390,6 +424,14 @@ func sameEntry(stat func(string) (os.FileInfo, error), opens, checked string) (b
 	if err != nil {
 		return false, err
 	}
+	return sameIdentity(a, b)
+}
+
+// sameIdentity reports whether a and b are one file. One whose identity the
+// file system won't give is an error, so the check fails closed.
+func sameIdentity(a, b os.FileInfo) (bool, error) {
+	// SameFile also says false when it can't read an identity (Windows reads
+	// them lazily); comparing each with itself tells the two apart.
 	if !os.SameFile(a, a) || !os.SameFile(b, b) {
 		return false, fmt.Errorf("cannot check where the write lands: no file identity")
 	}
