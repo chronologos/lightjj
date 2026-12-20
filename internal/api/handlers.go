@@ -70,6 +70,10 @@ func validateFlags(flags []string, allowed map[string]bool) error {
 
 // --- Read handlers ---
 
+// maxLogLimit is the most rows one log request returns. It also bounds
+// X-JJ-Expect (maxExpect): the client can only have seen what the log served.
+const maxLogLimit = 1000
+
 func (s *Server) handleLog(w http.ResponseWriter, r *http.Request) {
 	revset := r.URL.Query().Get("revset")
 	limitStr := r.URL.Query().Get("limit")
@@ -86,8 +90,8 @@ func (s *Server) handleLog(w http.ResponseWriter, r *http.Request) {
 	// Default: 500 commits (typically covers months of history).
 	if limit <= 0 {
 		limit = 500
-	} else if limit > 1000 {
-		limit = 1000
+	} else if limit > maxLogLimit {
+		limit = maxLogLimit
 	}
 
 	args := jj.LogGraph(revset, limit)

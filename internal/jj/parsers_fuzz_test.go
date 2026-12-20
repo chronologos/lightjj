@@ -91,6 +91,11 @@ func FuzzParsers(f *testing.F) {
 		if id, ok := ParseIdentity(s); ok && id.CommitId == "" {
 			t.Fatal("identity without a commit id")
 		}
+		for _, id := range nonNilSlice(t, "identities", ParseIdentities(s)) {
+			if id.CommitId == "" {
+				t.Fatal("identity without a commit id")
+			}
+		}
 		ParseSemver(s)
 	})
 }

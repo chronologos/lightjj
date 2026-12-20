@@ -6,7 +6,7 @@
 // Covers the keyboard-gate.ts ORDER invariants from the App side, not just
 // the routeKeydown unit. Bombadil stays for SSE/tab-remount/real-jj e2e.
 
-import { describe, it, expect, vi, beforeAll, beforeEach, afterAll, afterEach } from 'vitest'
+import { describe, it, expect, vi, beforeAll, beforeEach, afterAll, afterEach, onTestFinished } from 'vitest'
 import { render, fireEvent, cleanup } from '@testing-library/svelte'
 
 // Partial mock: pure helpers (effectiveId, diffTargetKey, multiRevset, etc.)
@@ -1117,6 +1117,126 @@ describe('App write targets', () => {
     expect(calls.find(c => c.method === 'split')!.args[3]).toEqual({ cmid: 'kmid' })
     expect(qs('.statusbar.split-active')).toBeNull()
     await waitFor(() => calls.filter(c => c.method === 'log').length > logsBefore)
+  })
+
+  it('squash sends every source it was opened on, past the 32 the server once took', async () => {
+    // A chain of 41 mutable revisions under the working copy: the top 40 are
+    // checked and squashed into the 41st. jsdom has no layout, so the log's
+    // windower would render only a first window of rows: give it a tall viewport.
+    const tall = vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(5000)
+    onTestFinished(() => tall.mockRestore())
+    const n = 40
+    const chain = Array.from({ length: n + 1 }, (_, i) => mkRevision({ change_id: `cs${i}`, commit_id: `ks${i}`, parent_ids: i < n ? [`ks${i + 1}`] : [] }))
+    const wc = mkRevision({ change_id: 'cwc', commit_id: 'kwc', is_working_copy: true, parent_ids: ['ks0'] })
+    setFixtures({ revisions: [wc, ...chain], files: {} })
+    render(App)
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === n + 2)
+    for (let i = 1; i <= n; i++) {
+      await press('j')
+      await waitFor(() => selectedEntry() === String(i))
+      await press(' ')
+    }
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row.checked').length === n)
+    await sleep(120)
+    await press('S')
+    await waitFor(() => qs('.statusbar.squash-active') !== null)
+    for (let i = 0; i < n + 1 && selectedEntry() !== String(n + 1); i++) await press('j')
+    expect(selectedEntry()).toBe(String(n + 1))
+    await press('Enter')
+    await waitFor(() => calls.some(c => c.method === 'squash'))
+    const call = calls.find(c => c.method === 'squash')!
+    expect(call.args[1]).toBe(`cs${n}`)
+    expect((call.args[2] as { expect: Record<string, string> }).expect)
+      .toEqual(Object.fromEntries(chain.slice(0, n).map(r => [r.commit.change_id, r.commit.commit_id])))
+  }, 20_000)
+
+  // Rebase moves a change, so a change_id operand needs no guard: jj resolves it
+  // to the change's current version. A divergent row is sent by commit_id, which
+  // names that commit even after an outside rewrite hides it, and rebasing it
+  // would bring it back.
+  it('rebase sends the commits of divergent sources and destination; revision_changed reloads', async () => {
+    setMutationError('rebase', new ApiError('one of 2 revisions changed since you opened it', 409, 'revision_changed'))
+    await mountDivergent()
+    await fireEvent.click(row(1)) // cmid as kmid2
+    await waitFor(() => selectedEntry() === '1')
+    await press('R')
+    await waitFor(() => qs('.statusbar.rebase-active') !== null)
+    await press('j') // onto cmid as kmid3
+    await waitFor(() => selectedEntry() === '2')
+    const logsBefore = calls.filter(c => c.method === 'log').length
+    await press('Enter')
+    await waitFor(() => qs('.message-text')?.textContent?.includes('revision changed underneath') === true)
+    const call = calls.find(c => c.method === 'rebase')!
+    expect(call.args.slice(0, 2)).toEqual([['kmid2'], 'kmid3'])
+    expect(call.args[4]).toMatchObject({ expect: { kmid2: 'kmid2', kmid3: 'kmid3' } })
+    await waitFor(() => calls.filter(c => c.method === 'log').length > logsBefore)
+  })
+
+  it('squash into a divergent row sends its commit with the sources', async () => {
+    await mountDivergent()
+    await press('S') // the working copy, into the row under it: cmid as kmid2
+    await waitFor(() => qs('.statusbar.squash-active') !== null)
+    await waitFor(() => selectedEntry() === '1')
+    await press('Enter')
+    await waitFor(() => calls.some(c => c.method === 'squash'))
+    const call = calls.find(c => c.method === 'squash')!
+    expect(call.args[1]).toBe('kmid2')
+    expect((call.args[2] as { expect: object }).expect).toEqual({ cwc: 'kwc', kmid2: 'kmid2' })
+  })
+
+  it.each([
+    ['a divergent parent in view', 0, { kdiva: 'kdiva' }],
+    ['a divergent target', 1, { kdiva: 'kdiva' }],
+  ] as const)('megamerge sends the commit of %s', async (_, entry, want) => {
+    const f = defaultFixtures()
+    const a = mkRevision({ change_id: 'cdiv', commit_id: 'kdiva', divergent: true, parent_ids: ['kmid'] })
+    const b = mkRevision({ change_id: 'cdiv', commit_id: 'kdivb', divergent: true, parent_ids: ['kmid'] })
+    const wc = mkRevision({ change_id: 'cwc', commit_id: 'kwc', is_working_copy: true, parent_ids: ['kdiva'] })
+    setFixtures({ revisions: [wc, a, b, f.revisions[1], f.revisions[2]] })
+    render(App)
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 5)
+    if (entry === 1) {
+      await fireEvent.click(row(1))
+      await waitFor(() => selectedEntry() === '1')
+      await sleep(120)
+    }
+    await press('M')
+    await waitFor(() => qs('.statusbar.megamerge-active') !== null)
+    for (let i = 0; i < 4 && selectedEntry() !== '4'; i++) await press('j') // add trunk as a parent
+    expect(selectedEntry()).toBe('4')
+    await press(' ')
+    await waitFor(() => document.querySelectorAll('.badge-target').length === 2)
+    await press('Enter')
+    await waitFor(() => calls.some(c => c.method === 'rebase'))
+    expect((calls.find(c => c.method === 'rebase')!.args[4] as { expect: object }).expect).toEqual(want)
+  })
+
+  it('rebase of revisions named by change_id sends no expectation', async () => {
+    await mountApp()
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await press('R')
+    await waitFor(() => qs('.statusbar.rebase-active') !== null)
+    await press('j')
+    await waitFor(() => selectedEntry() === '2')
+    await press('Enter')
+    await waitFor(() => calls.some(c => c.method === 'rebase'))
+    expect((calls.find(c => c.method === 'rebase')!.args[4] as { expect: object }).expect).toEqual({})
+  })
+
+  it('slide sends the commits of a divergent row and its neighbour', async () => {
+    const f = defaultFixtures()
+    const a = mkRevision({ change_id: 'cdiv', commit_id: 'kdiva', divergent: true, parent_ids: ['kmid'] })
+    const b = mkRevision({ change_id: 'cdiv', commit_id: 'kdivb', divergent: true, parent_ids: ['kmid'] })
+    const wc = mkRevision({ change_id: 'cwc', commit_id: 'kwc', is_working_copy: true, parent_ids: ['kdiva'] })
+    setFixtures({ revisions: [wc, a, b, f.revisions[1], f.revisions[2]] })
+    render(App)
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 5)
+    await press('J') // the working copy down past kdiva
+    await waitFor(() => calls.some(c => c.method === 'rebase'))
+    const call = calls.find(c => c.method === 'rebase')!
+    expect(call.args.slice(0, 4)).toEqual([['cwc'], 'kdiva', '-r', '--insert-before'])
+    expect(call.args[4]).toEqual({ expect: { kdiva: 'kdiva' } })
   })
 })
 
