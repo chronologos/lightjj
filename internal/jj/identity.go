@@ -56,10 +56,13 @@ func expectationTerm(e Expectation) string {
 
 // ExpectRevsetBudget is the most bytes one ExpectedIdentities revset may take.
 // Windows caps a whole command line at 32,767 characters, and the revset is one
-// argument of it (with jj's path, the template, the runner's --config and, in
-// SSH mode, the ssh wrapper beside it); 24 KiB leaves room for those. About 320
-// expectations with the log's 12-character ids.
-const ExpectRevsetBudget = 24 << 10
+// argument of it, beside jj's path, the template and the runner's --config. In
+// SSH mode the whole jj command is one argument of ssh, written by the runner's
+// remoteCommand, which spells each ( ) | & ' — and a digit right after one — as
+// a four-byte escape, so the revset takes about 1.6 times its length there.
+// 16 KiB fits both (runner's TestExpectationBatchesFitWindowsCommandLine):
+// about 210 expectations with the log's 12-character ids.
+const ExpectRevsetBudget = 16 << 10
 
 // BatchExpectations splits expected, in order, into as few runs as keep each
 // one's ExpectedIdentities revset within budget bytes. Every expectation is in

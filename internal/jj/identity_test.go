@@ -43,7 +43,7 @@ func TestBatchExpectations(t *testing.T) {
 	// The revset each batch becomes stays within the budget, and the batches
 	// are expected, whole and in order.
 	batches := BatchExpectations(expected, ExpectRevsetBudget)
-	assert.Len(t, batches, 4, "1000 entries of 12-character ids: about 320 to a call")
+	assert.Len(t, batches, 5, "1000 entries of 12-character ids: about 210 to a call")
 	var joined []Expectation
 	for _, b := range batches {
 		assert.LessOrEqual(t, len(ExpectedIdentities(b)[2]), ExpectRevsetBudget)

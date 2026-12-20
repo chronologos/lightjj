@@ -24,7 +24,7 @@ import (
 // maxExpect is the most rows the log serves (handleLog): a client can only
 // expect what it was shown, so a squash of every row is guarded whole. Entries
 // are checked a command line's worth at a time (jj.BatchExpectations): one jj
-// call below ~320 entries with the log's 12-character ids, four at the cap.
+// call below ~210 entries with the log's 12-character ids, five at the cap.
 // maxExpectBytes bounds the header itself.
 const (
 	expectHeader   = "X-JJ-Expect"
@@ -74,7 +74,7 @@ func (s *Server) checkExpect(ctx context.Context, w http.ResponseWriter, r *http
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return false
 	}
-	// One jj call per batch that fits a command line (one, below ~320 entries);
+	// One jj call per batch that fits a command line (one, below ~210 entries);
 	// the first that doesn't hold decides.
 	held := true
 	for _, batch := range jj.BatchExpectations(expected, jj.ExpectRevsetBudget) {
