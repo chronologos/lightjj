@@ -1273,9 +1273,10 @@ export const api = {
   /** Write a working-copy file. Without a guard it overwrites whatever is there —
    *  pass one whenever `content` was derived from something read earlier.
    *  expectChangeId: @ must still be this change (409 wc_moved).
-   *  expectCommitId: @ must still be this commit, or a later version of it (a
-   *  snapshot of it) — one copy of a divergent change, which its change_id
-   *  can't name: every copy has it (409 wc_moved).
+   *  expectCommitId: @ must still be this commit, or a later version of the
+   *  same copy (a snapshot, describe or rebase of it) — one copy of a
+   *  divergent change, which its change_id can't name: every copy has it
+   *  (409 wc_moved).
    *  baseCommitId: the file must still equal its content there (409
    *  content_changed). Returns the resulting @ commit_id — the next write's base. */
   fileWrite: (path: string, content: string, guard?: FileWriteGuard) =>

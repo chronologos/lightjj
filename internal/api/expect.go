@@ -125,8 +125,8 @@ func (s *Server) expectationsHold(ctx context.Context, expected []jj.Expectation
 // change id can't: every copy has it, and divergent copies of one conflict
 // usually hold the same bytes, so the other two checks pass on the other copy
 // too (`jj edit` onto it outside, before the client's log caught up). @ must be
-// that commit, or a later version of the same copy (a snapshot of it,
-// inLineage).
+// that commit, or a later version of the same copy (a snapshot, describe or
+// rebase of it: inLineage).
 func (s *Server) checkFileWrite(ctx context.Context, w http.ResponseWriter, req fileWriteRequest, path string) bool {
 	if req.ExpectChangeId == "" && req.ExpectCommitId == "" && req.BaseCommitId == "" {
 		return true
