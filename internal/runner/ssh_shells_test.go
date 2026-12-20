@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -23,8 +24,8 @@ import (
 // the "remote", `jj` and `gh` are this test binary, which prints its cwd, argv
 // and stdin hex-encoded, so every comparison is byte for byte.
 //
-// Each shell runs where it is installed (CI has sh and bash); add others with
-// LIGHTJJ_TEST_SHELLS=/path/to/nu:/path/to/fish4.
+// Each shell runs where it is installed (CI has sh, dash and bash); add others
+// with LIGHTJJ_TEST_SHELLS=/path/to/nu:/path/to/fish4.
 
 const argvDumpEnv = "LIGHTJJ_TEST_ARGV_DUMP"
 
@@ -188,8 +189,13 @@ func exercise(t *testing.T, rm *remote) {
 	runJJ(words)
 	assert.Equal(t, 1+len(words)+1, rm.calls(t), "the login shell is checked once, before the first command")
 
+	// 40 random words per command; LIGHTJJ_TEST_RANDOM_BATCHES runs more.
+	batches := 8
+	if v, err := strconv.Atoi(os.Getenv("LIGHTJJ_TEST_RANDOM_BATCHES")); err == nil {
+		batches = v
+	}
 	rng := rand.New(rand.NewPCG(3, 4))
-	for range 8 {
+	for range batches {
 		args := make([]string, 40)
 		for i := range args {
 			args[i] = randomWord(rng)
