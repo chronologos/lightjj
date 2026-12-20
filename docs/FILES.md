@@ -42,7 +42,7 @@ CommandRunner interface + implementations
 
 - **`runner.go`** — Interface definition (Run, RunWithInput, RunForMutation, StreamCombined, RunRaw, WriteFile)
 - **`local.go`** — LocalRunner: exec("jj", args) with configurable Binary. `Run` is stdout ONLY, even when empty (a stderr warning must never become data). WriteFile does symlink-escape hardening (EvalSymlinks on parent + Lstat leaf) before os.WriteFile. ResolveWorkspaceRoot rejects forgotten workspaces: `jj workspace root` exits 0 inside a forgotten workspace's dir, so a `jj log -r @` probe (probeWorkspace) follows it — tab create 400s and the startup restore loop log-and-skips instead of mounting a permanently broken tab.
-- **`ssh.go`** — SSHRunner: wraps jj args in ssh command. `resolveRootCmd` probes `@` before `workspace root` (a forgotten workspace still has a root). WriteFile pipes content via `cd <repo> && cat > <path>` over stdin — no symlink check (same trust boundary as remote shell).
+- **`ssh.go`** — SSHRunner: wraps jj args in ssh command. sshd runs that command with the remote user's login shell, which may be fish: `shellQuote` (every remote word goes through it) never puts `'` or `\` inside single quotes — fish treats `\\` and `\'` there as escapes — and writes both outside as `\'`/`\\`, read alike by sh, bash, zsh and fish (`TestShellQuote_RoundTrip` runs whichever shells are installed). `resolveRootCmd` probes `@` before `workspace root` (a forgotten workspace still has a root). WriteFile pipes content via `cd <repo> && cat > <path>` over stdin — no symlink check (same trust boundary as remote shell).
 
 ## internal/api/
 

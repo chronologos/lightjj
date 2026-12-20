@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -49,14 +50,72 @@ func TestSSHRunner_wrapRaw_QuotesRepoPath(t *testing.T) {
 	r := NewSSHRunner("user@host", "/home/user/it's mine")
 	got := r.wrapRaw([]string{"gh", "pr", "list"})
 
-	assert.Contains(t, got[n+1], `cd -- '/home/user/it'"'"'s mine' &&`)
+	assert.Contains(t, got[n+1], `cd -- '/home/user/it'\''s mine' &&`)
 }
 
 func TestShellQuote(t *testing.T) {
 	assert.Equal(t, "''", shellQuote(""))
 	assert.Equal(t, "'simple'", shellQuote("simple"))
-	assert.Equal(t, "'it'\"'\"'s'", shellQuote("it's"))
+	assert.Equal(t, `'it'\''s'`, shellQuote("it's"))
 	assert.Equal(t, "'hello world'", shellQuote("hello world"))
+	assert.Equal(t, `'a'\\'b'`, shellQuote(`a\b`))
+	assert.Equal(t, `\'\\`, shellQuote(`'\`))
+}
+
+// hostileWords are values a remote shell must receive byte for byte. Commit
+// messages, file names and descriptions reach the remote command line, and
+// git accepts every one of these characters in them.
+var hostileWords = []string{
+	`it's`, `a\b`, `a\\b`, `tail\`, `\`, `'`, `''`, `x\'y`, `a"b`, `"`,
+	`$HOME`, "`id`", `$(id)`, `(id)`, `;`, `#c`, `a b`, "a\nb", `{a,b}`, `~`, `*`, `ü`, `-n`, `%s`,
+}
+
+// Fish reads a single-quoted word literally only when it holds no backslash
+// (`\\` and `\'` are escapes inside fish's single quotes); outside quotes,
+// `\'` and `\\` mean the same in sh, bash, zsh and fish. Checking that shape
+// pins fish-safety without fish installed; the exec test below confirms it
+// against the real shells that are.
+func TestShellQuote_NoBackslashInsideQuotes(t *testing.T) {
+	for _, w := range hostileWords {
+		q := shellQuote(w)
+		in := false
+		for i := 0; i < len(q); i++ {
+			switch c := q[i]; {
+			case c == '\'' && !in:
+				in = true
+			case c == '\'' && in:
+				in = false
+			case c == '\\' && in:
+				t.Errorf("shellQuote(%q) = %s: backslash inside single quotes", w, q)
+			case c == '\\':
+				i++ // the escaped character
+				if i == len(q) || (q[i] != '\'' && q[i] != '\\') {
+					t.Errorf("shellQuote(%q) = %s: unexpected escape", w, q)
+				}
+			case !in:
+				t.Errorf("shellQuote(%q) = %s: %q outside quotes", w, q, c)
+			}
+		}
+		assert.False(t, in, "shellQuote(%q) = %s: quote left open", w, q)
+	}
+}
+
+// TestShellQuote_RoundTrip runs each quoted word through real shells, as sshd
+// would (`$SHELL -c`). fish runs only where it is installed.
+func TestShellQuote_RoundTrip(t *testing.T) {
+	for _, sh := range []string{"sh", "bash", "zsh", "fish"} {
+		if _, err := exec.LookPath(sh); err != nil {
+			continue
+		}
+		t.Run(sh, func(t *testing.T) {
+			for _, w := range hostileWords {
+				out, err := exec.Command(sh, "-c", "printf %s "+shellQuote(w)).CombinedOutput()
+				if assert.NoError(t, err, "%s: %q → %s: %s", sh, w, shellQuote(w), out) {
+					assert.Equal(t, w, string(out), "%s: %q", sh, shellQuote(w))
+				}
+			}
+		})
+	}
 }
 
 func TestSSHRunner_writeFileCmd(t *testing.T) {
@@ -87,11 +146,10 @@ func TestSSHRunner_writeFileCmd_QuotesInjectionAttempts(t *testing.T) {
 	got := r.writeFileCmd("foo; rm -rf /")
 	assert.Equal(t, "cd -- '/repo' && cat > 'foo; rm -rf /'", got)
 
-	// Embedded single-quote: shellQuote's '"'"' escape. The path is
-	// handler-rejected (no legit filename has this) but the escaping itself
+	// Embedded single-quote: written outside the quotes as \'. The escaping
 	// must be correct — if `'` broke out of the quote, arbitrary shell runs.
 	got = r.writeFileCmd("it's.txt")
-	assert.Equal(t, `cd -- '/repo' && cat > 'it'"'"'s.txt'`, got)
+	assert.Equal(t, `cd -- '/repo' && cat > 'it'\''s.txt'`, got)
 }
 
 func TestQuoteRemotePath(t *testing.T) {

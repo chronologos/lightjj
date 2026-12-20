@@ -139,11 +139,41 @@ func quoteRemotePath(path string) string {
 	return shellQuote(path)
 }
 
+// shellQuote makes s one literal word for the remote LOGIN shell — sshd runs
+// the command as `$SHELL -c <cmd>`, so that is sh, bash or zsh, and just as
+// well fish. fish's single quotes are not fully literal: `\\` and `\'` are
+// escapes inside them, so a value holding a backslash was read differently
+// there (`a\\b` arrived as `a\b`) and could end the quoting early. So no `'`
+// or `\` is ever written inside the quotes: each goes outside, backslash-
+// escaped, which every one of these shells reads as that one character.
+// Byte-wise is UTF-8 safe — both are ASCII and never part of a longer rune.
 func shellQuote(s string) string {
 	if s == "" {
 		return "''"
 	}
-	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
+	var b strings.Builder
+	open := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\'' || c == '\\' {
+			if open {
+				b.WriteByte('\'')
+				open = false
+			}
+			b.WriteByte('\\')
+			b.WriteByte(c)
+			continue
+		}
+		if !open {
+			b.WriteByte('\'')
+			open = true
+		}
+		b.WriteByte(c)
+	}
+	if open {
+		b.WriteByte('\'')
+	}
+	return b.String()
 }
 
 func quoteAll(args []string) string {
