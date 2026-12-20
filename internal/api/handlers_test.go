@@ -1924,6 +1924,30 @@ func TestHandleAbandon_RunnerError(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, w.Code)
 }
 
+// A pinned id that no longer names one revision (the change became divergent,
+// or is gone, since the client read it) is refused as changed, the 409 the
+// client already handles, not jj's raw error as a 500.
+func TestRunMutation_NotOneRevisionIsRevisionChanged(t *testing.T) {
+	for _, msg := range []string{
+		"exit code 1: Error: The revset has more than the expected 1 revisions",
+		"exit code 1: Error: The revset has fewer than the expected 1 revisions (got 0)",
+	} {
+		runner := testutil.NewMockRunner(t)
+		revs := jj.NewSelectedRevisions(&jj.Commit{ChangeId: "kxyzwvutsrqp"})
+		runner.Expect(jj.Abandon(revs, false)).SetError(errors.New(msg))
+		srv := newTestServer(runner)
+		body, _ := json.Marshal(abandonRequest{Revisions: []string{"kxyzwvutsrqp"}})
+		w := httptest.NewRecorder()
+		srv.Mux.ServeHTTP(w, jsonPost("/api/abandon", body))
+		runner.Verify()
+
+		assert.Equal(t, http.StatusConflict, w.Code, msg)
+		var m map[string]string
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &m))
+		assert.Equal(t, codeRevisionChanged, m["code"], msg)
+	}
+}
+
 func TestHandleDescribe_RunnerError(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
 	args, _ := jj.SetDescription("abc", "desc")

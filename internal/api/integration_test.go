@@ -576,6 +576,29 @@ func TestIntegrationAbandon(t *testing.T) {
 	}
 }
 
+// A change id the client read, made divergent outside before the mutation
+// runs: jj refuses the pinned id (exactly(…, 1)), and the server answers 409
+// revision_changed, as for a commit id the client bound. The divergence
+// panel's Keep names a commit its own earlier step rewrote this way.
+func TestIntegrationMutation_ChangeIdMadeDivergent(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	jjExec("describe", "-m", "x")
+	srv := NewServer(r, "")
+	target := findRow(t, getLogRows(t, srv, ""), "x")
+	jjExec("--at-op", "@", "describe", "-m", "x1")
+	jjExec("--at-op", "@-", "describe", "-m", "x2")
+
+	w := apiPost(t, srv, "/api/rebase", map[string]any{
+		"revisions": []string{target.Commit.ChangeId}, "destination": "root()", "source_mode": "-s", "target_mode": "-d",
+	})
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	var body map[string]string
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+	assert.Equal(t, codeRevisionChanged, body["code"])
+}
+
 func TestIntegrationRebase(t *testing.T) {
 	r, jjExec := jjTestRepo(t)
 	t.Parallel()

@@ -34,6 +34,26 @@ func TestPinRevision(t *testing.T) {
 	}
 }
 
+// As the runner reports a failed command (exit code, then jj's stderr), from
+// jj 0.40 and 0.48; revision_integration_test.go checks the real one.
+func TestNotOneRevision(t *testing.T) {
+	for _, msg := range []string{
+		"exit code 1: Error: The revset has more than the expected 1 revisions",
+		"exit code 1: Error: The revset has fewer than the expected 1 revisions",
+		"exit code 1: Error: The revset has fewer than the expected 1 revisions (got 0)",
+	} {
+		assert.True(t, NotOneRevision(msg), msg)
+	}
+	for _, msg := range []string{
+		"",
+		"exit code 1: Error: Revision `main` doesn't exist",
+		"exit code 1: Error: The revset has more than the expected 2 revisions",
+		"exit code 1: Error: Commit abc is immutable",
+	} {
+		assert.False(t, NotOneRevision(msg), msg)
+	}
+}
+
 // Builders that take no revision: revsets (the log filter, ConflictList,
 // BookmarkList — jj's meaning is the point), operation ids, names, paths, or
 // nothing.

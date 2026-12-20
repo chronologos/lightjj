@@ -1,11 +1,11 @@
 name: jj latest
 
-# Runs the integration suite against jj's newest release, daily, so a jj
-# release that breaks lightjj shows up here before users who upgrade jj find
-# it. test.yml pins the versions it tests (the floor and a "newest" entry), so
-# nothing there moves when jj ships; jj releases roughly monthly and has
-# changed CLI defaults and templates between releases (0.48 changed where
-# `jj workspace add` starts the new workspace). Kept out of test.yml for the
+# Runs the integration suite and the divergence Keep test against jj's newest
+# release, daily, so a jj release that breaks lightjj shows up here before
+# users who upgrade jj find it. test.yml pins the versions it tests (the
+# floor and a "newest" entry), so nothing there moves when jj ships; jj
+# releases roughly monthly and has changed CLI defaults and templates between
+# releases (0.48 changed where `jj workspace add` starts the new workspace). Kept out of test.yml for the
 # same reason govulncheck.yml is: an outside release should show up here, not
 # turn the Test gate red on pull requests that changed nothing.
 #
@@ -105,12 +105,29 @@ jobs:
       # result (none exists today without a cache, but it keeps it that way).
       - run: go test -count=1 -tags integration ./internal/...
 
+      # The divergence panel's Keep on this jj, as test.yml runs it on its
+      # pinned versions (frontend/src/lib/divergence-keep.jj.test.ts): where
+      # jj's rebase and abandon put commits, bookmarks and working copies is
+      # what a jj release can change. No pnpm cache, for the reason above.
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: frontend/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Keep on real jj
+        working-directory: frontend
+        run: |
+          pnpm install --frozen-lockfile
+          go build -o "$RUNNER_TEMP/lightjj" ../cmd/lightjj
+          LIGHTJJ_BIN="$RUNNER_TEMP/lightjj" pnpm exec vitest run --reporter=verbose src/lib/divergence-keep.jj.test.ts
+
       - name: Report a newer jj that passes
         if: steps.jj.outputs.newer == 'true'
         env:
           LATEST: ${{ steps.jj.outputs.latest }}
           PINNED: ${{ steps.jj.outputs.pinned }}
         run: |
-          msg="jj ${LATEST} passes the integration tests on Linux; bump test.yml's newest version from ${PINNED} in both its Linux and macOS entries (version and each entry's own sha256)."
+          msg="jj ${LATEST} passes the integration tests and the Keep test on Linux; bump test.yml's newest version from ${PINNED} in both its Linux and macOS entries (version and each entry's own sha256)."
           echo "::warning title=Newer jj passes::${msg}"
           echo "$msg" >> "$GITHUB_STEP_SUMMARY"

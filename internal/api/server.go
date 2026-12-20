@@ -534,6 +534,15 @@ func (s *Server) runMutationReporting(w http.ResponseWriter, r *http.Request, ar
 	}
 	stdout, stderr, err := s.Runner.RunForMutation(ctx, args, stdin)
 	if err != nil {
+		// A pinned id (jj.PinRevision) that no longer names one revision: the
+		// change became divergent or is gone since the client read it — what
+		// checkExpect refuses for the ids it binds, here for the ones it can't
+		// (a change id a Keep names after its own earlier step rewrote it).
+		if jj.NotOneRevision(err.Error()) {
+			s.refreshOpId()
+			s.writeConflict(w, codeRevisionChanged, "a revision it names changed since you opened it")
+			return false
+		}
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return false
 	}

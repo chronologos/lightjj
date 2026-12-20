@@ -1,6 +1,6 @@
 <script lang="ts">
   import { api } from './api'
-  import { classify, buildKeepPlan, carriedOff, computeRefinedKind, findCrossColumnMerge, type DivergenceGroup, type KeepPlan, type RefinedKind } from './divergence'
+  import { classify, buildKeepPlan, bookmarksOffAbandoned, carriedOff, computeRefinedKind, findCrossColumnMerge, type DivergenceGroup, type KeepPlan, type RefinedKind } from './divergence'
   import { createLoader } from './loader.svelte'
   import { recommend, immutableSiblingCopy, type Strategy } from './divergence-strategy'
   import { parseDiffContent } from './diff-parser'
@@ -274,6 +274,12 @@
   // the abandon moves besides (carriedOff), and the button runs this plan.
   let abandonAnywayPlan = $derived(pendingPlan && group ? buildKeepPlan(group, pendingKeeperIdx, 'abandon') : null)
   let carried = $derived(abandonAnywayPlan ? carriedOff(abandonAnywayPlan) : [])
+  // ...and the bookmarks on the listed commits, which it moves to the kept version.
+  let movedBookmarks = $derived.by(() => {
+    if (!abandonAnywayPlan || !pendingPlan) return []
+    const listed = new Set(pendingPlan.nonEmptyDescendants.map(d => d.commit_id))
+    return bookmarksOffAbandoned(abandonAnywayPlan).filter(b => listed.has(b.from.commit_id))
+  })
 
   function confirmAbandonDescendants() {
     if (!abandonAnywayPlan) return
@@ -401,6 +407,17 @@
                       {/if}
                     </div>
                   {/each}
+                </div>
+              {/each}
+            {/if}
+            {#if movedBookmarks.length > 0}
+              <div class="confirm-hint">Abandon anyway moves {movedBookmarks.length === 1 ? 'the bookmark' : 'the bookmarks'} on them to the kept version they sat on (a push moves the remote {movedBookmarks.length === 1 ? 'branch' : 'branches'} there too):</div>
+              {#each movedBookmarks as b}
+                <div class="confirm-item confirm-bookmark">
+                  <span class="confirm-name">{b.name}</span>
+                  <span class="confirm-onto">→</span>
+                  <span class="confirm-id">{b.onto.commit_id.slice(0, 8)}</span>
+                  <span class="confirm-desc">{b.onto.description || '(no description)'}</span>
                 </div>
               {/each}
             {/if}
@@ -804,6 +821,7 @@
   .confirm-desc { color: var(--text); }
   .confirm-onto { color: var(--text-faint); }
   .confirm-dest { padding-left: 2ch; }
+  .confirm-name { color: var(--lavender); }
   .confirm-hint { margin-top: 10px; font-size: var(--fs-sm); color: var(--overlay0); }
   .confirm-actions { display: flex; gap: 8px; margin-top: 14px; }
   .dp-btn-confirm {

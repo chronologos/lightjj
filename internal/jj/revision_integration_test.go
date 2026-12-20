@@ -81,7 +81,16 @@ func TestBuilders_PinnedChangeIdRefusesDivergent(t *testing.T) {
 
 	out, err := jjRaw(dir, "", jj.Abandon(jj.FromIDs([]string{chg}), false)...)
 	assert.Error(t, err, out)
+	assert.True(t, jj.NotOneRevision(out), "the server maps this to revision_changed; jj's text changed: %s", out)
 	assert.Equal(t, 2, strings.Count(run("log", "--no-graph", "--ignore-working-copy", "-r", "divergent()", "-T", `"c\n"`), "c"), "both copies must survive")
+
+	// A change with no visible commit (abandoned since the client read it).
+	run("new", "root()", "-m", "gone")
+	gone, _ := idsOf(run, "@")
+	run("abandon", "@")
+	out, err = jjRaw(dir, "", jj.Abandon(jj.FromIDs([]string{gone}), false)...)
+	assert.Error(t, err, out)
+	assert.True(t, jj.NotOneRevision(out), "the server maps this to revision_changed; jj's text changed: %s", out)
 }
 
 // jjRaw runs jj in dir and returns its combined output and error, for the
