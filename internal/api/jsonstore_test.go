@@ -6,11 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/chronologos/lightjj/testutil"
@@ -342,4 +346,84 @@ func TestAtomicWriteFile_KeepsMode(t *testing.T) {
 	fi, err := os.Stat(path)
 	require.NoError(t, err)
 	assert.Equal(t, os.FileMode(0o644), fi.Mode().Perm())
+}
+
+// The temp file reaches the disk before the rename publishes it, and the rename
+// is synced after: a power cut can't leave the name pointing at an empty file
+// (which config.go reads as a fresh install). Only the order is testable here;
+// that the disk honours the syncs takes a power cut to check.
+func TestAtomicWriteFile_SyncsBeforeAndAfterRename(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	require.NoError(t, os.WriteFile(path, []byte("old"), 0o644))
+	type syncCall struct{ name, onDisk string }
+	var calls []syncCall
+	orig := syncFile
+	syncFile = func(f *os.File) error {
+		data, _ := os.ReadFile(path)
+		calls = append(calls, syncCall{f.Name(), string(data)})
+		return orig(f)
+	}
+	t.Cleanup(func() { syncFile = orig })
+
+	require.NoError(t, atomicWriteFile(path, []byte("new")))
+
+	require.GreaterOrEqual(t, len(calls), 1)
+	assert.Equal(t, dir, filepath.Dir(calls[0].name))
+	assert.True(t, strings.HasPrefix(filepath.Base(calls[0].name), ".lightjj-"), "first sync is the temp file: %q", calls[0].name)
+	assert.Equal(t, "old", calls[0].onDisk, "the temp file is synced before the rename")
+	if runtime.GOOS != "windows" {
+		require.Len(t, calls, 2)
+		assert.Equal(t, syncCall{dir, "new"}, calls[1], "then the directory, after the rename")
+	}
+}
+
+// A temp file that can't be synced is never renamed over the old file.
+func TestAtomicWriteFile_SyncFailureKeepsOldFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	require.NoError(t, os.WriteFile(path, []byte("old"), 0o644))
+	orig := syncFile
+	syncFile = func(*os.File) error { return errors.New("EIO") }
+	t.Cleanup(func() { syncFile = orig })
+
+	assert.ErrorContains(t, atomicWriteFile(path, []byte("new")), "EIO")
+
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, "old", string(data))
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.Len(t, entries, 1, "no temp file left behind")
+}
+
+// A file without its write bit is refused, not replaced — even where the
+// directory allows the rename, and even as root (sudo lightjj).
+func TestAtomicWriteFile_ReadOnlyFileKept(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	require.NoError(t, os.WriteFile(path, []byte("old"), 0o444))
+
+	err := atomicWriteFile(path, []byte("new"))
+	assert.True(t, isReadOnly(err), "got %v", err)
+	assert.ErrorIs(t, err, fs.ErrPermission)
+	data, rerr := os.ReadFile(path)
+	require.NoError(t, rerr)
+	assert.Equal(t, "old", string(data))
+	entries, rerr := os.ReadDir(dir)
+	require.NoError(t, rerr)
+	assert.Len(t, entries, 1, "no temp file left behind")
+}
+
+// A filesystem that can't sync at all (EINVAL/ENOTSUP) still saves.
+func TestAtomicWriteFile_UnsupportedSyncStillWrites(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	orig := syncFile
+	syncFile = func(*os.File) error { return &fs.PathError{Op: "sync", Path: "x", Err: syscall.EINVAL} }
+	t.Cleanup(func() { syncFile = orig })
+
+	require.NoError(t, atomicWriteFile(path, []byte("new")))
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, "new", string(data))
 }

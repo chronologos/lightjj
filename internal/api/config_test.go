@@ -3,6 +3,8 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -548,4 +550,123 @@ func TestHandleConfigSet_DuplicateKeySticks(t *testing.T) {
 	assert.Equal(t, "light", got["theme"])
 	data, _ := os.ReadFile(path)
 	assert.Contains(t, string(data), "// mine")
+}
+
+// seedReadOnlyLink links config.json to a file in the Nix store, the way
+// home-manager does: the file is 0444, and in a multi-user install its directory
+// can't be written either (readOnlyDir). Returns the target, symlinks resolved
+// (macOS's temp dir sits under the /var → /private/var link).
+func seedReadOnlyLink(t *testing.T, path, content string, readOnlyDir bool) string {
+	t.Helper()
+	store := filepath.Join(t.TempDir(), "store")
+	target := filepath.Join(store, "config.json")
+	seedConfig(t, target, content)
+	if readOnlyDir {
+		if os.Geteuid() == 0 {
+			t.Skip("root writes anywhere; a read-only directory can't be tested as root")
+		}
+		require.NoError(t, os.Chmod(store, 0o555))
+		t.Cleanup(func() { os.Chmod(store, 0o755) })
+	} else {
+		require.NoError(t, os.Chmod(target, 0o444))
+	}
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	require.NoError(t, os.Symlink(target, path))
+	resolved, err := filepath.EvalSymlinks(target)
+	require.NoError(t, err)
+	return resolved
+}
+
+func decodeErrorBody(t *testing.T, w *httptest.ResponseRecorder) map[string]string {
+	t.Helper()
+	var resp map[string]string
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	return resp
+}
+
+// A save to a config.json linked into a read-only place says so — with a code
+// the frontend shows once, and the file the change has to go to — instead of a
+// 500 naming a random temp file (read-only directory) or quietly replacing a
+// 0444 file (a rename needs only the directory's permission). Both save
+// endpoints; the link and its target are left alone.
+func TestHandleConfigSet_ReadOnlyLinkReturns409(t *testing.T) {
+	for _, readOnlyDir := range []bool{false, true} {
+		t.Run(fmt.Sprintf("readOnlyDir=%v", readOnlyDir), func(t *testing.T) { testReadOnlyLink(t, readOnlyDir) })
+	}
+}
+
+func testReadOnlyLink(t *testing.T, readOnlyDir bool) {
+	for _, tc := range []struct {
+		name string
+		req  func() *http.Request
+	}{
+		{"typed", func() *http.Request { return jsonPost("/api/config", []byte(`{"theme":"light"}`)) }},
+		{"raw", func() *http.Request {
+			req := httptest.NewRequest("POST", "/api/config/raw", strings.NewReader(`{"theme":"light"}`))
+			req.Header.Set("Content-Type", "text/plain")
+			return req
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := withConfigDir(t)
+			target := seedReadOnlyLink(t, path, `{"theme":"dark"}`, readOnlyDir)
+			srv := NewServer(testutil.NewMockRunner(t), t.TempDir())
+
+			w := httptest.NewRecorder()
+			srv.Mux.ServeHTTP(w, tc.req())
+
+			assert.Equal(t, http.StatusConflict, w.Code)
+			resp := decodeErrorBody(t, w)
+			assert.Equal(t, codeConfigReadOnly, resp["code"])
+			assert.Contains(t, resp["error"], path+" links to "+target+", which is read-only")
+			assert.Contains(t, resp["error"], "home-manager")
+			assert.NotContains(t, resp["error"], ".tmp", "names the user's file, not the temp file")
+
+			data, err := os.ReadFile(target)
+			require.NoError(t, err)
+			assert.Equal(t, `{"theme":"dark"}`, string(data))
+			fi, err := os.Lstat(path)
+			require.NoError(t, err)
+			assert.NotZero(t, fi.Mode()&os.ModeSymlink)
+		})
+	}
+}
+
+// When the whole config directory is read-only (home-manager linked all of
+// ~/.config/lightjj), the lock file is what can't be written; that's the same
+// answer.
+func TestHandleConfigSet_ReadOnlyDirReturns409(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes anywhere; a read-only directory can't be tested as root")
+	}
+	path := withConfigDir(t)
+	seedConfig(t, path, `{"theme":"dark"}`)
+	require.NoError(t, os.Chmod(filepath.Dir(path), 0o555))
+	t.Cleanup(func() { os.Chmod(filepath.Dir(path), 0o755) })
+	srv := NewServer(testutil.NewMockRunner(t), t.TempDir())
+
+	w := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(w, jsonPost("/api/config", []byte(`{"theme":"light"}`)))
+
+	assert.Equal(t, http.StatusConflict, w.Code)
+	assert.Equal(t, codeConfigReadOnly, decodeErrorBody(t, w)["code"])
+}
+
+// A read-only home-manager config (plain JSON, so the JSONC migration wants it)
+// is left alone at startup without a warning or a fresh backup each launch.
+func TestMigrateConfigIfNeeded_ReadOnlyLinkIsQuiet(t *testing.T) {
+	path := withConfigDir(t)
+	target := seedReadOnlyLink(t, path, `{"theme":"dark","openTabs":[]}`, false)
+	var logBuf bytes.Buffer
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	MigrateConfigIfNeeded()
+	MigrateStateIfNeeded()
+
+	assert.Empty(t, logBuf.String())
+	assert.NoFileExists(t, path+".pre-jsonc.bak")
+	data, err := os.ReadFile(target)
+	require.NoError(t, err)
+	assert.Equal(t, `{"theme":"dark","openTabs":[]}`, string(data))
 }
