@@ -164,11 +164,15 @@ func (s *Server) handleOpenFile(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	// The editor opens the path on this machine's file system only in local
-	// mode; a Windows one would read such a name as another (`.. ` as `..`).
-	if s.hasLocalFS() && runner.TrimmedOnWindows(cleaned) {
-		s.writeError(w, http.StatusBadRequest, "invalid path: Windows drops a name's trailing space or period")
-		return
+	// Only in local mode does the editor open the path on this machine's file
+	// system, so only there must it be a name that file system reads as the
+	// working-copy file it spells: the same check the local writer makes.
+	// (SSH mode stays lexical: the remote is POSIX, where a colon is a name.)
+	if s.hasLocalFS() {
+		if err := runner.CheckLocalName(cleaned); err != nil {
+			s.writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 
 	tmpl, sub, err := s.editorTemplate(cleaned, req.Line)

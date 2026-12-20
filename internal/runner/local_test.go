@@ -485,6 +485,17 @@ func TestCheckFile_RefusesALinkAsTheFile(t *testing.T) {
 	assert.NoError(t, checkFile(filepath.Join(src, "plain"), src, src))
 }
 
+func TestCheckLocalName_POSIX(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows refuses these; local_windows_test.go")
+	}
+	// Elsewhere a colon, a Windows device name and a trailing space or period
+	// are all part of an ordinary file name, which a POSIX checkout can hold.
+	for _, p := range []string{"src/a.go:x", "aa:b/c", "nul", "src/con", "src/a.go.", "src /a.go", ".. /x", "...", "..data/x"} {
+		assert.NoError(t, CheckLocalName(filepath.FromSlash(p)), p)
+	}
+}
+
 func TestLocalRunner_WriteFile_KeepsNamesEndingInASpaceOrPeriod(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows drops a trailing space or period; local_windows_test.go")
