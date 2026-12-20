@@ -1,0 +1,2 @@
+go test fuzz v1
+string("{\"path\":\"fs\\u001cname.txt\",\"type\":\"file\",\"executable\":false}\n{\"path\":\"gs\\u001dname.txt\",\"type\":\"file\",\"executable\":false}\n{\"path\":\"nl\\nname.txt\",\"type\":\"file\",\"executable\":false}\n{\"path\":\"rs\\u001ename.txt\",\"type\":\"file\",\"executable\":false}\n{\"path\":\"sp ace.txt\",\"type\":\"file\",\"executable\":false}\n{\"path\":\"us\\u001fname.txt\",\"type\":\"file\",\"executable\":false}\n{\"path\":\"日本.txt\",\"type\":\"file\",\"executable\":false}\n")

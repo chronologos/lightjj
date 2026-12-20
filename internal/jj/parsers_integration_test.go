@@ -1,0 +1,252 @@
+//go:build integration
+
+package jj_test
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/chronologos/lightjj/internal/jj"
+	"github.com/chronologos/lightjj/internal/parser"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// Free text from a repo — descriptions, author names and emails, paths,
+// bookmark and workspace names, file content — can hold any byte the
+// delimiter templates used (\x1C–\x1F, \n, the _PREFIX: marker), and git and jj
+// accept all of them, so a commit fetched from anyone's remote can carry them.
+// These tests put them in a real repo and check that each builder's output
+// parses back to exactly what jj stored. Every one of them failed with the
+// \x1F-positional templates.
+const (
+	hostileLine  = "one\x1ftwo\x1ethree\x1dfour\x1cfive _PREFIX:six\ttab \"quoted\" back\\slash"
+	hostileDesc  = hostileLine + "\nsecond\x1fline\n"
+	hostileName  = "Evil\x1fName _PREFIX:x"
+	hostileEmail = "ev_PREFIX:true\x1fil@example.com"
+	hostileText  = "content\x1ewith\x1fseparators\x1d\n"
+)
+
+var hostilePaths = []string{"fs\x1cname.txt", "gs\x1dname.txt", "nl\nname.txt", "rs\x1ename.txt", "sp ace.txt", "us\x1fname.txt", "日本.txt"}
+
+// hostileJJ returns a runner for jj in a fresh repo whose author name and email
+// are hostile. Failing commands fail the test.
+func hostileJJ(t *testing.T) (dir string, run func(args ...string) string) {
+	t.Helper()
+	dir = t.TempDir()
+	env := append(os.Environ(), "JJ_CONFIG=", "NO_COLOR=1", "JJ_USER="+hostileName, "JJ_EMAIL="+hostileEmail)
+	run = func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("jj", args...)
+		cmd.Dir, cmd.Env = dir, env
+		out, err := cmd.Output()
+		if err != nil {
+			var stderr []byte
+			if exit, ok := err.(*exec.ExitError); ok {
+				stderr = exit.Stderr
+			}
+			t.Fatalf("jj %q: %v\n%s", args, err, stderr)
+		}
+		return string(out)
+	}
+	run("git", "init")
+	return dir, run
+}
+
+func idsOf(run func(args ...string) string, rev string) (changeId, commitId string) {
+	out := strings.Fields(run("log", "--no-graph", "--ignore-working-copy", "-r", rev, "-T", `change_id.short() ++ " " ++ commit_id.short()`))
+	return out[0], out[1]
+}
+
+// One commit (@) holding every hostile field, three bookmarks whose names jj
+// quotes, and a second workspace whose name has a space.
+func TestParsers_HostileCommit(t *testing.T) {
+	dir, run := hostileJJ(t)
+	for _, p := range hostilePaths {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, p), []byte(hostileText), 0o644))
+	}
+	run("describe", "-m", hostileDesc) // snapshots the files too
+	run("bookmark", "create", "-r", "@", `"a b"`, `"q\"uote"`, `"x@y"`)
+	wsDir := filepath.Join(t.TempDir(), "ws")
+	run("workspace", "add", "--name", "my ws", "-r", "@", wsDir)
+	changeId, commitId := idsOf(run, "@")
+	bookmarkNames := []string{"a b", "q\"uote", "x@y"}
+
+	t.Run("LogGraph", func(t *testing.T) {
+		rows := parser.ParseGraphLog(run(jj.LogGraph("all()", 0)...))
+		require.Len(t, rows, 3, "@, the other workspace's commit, root")
+		var found, foundWs bool
+		for _, r := range rows {
+			if r.Commit.ChangeId == changeId {
+				found = true
+				assert.Equal(t, commitId, r.Commit.CommitId)
+				assert.Equal(t, hostileLine, r.Description)
+				assert.Equal(t, hostileEmail, r.Commit.AuthorEmail)
+				assert.True(t, r.Commit.IsWorkingCopy)
+				assert.False(t, r.Commit.Immutable)
+				assert.True(t, r.Commit.Mine)
+				assert.Equal(t, []string{"default"}, r.Commit.WorkingCopies)
+				assert.Equal(t, []string{"000000000000"}, r.Commit.ParentIds)
+				var names []string
+				for _, b := range r.Bookmarks {
+					names = append(names, b.Name)
+				}
+				assert.Equal(t, bookmarkNames, names)
+			}
+			if slices.Equal(r.Commit.WorkingCopies, []string{"my ws"}) {
+				foundWs = true
+				assert.Equal(t, []string{commitId}, r.Commit.ParentIds)
+			}
+		}
+		assert.True(t, found, "no row for @ (%s)", changeId)
+		assert.True(t, foundWs, `no row with working copy "my ws"`)
+	})
+
+	t.Run("BookmarkList", func(t *testing.T) {
+		bms := jj.ParseBookmarkListOutput(run(jj.BookmarkListAll()...), "origin")
+		var names []string
+		for _, b := range bms {
+			names = append(names, b.Name)
+			require.NotNil(t, b.Local, b.Name)
+			assert.Equal(t, commitId, b.CommitId)
+			assert.Equal(t, hostileLine, b.Local.Description)
+			assert.Equal(t, hostileName, b.Local.AuthorName)
+			assert.Equal(t, hostileEmail, b.Local.AuthorEmail)
+			assert.Positive(t, b.Local.CommitTs)
+			assert.True(t, b.Local.Mine)
+		}
+		assert.Equal(t, bookmarkNames, names)
+	})
+
+	t.Run("WorkspaceList", func(t *testing.T) {
+		wss := jj.ParseWorkspaceList(run(jj.WorkspaceList()...))
+		var names []string
+		for _, ws := range wss {
+			names = append(names, ws.Name)
+		}
+		assert.Equal(t, []string{"default", "my ws"}, names)
+		// The parsed name must work as a command argument.
+		run(jj.WorkspaceForget("my ws")...)
+		assert.Len(t, jj.ParseWorkspaceList(run(jj.WorkspaceList()...)), 1)
+	})
+
+	t.Run("FilesTemplate", func(t *testing.T) {
+		want := []jj.FileChange{}
+		for _, p := range hostilePaths {
+			want = append(want, jj.FileChange{Type: "A", Path: p, Additions: 1})
+		}
+		assert.Equal(t, want, jj.ParseFilesTemplate(run(jj.FilesTemplate(commitId)...)))
+		desc, files := jj.ParseRevisionMeta(run(jj.RevisionMeta(commitId)...))
+		assert.Equal(t, hostileDesc, desc)
+		assert.Equal(t, want, files)
+	})
+
+	t.Run("Evolog", func(t *testing.T) {
+		entries := jj.ParseEvolog(run(jj.Evolog(changeId)...))
+		count := strings.Count(run("evolog", "--no-graph", "--ignore-working-copy", "-r", changeId, "-T", `"x\n"`), "x\n")
+		require.Len(t, entries, count)
+		var diff string
+		for _, e := range entries {
+			diff += e.Diff
+		}
+		for _, p := range hostilePaths {
+			assert.Contains(t, diff, "+++ b/"+p+"\n")
+		}
+		assert.Equal(t, len(hostilePaths), strings.Count(diff, "+content\x1ewith\x1fseparators\x1d\n"))
+	})
+}
+
+// A merge whose one conflicted file has a newline in its path, described with
+// hostile text.
+func TestParsers_HostileConflict(t *testing.T) {
+	dir, run := hostileJJ(t)
+	path := "nl\nname.txt"
+	write := func(s string) { require.NoError(t, os.WriteFile(filepath.Join(dir, path), []byte(s), 0o644)) }
+	write("base\n")
+	run("commit", "-m", "base")
+	base, _ := idsOf(run, "@-")
+	write("one\n")
+	run("describe", "-m", "one")
+	one, _ := idsOf(run, "@")
+	run("new", base)
+	write("two\n")
+	run("describe", "-m", "two")
+	two, _ := idsOf(run, "@")
+	run("new", one, two, "-m", hostileDesc)
+	changeId, commitId := idsOf(run, "@")
+
+	entries := jj.ParseConflictList(run(jj.ConflictList("")...))
+	require.Len(t, entries, 1)
+	assert.Equal(t, &jj.ConflictEntry{
+		CommitId: commitId, ChangeId: changeId, Description: hostileLine,
+		Files: []*jj.ConflictFile{{Path: path, Sides: 2}},
+	}, entries[0])
+
+	files := jj.ParseFilesTemplate(run(jj.FilesTemplate(commitId)...))
+	require.Len(t, files, 1)
+	assert.Equal(t, path, files[0].Path)
+	assert.True(t, files[0].Conflict)
+	assert.Equal(t, 2, files[0].ConflictSides)
+}
+
+// Two versions of one change, both with hostile first lines; then the same
+// pair made immutable, for the stale-immutable query.
+func TestParsers_HostileDivergence(t *testing.T) {
+	_, run := hostileJJ(t)
+	run("describe", "-m", "original")
+	run("bookmark", "create", "-r", "@", `"a b"`)
+	op := strings.TrimSpace(run("op", "log", "--no-graph", "--limit", "1", "-T", "self.id().short()"))
+	changeId, _ := idsOf(run, "@")
+	run("new")
+	run("describe", "-r", changeId, "-m", hostileLine+" A")
+	run("describe", "--at-op", op, "-r", changeId, "-m", hostileLine+" B")
+
+	want := strings.Fields(run("log", "--no-graph", "--ignore-working-copy", "-r", "(divergent() & mutable())::", "-T", `commit_id ++ "\n"`))
+	require.Len(t, want, 3, "two divergent versions + @ on one of them")
+	entries := jj.ParseDivergence(run(jj.Divergence()...))
+	var got, descs []string
+	for _, e := range entries {
+		got = append(got, e.CommitId)
+		if e.Divergent {
+			descs = append(descs, e.Description)
+			assert.Equal(t, []string{"a b"}, e.Bookmarks)
+			assert.Equal(t, []string{"zzzzzzzzzzzz"}, e.ParentChangeIds)
+		}
+	}
+	assert.Equal(t, want, got)
+	slices.Sort(descs)
+	assert.Equal(t, []string{hostileLine + " A", hostileLine + " B"}, descs)
+
+	run("config", "set", "--repo", `revset-aliases."immutable_heads()"`, "all()")
+	stale := jj.ParseStaleImmutable(run(jj.StaleImmutable()...))
+	require.Len(t, stale, 2)
+	descs = nil
+	for _, e := range stale {
+		descs = append(descs, e.Description)
+		assert.Equal(t, []string{"a b"}, e.LocalBookmarks)
+	}
+	slices.Sort(descs)
+	assert.Equal(t, []string{hostileLine + " A", hostileLine + " B"}, descs)
+}
+
+// Entries whose operation was abandoned (`jj op abandon`) have no operation;
+// jj renders that as an inline <Error:>, which must not drop the entry.
+func TestParsers_EvologAbandonedOperation(t *testing.T) {
+	_, run := hostileJJ(t)
+	run("describe", "-m", "first")
+	run("describe", "-m", "second")
+	run("op", "abandon", "..@-")
+	changeId, _ := idsOf(run, "@")
+	count := strings.Count(run("evolog", "--no-graph", "--ignore-working-copy", "-r", changeId, "-T", `"x\n"`), "x\n")
+	entries := jj.ParseEvolog(run(jj.Evolog(changeId)...))
+	require.Len(t, entries, count)
+	var ops []string
+	for _, e := range entries {
+		ops = append(ops, e.Operation)
+	}
+	assert.Contains(t, ops, "")
+}

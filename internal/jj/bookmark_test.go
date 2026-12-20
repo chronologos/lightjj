@@ -1,7 +1,9 @@
 package jj
 
 import (
+	"encoding/json"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -9,21 +11,40 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Template fields (14): name, remote, tracked, conflict, commitId,
-// addedTargets, ahead, behind, synced, description, authorName, authorEmail,
-// committerTs (epoch seconds), mine.
-//
-// bml pads short legacy-test lines (which stop at `synced` = 8 separators)
-// up to the full 14-field row with empty trailing fields, so display-only
-// additions don't churn every test row.
+// bml builds BookmarkList output from rows written as the template's 14
+// fields in order, \x1F-separated for brevity: name, remote ("." = local),
+// tracked, conflict, commitId, addedTargets (comma-joined), ahead, behind,
+// synced, description, authorName, authorEmail, committerTs (epoch seconds),
+// mine. Missing trailing fields are empty. Each row becomes the JSON record
+// the template emits.
 func bml(lines ...string) string {
-	const seps = 13 // 14 fields → 13 separators
-	for i, l := range lines {
-		if n := strings.Count(l, "\x1f"); n < seps {
-			lines[i] = l + strings.Repeat("\x1f", seps-n)
+	var out []string
+	for _, l := range lines {
+		f := strings.Split(l, "\x1f")
+		for len(f) < 14 {
+			f = append(f, "")
 		}
+		rec := bookmarkRecord{
+			Name: f[0], Tracked: f[2] == "true", Conflict: f[3] == "true", CommitId: f[4],
+			AddedTargets: []string{}, Synced: f[8] == "true", Description: f[9],
+			AuthorName: f[10], AuthorEmail: f[11], Mine: f[13] == "true",
+		}
+		if f[1] != "." {
+			rec.Remote = &f[1]
+		}
+		if f[5] != "" {
+			rec.AddedTargets = strings.Split(f[5], ",")
+		}
+		rec.Ahead, _ = strconv.Atoi(f[6])
+		rec.Behind, _ = strconv.Atoi(f[7])
+		rec.CommitTs, _ = strconv.ParseInt(f[12], 10, 64)
+		b, err := json.Marshal(rec)
+		if err != nil {
+			panic(err)
+		}
+		out = append(out, string(b))
 	}
-	return strings.Join(lines, "\n")
+	return strings.Join(out, "\n") + "\n"
 }
 
 func TestParseBookmarkListOutput(t *testing.T) {
@@ -70,9 +91,9 @@ func TestParseBookmarkListOutput(t *testing.T) {
 		{
 			name: "git remote filtered out",
 			input: bml(
-				"\"test--bm\"\x1f.\x1ffalse\x1ffalse\x1f7\x1f7\x1f0\x1f0\x1ffalse",
-				"\"test--bm\"\x1fgit\x1ftrue\x1ffalse\x1f7\x1f7\x1f0\x1f0\x1ftrue",
-				"\"test--bm\"\x1forigin\x1ftrue\x1ffalse\x1f6\x1f6\x1f0\x1f0\x1ffalse",
+				"test--bm\x1f.\x1ffalse\x1ffalse\x1f7\x1f7\x1f0\x1f0\x1ffalse",
+				"test--bm\x1fgit\x1ftrue\x1ffalse\x1f7\x1f7\x1f0\x1f0\x1ftrue",
+				"test--bm\x1forigin\x1ftrue\x1ffalse\x1f6\x1f6\x1f0\x1f0\x1ffalse",
 			),
 			want: []Bookmark{
 				{
@@ -147,8 +168,8 @@ func TestParseBookmarkListOutput_AuthorAndTimestamp(t *testing.T) {
 	// Full 14-field rows: author name/email + epoch-seconds committer ts + mine
 	// flow onto both the local ref and each remote ref. The local tip is mine
 	// (true), the remote tip is someone else's (false).
-	input := "feat\x1f.\x1ffalse\x1ffalse\x1fabc\x1fabc\x1f0\x1f0\x1ffalse\x1fAdd feature\x1fAda Lovelace\x1fada@example.com\x1f1780326757\x1ftrue\n" +
-		"feat\x1forigin\x1ftrue\x1ffalse\x1fdef\x1fdef\x1f0\x1f1\x1ffalse\x1fAdd feature\x1fGrace Hopper\x1fgrace@example.com\x1f1780000000\x1ffalse"
+	input := bml("feat\x1f.\x1ffalse\x1ffalse\x1fabc\x1fabc\x1f0\x1f0\x1ffalse\x1fAdd feature\x1fAda Lovelace\x1fada@example.com\x1f1780326757\x1ftrue",
+		"feat\x1forigin\x1ftrue\x1ffalse\x1fdef\x1fdef\x1f0\x1f1\x1ffalse\x1fAdd feature\x1fGrace Hopper\x1fgrace@example.com\x1f1780000000\x1ffalse")
 	bms := ParseBookmarkListOutput(input, "origin")
 	assert.Len(t, bms, 1)
 
@@ -165,8 +186,7 @@ func TestParseBookmarkListOutput_AuthorAndTimestamp(t *testing.T) {
 }
 
 func TestParseBookmarkListOutput_EmptyTimestampIsZero(t *testing.T) {
-	// bml pads trailing fields empty (no author, no ts) — ParseInt("") → 0,
-	// not a parse error that drops the row.
+	// No target timestamp (the template emits 0) and no author.
 	bms := ParseBookmarkListOutput(bml("solo\x1f.\x1ffalse\x1ffalse\x1fabc\x1fabc\x1f0\x1f0\x1ftrue"), "origin")
 	assert.Len(t, bms, 1)
 	require.NotNil(t, bms[0].Local)

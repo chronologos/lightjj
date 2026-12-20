@@ -3,21 +3,11 @@
 package parser
 
 import (
-	"strconv"
+	"encoding/json"
 	"strings"
 
 	"github.com/chronologos/lightjj/internal/jj"
 )
-
-// stripRefQuotes removes enclosing double-quotes from a RefSymbol-formatted
-// name. jj's template .name() quotes names containing revset-special chars
-// (e.g. `@`, `/`, `::`) — same behavior `bookmark.go:48` strips for.
-func stripRefQuotes(s string) string {
-	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-		return s[1 : len(s)-1]
-	}
-	return s
-}
 
 // RemoteRef is a remote bookmark split into its name and remote components.
 // The @git synthetic remote (jj's git-colocation tracking) is filtered out
@@ -41,13 +31,12 @@ type LocalRef struct {
 type GraphRow struct {
 	Commit      jj.Commit `json:"commit"`
 	Description string    `json:"description"`
-	// Bookmarks holds LOCAL bookmarks with conflict state (RefSymbol quotes
-	// stripped). Before the local/remote_bookmarks template split, this was a
-	// mixed array with `name@remote` strings — consumers had to parse them, and
-	// the naive @-split broke on git-side branch names containing `@`.
+	// Bookmarks holds LOCAL bookmarks with conflict state, names as jj stores
+	// them (json() of a RefSymbol is the bare name, never jj's quoted display
+	// form).
 	Bookmarks []LocalRef `json:"bookmarks,omitempty"`
-	// RemoteBookmarks holds remote refs split at parse time. The \x1E
-	// template separator never crosses the wire.
+	// RemoteBookmarks holds remote refs as name + remote — no `name@remote`
+	// string to split (git-side branch names can contain `@`).
 	RemoteBookmarks []RemoteRef `json:"remote_bookmarks,omitempty"`
 	// GraphLines contains all the visual lines for this row,
 	// including the node line and any connector lines below it.
@@ -94,165 +83,113 @@ func ParseGraphLog(output string) []GraphRow {
 			continue
 		}
 
-		// Check if this line contains a _PREFIX: marker (it's a node line with commit data)
-		if strings.Contains(line, jj.JJUIPrefix) {
-			// Start a new row
-			row := parseNodeLine(line)
-			rows = append(rows, row)
-			current = &rows[len(rows)-1]
-		} else if current != nil {
-			// It's a connector line (│, ├─╯, etc.) belonging to the current row.
-			// Some lines contain text after graph chars, e.g. "~  (elided revisions)".
-			// Split at the first '(' to preserve the text as Content.
-			gl := GraphLine{Gutter: line}
-			if idx := strings.Index(line, "("); idx > 0 {
-				gl.Gutter = line[:idx]
-				gl.Content = line[idx:]
+		// A line with the marker is a node line: gutter, marker, JSON record.
+		// Nothing jj draws in the gutter contains the marker, so the first one
+		// is ours (the record may contain it too, inside a JSON string).
+		if gutter, record, ok := strings.Cut(line, jj.JJUIPrefix); ok {
+			if row, ok := parseNodeLine(gutter, record); ok {
+				rows = append(rows, row)
+				current = &rows[len(rows)-1]
+				continue
 			}
-			current.GraphLines = append(current.GraphLines, gl)
+			// An undecodable record (never seen from jj — a template error
+			// renders as "<Error: …>" text) gets no row: a row with empty ids
+			// would collide with every other such row in the frontend. Its
+			// gutter stays, as a connector, so the drawn graph stays continuous.
+			line = gutter
 		}
+		if current == nil {
+			continue
+		}
+		// A connector line (│, ├─╯, etc.) belonging to the current row.
+		// Some lines contain text after graph chars, e.g. "~  (elided revisions)".
+		// Split at the first '(' to preserve the text as Content.
+		gl := GraphLine{Gutter: line}
+		if idx := strings.Index(line, "("); idx > 0 {
+			gl.Gutter = line[:idx]
+			gl.Content = line[idx:]
+		}
+		current.GraphLines = append(current.GraphLines, gl)
 	}
 
 	return rows
 }
 
-// parseNodeLine parses a line like:
-// "○  _PREFIX:r_PREFIX:f_PREFIX:false\tui v1\tmain"
-// into a GraphRow with commit data extracted.
-func parseNodeLine(line string) GraphRow {
-	row := GraphRow{}
+// logRecord is the JSON object logGraphTemplate (jj/commands.go) emits after
+// the marker. Tags must match the template's keys.
+type logRecord struct {
+	ChangeShortest     string        `json:"change_shortest"`
+	CommitShortest     string        `json:"commit_shortest"`
+	ChangeId           string        `json:"change_id"`
+	CommitId           string        `json:"commit_id"`
+	Divergent          bool          `json:"divergent"`
+	Empty              bool          `json:"empty"`
+	Mine               bool          `json:"mine"`
+	AuthorEmail        string        `json:"author_email"`
+	Timestamp          string        `json:"timestamp"`
+	Hidden             bool          `json:"hidden"`
+	Immutable          bool          `json:"immutable"`
+	Conflict           bool          `json:"conflict"`
+	CurrentWorkingCopy bool          `json:"current_working_copy"`
+	Description        string        `json:"description"`
+	WorkingCopies      []string      `json:"working_copies"`
+	ParentIds          []string      `json:"parent_ids"`
+	LocalBookmarks     []localRecord `json:"local_bookmarks"`
+	RemoteBookmarks    []RemoteRef   `json:"remote_bookmarks"`
+}
 
-	// Find where the _PREFIX: marker starts
-	prefixIdx := strings.Index(line, jj.JJUIPrefix)
-	if prefixIdx == -1 {
-		return row
-	}
+type localRecord struct {
+	Name     string `json:"name"`
+	Conflict bool   `json:"conflict"`
+	Synced   bool   `json:"synced"`
+}
 
-	// Everything before the prefix is the graph gutter
-	gutter := line[:prefixIdx]
-
-	// The rest contains the markers and content
-	rest := line[prefixIdx:]
-
-	// Fields: [0]=prefixBlock [1]=changeId [2]=commitId [3]=description [4]=working_copies [5]=parent_ids [6]=bookmarks
-	// Bookmarks MUST be last — SplitN(7) leaves the tail unsplit so \x1F-joined bookmark names survive.
-	parts := strings.SplitN(rest, "\x1f", 7)
-	prefixBlock := parts[0]
-
-	// Parse the prefix block: _PREFIX:shortestChangeId_PREFIX:shortestCommitId_PREFIX:divergent_PREFIX:empty
-	prefixParts := strings.Split(prefixBlock, jj.JJUIPrefix)
-	var divergent bool
-	if len(prefixParts) >= 4 {
-		row.Commit.ChangePrefix = len(prefixParts[1])
-		row.Commit.CommitPrefix = len(prefixParts[2])
-		row.Commit.ChangeId = prefixParts[1]
-		row.Commit.CommitId = prefixParts[2]
-		divergent, _ = strconv.ParseBool(strings.TrimSpace(prefixParts[3]))
+// parseNodeLine builds a row from a node line's gutter and JSON record.
+// false when the record doesn't decode or carries no ids.
+func parseNodeLine(gutter, record string) (GraphRow, bool) {
+	var rec logRecord
+	if json.Unmarshal([]byte(record), &rec) != nil || rec.ChangeId == "" || rec.CommitId == "" {
+		return GraphRow{}, false
 	}
-	if len(prefixParts) >= 5 {
-		row.Commit.Empty, _ = strconv.ParseBool(strings.TrimSpace(prefixParts[4]))
+	row := GraphRow{
+		Commit: jj.Commit{
+			ChangeId:      rec.ChangeId,
+			CommitId:      rec.CommitId,
+			ChangePrefix:  len(rec.ChangeShortest),
+			CommitPrefix:  len(rec.CommitShortest),
+			IsWorkingCopy: rec.CurrentWorkingCopy,
+			// The `◌` glyph catches the ordinary abandoned commit; the
+			// self.hidden() field also catches revset-resurrected hidden
+			// commits, which jj draws with a normal `○`.
+			Hidden:      rec.Hidden || strings.ContainsRune(gutter, '◌'),
+			Immutable:   rec.Immutable,
+			Conflicted:  rec.Conflict,
+			Divergent:   rec.Divergent,
+			Empty:       rec.Empty,
+			Mine:        rec.Mine,
+			AuthorEmail: rec.AuthorEmail,
+			Timestamp:   rec.Timestamp,
+		},
+		Description: rec.Description,
+		GraphLines:  []GraphLine{{Gutter: gutter, IsNode: containsNodeRune(gutter)}},
 	}
-	if len(prefixParts) >= 6 {
-		row.Commit.Mine, _ = strconv.ParseBool(strings.TrimSpace(prefixParts[5]))
+	// Empty lists stay nil: the fields are omitempty on the wire.
+	if len(rec.WorkingCopies) > 0 {
+		row.Commit.WorkingCopies = rec.WorkingCopies
 	}
-	if len(prefixParts) >= 7 {
-		row.Commit.AuthorEmail = strings.TrimSpace(prefixParts[6])
+	if len(rec.ParentIds) > 0 {
+		row.Commit.ParentIds = rec.ParentIds
 	}
-	if len(prefixParts) >= 8 {
-		row.Commit.Timestamp = strings.TrimSpace(prefixParts[7])
+	for _, b := range rec.LocalBookmarks {
+		// Template emits b.synced(); store the inverse so the zero value
+		// (omitted under omitempty) means "synced".
+		row.Bookmarks = append(row.Bookmarks, LocalRef{Name: b.Name, Conflict: b.Conflict, Unsynced: !b.Synced})
 	}
-	// self.hidden() from the template. REQUIRED for revset-resurrected hidden
-	// commits: jj renders those with a normal `○` glyph (not `◌`), so the
-	// glyph-only inference below misses them and two rows can share a change_id
-	// while both report hidden=false — identical effectiveId() in the frontend →
-	// duplicate Svelte each-keys → crashed reactive flush. OR-ed with the `◌`
-	// glyph detection below (belt-and-suspenders; older fixtures without the
-	// field fall through to the glyph path).
-	if len(prefixParts) >= 9 {
-		row.Commit.Hidden, _ = strconv.ParseBool(strings.TrimSpace(prefixParts[8]))
-	}
-
-	// Full IDs and content fields override the shortest prefix fallbacks
-	if len(parts) >= 4 {
-		row.Commit.ChangeId = parts[1]
-		row.Commit.CommitId = parts[2]
-		row.Description = parts[3]
-	}
-
-	row.Commit.Divergent = divergent
-
-	// working_copies outputs "base2@ default@" — space-separated workspace names with @ suffix
-	if len(parts) > 4 && parts[4] != "" {
-		for wc := range strings.FieldsSeq(parts[4]) {
-			name := strings.TrimSuffix(wc, "@")
-			if name != "" {
-				row.Commit.WorkingCopies = append(row.Commit.WorkingCopies, name)
-			}
+	for _, b := range rec.RemoteBookmarks {
+		// @git is jj's colocation bookkeeping, not a real remote.
+		if b.Remote != "git" {
+			row.RemoteBookmarks = append(row.RemoteBookmarks, b)
 		}
 	}
-
-	// Parent commit IDs (comma-separated; empty for root)
-	if len(parts) > 5 && parts[5] != "" {
-		row.Commit.ParentIds = strings.Split(parts[5], ",")
-	}
-
-	// Bookmarks field (after SplitN(7) keeps tail unsplit) contains locals then
-	// remotes, all \x1F-joined. Remotes are `name\x1Eremote`; locals are
-	// `name\x1Dconflict\x1Dsynced` (\x1E presence is the local/remote distinguisher).
-	// RefSymbol quoting (`"name"`) is stripped — it's a template-output detail
-	// (jj quotes names with revset-special chars). The @git synthetic colocation
-	// remote is dropped here so no consumer needs to filter it.
-	if len(parts) > 6 && parts[6] != "" {
-		for bm := range strings.SplitSeq(parts[6], "\x1f") {
-			bm = strings.TrimSpace(bm)
-			if bm == "" {
-				continue
-			}
-			if name, remote, ok := strings.Cut(bm, "\x1e"); ok {
-				if remote == "git" {
-					continue
-				}
-				row.RemoteBookmarks = append(row.RemoteBookmarks, RemoteRef{
-					Name:   stripRefQuotes(name),
-					Remote: remote,
-				})
-			} else {
-				parts := strings.SplitN(bm, "\x1d", 3)
-				ref := LocalRef{Name: stripRefQuotes(parts[0])}
-				if len(parts) > 1 {
-					ref.Conflict = parts[1] == "true"
-				}
-				if len(parts) > 2 {
-					// Template emits b.synced(); store the inverse so the
-					// zero value (omitted under omitempty) means "synced".
-					ref.Unsynced = parts[2] == "false"
-				}
-				row.Bookmarks = append(row.Bookmarks, ref)
-			}
-		}
-	}
-
-	// Working copy, immutable and conflicted come from explicit template fields
-	// (parsed below); the node glyph is only a fallback for fixtures that predate
-	// them, because the glyph set is user-configurable in jj.
-	// Hidden OR-s the `◌` glyph with the self.hidden() marker parsed above — the
-	// glyph catches the ordinary abandoned-commit case, the marker catches
-	// revset-resurrected hidden commits that render with a normal `○` glyph.
-	row.Commit.IsWorkingCopy = strings.ContainsRune(gutter, '@')
-	row.Commit.Hidden = row.Commit.Hidden || strings.ContainsRune(gutter, '◌')
-	row.Commit.Immutable = strings.ContainsRune(gutter, '◆')
-	row.Commit.Conflicted = strings.ContainsRune(gutter, '×')
-	if len(prefixParts) >= 12 {
-		row.Commit.Immutable, _ = strconv.ParseBool(strings.TrimSpace(prefixParts[9]))
-		row.Commit.Conflicted, _ = strconv.ParseBool(strings.TrimSpace(prefixParts[10]))
-		row.Commit.IsWorkingCopy, _ = strconv.ParseBool(strings.TrimSpace(prefixParts[11]))
-	}
-
-	// Build the graph line for this node
-	row.GraphLines = []GraphLine{{
-		Gutter: gutter,
-		IsNode: containsNodeRune(gutter),
-	}}
-
-	return row
+	return row, true
 }

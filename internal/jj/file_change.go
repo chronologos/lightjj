@@ -1,7 +1,7 @@
 package jj
 
 import (
-	"strconv"
+	"encoding/json"
 	"strings"
 )
 
@@ -23,108 +23,121 @@ type FileChange struct {
 // no brace-syntax expansion, exact line counts — DiffStatEntry gives integers,
 // not proportional ASCII bars).
 //
-// Output per commit: {files section}\x1E{conflicts section}\x1D
+// One JSON object per commit (the json() template rule, CLAUDE.md):
 //
-//	files:     status_char\x1Fpath\x1Fadded\x1Fdeleted\n (joined)
-//	conflicts: path\x1Fside_count\n (joined)
-//	\x1D terminates each commit's output (group separator)
+//	{"files":[{"status","path","added","removed"},…],"conflicts":[{"path","sides"},…]}
+//
+// A path can hold a newline or any control character (git and jj accept
+// them); the \x1F/\x1E/\x1D-delimited records this replaced turned such a
+// path into phantom conflicted files and dropped the files after it.
 //
 // DiffStatEntry.path() returns the DESTINATION path for renames — no brace
 // expansion needed.
 //
 // Multi-revision: `jj log -r 'X|Y'` runs the template PER-COMMIT (not
-// a net combined diff like `jj diff -r 'X|Y'`). The \x1D separator lets
-// ParseFilesTemplate split per-commit before parsing each chunk's \x1E boundary.
-// Stats on duplicate paths are summed so the file sidebar has no duplicate
-// {#each} keys; Type and counts are approximate for files touched in multiple
-// commits.
+// a net combined diff like `jj diff -r 'X|Y'`), one line each.
+// ParseFilesTemplate sums stats on duplicate paths so the file sidebar has no
+// duplicate {#each} keys; Type and counts are approximate for files touched in
+// multiple commits.
 func FilesTemplate(revision string) CommandArgs {
 	return []string{"log", "-r", revision, "--no-graph", "--color", "never",
-		"--ignore-working-copy", "-T", filesTemplateBody}
+		"--ignore-working-copy", "-T", `'{' ++ ` + filesTemplateFields + ` ++ '}' ++ "\n"`}
 }
 
-// RevisionMeta prepends description to FilesTemplate for handleRevision's
-// 3→2 subprocess merge. \x1C (file separator — unused elsewhere in the
-// \x1D/\x1E/\x1F hierarchy) splits description from the files chunk.
-// Single-revision only: multi-rev revsets emit per-commit \x1D chunks
-// which would interleave with \x1C and break strings.Cut.
+// RevisionMeta is FilesTemplate with the full description as one more key, for
+// handleRevision's 3→2 subprocess merge. Single-revision only: ParseRevisionMeta
+// reads one record.
 func RevisionMeta(revision string) CommandArgs {
 	return []string{"log", "-r", revision, "--no-graph", "--color", "never",
-		"--ignore-working-copy", "-T", `description ++ "\x1C" ++ ` + filesTemplateBody}
+		"--ignore-working-copy", "-T", `'{"description":' ++ json(description) ++ ',' ++ ` + filesTemplateFields + ` ++ '}' ++ "\n"`}
 }
 
-// ParseRevisionMeta parses RevisionMeta output — co-located so the \x1C
-// constant stays next to the template that emits it.
+// filesTemplateFields is the `"files":[…],"conflicts":[…]` part of a
+// FilesTemplate/RevisionMeta record; filesRecord's tags must match.
+const filesTemplateFields = `'"files":[' ++ self.diff().stat(200).files().map(|f| ` +
+	`'{"status":' ++ json(f.status_char()) ++ ',"path":' ++ json(f.path()) ++ ` +
+	`',"added":' ++ stringify(f.lines_added()) ++ ',"removed":' ++ stringify(f.lines_removed()) ++ '}'` +
+	`).join(",") ++ '],"conflicts":[' ++ ` +
+	`conflicted_files.map(|f| '{"path":' ++ json(f.path()) ++ ',"sides":' ++ stringify(f.conflict_side_count()) ++ '}').join(",") ++ ']'`
+
+type filesRecord struct {
+	Description string `json:"description"` // RevisionMeta only
+	Files       []struct {
+		Status  string `json:"status"`
+		Path    string `json:"path"`
+		Added   int    `json:"added"`
+		Removed int    `json:"removed"`
+	} `json:"files"`
+	Conflicts []struct {
+		Path  string `json:"path"`
+		Sides int    `json:"sides"`
+	} `json:"conflicts"`
+}
+
+// ParseRevisionMeta parses RevisionMeta output: the first record that decodes.
 func ParseRevisionMeta(output string) (desc string, files []FileChange) {
-	desc, filesChunk, _ := strings.Cut(output, "\x1C")
-	return desc, ParseFilesTemplate(filesChunk)
+	for line := range strings.SplitSeq(output, "\n") {
+		var rec filesRecord
+		if json.Unmarshal([]byte(line), &rec) == nil {
+			return rec.Description, fileChanges([]filesRecord{rec})
+		}
+	}
+	return "", []FileChange{}
 }
-
-const filesTemplateBody = `self.diff().stat(200).files().map(|f| ` +
-	`f.status_char() ++ "\x1F" ++ f.path() ++ "\x1F" ++ ` +
-	`stringify(f.lines_added()) ++ "\x1F" ++ stringify(f.lines_removed())` +
-	`).join("\n") ++ "\x1E" ++ ` +
-	`conflicted_files.map(|f| f.path() ++ "\x1F" ++ stringify(f.conflict_side_count())).join("\n") ++ "\x1D"`
 
 // ParseFilesTemplate parses FilesTemplate output into a []FileChange.
 // Conflict-only files (in conflicted_files but not in the diff — merge commits
 // can have conflicts with no diff hunks) are appended with Type="M".
 //
-// Multi-revision revsets produce one \x1D-delimited chunk per commit. Each
-// chunk contains files\x1Econflicts. The parser processes all chunks, summing
-// stats on duplicate paths so {#each} keys stay unique.
+// Multi-revision revsets produce one record per commit. Stats on duplicate
+// paths are summed so {#each} keys stay unique. Lines that don't decode are
+// skipped.
 func ParseFilesTemplate(output string) []FileChange {
+	var recs []filesRecord
+	for line := range strings.SplitSeq(output, "\n") {
+		var rec filesRecord
+		if json.Unmarshal([]byte(line), &rec) == nil {
+			recs = append(recs, rec)
+		}
+	}
+	return fileChanges(recs)
+}
+
+func fileChanges(recs []filesRecord) []FileChange {
 	changes := []FileChange{}
 	byPath := make(map[string]int) // path → index in changes (for dedup/merge)
 
-	for chunk := range strings.SplitSeq(output, "\x1D") {
-		if chunk == "" {
-			continue
-		}
-		filesSection, conflictSection, _ := strings.Cut(chunk, "\x1E")
-
-		for line := range strings.SplitSeq(filesSection, "\n") {
-			if line == "" {
+	for _, rec := range recs {
+		for _, f := range rec.Files {
+			if f.Path == "" {
 				continue
 			}
-			fields := strings.SplitN(line, "\x1F", 4)
-			if len(fields) != 4 {
-				continue
-			}
-			add, _ := strconv.Atoi(fields[2])
-			del, _ := strconv.Atoi(fields[3])
 			// Sum stats on duplicate paths (multi-rev). Type from the FIRST
 			// occurrence (newest commit in jj log's default newest-first order).
-			if idx, ok := byPath[fields[1]]; ok {
-				changes[idx].Additions += add
-				changes[idx].Deletions += del
+			if idx, ok := byPath[f.Path]; ok {
+				changes[idx].Additions += f.Added
+				changes[idx].Deletions += f.Removed
 				continue
 			}
-			byPath[fields[1]] = len(changes)
+			byPath[f.Path] = len(changes)
 			changes = append(changes, FileChange{
-				Type: fields[0], Path: fields[1], Additions: add, Deletions: del,
+				Type: f.Status, Path: f.Path, Additions: f.Added, Deletions: f.Removed,
 			})
 		}
 
-		for line := range strings.SplitSeq(conflictSection, "\n") {
-			if line == "" {
+		for _, c := range rec.Conflicts {
+			if c.Path == "" {
 				continue
 			}
-			fields := strings.SplitN(line, "\x1F", 2)
-			path := fields[0]
-			sides := 0
-			if len(fields) == 2 {
-				sides, _ = strconv.Atoi(fields[1])
-			}
-			if idx, ok := byPath[path]; ok {
+			if idx, ok := byPath[c.Path]; ok {
 				changes[idx].Conflict = true
-				changes[idx].ConflictSides = sides
+				changes[idx].ConflictSides = c.Sides
 			} else {
 				// Conflict-only file (merge commit, no diff hunks). Deduped via
 				// byPath so multi-revision revsets don't produce duplicate entries.
-				byPath[path] = len(changes)
+				byPath[c.Path] = len(changes)
 				changes = append(changes, FileChange{
-					Type: "M", Path: path, Conflict: true, ConflictSides: sides,
+					Type: "M", Path: c.Path, Conflict: true, ConflictSides: c.Sides,
 				})
 			}
 		}

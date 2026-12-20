@@ -1,7 +1,7 @@
 package jj
 
 import (
-	"strconv"
+	"encoding/json"
 	"strings"
 )
 
@@ -34,92 +34,93 @@ type Bookmark struct {
 	CommitId string `json:"commit_id"` // empty when Conflict
 }
 
-// ParseBookmarkListOutput parses the \x1F-delimited output from
-// `jj bookmark list` with a custom template. defaultRemote is sorted to
-// the front of each bookmark's Remotes slice.
+// bookmarkRecord is one line of bookmarkListTemplate (commands.go) output.
+type bookmarkRecord struct {
+	Name         string   `json:"name"`
+	Remote       *string  `json:"remote"` // nil = the local ref
+	Tracked      bool     `json:"tracked"`
+	Conflict     bool     `json:"conflict"`
+	CommitId     string   `json:"commit_id"` // empty when conflict or deleted-local
+	AddedTargets []string `json:"added_targets"`
+	Ahead        int      `json:"ahead"`
+	Behind       int      `json:"behind"`
+	Synced       bool     `json:"synced"`
+	Description  string   `json:"description"`
+	AuthorName   string   `json:"author_name"`
+	AuthorEmail  string   `json:"author_email"`
+	CommitTs     int64    `json:"commit_ts"`
+	Mine         bool     `json:"mine"`
+}
+
+// ParseBookmarkListOutput parses BookmarkList/BookmarkListAll output (one
+// JSON object per ref). Lines that don't decode (jj warnings) are skipped.
+// defaultRemote is sorted to the front of each bookmark's Remotes slice.
 func ParseBookmarkListOutput(output string, defaultRemote string) []Bookmark {
-	lines := strings.Split(output, "\n")
 	bookmarkMap := make(map[string]*Bookmark)
 	var orderedNames []string
 
-	for _, b := range lines {
-		parts := strings.Split(b, "\x1f")
-		if len(parts) < 14 {
+	for line := range strings.SplitSeq(output, "\n") {
+		var rec bookmarkRecord
+		if json.Unmarshal([]byte(line), &rec) != nil || rec.Name == "" {
+			continue
+		}
+		if rec.Remote != nil && *rec.Remote == "git" {
 			continue
 		}
 
-		name := strings.Trim(parts[0], "\"")
-		remoteName := parts[1]
-		tracked := parts[2] == "true"
-		conflict := parts[3] == "true"
-		commitId := parts[4] // empty when conflict or deleted-local (template guard)
-		addedTargets := splitNonEmpty(parts[5], ",")
-		ahead, _ := strconv.Atoi(parts[6])
-		behind, _ := strconv.Atoi(parts[7])
-		synced := parts[8] == "true"
-		description := parts[9]
-		authorName := parts[10]
-		authorEmail := parts[11]
-		commitTs, _ := strconv.ParseInt(parts[12], 10, 64) // "" → 0 (conflict/no target)
-		mine := parts[13] == "true"
-
-		if remoteName == "git" {
-			continue
-		}
-
-		bookmark, exists := bookmarkMap[name]
+		bookmark, exists := bookmarkMap[rec.Name]
 		if !exists {
 			bookmark = &Bookmark{
-				Name:     name,
-				Conflict: conflict,
-				CommitId: commitId,
+				Name:     rec.Name,
+				Conflict: rec.Conflict,
+				CommitId: rec.CommitId,
 			}
-			bookmarkMap[name] = bookmark
-			orderedNames = append(orderedNames, name)
+			bookmarkMap[rec.Name] = bookmark
+			orderedNames = append(orderedNames, rec.Name)
 		}
 
-		if remoteName == "." {
-			// Deleted-local: jj emits a "." line with no normal_target and
+		if rec.Remote == nil {
+			// Deleted-local: jj emits a local line with no normal_target and
 			// no added_targets. Skip — the bookmark is remote-only now.
 			// (Conflict case: commitId is also empty but addedTargets has
 			// the "+" sides, so this correctly doesn't drop conflicts.)
-			if commitId == "" && len(addedTargets) == 0 {
+			if rec.CommitId == "" && len(rec.AddedTargets) == 0 {
 				continue
 			}
 			bookmark.Local = &BookmarkRemote{
 				Remote:      ".",
-				CommitId:    commitId,
-				Description: description,
-				AuthorName:  authorName,
-				AuthorEmail: authorEmail,
-				CommitTs:    commitTs,
-				Mine:        mine,
-				Tracked:     tracked,
+				CommitId:    rec.CommitId,
+				Description: rec.Description,
+				AuthorName:  rec.AuthorName,
+				AuthorEmail: rec.AuthorEmail,
+				CommitTs:    rec.CommitTs,
+				Mine:        rec.Mine,
+				Tracked:     rec.Tracked,
 			}
-			bookmark.CommitId = commitId
-			bookmark.Conflict = conflict
-			bookmark.AddedTargets = addedTargets
-			bookmark.Synced = synced
+			bookmark.CommitId = rec.CommitId
+			bookmark.Conflict = rec.Conflict
+			bookmark.AddedTargets = rec.AddedTargets
+			bookmark.Synced = rec.Synced
 		} else {
 			remote := BookmarkRemote{
-				Remote:      remoteName,
-				Tracked:     tracked,
-				CommitId:    commitId,
-				Description: description,
-				AuthorName:  authorName,
-				AuthorEmail: authorEmail,
-				CommitTs:    commitTs,
-				Mine:        mine,
-				Ahead:       ahead,
-				Behind:      behind,
+				Remote:      *rec.Remote,
+				Tracked:     rec.Tracked,
+				CommitId:    rec.CommitId,
+				Description: rec.Description,
+				AuthorName:  rec.AuthorName,
+				AuthorEmail: rec.AuthorEmail,
+				CommitTs:    rec.CommitTs,
+				Mine:        rec.Mine,
+				Ahead:       rec.Ahead,
+				Behind:      rec.Behind,
 			}
-			if remoteName == defaultRemote {
+			if remote.Remote == defaultRemote {
 				bookmark.Remotes = append([]BookmarkRemote{remote}, bookmark.Remotes...)
 				// Remote-only bookmark: prefer defaultRemote's commit for
 				// jump-to. The first line encountered (which set CommitId at
 				// construction) may have been a non-default remote.
 				if bookmark.Local == nil {
-					bookmark.CommitId = commitId
+					bookmark.CommitId = rec.CommitId
 				}
 			} else {
 				bookmark.Remotes = append(bookmark.Remotes, remote)

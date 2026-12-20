@@ -1,0 +1,2 @@
+go test fuzz v1
+string("{\"commit_id\":\"184f80cddc05\",\"change_id\":\"vlktuzvontly\",\"description\":\"one\\u001ftwo\\u001ethree\\u001dfour\\u001cfive _PREFIX:six\\ttab \\\"quoted\\\" back\\\\slash\",\"files\":[{\"path\":\"nl\\nname.txt\",\"sides\":2}]}\n")

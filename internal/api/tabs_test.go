@@ -21,7 +21,7 @@ import (
 // allowTabEnrichment permits the lazy per-tab lookups handleList triggers
 // (workspace list). Output resolves wsName to "default".
 func allowTabEnrichment(r *testutil.MockRunner) {
-	r.Allow(jj.WorkspaceList()).SetOutput([]byte("default\x1Fabc\x1Fdef\x1Ftrue\x1F/test/repo\n"))
+	r.Allow(jj.WorkspaceList()).SetOutput([]byte(`{"name":"default","change_id":"abc","commit_id":"def","current":true,"path":"/test/repo"}` + "\n"))
 }
 
 // newTestTab returns a TabManager with one tab mounting a mock-backed Server.

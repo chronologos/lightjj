@@ -236,7 +236,7 @@ Also contains data models and parsers:
 - `Bookmark` — bookmark model + output parsers
 - `FileChange` — file change model with `ConflictSides int`. `FilesTemplate`/`ParseFilesTemplate` combine `self.diff().stat().files()` (status char, destination path, exact `lines_added`/`lines_removed` integers) and `conflicted_files.map()` (path + `conflict_side_count`) in a single `jj log -T` call. Multi-revision revsets emit the template per-commit; the parser sums stats on duplicate paths and keeps the first-seen type (newest commit in jj's default order).
 - `SelectedRevisions` — multi-revision selection helper
-- `Workspace` — workspace model; `WorkspaceList` builder uses `WorkspaceRef.name()` + `.target()` template methods (no `": "` delimiter parsing)
+- `Workspace` — workspace model; `WorkspaceList` builder uses `WorkspaceRef.name()` + `.target()` template methods in a json() record (no `": "` delimiter parsing; names come back bare, not quoted)
 
 **Template-based structured output** — When jj exposes a template method for the data you need, use it instead of parsing human-readable output. `FilesTemplate` replaced three separate subprocesses (`DiffSummary`, `DiffStat`, `ConflictedFiles`) plus a `\d+ \| \d+ [+-]*` regex and a `{src => dst}` brace-expansion resolver — the template gives you integers and destination paths directly, exits 0 on clean revisions, and tolerates arbitrary filenames. See `jj help -k templates` before adding text-based parsers.
 
@@ -278,9 +278,9 @@ Handlers use `httptest.NewRecorder` + `testutil.MockRunner` for testing, so they
 
 ### Graph Parser (`internal/parser/`)
 
-Parses `jj log` graph output (with `_PREFIX:` field markers and `\x1F` field delimiters) into `[]GraphRow` structs. Each row contains the graph gutter characters and parsed commit data. The parser detects node glyphs (`◆` immutable, `○` mutable, `@` working copy, `×` conflicted, `◌` hidden) and sets the corresponding flags on the `Commit` struct. The `divergent` boolean is parsed from the template's `divergent` expression and stored as a separate field (not as a `??` suffix on the change ID).
+Parses `jj log` graph output into `[]GraphRow` structs. Each node line is jj's graph gutter, the `_PREFIX:` marker, then one JSON object composed from named fields (`logGraphTemplate`, commands.go) — so no description, email or name can shift a field. Each row holds the gutter lines and the parsed commit data. The immutable/conflict/working-copy/hidden flags come from template fields, not node glyphs (`◌` is only OR-ed into hidden); `divergent` is its own field (not a `??` suffix on the change ID). A record that doesn't decode yields no row; its gutter stays as a connector so the drawn graph keeps its pipes.
 
-**Bookmark split** — The template concatenates `local_bookmarks` + `remote_bookmarks` (NOT the merged `bookmarks` keyword — that collapses tracked-and-synced remotes into the local form, so `main@upstream` vanishes when local `main` is at the same commit). Remote entries use `\x1E` as name/remote sub-separator (`b.name() ++ "\x1E" ++ b.remote()`). The parser splits at `\x1E`, filters the `@git` colocation synthetic remote, strips RefSymbol quotes, and emits `GraphRow.Bookmarks []string` (local only) + `GraphRow.RemoteBookmarks []RemoteRef{Name, Remote}`. `\x1E` never crosses the wire — it's a template serialization detail. This replaces a single mixed `name@remote` array where naive `@` splitting broke on git-created branch names containing `@`.
+**Bookmark split** — The template emits `local_bookmarks` and `remote_bookmarks` as separate lists (NOT the merged `bookmarks` keyword — that collapses tracked-and-synced remotes into the local form, so `main@upstream` vanishes when local `main` is at the same commit). Remote entries are `{name, remote}` objects; the parser filters the `@git` colocation synthetic remote and emits `GraphRow.Bookmarks []LocalRef` (local only) + `GraphRow.RemoteBookmarks []RemoteRef{Name, Remote}`. Names are bare (json() of a RefSymbol), so a git-created branch name containing `@` or `"` needs no unquoting. This replaces a single mixed `name@remote` array where naive `@` splitting broke on such names.
 
 ### Frontend (`frontend/`)
 
@@ -459,7 +459,7 @@ defer runner.Verify()  // asserts all expectations called
 
 1. **Shell out to jj, don't link it** — jj is written in Rust with no stable library API. Shelling out is what jjui does too, and it works well. The CommandRunner interface makes this testable.
 
-2. **Structured output with graph parsing** — The backend uses `jj log` with a custom `--template` that outputs `\x1F`-delimited fields. The graph parser (`internal/parser/`) parses both the graph gutter characters and the structured field data from each line. This gives us the full DAG visualization from jj's own graph renderer, combined with structured commit data.
+2. **Structured output with graph parsing** — The backend uses `jj log` with a custom `--template` that outputs one JSON record per node after the graph gutter. The graph parser (`internal/parser/`) parses both the graph gutter characters and the structured field data from each line. This gives us the full DAG visualization from jj's own graph renderer, combined with structured commit data.
 
 3. **Embed frontend in binary** — Single binary deployment via `//go:embed`. No Node runtime needed in production. Static files registered at `"/"` (all-methods subtree), **not** `"GET /"` — Go 1.22 ServeMux rejects patterns where neither is strictly more specific, and `"GET /"` is method-narrower but path-wider than `/tab/{id}/`.
 
