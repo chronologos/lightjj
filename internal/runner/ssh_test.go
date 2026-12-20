@@ -1,6 +1,9 @@
 package runner
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"math/rand/v2"
 	"path/filepath"
 	"regexp"
@@ -190,4 +193,34 @@ func randomWord(rng *rand.Rand) string {
 		b.WriteString(pieces[rng.IntN(len(pieces))])
 	}
 	return b.String()
+}
+
+func TestRefusal(t *testing.T) {
+	// Only the remote's own exit status, while the context is live, is a
+	// refusal. Windows reports a process the context killed as exit code 1,
+	// so a done context is never one, whatever the code (Unix reports -1).
+	live := context.Background()
+	done, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		err  error
+		want bool
+	}{
+		{"remote exit 1", live, &exitError{code: 1, output: "gate"}, true},
+		{"remote exit 127", live, fmt.Errorf("wrapped: %w", &exitError{code: 127}), true},
+		{"ssh's own 255", live, &exitError{code: 255}, false},
+		{"signal", live, &exitError{code: -1}, false},
+		{"context done, Windows' exit 1", done, &exitError{code: 1}, false},
+		{"context done, exit 127", done, &exitError{code: 127}, false},
+		{"not an exit", live, errors.New("exec: ssh: not found"), false},
+		{"no error", live, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exit, got := refusal(tc.ctx, tc.err)
+			assert.Equal(t, tc.want, got)
+			assert.Equal(t, tc.want, exit != nil)
+		})
+	}
 }

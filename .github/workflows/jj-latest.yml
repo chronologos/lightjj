@@ -82,8 +82,10 @@ jobs:
       # mode's locale handling can't silently stop running.
       - name: Install legacy CJK locales
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends locales
+          if [ ! -e /usr/share/i18n/charmaps/GB18030.gz ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends locales
+          fi
           sudo localedef -i zh_CN -f GB18030 zh_CN.GB18030
           sudo localedef -i zh_CN -f GBK zh_CN.GBK
           sudo localedef -i zh_TW -f BIG5 zh_TW.BIG5

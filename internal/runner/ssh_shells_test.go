@@ -426,7 +426,9 @@ func TestSSHRunner_RefusesRemoteWithoutSh(t *testing.T) {
 func TestSSHRunner_RefusesXonsh(t *testing.T) {
 	// xonsh decodes Python escapes inside quotes, so sh would get the
 	// decoded text. Its refusal also shows the check is harmless there: the
-	// probe's backquote comes first, and sh won't parse an unclosed one.
+	// decoded probe puts raw quotes, parentheses and backquotes inside the
+	// trampoline's "$(printf "…")", and sh stops at a syntax error before
+	// running anything (see probeWords).
 	p, err := exec.LookPath("xonsh")
 	if err != nil {
 		t.Skip("xonsh not installed")
@@ -583,7 +585,7 @@ func TestSSHRunner_LegacyLocales(t *testing.T) {
 		if !ok {
 			// CI has localedef and glibc's sources: don't let a runner
 			// image without them drop this coverage unnoticed.
-			if os.Getenv("CI") != "" {
+			if ci := os.Getenv("CI"); ci != "" && ci != "false" {
 				t.Errorf("%s: not installed, and localedef couldn't build it", loc.name)
 			} else {
 				t.Logf("%s: not installed, and localedef couldn't build it", loc.name)

@@ -321,6 +321,18 @@ var (
 	probeWant   = "[" + strings.Join(probeWords, "][") + "]"
 )
 
+// refusal reports whether err is the remote's answer to the check: an exit
+// status the remote's command gave, not ssh's own 255 for a connection that
+// failed, not a signal's -1, and not a context that ran out, which Unix
+// reports as -1 but Windows as exit code 1 (TerminateProcess).
+func refusal(ctx context.Context, err error) (*exitError, bool) {
+	var exit *exitError
+	if errors.As(err, &exit) && exit.code >= 0 && exit.code != 255 && ctx.Err() == nil {
+		return exit, true
+	}
+	return nil, false
+}
+
 // checkShell runs probeScript through the trampoline once per host (see
 // ForRepo) and requires probeWant back. Contains, not equality: an rc file
 // that prints a banner on every ssh command doesn't change what the command
@@ -332,10 +344,7 @@ func (r *SSHRunner) checkShell(ctx context.Context) error {
 		return nil
 	}
 	out, err := r.local.Run(ctx, r.sshArgv(probeScript))
-	// A refusal is the remote's own exit status: not ssh's 255, not a signal
-	// (-1), and not a context that ran out, which Windows reports as exit 1.
-	var exit *exitError
-	if errors.As(err, &exit) && exit.code >= 0 && exit.code != 255 && ctx.Err() == nil {
+	if exit, ok := refusal(ctx, err); ok {
 		output := exit.output
 		if output == "" {
 			output = "no output"

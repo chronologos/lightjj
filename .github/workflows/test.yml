@@ -68,8 +68,10 @@ jobs:
       # mode's locale handling can't silently stop running.
       - name: Install legacy CJK locales
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends locales
+          if [ ! -e /usr/share/i18n/charmaps/GB18030.gz ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends locales
+          fi
           sudo localedef -i zh_CN -f GB18030 zh_CN.GB18030
           sudo localedef -i zh_CN -f GBK zh_CN.GBK
           sudo localedef -i zh_TW -f BIG5 zh_TW.BIG5
@@ -79,8 +81,10 @@ jobs:
 
       - run: go vet ./...
       - run: go vet -tags integration ./...
-      - run: go test ./...
-      - run: go test -tags integration ./internal/...
+      # -count=1: a cached pass would skip the locale and shell tests, whose
+      # inputs (installed locales and shells) Go's test cache doesn't track.
+      - run: go test -count=1 ./...
+      - run: go test -count=1 -tags integration ./internal/...
 
   frontend:
     runs-on: ubuntu-latest
