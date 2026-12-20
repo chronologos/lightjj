@@ -76,6 +76,28 @@ func TestPatchDuplicateKey(t *testing.T) {
 	assert.Equal(t, "light", m["theme"])
 }
 
+// A save with no keys leaves a non-object root alone (the patch is empty, so
+// nothing rejects the root) instead of panicking.
+func TestPatchNoKeysNonObjectRoot(t *testing.T) {
+	for _, root := range []string{`[]`, `"x"`, `null`, `[1, 2]`} {
+		out, err := patchConfigKeys([]byte(root), map[string][]byte{})
+		require.NoError(t, err, root)
+		assert.Equal(t, root, string(out))
+	}
+}
+
+// Patched values are stored compact, whatever their source's indentation — a
+// pre-JSONC file's 4-space values must not spill into the template's layout.
+func TestPatchCompactsValues(t *testing.T) {
+	input := []byte("{\n  // c\n  \"rv\": {},\n  \"theme\": \"dark\"\n}")
+	out, err := patchConfigKeys(input, map[string][]byte{
+		"rv":    []byte("{\n    \"origin\": true,\n    \"upstream\": false\n}"),
+		"theme": []byte(` "light" `),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "{\n  // c\n  \"rv\": {\"origin\":true,\"upstream\":false},\n  \"theme\": \"light\"\n}", string(out))
+}
+
 func TestPatchAddsMissingKey(t *testing.T) {
 	input := []byte(`{"theme":"dark"}`)
 	out, err := patchConfigKeys(input, map[string][]byte{

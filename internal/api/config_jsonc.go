@@ -95,14 +95,24 @@ func patchConfigKeys(existing []byte, keys map[string][]byte) ([]byte, error) {
 	if err := v.Patch(patch); err != nil {
 		return nil, fmt.Errorf("patch config: %w", err)
 	}
-	obj, _ := v.Value.(*hujson.Object) // the patch above fails on a non-object root
+	obj, ok := v.Value.(*hujson.Object)
+	if !ok { // only reachable with no keys: any add on a non-object root fails above
+		return v.Pack(), nil
+	}
 	for i := range obj.Members {
 		name, _ := obj.Members[i].Name.Value.(hujson.Literal)
 		raw, ok := keys[name.String()]
 		if !ok {
 			continue
 		}
-		nv, err := hujson.Parse(raw)
+		// Compact, as json.Marshal of the patch document does: a value must not
+		// carry its source's indentation (an old file's, via MigrateConfigIfNeeded)
+		// into the user's layout.
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, raw); err != nil {
+			return nil, fmt.Errorf("patch config: %w", err)
+		}
+		nv, err := hujson.Parse(compact.Bytes())
 		if err != nil {
 			return nil, fmt.Errorf("patch config: %w", err)
 		}
