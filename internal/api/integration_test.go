@@ -2151,6 +2151,24 @@ func TestIntegration_FileWriteDivergentCopy(t *testing.T) {
 		assert.Equal(t, "resolved\n", show(jjExec, "C two"))
 		assert.Contains(t, show(jjExec, "C one"), "<<<<<<<")
 	})
+	// The diff panel's divergent writes send no change id (a divergent row has
+	// none it can name), so the commit binding is all there is. `jj split` of
+	// @ outside leaves @ on a new change whose evolog lists the opened copy:
+	// that half is another change, not a later version of the copy.
+	t.Run("@ split outside, its other half now @: refused", func(t *testing.T) {
+		srv, jjExec, change, _, two := setup(t)
+		jjExec("edit", jj.PinRevision(two))
+		writeFile(t, srv.RepoDir, "other.txt", "x\n")
+		jjExec("split", "-m", "first half", `root-file:"other.txt"`)
+		at := strings.Split(strings.TrimSpace(jjExec(jj.Identity("@")...)), "\n")
+		atId, ok := jj.ParseIdentity(at[len(at)-1])
+		require.True(t, ok)
+		require.NotEqual(t, change, atId.ChangeId, "@ is the split's new change")
+		require.Contains(t, jjExec(jj.Lineage(atId.CommitId)...), two, "whose evolog lists the opened copy")
+		w := apiPost(t, srv, "/api/file-write", fileWriteRequest{Path: "f.txt", Content: "resolved\n", ExpectCommitId: two, BaseCommitId: two})
+		assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+		assert.NotContains(t, jjExec("file", "show", "--ignore-working-copy", "-r", "@", "f.txt"), "resolved")
+	})
 	t.Run("@ is the copy, snapshotted since (another file changed): written there", func(t *testing.T) {
 		srv, jjExec, change, _, two := setup(t)
 		jjExec("edit", jj.PinRevision(two))
@@ -2161,6 +2179,51 @@ func TestIntegration_FileWriteDivergentCopy(t *testing.T) {
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 		assert.Equal(t, "resolved\n", show(jjExec, "C two"))
 		assert.Contains(t, show(jjExec, "C one"), "<<<<<<<")
+	})
+}
+
+// file-write's expect_commit_id when one copy is an earlier version of the
+// other: X described to X1, then `jj edit X` brings X back, divergent with X1,
+// whose evolog lists X. Bound to X, a write must not land on X1 (review of
+// #157, finding 1); bound to X1, not on X.
+func TestIntegration_FileWriteRevivedCopy(t *testing.T) {
+	setup := func(t *testing.T) (srv *Server, jjExec func(...string) string, x, x1 jj.RevIdentity) {
+		r, jjExec := jjTestRepo(t)
+		writeFile(t, r.RepoDir, "f.txt", "base\n")
+		jjExec("commit", "-m", "base")
+		writeFile(t, r.RepoDir, "f.txt", "left\n")
+		jjExec("commit", "-m", "L")
+		jjExec("new", `description(exact:"base\n")`, "-m", "R")
+		writeFile(t, r.RepoDir, "f.txt", "right\n")
+		jjExec("new", `description(exact:"L\n")`, `description(exact:"R\n")`, "-m", "X")
+		x = copyOf(t, jjExec, "X")
+		jjExec("describe", "-r", "@", "-m", "X1")
+		x1 = copyOf(t, jjExec, "X1")
+		jjExec("edit", jj.PinRevision(x.CommitId)) // X is visible again: divergent with X1
+		require.Contains(t, jjExec(jj.Lineage(x1.CommitId)...), x.CommitId, "X1's evolog lists X")
+		return NewServer(r, r.RepoDir), jjExec, x, x1
+	}
+	show := func(jjExec func(...string) string, desc string) string {
+		return jjExec("file", "show", "--ignore-working-copy", "-r", `description(exact:"`+desc+`\n")`, "f.txt")
+	}
+	write := func(t *testing.T, srv *Server, copy jj.RevIdentity) *httptest.ResponseRecorder {
+		return apiPost(t, srv, "/api/file-write", fileWriteRequest{Path: "f.txt", Content: "resolved\n", ExpectChangeId: copy.ChangeId, ExpectCommitId: copy.CommitId, BaseCommitId: copy.CommitId})
+	}
+
+	t.Run("opened the earlier version, @ moved outside to the later one: refused", func(t *testing.T) {
+		srv, jjExec, x, x1 := setup(t)
+		jjExec("edit", jj.PinRevision(x1.CommitId))
+		w := write(t, srv, x)
+		assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+		assert.Contains(t, show(jjExec, "X"), "<<<<<<<", "X is untouched")
+		assert.Contains(t, show(jjExec, "X1"), "<<<<<<<", "X1 is untouched")
+	})
+	t.Run("opened the later version, @ moved outside to the earlier one: refused", func(t *testing.T) {
+		srv, jjExec, _, x1 := setup(t)
+		w := write(t, srv, x1) // @ is X
+		assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+		assert.Contains(t, show(jjExec, "X"), "<<<<<<<")
+		assert.Contains(t, show(jjExec, "X1"), "<<<<<<<")
 	})
 }
 

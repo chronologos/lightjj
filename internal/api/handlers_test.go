@@ -3762,10 +3762,11 @@ func TestHandleFileWrite_ExpectCommitId(t *testing.T) {
 	ident := func(commit string) runReply {
 		return runReply{out: `{"commit_id":"` + commit + `","change_id":"z1","hidden":false}`}
 	}
+	// @'s evolog: @ itself, then the versions it replaced (hidden, same change).
 	lineage := func(commits ...string) runReply {
 		out := ""
-		for _, c := range commits {
-			out += `{"commit_id":"` + c + `"}` + "\n"
+		for i, c := range commits {
+			out += fmt.Sprintf(`{"commit_id":%q,"change_id":"z1","hidden":%t}`, c, i > 0) + "\n"
 		}
 		return runReply{out: out}
 	}
@@ -3797,6 +3798,17 @@ func TestHandleFileWrite_ExpectCommitId(t *testing.T) {
 		assert.Equal(t, http.StatusConflict, w.Code)
 		assert.JSONEq(t, `{"error":"the working copy is no longer at c2","code":"wc_moved"}`, w.Body.String())
 		assert.NoFileExists(t, filepath.Join(r.WriteDir, "f.txt"))
+	})
+	// `jj edit` of a rewritten commit makes it visible again, divergent with
+	// what it became: an earlier version still visible is another copy.
+	t.Run("@ was made from it, but it is still visible (another copy): refused", func(t *testing.T) {
+		r := &replyRunner{MockRunner: testutil.NewMockRunner(t), replies: []runReply{ident("c3"), {out: `{"commit_id":"c3","change_id":"z1","hidden":false}` + "\n" + `{"commit_id":"c2","change_id":"z1","hidden":false}` + "\n"}, op}}
+		assert.Equal(t, http.StatusConflict, post(t, r).Code)
+	})
+	// `jj split` of @ leaves @ on a new change whose evolog lists the copy.
+	t.Run("@ was made from it as another change (a split): refused", func(t *testing.T) {
+		r := &replyRunner{MockRunner: testutil.NewMockRunner(t), replies: []runReply{ident("c3"), {out: `{"commit_id":"c3","change_id":"z1","hidden":false}` + "\n" + `{"commit_id":"c2","change_id":"y9","hidden":true}` + "\n"}, op}}
+		assert.Equal(t, http.StatusConflict, post(t, r).Code)
 	})
 	t.Run("the evolog can't be read: refused", func(t *testing.T) {
 		r := &replyRunner{MockRunner: testutil.NewMockRunner(t), replies: []runReply{ident("c1"), {err: errors.New("boom")}, op}}
