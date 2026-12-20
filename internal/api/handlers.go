@@ -1854,9 +1854,9 @@ func validateRepoRelativePath(p string) (cleaned string, err error) {
 	cleaned = filepath.Clean(p)
 	// Clean leaves a ".." only at the front, where it leaves the repository.
 	// Only a whole ".." component: `..data/x` is an ordinary name.
-	// (filepath.IsLocal would also refuse names Windows reserves, such as
-	// `aux.c`, which a POSIX remote's repository may hold; LocalRunner.WriteFile
-	// applies it to what it writes.)
+	// (filepath.IsLocal would also refuse, on Windows, colons and names Windows
+	// reserves, such as `nul` or `aux`, which a POSIX remote's repository may
+	// hold; LocalRunner.WriteFile applies it to what it writes.)
 	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("path traversal is not allowed")
 	}

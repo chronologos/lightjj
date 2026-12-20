@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/chronologos/lightjj/internal/runner"
 )
 
 // editorSubst groups placeholder values for buildEditorArgv. See docs/CONFIG.md
@@ -160,6 +162,12 @@ func (s *Server) handleOpenFile(w http.ResponseWriter, r *http.Request) {
 	cleaned, err := validateRepoRelativePath(req.Path)
 	if err != nil {
 		s.writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// The editor opens the path on this machine's file system only in local
+	// mode; a Windows one would read such a name as another (`.. ` as `..`).
+	if s.hasLocalFS() && runner.TrimmedOnWindows(cleaned) {
+		s.writeError(w, http.StatusBadRequest, "invalid path: Windows drops a name's trailing space or period")
 		return
 	}
 

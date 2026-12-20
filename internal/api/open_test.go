@@ -201,6 +201,15 @@ func TestHandleOpenFile_PathValidation(t *testing.T) {
 		{`{"path":"../escape"}`, "traversal"},
 		{`{"path":".jj/repo/op_heads/heads/x"}`, "internal"},
 	}
+	if runtime.GOOS == "windows" {
+		// Windows would open another name than the one asked for.
+		cases = append(cases, []struct{ body, wantErr string }{
+			{`{"path":".. "}`, "trailing space or period"},
+			{`{"path":"..."}`, "trailing space or period"},
+			{`{"path":"src/a.go."}`, "trailing space or period"},
+			{`{"path":"src /a.go"}`, "trailing space or period"},
+		}...)
+	}
 	for _, c := range cases {
 		w := httptest.NewRecorder()
 		srv.Mux.ServeHTTP(w, jsonPost("/api/open-file", []byte(c.body)))

@@ -264,21 +264,31 @@ func (r *LocalRunner) WriteFile(_ context.Context, relPath string, content []byt
 	if !filepath.IsLocal(relPath) {
 		return fmt.Errorf("invalid path")
 	}
-	// Windows drops a trailing space or period from a name, so a name spelled
-	// with one can name another entry than the one it spells (`a.` is `a`).
-	// No such name is a working-copy file there.
-	if runtime.GOOS == "windows" {
-		for _, name := range strings.Split(filepath.Clean(relPath), string(filepath.Separator)) {
-			if strings.HasSuffix(name, " ") || strings.HasSuffix(name, ".") {
-				return fmt.Errorf("invalid path: Windows drops a name's trailing space or period")
-			}
-		}
+	if TrimmedOnWindows(relPath) {
+		return fmt.Errorf("invalid path: Windows drops a name's trailing space or period")
 	}
 	target := filepath.Join(r.RepoDir, relPath)
 	if err := checkWriteTarget(r.RepoDir, target); err != nil {
 		return err
 	}
 	return os.WriteFile(target, content, 0o644)
+}
+
+// TrimmedOnWindows reports whether relPath has a part that ends in a space or
+// a period, on Windows; elsewhere it is false. Windows trims those from a
+// path's last name, and a lone trailing period from any, so such a path can
+// name another entry than the one it spells (`a.` is `a`), or none. No such
+// name is a working-copy file there.
+func TrimmedOnWindows(relPath string) bool {
+	if runtime.GOOS != "windows" {
+		return false
+	}
+	for _, name := range strings.Split(filepath.Clean(relPath), string(filepath.Separator)) {
+		if strings.HasSuffix(name, " ") || strings.HasSuffix(name, ".") {
+			return true
+		}
+	}
+	return false
 }
 
 // checkWriteTarget refuses a write to target unless it lands in a working-copy
@@ -381,7 +391,8 @@ func checkWriteTarget(root, target string) error {
 // the file itself: parent is its resolved directory, dir the one the walk
 // reached.
 func checkFile(target, parent, dir string) error {
-	// Again: the entry may have changed since the test before the create.
+	// Once more now that it exists: a file that was new had no entry for
+	// the test before the create to look at.
 	self, err := os.Lstat(target)
 	if err != nil {
 		return err

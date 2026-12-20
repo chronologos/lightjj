@@ -468,9 +468,9 @@ func TestLocalRunner_WriteFile_RepoDirThroughSymlink(t *testing.T) {
 }
 
 func TestCheckFile_RefusesALinkAsTheFile(t *testing.T) {
-	// checkWriteTarget refuses a symlink before it creates anything, but not
-	// one put there since, nor a junction (Windows), which isn't a symlink.
-	// The check on the existing file refuses any entry that leads elsewhere.
+	// checkWriteTarget refuses a link before it creates anything, but not one
+	// put there since, which is why checkFile looks again: it refuses any
+	// entry that leads elsewhere.
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
 	mkdirs(t, dir, "src", "docs")
