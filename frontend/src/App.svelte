@@ -2464,17 +2464,41 @@
     rebase.enter(revs)
   }
 
+  /** Whether a destination typed into the `/` picker names one of the mode's
+   *  sources. The text is a revset — a change_id or commit_id prefix, a full
+   *  id, a quoted bookmark, `@` — so matching it as text against the sources'
+   *  effectiveIds caught only the exact spelling: any other let a squash into
+   *  its own source run (jj answers "Nothing changed.") and report success.
+   *  Resolve it to the revision it names and compare identities. Text that
+   *  names no single revision (or fails to parse) is no source: the mutation
+   *  goes ahead and jj reports the error itself. */
+  async function typedDestIsSource(typedDest: string, sources: readonly string[]): Promise<boolean> {
+    if (sources.includes(typedDest)) return true
+    try {
+      const rows = await api.log(typedDest, 2)
+      return rows.length === 1 && sources.includes(effectiveId(rows[0].commit))
+    } catch {
+      return false
+    }
+  }
+
   // typedDest: from DestinationInput (`/` in rebase mode) — bookmark name,
   // change_id, or revset. Overrides the j/k cursor; lets you target commits
-  // not in the current revset (the freshly-synced-upstream-main case). The
-  // sources.includes() self-target guard still works for change_ids; for
-  // bookmark names it's a no-op (different namespace) but jj rejects with a
-  // clear error if you try to rebase X onto a bookmark pointing at X.
+  // not in the current revset (the freshly-synced-upstream-main case). A
+  // typed destination is checked against the sources by what it resolves to
+  // (typedDestIsSource): jj refuses -r/-s onto a source, but takes -b and
+  // --insert-after/--insert-before onto one as a no-op and exits 0.
   async function executeRebase(typedDest?: string) {
     if (rebase.sources.length === 0) return
     if (!typedDest && !selectedRevision) return
     const destination = typedDest ?? effectiveId(selectedRevision!.commit)
-    if (rebase.sources.includes(destination)) {
+    const modeSources = rebase.sources
+    const ontoSource = typedDest
+      ? await typedDestIsSource(typedDest, modeSources)
+      : modeSources.includes(destination)
+    // The lookup awaited: the mode may have been left or re-entered meanwhile.
+    if (rebase.sources !== modeSources) return
+    if (ontoSource) {
       setMessage({ kind: 'warning', text: 'Cannot rebase onto source revision' })
       return
     }
@@ -2638,10 +2662,16 @@
     if (squash.sources.length === 0) return
     if (!typedDest && !selectedRevision) return
     const destination = typedDest ?? effectiveId(selectedRevision!.commit)
+    const modeSources = squash.sources
+    const intoSource = typedDest
+      ? await typedDestIsSource(typedDest, modeSources)
+      : modeSources.includes(destination)
+    // The lookup awaited: the mode may have been left or re-entered meanwhile.
+    if (squash.sources !== modeSources) return
     // C2: exit mode before guard so user isn't stuck. leaveInlineMode, not
     // cancelInlineModes: a typed destination leaves the cursor wherever j/k put
     // it, so the diff has to come back to the cursor, asking first as Escape does.
-    if (squash.sources.includes(destination)) {
+    if (intoSource) {
       leaveInlineMode()
       setMessage({ kind: 'warning', text: 'Cannot squash into source revision' })
       return

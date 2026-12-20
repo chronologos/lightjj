@@ -1679,6 +1679,123 @@ describe('App unsaved edits', () => {
     })
   })
 
+  // A `/` destination is a revset, so the source has more names than the one
+  // the self-destination guard matched as text: a change_id prefix, its
+  // commit_id, a bookmark on it, `@` for the working copy. jj takes a squash
+  // into its own source as a no-op ("Nothing changed.", exit 0), and lightjj
+  // reported "Squashed X into X". The guard now compares what the text names.
+  describe('a typed destination that names the source another way', () => {
+    const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
+    const modeBadge = () => qs('.mode-badge')
+    const writes = () => calls.filter(c => ['squash', 'rebase'].includes(c.method))
+    const picker = () => qs('.bm-set-input') as HTMLInputElement | null
+    const f = defaultFixtures()
+    const [wc, mid, trunk] = f.revisions
+    // The repo's revset resolution: every spelling below names one revision.
+    const NAMES: Record<string, LogEntry> = {
+      cmi: mid, cmid0000: mid, kmid: mid, km: mid, '"feat"': mid, '@': wc, cw: wc, ctr: trunk,
+    }
+    function resolveLike(revset: string | undefined): Promise<LogEntry[]> {
+      if (revset === undefined) return Promise.resolve(f.revisions)
+      if (revset in NAMES) return Promise.resolve([NAMES[revset]])
+      return Promise.reject(new Error(`Revision \`${revset}\` doesn't exist`))
+    }
+    async function typeDest(text: string) {
+      await press('/')
+      await waitFor(() => picker() !== null && document.activeElement === picker())
+      picker()!.value = text
+      await fireEvent.input(picker()!)
+      await fireEvent.keyDown(picker()!, { key: 'Enter' })
+    }
+    const diffOf = (text: string) => `diff --git a/${text}.ts b/${text}.ts\n--- a/${text}.ts\n+++ b/${text}.ts\n@@ -1 +1 @@\n-a\n+${text}line\n`
+    const line = (t: string) => [...document.querySelectorAll('.diff-line')].find(l => l.textContent?.includes(t))
+    /** The mode entered on @ (entry 0) or mid (entry 1), the diff on it. */
+    async function enterOn(entry: '0' | '1', key: string) {
+      setFixtures({
+        diffs: { ...f.diffs, kwc: diffOf('wc'), kmid: diffOf('mid') },
+        files: { ...f.files, kwc: [mkFileChange({ path: 'wc.ts' })], kmid: [mkFileChange({ path: 'mid.ts' })] },
+      })
+      setLogHandler(resolveLike)
+      await mountApp()
+      await waitFor(() => line('wcline') !== undefined)
+      if (entry === '1') {
+        await press('j')
+        await waitFor(() => line('midline') !== undefined)
+      }
+      await press(key)
+      await waitFor(() => modeBadge() !== null)
+    }
+
+    // cmid0000 stands in for the full change id (the log shows a short form).
+    it.each(['cmi', 'cmid0000', 'kmid', 'km', '"feat"'])('squash into %s ends the mode like the exact id, and runs nothing', async (text) => {
+      await enterOn('1', 'S')
+      await typeDest(text)
+      await waitFor(() => modeBadge() === null)
+      expect(qs('.message-bar.kind-warning')?.textContent).toContain('Cannot squash into source revision')
+      await sleep(30)
+      expect(writes()).toEqual([])
+      expect(qs('.message-bar.kind-success')).toBeNull()
+    })
+
+    it('squash of the working copy into `@` ends the mode and runs nothing', async () => {
+      await enterOn('0', 'S')
+      await typeDest('@')
+      await waitFor(() => modeBadge() === null)
+      expect(qs('.message-bar.kind-warning')?.textContent).toContain('Cannot squash into source revision')
+      expect(writes()).toEqual([])
+    })
+
+    it('squash into a typed destination that names another revision still squashes, by the typed text', async () => {
+      await enterOn('1', 'S')
+      await typeDest('ctr')
+      await waitFor(() => writes().length === 1)
+      expect(writes()[0].args.slice(0, 2)).toEqual([['cmid'], 'ctr'])
+    })
+
+    // jj, not the lookup, reports a destination that names nothing.
+    it('squash into text that resolves to nothing still goes to jj, which reports it', async () => {
+      await enterOn('1', 'S')
+      await typeDest('nosuch')
+      await waitFor(() => writes().length === 1)
+      expect(writes()[0].args.slice(0, 2)).toEqual([['cmid'], 'nosuch'])
+    })
+
+    it('Escape while the destination is being looked up leaves the mode, and nothing runs', async () => {
+      await enterOn('1', 'S')
+      let land!: () => void
+      setLogHandler((revset) => revset === 'ctr'
+        ? new Promise(r => { land = () => r([trunk]) })
+        : resolveLike(revset))
+      await typeDest('ctr')
+      await waitFor(() => land !== undefined)
+      await press('Escape')
+      await waitFor(() => modeBadge() === null)
+      land()
+      await sleep(30)
+      expect(writes()).toEqual([])
+    })
+
+    // jj refuses -r/-s onto a source, but takes -b and --insert-after/before
+    // onto one as a no-op and exits 0: "Rebased X after X".
+    it.each([['onto', ''], ['after', 'a']])('rebase %s a prefix of its source warns, stays in the mode and runs nothing', async (_, targetKey) => {
+      await enterOn('1', 'R')
+      if (targetKey) await press(targetKey)
+      await typeDest('cmi')
+      await waitFor(() => qs('.message-bar.kind-warning') !== null)
+      expect(qs('.message-bar.kind-warning')?.textContent).toContain('Cannot rebase onto source revision')
+      expect(modeBadge()?.textContent).toBe('rebase')
+      await sleep(30)
+      expect(writes()).toEqual([])
+    })
+
+    it('rebase onto a typed destination that names another revision still rebases', async () => {
+      await enterOn('1', 'R')
+      await typeDest('ctr')
+      await waitFor(() => writes().length === 1)
+      expect(writes()[0].args.slice(0, 2)).toEqual([['cmid'], 'ctr'])
+    })
+  })
+
   // The divergence panel takes the diff's place, so opening it unmounts every
   // editor there. All three ways in used to drop a dirty editor without asking.
   describe('opening the divergence panel', () => {
