@@ -222,6 +222,25 @@ describe('DivergencePanel — confirm flow', () => {
     expect(plan.rebaseSources).toEqual([])  // NOT in rebase — mutual exclusion
   })
 
+  // The review of #149, finding 2: an empty E (on x0) that only the
+  // abandoned desc sits on is abandoned with it — patched into the asked-for
+  // plan, E was still rebased onto the keeper and stayed there, empty.
+  it('confirmAbandon: an empty descendant only they sit on is abandoned too', async () => {
+    mockDivergence.mockResolvedValue([
+      ...twoColumn,
+      e({ change_id: 'D', commit_id: 'desc', parent_commit_ids: ['e', 'x0'], parent_change_ids: ['E', 'X'], divergent: false, description: 'user work' }),
+      e({ change_id: 'E', commit_id: 'e', parent_commit_ids: ['x0'], parent_change_ids: ['X'], divergent: false, empty: true }),
+    ])
+    const h = handlers()
+    const { container } = render(DivergencePanel, { props: { changeId: 'X', ...h } })
+    await settle()
+    await fireEvent.click(container.querySelectorAll('.keep-btn')[1])
+    await fireEvent.click(container.querySelector('.dp-btn-abandon')!)  // "Abandon anyway"
+    const plan = h.onkeep.mock.calls[0][0]
+    expect(plan.rebaseSources).toEqual([])
+    expect(new Set(plan.abandonCommitIds)).toEqual(new Set(['x0', 'desc', 'e']))
+  })
+
   it('confirmRebase: descendants moved to rebaseSources, NOT abandoned', async () => {
     mockDivergence.mockResolvedValue(withDescendant)
     const h = handlers()

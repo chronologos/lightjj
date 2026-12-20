@@ -770,7 +770,34 @@ describe('buildKeepPlan — an empty descendant something hangs on', () => {
     expect(plan({ bookmarks: ['feat'] }).rebaseSources.map(r => r.source)).toEqual(['mega'])
   })
   it('a working copy on it: rebased (abandoned, the working copy went to its surviving parents)', () => {
-    expect(plan({ wc_reachable: true }).rebaseSources.map(r => r.source)).toEqual(['mega'])
+    expect(plan({ any_working_copy: true, is_working_copy: true }).rebaseSources.map(r => r.source)).toEqual(['mega'])
+    expect(plan({ any_working_copy: true }).rebaseSources.map(r => r.source)).toEqual(['mega']) // another workspace's
+  })
+  // x2, a third copy, sits on E with @ on it (r_under_loser_wc in the review
+  // of #149): @ reaches E only through x2, which the plan abandons — jj moves
+  // @ itself. Held up by "an ancestor of some working copy", E was rebased,
+  // rewriting x2 before the abandon named it: keepSteps refused the Keep.
+  const underLoser = (more: DivergenceEntry[]) => {
+    const g = mkGroup({
+      changeIds: ['X'],
+      versions: [[e({ commit_id: 'x0' }), e({ commit_id: 'x1' }), e({ commit_id: 'x2', parent_commit_ids: ['e'], wc_reachable: true, ...(more.length ? {} : { is_working_copy: true, any_working_copy: true }) })]],
+      descendants: [e({ change_id: 'E', commit_id: 'e', parent_commit_ids: ['x0'], divergent: false, empty: true, wc_reachable: true }), ...more],
+    })
+    return buildKeepPlan(g, 1)
+  }
+  it('a working copy only on a losing version above it: dropped', () => {
+    const p = underLoser([])
+    expect(p.abandonCommitIds).toEqual(['x0', 'x2', 'e'])
+    expect(p.rebaseSources).toEqual([])
+    expect(() => keepSteps(p)).not.toThrow()
+  })
+  // ... with @ an empty commit on x2 (r_under_loser_wc_top): that one holds
+  // the working copy, so it moves onto the keeper; E is dropped.
+  it('a working copy on an empty commit on a losing version above it: that one is rebased, it is dropped', () => {
+    const p = underLoser([e({ change_id: 'T', commit_id: 'top', parent_commit_ids: ['x2'], divergent: false, empty: true, wc_reachable: true, is_working_copy: true, any_working_copy: true })])
+    expect(p.rebaseSources).toEqual([{ source: 'top', dests: ['x1'] }])
+    expect(p.abandonCommitIds).toEqual(['x0', 'x2', 'e'])
+    expect(() => keepSteps(p)).not.toThrow()
   })
   // x2, a third copy, sits on E: abandoned with the losers, it holds nothing
   // up. Rebasing E would rewrite x2 before the abandon names it.
@@ -824,12 +851,71 @@ describe('buildKeepPlan — an empty descendant something hangs on', () => {
   })
 })
 
-describe('keepSteps', () => {
-  // Builds a plan whose non-empty descendants were confirmed as "Rebase onto keeper".
-  const confirmed = (g: DivergenceGroup, k: number) => {
-    const plan = buildKeepPlan(g, k)
-    return { ...plan, rebaseSources: [...plan.rebaseSources, ...plan.nonEmptyDescendants.map(n => ({ source: n.commit_id, dests: n.rebaseDests }))], nonEmptyDescendants: [] }
+// The confirm's two answers plan again. "Abandon anyway" counts the non-empty
+// descendants as losing: patched into the asked-for plan instead, an empty
+// commit only they sat on stayed behind on the kept copy, and one that stays
+// kept them as a parent, so their abandon moved it onto their own parents (a
+// redundant trunk parent; on root(), jj 0.40 refused the merge and the Keep
+// stopped partway). The review of #149, finding 2.
+describe('buildKeepPlan — the confirm\'s answers', () => {
+  const stack = (descendants: DivergenceEntry[], more: DivergenceEntry[] = []) => {
+    const g = mkGroup({
+      changeIds: ['X', 'Y'],
+      versions: [
+        [e({ change_id: 'X', commit_id: 'x0' }), e({ change_id: 'X', commit_id: 'x1' })],
+        [e({ change_id: 'Y', commit_id: 'y0', parent_commit_ids: ['x0'] }), e({ change_id: 'Y', commit_id: 'y1', parent_commit_ids: ['x1'] })],
+      ],
+      descendants,
+    })
+    return { ...g, entries: [...g.entries, ...more] }
   }
+  // r_empty_parent_abandon: M, a merge of the empty E (on x0) and y0.
+  const emptyParent = () => stack([
+    e({ change_id: 'M', commit_id: 'm', parent_commit_ids: ['e', 'y0'], divergent: false }),
+    e({ change_id: 'E', commit_id: 'e', parent_commit_ids: ['x0'], divergent: false, empty: true }),
+  ])
+  // r_mm_collateral_branch: B, non-empty on x0; E, an empty merge of y0 and B; the work F on E.
+  const branch = (bParents = ['x0']) => stack([
+    e({ change_id: 'B', commit_id: 'b', parent_commit_ids: bParents, divergent: false }),
+    e({ change_id: 'E', commit_id: 'mega', parent_commit_ids: ['y0', 'b'], divergent: false, empty: true }),
+  ], [e({ change_id: 'F', commit_id: 'f', parent_commit_ids: ['mega'], divergent: false })])
+
+  it('asked: the non-empty ones wait for the answer, and hold up the empty ones they sit on', () => {
+    const p = buildKeepPlan(emptyParent(), 1)
+    expect(p.nonEmptyDescendants.map(d => [d.commit_id, d.rebaseDests])).toEqual([['m', ['e', 'y1']]])
+    expect(p.rebaseSources).toEqual([{ source: 'e', dests: ['x1'] }])
+    expect(p.abandonCommitIds).toEqual(['x0', 'y0'])
+  })
+  it('"Rebase onto keeper": the non-empty ones follow the plan\'s own rebases', () => {
+    const p = buildKeepPlan(emptyParent(), 1, 'rebase')
+    expect(p.nonEmptyDescendants).toEqual([])
+    expect(p.rebaseSources).toEqual([{ source: 'e', dests: ['x1'] }, { source: 'm', dests: ['e', 'y1'] }])
+    expect(p.abandonCommitIds).toEqual(['x0', 'y0'])
+  })
+  it('"Abandon anyway": an empty one only they sit on is abandoned with them', () => {
+    const p = buildKeepPlan(emptyParent(), 1, 'abandon')
+    expect(p.nonEmptyDescendants).toEqual([])
+    expect(p.rebaseSources).toEqual([])
+    expect(p.abandonCommitIds).toEqual(['x0', 'y0', 'e', 'm'])
+  })
+  it('"Abandon anyway": an empty one that stays leaves them out of its parents', () => {
+    const p = buildKeepPlan(branch(), 1, 'abandon')
+    expect(p.rebaseSources).toEqual([{ source: 'mega', dests: ['y1'] }])
+    expect(p.abandonCommitIds).toEqual(['x0', 'y0', 'b'])
+    expect(keepSteps(p).map(s => s.kind)).toEqual(['rebase', 'abandon'])
+    // "Rebase onto keeper" keeps B, and E keeps it as a parent.
+    expect(buildKeepPlan(branch(), 1, 'rebase').rebaseSources).toEqual([{ source: 'mega', dests: ['y1', 'b'] }, { source: 'b', dests: ['x1'] }])
+  })
+  // jj's own abandon of B would put E on B's parents that survive: another
+  // branch Z that B merged in stays under E.
+  it('"Abandon anyway": an empty one that stays takes their other parents in their place', () => {
+    expect(buildKeepPlan(branch(['x0', 'z']), 1, 'abandon').rebaseSources).toEqual([{ source: 'mega', dests: ['y1', 'z'] }])
+  })
+})
+
+describe('keepSteps', () => {
+  // The plan once the confirm said "Rebase onto keeper".
+  const confirmed = (g: DivergenceGroup, k: number) => buildKeepPlan(g, k, 'rebase')
   const x = (over: Partial<DivergenceEntry>) => e({ change_id: 'X', ...over })
   const versions = () => [[x({ commit_id: 'x0', bookmarks: ['feat'] }), x({ commit_id: 'x1' })]]
 
@@ -1107,8 +1193,8 @@ function genGroup(shape: SweepShape): DivergenceGroup {
   })
 }
 
-// 8 structural invariants. Shared by both sweep blocks so the property test
-// can't drift from what the named cases assert.
+// 8 structural invariants (4+5 also after each confirm answer). Shared by both
+// sweep blocks so the property test can't drift from what the named cases assert.
 function checkKeepPlanInvariants(shape: SweepShape, k: number): void {
   const g = genGroup(shape)
   const plan = buildKeepPlan(g, k)
@@ -1142,6 +1228,20 @@ function checkKeepPlanInvariants(shape: SweepShape, k: number): void {
     const repoint = plan.bookmarkRepoints.find(r => r.name === bm.name)
     expect(repoint, `bookmark ${bm.name} must be repointed`).toBeDefined()
     expect(repoint!.targetCommitId).toBe(`L${bm.levelIdx}c${k}`)
+  }
+  // 4+5 after the confirm: each answer puts every non-empty loser-column
+  // descendant in exactly one place, and asks nothing more.
+  for (const answer of ['rebase', 'abandon'] as const) {
+    const answered = buildKeepPlan(g, k, answer)
+    expect(answered.nonEmptyDescendants).toEqual([])
+    for (const [di, d] of g.descendants.entries()) {
+      if (d.parent_commit_ids.some(p => keeperColumn.has(p))) continue
+      const held = shape.descendants[di].held ?? false
+      const abandoned = answered.abandonCommitIds.includes(d.commit_id)
+      const rebased = answered.rebaseSources.some(r => r.source === d.commit_id)
+      const toRebase = d.empty ? held : answer === 'rebase'
+      expect([abandoned, rebased]).toEqual([!toRebase, toRebase])
+    }
   }
   // 7: pre-confirm, rebaseSources holds only the held empty descendants.
   for (const r of plan.rebaseSources) expect(g.descendants.find(d => d.commit_id === r.source)?.empty).toBe(true)
