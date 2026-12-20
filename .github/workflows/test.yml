@@ -19,6 +19,10 @@ jobs:
     name: go (${{ matrix.os }}, jj ${{ matrix.jj }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    env:
+      # SSH mode's shell, locale and write tests, which run under each shell
+      # installed (see the per-shell step below).
+      SHELL_TESTS: '^TestSSHRunner_(LoginShells|RemoteSh|LegacyLocales|WriteFile_.*)$'
     strategy:
       fail-fast: false
       matrix:
@@ -104,11 +108,35 @@ jobs:
           sudo localedef -i zh_TW -f EUC-TW zh_TW.EUC-TW
           locale -a
 
+      # SSH mode runs its commands through the remote's login shell and its
+      # sh, and ssh_shells_test.go / ssh_write_test.go run under each of the
+      # ones installed. The image ships only dash and bash, so install the
+      # rest that apt has (nu isn't packaged). ksh is ksh93; mksh, also a ksh,
+      # runs as mksh. A package that leaves apt fails this step rather than
+      # quietly dropping its shell from the tests.
+      - name: Install remote shells
+        if: runner.os == 'Linux'
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            zsh ksh mksh posh busybox yash fish tcsh csh elvish
+          for s in dash bash zsh ksh mksh posh busybox yash fish tcsh csh elvish; do
+            p="$(command -v "$s")" || { echo "::error::$s is not installed"; exit 1; }
+            echo "$s: $(readlink -f "$p")"
+          done
+
       - run: go vet ./...
       - run: go vet -tags integration ./...
       # -count=1: a cached pass would skip the locale and shell tests, whose
       # inputs (installed locales and shells) Go's test cache doesn't track.
-      - run: go test -count=1 ./...
+      # SSH mode's per-shell tests run verbosely in a step of their own, so the
+      # log names every shell they ran under; the next step skips them rather
+      # than run them twice.
+      - name: SSH-mode tests, per shell
+        run: go test -count=1 -v -run "$SHELL_TESTS" ./internal/runner/
+      - run: go test -count=1 -skip "$SHELL_TESTS" ./...
       - run: go test -count=1 -tags integration ./internal/...
 
   # Windows ships as experimental. A trial: its failures show on the pull
