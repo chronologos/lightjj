@@ -429,11 +429,8 @@ func TagList() CommandArgs {
 
 func ParseTagNames(output string) []string {
 	names := []string{}
-	for line := range strings.SplitSeq(output, "\n") {
-		var name string
-		if json.Unmarshal([]byte(line), &name) == nil {
-			names = append(names, name)
-		}
+	for name := range decodeLines[string](output) {
+		names = append(names, name)
 	}
 	return names
 }
@@ -517,9 +514,8 @@ type EvologEntry struct {
 // Lines that don't decode, or carry no commit id, are skipped.
 func ParseEvolog(output string) []EvologEntry {
 	entries := []EvologEntry{}
-	for line := range strings.SplitSeq(output, "\n") {
-		var e EvologEntry
-		if json.Unmarshal([]byte(line), &e) != nil || e.CommitId == "" {
+	for e := range decodeLines[EvologEntry](output) {
+		if e.CommitId == "" {
 			continue
 		}
 		e.PredecessorIds = nonNil(e.PredecessorIds)
@@ -588,23 +584,17 @@ func OpLog(limit int) CommandArgs {
 	return args
 }
 
-// ParseOpLog parses OpLog output (one JSON object per line). Unparseable lines are skipped (same
-// tolerance as the positional parsers). Returns an empty slice, never nil.
+// ParseOpLog parses OpLog output (one JSON object per line). Lines that don't
+// decode are skipped. Returns an empty slice, never nil.
 func ParseOpLog(output string) []OpEntry {
+	type opRecord struct {
+		ID          string `json:"id"`
+		Description string `json:"description"`
+		Time        string `json:"time"`
+		Current     bool   `json:"current"`
+	}
 	entries := []OpEntry{}
-	for line := range strings.SplitSeq(strings.TrimSpace(output), "\n") {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		var rec struct {
-			ID          string `json:"id"`
-			Description string `json:"description"`
-			Time        string `json:"time"`
-			Current     bool   `json:"current"`
-		}
-		if err := json.Unmarshal([]byte(line), &rec); err != nil {
-			continue
-		}
+	for rec := range decodeLines[opRecord](output) {
 		entries = append(entries, OpEntry{
 			ID:          rec.ID,
 			Description: rec.Description,
@@ -736,9 +726,8 @@ type ConflictFile struct {
 // Lines that don't decode, or carry no commit id, are skipped.
 func ParseConflictList(output string) []*ConflictEntry {
 	entries := []*ConflictEntry{}
-	for line := range strings.SplitSeq(output, "\n") {
-		var e ConflictEntry
-		if json.Unmarshal([]byte(line), &e) != nil || e.CommitId == "" {
+	for e := range decodeLines[ConflictEntry](output) {
+		if e.CommitId == "" {
 			continue
 		}
 		files := []*ConflictFile{}
@@ -867,7 +856,8 @@ type Workspace struct {
 }
 
 // ParseWorkspaceList parses WorkspaceList template output. Lines that don't
-// decode, or carry no name, are skipped.
+// decode, or carry no name, are skipped. It reads lines itself rather than
+// through decodeLines, which drops the lines it must repair.
 func ParseWorkspaceList(output string) []Workspace {
 	workspaces := []Workspace{}
 	for line := range strings.SplitSeq(output, "\n") {

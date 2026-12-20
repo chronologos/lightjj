@@ -1,7 +1,6 @@
 package jj
 
 import (
-	"encoding/json"
 	"strings"
 )
 
@@ -59,9 +58,8 @@ func ParseBookmarkListOutput(output string, defaultRemote string) []Bookmark {
 	bookmarkMap := make(map[string]*Bookmark)
 	var orderedNames []string
 
-	for line := range strings.SplitSeq(output, "\n") {
-		var rec bookmarkRecord
-		if json.Unmarshal([]byte(line), &rec) != nil || rec.Name == "" {
+	for rec := range decodeLines[bookmarkRecord](output) {
+		if rec.Name == "" {
 			continue
 		}
 		if rec.Remote != nil && *rec.Remote == "git" {

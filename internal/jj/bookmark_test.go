@@ -131,17 +131,22 @@ func TestParseBookmarkListOutput_DeletedLocal(t *testing.T) {
 	assert.Equal(t, 2, bms[0].Remotes[0].Ahead)
 }
 
-// Same, but the remote isn't the default one: the remote's commit is still
-// the jump target (it was "", set by the skipped local line).
+// Same, but no remote is the default one: the jump target is the first
+// remote's commit, in jj's (alphabetical) order. It was "", set by the skipped
+// local line. A later non-default remote doesn't replace it.
 func TestParseBookmarkListOutput_DeletedLocalNonDefaultRemote(t *testing.T) {
 	input := bml(
 		"feat\x1f.\x1ffalse\x1ffalse\x1f\x1f\x1f0\x1f0\x1ffalse",
 		"feat\x1forigin\x1ftrue\x1ffalse\x1f5acb918b\x1f5acb918b\x1f2\x1f0\x1ffalse",
+		"feat\x1fzzz\x1ffalse\x1ffalse\x1f9b24d090\x1f9b24d090\x1f0\x1f0\x1ffalse",
 	)
 	bms := ParseBookmarkListOutput(input, "upstream")
 	require.Len(t, bms, 1)
 	assert.Nil(t, bms[0].Local)
 	assert.Equal(t, "5acb918b", bms[0].CommitId)
+	require.Len(t, bms[0].Remotes, 2)
+	assert.Equal(t, "origin", bms[0].Remotes[0].Remote)
+	assert.Equal(t, "zzz", bms[0].Remotes[1].Remote)
 }
 
 func TestParseBookmarkListOutput_Conflict(t *testing.T) {
