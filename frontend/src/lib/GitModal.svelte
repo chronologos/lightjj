@@ -57,8 +57,8 @@
   function buildOps(bms: Bookmark[], remote: string, allRemotes: string[], changeId: string | null, here: ReadonlySet<string>): GitOp[] {
     const ops: GitOp[] = []
     // Push sends the name bare: jj 0.40 reads push's --remote as a plain name
-    // and rejects exact:"…", while 0.46+ reads a pattern. Bare means the same
-    // on both only for a plain symbol, so the server refuses any other name.
+    // and rejects exact:"…", while 0.46+ reads a pattern. A plain symbol is
+    // known to mean just that remote on both, so the server refuses any other name.
     const r = ['--remote', remote]
 
     // Common — everyday ops stay above the per-bookmark wall (one entry per

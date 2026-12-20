@@ -1518,7 +1518,7 @@ func validatePushRemotes(flags []string) error {
 		}
 		if ok && !jj.IsBareSymbol(remote) {
 			return fmt.Errorf("can't push to remote %q: newer jj reads that name as a pattern, which may select other remotes. "+
-				"Rename it (jj git remote rename) to letters, digits, _ and /, joined by single . - or +", remote)
+				"Rename it (jj git remote rename) to letters, digits and _, joined by single . - or +", remote)
 		}
 	}
 	return nil
