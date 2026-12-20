@@ -1319,7 +1319,7 @@ describe('DiffPanel', () => {
 
       expect(mockEdit).not.toHaveBeenCalled()                 // @ untouched
       expect(mockFileWrite).not.toHaveBeenCalled()
-      expect(mockMergeResolve).toHaveBeenCalledWith('ch-A', 'a.go', 'OURS')  // follows rewrites
+      expect(mockMergeResolve).toHaveBeenCalledWith('ch-A', 'a.go', 'OURS', { baseCommitId: 'co-A' })  // follows rewrites; guarded by what was read
       expect(onfilesaved).toHaveBeenCalled()
     })
 

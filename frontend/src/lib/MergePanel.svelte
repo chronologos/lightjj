@@ -458,7 +458,6 @@
         <button class="merge-nav-btn" onclick={() => navBlock(1)} title="Next block (])">›</button>
       </div>
     {/if}
-    {#if error}<span class="merge-error" title={error}>⚠ {error}</span>{/if}
     <span class="merge-spacer"></span>
     {#if blocks.length > 0}
       <button class="btn merge-btn-ours" onclick={() => takeAll('ours')} disabled={busy} title="Take ours for every block">→→ All ours</button>
@@ -472,6 +471,9 @@
     </button>
     <button class="btn" onclick={tryCancel} disabled={busy} title="Cancel (Esc)">Cancel</button>
   </div>
+  <!-- A row of its own, wrapping: a save error says what to do next ("Save again
+       to overwrite it"), and the toolbar's buttons left it no room to say it. -->
+  {#if error}<div class="merge-error" role="alert">⚠ {error}</div>{/if}
 
   <div class="merge-headers">
     {#if hiddenFlank !== 'ours'}
@@ -588,8 +590,11 @@
 
   /* ── Toolbar ─────────────────────────────────────────────────────────── */
 
+  /* Wraps rather than overflows: in a narrow window Save and Cancel were pushed
+     off the edge, and the buttons broke their labels over three lines. */
   .merge-toolbar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
     padding: 5px 10px;
@@ -646,19 +651,18 @@
   .merge-nav-btn:hover { background: var(--surface1); }
 
   .merge-error {
-    font-size: var(--fs-xs);
-    padding: 2px 8px;
-    border-radius: 3px;
+    flex-shrink: 0;
+    font-size: var(--fs-sm);
+    padding: 4px 10px;
     background: color-mix(in srgb, var(--red) 15%, transparent);
     color: var(--red);
-    max-width: 40ch;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    border-bottom: 1px solid var(--surface0);
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 
   /* System .btn + the merge-panel signature lift-on-hover. */
-  .merge-toolbar :global(.btn) { transition: transform var(--anim-duration) var(--anim-ease); }
+  .merge-toolbar :global(.btn) { transition: transform var(--anim-duration) var(--anim-ease); white-space: nowrap; }
   .merge-toolbar :global(.btn:hover:not(:disabled)) { transform: translateY(-1px); }
   .merge-toolbar :global(.btn:active:not(:disabled)) { transform: translateY(0); }
   .merge-btn-ours {

@@ -22,6 +22,12 @@ func SnapshotIdentity(revision string) CommandArgs {
 	return []string{"log", "-r", PinRevision(revision), "--no-graph", "--color", "never", "-T", identityTemplate}
 }
 
+// Identity resolves one revision without a snapshot, for a caller that has just
+// taken one apart (so that a failed snapshot is told from a revision that is gone).
+func Identity(revision string) CommandArgs {
+	return append(SnapshotIdentity(revision), "--ignore-working-copy")
+}
+
 // Expectation is a revision the client looked at, and the commit it saw there.
 type Expectation struct{ Rev, CommitId string }
 

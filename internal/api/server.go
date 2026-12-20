@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -517,6 +518,13 @@ func (s *Server) runMutation(w http.ResponseWriter, r *http.Request, args []stri
 // containing a "Warning:" line is returned as "warnings"; otherwise it's merged
 // into "output" so the MessageBar shows success but details are still expandable.
 func (s *Server) runMutationWithInput(w http.ResponseWriter, r *http.Request, args []string, stdin string) bool {
+	return s.runMutationReporting(w, r, args, stdin, nil)
+}
+
+// runMutationReporting is runMutationWithInput whose success response also
+// carries what report returns (merge-resolve's commit_id). report runs after the
+// command, in its context, before the op-id refresh.
+func (s *Server) runMutationReporting(w http.ResponseWriter, r *http.Request, args []string, stdin string, report func(context.Context) map[string]string) bool {
 	resume := s.pauseSnapshot()
 	defer resume()
 	ctx, cancel := mutationContext(r)
@@ -529,10 +537,13 @@ func (s *Server) runMutationWithInput(w http.ResponseWriter, r *http.Request, ar
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return false
 	}
+	resp := map[string]string{}
+	if report != nil {
+		maps.Copy(resp, report(ctx))
+	}
 	s.refreshOpId()
 	out := strings.TrimSpace(string(stdout))
 	errOut := strings.TrimSpace(string(stderr))
-	resp := map[string]string{}
 	if hasWarningLine(errOut) {
 		resp["output"] = out
 		resp["warnings"] = errOut

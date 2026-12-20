@@ -26,8 +26,9 @@ export interface ResolveConflictApi {
   fileWrite: (path: string, content: string, guard?: { expectChangeId?: string; baseCommitId?: string }) => Promise<{ commit_id?: string } | undefined>
   /** `jj resolve -r <revision> --tool` apply — resolves at any mutable
    *  revision WITHOUT moving @. Local-only: rejects with a "local mode"
-   *  error (HTTP 501) in SSH mode. */
-  mergeResolve: (revision: string, path: string, content: string) => Promise<unknown>
+   *  error (HTTP 501) in SSH mode. Resolves to the revision's resulting
+   *  commit_id (api.mergeResolve). */
+  mergeResolve: (revision: string, path: string, content: string, guard?: { baseCommitId?: string }) => Promise<{ commit_id?: string } | undefined>
   /** `jj edit <revision>` — moves @. Only used by the SSH fallback. */
   edit: (revision: string) => Promise<unknown>
 }
@@ -65,17 +66,18 @@ export interface ResolveTarget {
    *  a commit_id is known. */
   expectChangeId?: string
   /** The commit the conflict was read from — the resolution was built from
-   *  that file. A working-copy write is refused (409 content_changed) if the
+   *  that file. Every strategy's write is refused (409 content_changed) if the
    *  file has changed since: resolved by hand in an editor, by `jj resolve`
-   *  in a terminal, by an agent. Omit to overwrite whatever is there. */
+   *  in a terminal, by an agent, or its conflict changed by a rewritten
+   *  parent. Omit to overwrite whatever is there. */
   baseCommitId?: string
 }
 
 export type ResolveOutcome =
   | {
       ok: true
-      /** The working copy's commit after a working-copy write — the base for
-       *  writing the same file again. Absent when `jj resolve` wrote it. */
+      /** The target's commit after the write — the base for writing the same
+       *  file again. Absent when the server couldn't read it back. */
       commitId?: string
       /** True when the SSH fallback ran `jj edit` — the working copy now sits
        *  at the target revision. Callers MUST surface this through their
@@ -126,8 +128,8 @@ export async function resolveConflictFile(
     // Non-@ → `jj resolve --tool` at the target. The canonical strategy: does
     // NOT move @.
     try {
-      await deps.api.mergeResolve(target.revision, path, content)
-      return { ok: true, movedWorkingCopy: false }
+      const res = await deps.api.mergeResolve(target.revision, path, content, { baseCommitId: target.baseCommitId })
+      return { ok: true, commitId: res?.commit_id, movedWorkingCopy: false }
     } catch (e) {
       if (!isLocalOnlyError(e)) throw e
       // SSH mode (the endpoint 501s) → explicit fallback: move @ onto the
