@@ -271,7 +271,16 @@ func atomicWriteJSON(path string, v any) error {
 // stores (this file), config.go, and state.go — note that it prevents torn
 // writes only; preventing LOST updates (concurrent read-modify-write) is the
 // caller's job via a mutex held across the whole cycle.
+//
+// A rename replaces whatever is at the name, so a symlink is resolved first and
+// the file it points to is rewritten in place of the link: a config.json linked
+// from a dotfiles repo must stay linked, not turn into a detached copy. The
+// rewritten file keeps its permission bits (CreateTemp makes 0600).
 func atomicWriteFile(path string, data []byte) error {
+	path, err := resolveWriteTarget(path)
+	if err != nil {
+		return err
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -282,6 +291,12 @@ func atomicWriteFile(path string, data []byte) error {
 	}
 	tmpPath := tmp.Name()
 	defer os.Remove(tmpPath)
+	if fi, err := os.Stat(path); err == nil {
+		if err := tmp.Chmod(fi.Mode().Perm()); err != nil {
+			tmp.Close()
+			return err
+		}
+	}
 	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
 		return err
@@ -290,6 +305,22 @@ func atomicWriteFile(path string, data []byte) error {
 		return err
 	}
 	return os.Rename(tmpPath, path)
+}
+
+// resolveWriteTarget returns the file a write to path should replace: path
+// itself, or the file at the end of its symlink chain. A link to a missing file
+// is an error rather than something to write over — its target is the user's
+// to restore.
+func resolveWriteTarget(path string) (string, error) {
+	fi, err := os.Lstat(path)
+	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		return path, nil // missing or a regular file: write it as is
+	}
+	target, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", fmt.Errorf("%s is a symlink whose target can't be resolved: %w", path, err)
+	}
+	return target, nil
 }
 
 func upsertByID[T hasID](items []T, item T) []T {

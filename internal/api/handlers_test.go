@@ -437,7 +437,7 @@ func TestHandleSquash(t *testing.T) {
 
 func TestHandleSquash_CombineDescriptions(t *testing.T) {
 	// combine: read destination THEN sources, join destination-first with a
-	// blank line, pass via -m (issue #22).
+	// blank line, pass via --message= (issue #22).
 	runner := testutil.NewMockRunner(t)
 	revs := jj.FromIDs([]string{"abc"})
 	runner.Expect(jj.GetDescription("def")).SetOutput([]byte("dest desc\n"))
@@ -1921,6 +1921,43 @@ func TestHandleRebase_RunnerError(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, w.Code)
 }
 
+// A remote whose name isn't a plain symbol is refused before jj runs: newer jj
+// reads push's --remote as a pattern, where `a|b` is remotes a and b.
+func TestHandleGitPush_RefusesPatternRemote(t *testing.T) {
+	for _, flags := range [][]string{
+		{"--remote", "a|b"},
+		{"--bookmark", `exact:"main"`, "--remote", "(x)"},
+		{"--remote=a|b", "--all"},
+		{"--remote", `exact:"a|b"`},
+	} {
+		runner := testutil.NewMockRunner(t) // no expectations: jj must not run
+		srv := newTestServer(runner)
+		body, _ := json.Marshal(gitFlagsRequest{Flags: flags})
+		w := httptest.NewRecorder()
+		srv.Mux.ServeHTTP(w, jsonPost("/api/git/push", body))
+		assert.Equal(t, http.StatusBadRequest, w.Code, "%q", flags)
+		assert.Contains(t, w.Body.String(), "can't push to remote", "%q", flags)
+		runner.Verify()
+	}
+}
+
+func TestHandleGitPush_PlainRemoteNames(t *testing.T) {
+	for _, flags := range [][]string{
+		{"--remote", "origin"},
+		{"--bookmark", `exact:"a|b"`, "--remote", "gh-user.name"},
+		{"--remote=ünï", "--all"},
+	} {
+		runner := testutil.NewMockRunner(t)
+		runner.Expect(jj.GitPush(flags...)).SetOutput([]byte("Nothing changed.\n"))
+		srv := newTestServer(runner)
+		body, _ := json.Marshal(gitFlagsRequest{Flags: flags})
+		w := httptest.NewRecorder()
+		srv.Mux.ServeHTTP(w, jsonPost("/api/git/push", body))
+		assert.Equal(t, http.StatusOK, w.Code, "%q", flags)
+		runner.Verify()
+	}
+}
+
 func TestHandleGitPush_RunnerError(t *testing.T) {
 	// Real-world failure: jj writes "Error: ..." to stderr (streamed as a line),
 	// then exits non-zero (surfaces on Close). streamMutation echoes the streamed
@@ -2721,7 +2758,7 @@ func TestHandleFileRaw_SVG_CSPNeutersScript(t *testing.T) {
 // bytes pinned under the immutable cache. Non-hex revisions pass through bare.
 func TestHandleFileRaw_HexPinnedToCommitId(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
-	runner.Expect(jj.FileShow("commit_id(a1b2c3d4e5f6)", "x.png", false)).SetOutput([]byte("png"))
+	runner.Expect(jj.FileShow(jj.CommitIdRevset("a1b2c3d4e5f6"), "x.png", false)).SetOutput([]byte("png"))
 	runner.Expect(jj.FileShow("main", "x.png", false)).SetOutput([]byte("png"))
 	defer runner.Verify()
 	srv := newTestServer(runner)

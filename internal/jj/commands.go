@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -131,12 +132,16 @@ func New(revisions SelectedRevisions) CommandArgs {
 	return args
 }
 
+// CommitWorkingCopy: the message is glued to its flag (`--message=…`), never a
+// separate argument — a separate one that begins with "-" (a "- fix typo" bullet
+// line) is parsed as a flag, and jj refuses the whole command. Same for every
+// free-text value below (SplitWithTool, Squash, WorkspaceAdd's name).
 func CommitWorkingCopy(message string) CommandArgs {
-	return []string{"commit", "-m", message}
+	return []string{"commit", "--message=" + message}
 }
 
 func Edit(changeId string, ignoreImmutable bool) CommandArgs {
-	args := []string{"edit", "-r", changeId}
+	args := []string{"edit", "-r", PinRevision(changeId)}
 	if ignoreImmutable {
 		args = append(args, "--ignore-immutable")
 	}
@@ -144,7 +149,7 @@ func Edit(changeId string, ignoreImmutable bool) CommandArgs {
 }
 
 func Split(revision string, files []string, parallel bool) CommandArgs {
-	args := []string{"split", "-r", revision}
+	args := []string{"split", "-r", PinRevision(revision)}
 	if parallel {
 		args = append(args, "--parallel")
 	}
@@ -159,23 +164,23 @@ func Split(revision string, files []string, parallel bool) CommandArgs {
 
 // SplitWithTool invokes `jj split` with a diff-editor tool defined in an
 // ephemeral --config-file. The tool is our own binary re-entering via
-// --apply-hunks (cmd/lightjj/apply_hunks.go). `-m` both suppresses jj's
+// --apply-hunks (cmd/lightjj/apply_hunks.go). `--message=` both suppresses jj's
 // description-editor (without it jj opens vim → request hangs) AND sets
 // the FIRST (selected=accepted) commit's description. The SECOND commit
 // keeps the original. Caller passes the original description so the
 // accepted hunks — the work that matters — keep the message.
 // No --parallel: hunk-review produces parent→child (reviewing ≠ forking).
 func SplitWithTool(revision, configFile, description string) CommandArgs {
-	return []string{"split", "-r", revision, "-m", description,
+	return []string{"split", "-r", PinRevision(revision), "--message=" + description,
 		"--config-file", configFile, "--tool", "lightjj-hunks"}
 }
 
 func SetDescription(revision string, description string) (CommandArgs, string) {
-	return []string{"describe", "-r", revision, "--stdin"}, description
+	return []string{"describe", "-r", PinRevision(revision), "--stdin"}, description
 }
 
 func GetDescription(revision string) CommandArgs {
-	return []string{"log", "-r", revision, "--template", "description", "--no-graph", "--ignore-working-copy", "--color", "never", "--quiet"}
+	return []string{"log", "-r", PinRevision(revision), "--template", "description", "--no-graph", "--ignore-working-copy", "--color", "never", "--quiet"}
 }
 
 // MetaeditUpdateChangeId gives one commit a fresh change_id — the jj-guide
@@ -184,7 +189,7 @@ func GetDescription(revision string) CommandArgs {
 // content. Primary use case: divergent-with-immutable-sibling where abandon
 // would discard the user's mutable work and Keep can't abandon the trunk copy.
 func MetaeditUpdateChangeId(commitId string) CommandArgs {
-	return []string{"metaedit", "-r", commitId, "--update-change-id"}
+	return []string{"metaedit", "-r", PinRevision(commitId), "--update-change-id"}
 }
 
 func Abandon(revisions SelectedRevisions, ignoreImmutable bool) CommandArgs {
@@ -200,7 +205,7 @@ func Diff(revision string, fileName string, color string, extraArgs ...string) C
 	if color == "" {
 		color = "always"
 	}
-	args := []string{"diff", "-r", revision, "--color", color, "--ignore-working-copy", "--config", pinGitDiffPrefix}
+	args := []string{"diff", "-r", PinRevision(revision), "--color", color, "--ignore-working-copy", "--config", pinGitDiffPrefix}
 	if fileName != "" {
 		args = append(args, EscapeFileName(fileName))
 	}
@@ -214,7 +219,7 @@ func Diff(revision string, fileName string, color string, extraArgs ...string) C
 // for merge commits. Callers must pass at least one file; `jj restore -c X` with
 // no files empties the whole revision, which is abandon's job.
 func Restore(revision string, files []string) CommandArgs {
-	args := []string{"restore", "-c", revision}
+	args := []string{"restore", "-c", PinRevision(revision)}
 	args = append(args, escapeFiles(files)...)
 	return args
 }
@@ -249,7 +254,7 @@ func OpShow(id string) CommandArgs {
 // "restore this version" action. No file filter (full-tree by design);
 // file-scoped restore is Restore()'s job.
 func RestoreFromTo(from, to string) CommandArgs {
-	return []string{"restore", "--from", from, "--to", to}
+	return []string{"restore", "--from", PinRevision(from), "--to", PinRevision(to)}
 }
 
 // exactName is the string pattern matching exactly one bookmark name.
@@ -269,10 +274,32 @@ func QuoteSymbol(s string) string {
 	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
 }
 
+// IsBareSymbol reports whether jj reads s, unquoted, as one plain symbol:
+// parts of letters, digits, marks, `_` and `/`, joined by single `.`, `-` or
+// `+` (jj's identifier; BARE in revset-complete.ts). Anything else is quoted
+// or an expression (`a|b`, `(x)`). Go has no XID_Continue table, so the parts
+// use the letter/digit/mark categories; a non-ASCII rune they misjudge can only
+// make jj fail to parse the name, never read it as an operator — those are ASCII.
+func IsBareSymbol(s string) bool {
+	part := false // inside a part: a separator may follow
+	for _, r := range s {
+		switch {
+		case r == '_' || r == '/' || unicode.IsLetter(r) || unicode.IsDigit(r) ||
+			unicode.In(r, unicode.Mn, unicode.Mc, unicode.Nl, unicode.Pc):
+			part = true
+		case (r == '.' || r == '-' || r == '+') && part:
+			part = false
+		default:
+			return false
+		}
+	}
+	return part
+}
+
 // BookmarkSet: `bookmark set` creates by literal name (no globs), but still parses
 // the argument as a symbol, so it is quoted too.
 func BookmarkSet(revision string, name string) CommandArgs {
-	return []string{"bookmark", "set", "-r", revision, QuoteSymbol(name)}
+	return []string{"bookmark", "set", "-r", PinRevision(revision), QuoteSymbol(name)}
 }
 
 // BookmarkSetToRemote snaps a (typically conflicted) local bookmark to its
@@ -293,7 +320,7 @@ func BookmarkSetToRemote(name string, remote string) CommandArgs {
 }
 
 func BookmarkMove(revision string, bookmark string, extraFlags ...string) CommandArgs {
-	args := []string{"bookmark", "move", exactName(bookmark), "--to", revision}
+	args := []string{"bookmark", "move", exactName(bookmark), "--to", PinRevision(revision)}
 	args = append(args, extraFlags...)
 	return args
 }
@@ -303,7 +330,7 @@ func BookmarkMove(revision string, bookmark string, extraFlags ...string) Comman
 // moves — so accidentally hitting the wrong bookmark is safe. No
 // --allow-backwards; that's the point.
 func BookmarkAdvance(revision string, bookmark string) CommandArgs {
-	return []string{"bookmark", "advance", exactName(bookmark), "--to", revision}
+	return []string{"bookmark", "advance", exactName(bookmark), "--to", PinRevision(revision)}
 }
 
 func BookmarkDelete(name string) CommandArgs {
@@ -314,10 +341,12 @@ func BookmarkForget(name string) CommandArgs {
 	return []string{"bookmark", "forget", exactName(name)}
 }
 
+// BookmarkTrack: --remote is a string pattern too, like the name — a remote
+// called `a|b` would otherwise select remotes a and b — so it is exact-quoted.
 func BookmarkTrack(name string, remote string) CommandArgs {
 	args := []string{"bookmark", "track", exactName(name)}
 	if remote != "" {
-		args = append(args, "--remote", remote)
+		args = append(args, "--remote", exactName(remote))
 	}
 	return args
 }
@@ -325,7 +354,7 @@ func BookmarkTrack(name string, remote string) CommandArgs {
 func BookmarkUntrack(name string, remote string) CommandArgs {
 	args := []string{"bookmark", "untrack", exactName(name)}
 	if remote != "" {
-		args = append(args, "--remote", remote)
+		args = append(args, "--remote", exactName(remote)) // see BookmarkTrack
 	}
 	return args
 }
@@ -333,7 +362,7 @@ func BookmarkUntrack(name string, remote string) CommandArgs {
 func Squash(from SelectedRevisions, destination string, files []string, keepEmptied bool, ignoreImmutable bool, message string) CommandArgs {
 	args := []string{"squash"}
 	args = append(args, from.AsPrefixedArgs("--from")...)
-	args = append(args, "--into", destination)
+	args = append(args, "--into", PinRevision(destination))
 	if keepEmptied {
 		args = append(args, "--keep-emptied")
 	}
@@ -345,7 +374,7 @@ func Squash(from SelectedRevisions, destination string, files []string, keepEmpt
 	// the "Destination" mode (and the empty-result fallback): keep the
 	// destination's description, discard the source's.
 	if message != "" {
-		args = append(args, "-m", message)
+		args = append(args, "--message="+message) // see CommitWorkingCopy
 	} else {
 		args = append(args, "--use-destination-message")
 	}
@@ -360,7 +389,7 @@ func Squash(from SelectedRevisions, destination string, files []string, keepEmpt
 
 // DiffRange builds args for `jj diff --from X --to Y` to compare two specific commits.
 func DiffRange(from, to string, files []string) CommandArgs {
-	args := []string{"diff", "--from", from, "--to", to, "--tool", ":git", "--color", "never", "--ignore-working-copy", "--config", pinGitDiffPrefix}
+	args := []string{"diff", "--from", PinRevision(from), "--to", PinRevision(to), "--tool", ":git", "--color", "never", "--ignore-working-copy", "--config", pinGitDiffPrefix}
 	if len(files) > 0 {
 		args = append(args, escapeFiles(files)...)
 	}
@@ -468,7 +497,7 @@ func Rebase(from SelectedRevisions, destinations []string, source, target string
 	args := []string{"rebase"}
 	args = append(args, from.AsPrefixedArgs(source)...)
 	for _, dest := range destinations {
-		args = append(args, target, dest)
+		args = append(args, target, PinRevision(dest))
 	}
 	if opts.IgnoreImmutable {
 		args = append(args, "--ignore-immutable")
@@ -499,7 +528,7 @@ func Evolog(revision string) CommandArgs {
 		`',"predecessor_ids":[' ++ predecessors.map(|p| json(p.commit_id().short(12))).join(",") ++ ` +
 		`'],"diff":' ++ json(stringify(self.inter_diff().git())) ++ ` +
 		`'}' ++ "\n"`
-	return []string{"evolog", "-r", revision, "--no-graph", "--color", "never", "--ignore-working-copy", "--config", pinGitDiffPrefix, "-T", tmpl}
+	return []string{"evolog", "-r", PinRevision(revision), "--no-graph", "--color", "never", "--ignore-working-copy", "--config", pinGitDiffPrefix, "-T", tmpl}
 }
 
 type EvologEntry struct {
@@ -620,7 +649,7 @@ func ConfigGet(key string) CommandArgs {
 // `jj split --tool`'s $left, which both use the user's configured style; a
 // mismatch shifts applyHunks line offsets and silently commits corrupted output.
 func FileShow(revision string, path string, snapshotMarkers bool) CommandArgs {
-	args := []string{"file", "show", "-r", revision, "--ignore-working-copy"}
+	args := []string{"file", "show", "-r", PinRevision(revision), "--ignore-working-copy"}
 	if snapshotMarkers {
 		args = append(args, "--config", "ui.conflict-marker-style=snapshot")
 	}
@@ -639,7 +668,7 @@ func FileShow(revision string, path string, snapshotMarkers bool) CommandArgs {
 // should 501 at the handler (matching handleSplitHunks).
 func ResolveApply(rev, selfBinary, resultPath, repoRelPath string) CommandArgs {
 	return []string{
-		"resolve", "-r", rev,
+		"resolve", "-r", PinRevision(rev),
 		"--config", fmt.Sprintf(`merge-tools.ljjcp.program=%q`, selfBinary),
 		"--config", fmt.Sprintf(`merge-tools.ljjcp.merge-args=[%q,"$output"]`, "--copy-file="+resultPath),
 		"--tool", "ljjcp",
@@ -649,7 +678,7 @@ func ResolveApply(rev, selfBinary, resultPath, repoRelPath string) CommandArgs {
 
 // Resolve returns args for `jj resolve` to resolve a conflicted file with a tool.
 func Resolve(revision string, file string, tool string) CommandArgs {
-	return []string{"resolve", "--tool", tool, "-r", revision, EscapeFileName(file)}
+	return []string{"resolve", "--tool", tool, "-r", PinRevision(revision), EscapeFileName(file)}
 }
 
 // FileLog returns LogGraph args scoped to commits touching path. Thin wrapper
@@ -765,12 +794,12 @@ func ParseConflictList(output string) []*ConflictEntry {
 func WorkspaceAdd(dest, name, revision string) CommandArgs {
 	args := []string{"workspace", "add", dest}
 	if name != "" {
-		args = append(args, "--name", name)
+		args = append(args, "--name="+name) // see CommitWorkingCopy: the add regex admits a leading "-"
 	}
 	if revision == "" {
 		revision = "@-"
 	}
-	return append(args, "-r", revision)
+	return append(args, "-r", PinRevision(revision))
 }
 
 // WorkspaceForget returns args for `jj workspace forget -- <name>`.

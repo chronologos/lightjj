@@ -28,11 +28,12 @@ const fileListJSONTemplate = `'{"path":' ++ json(path) ++ ',"type":' ++ json(fil
 // --ignore-working-copy: a read
 // (callers pass a resolved commit id, so a snapshot couldn't change the answer).
 func FileList(revision string) CommandArgs {
-	return []string{"file", "list", "-r", revision, "--ignore-working-copy", "--color", "never", "-T", fileListJSONTemplate}
+	return []string{"file", "list", "-r", PinRevision(revision), "--ignore-working-copy", "--color", "never", "-T", fileListJSONTemplate}
 }
 
 // ParseFileList parses FileList output. Lines that don't decode, or carry no
-// path, are skipped. Returns an empty slice, never nil. Order is preserved (jj emits paths in sorted order).
+// path, are skipped. Returns an empty slice, never nil. Order is preserved
+// (jj emits paths in sorted order).
 func ParseFileList(output string) []TreeFile {
 	files := []TreeFile{}
 	for f := range decodeLines[TreeFile](output) {
@@ -51,5 +52,5 @@ func ParseFileList(output string) []TreeFile {
 // a symbolic revision (`@`, a bookmark) to its content-addressed id before
 // caching anything keyed on it. Callers treat != 1 line as an error.
 func ResolveCommitId(revision string) CommandArgs {
-	return []string{"log", "-r", revision, "--no-graph", "--ignore-working-copy", "--color", "never", "-T", `commit_id ++ "\n"`}
+	return []string{"log", "-r", PinRevision(revision), "--no-graph", "--ignore-working-copy", "--color", "never", "-T", `commit_id ++ "\n"`}
 }

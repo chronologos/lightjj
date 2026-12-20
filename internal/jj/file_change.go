@@ -37,7 +37,7 @@ type FileChange struct {
 // duplicate {#each} keys; Type and counts are approximate for files touched in
 // multiple commits.
 func FilesTemplate(revision string) CommandArgs {
-	return []string{"log", "-r", revision, "--no-graph", "--color", "never",
+	return []string{"log", "-r", PinRevision(revision), "--no-graph", "--color", "never",
 		"--ignore-working-copy", "-T", `'{' ++ ` + filesTemplateFields + ` ++ '}' ++ "\n"`}
 }
 
@@ -45,7 +45,7 @@ func FilesTemplate(revision string) CommandArgs {
 // handleRevision's 3→2 subprocess merge. Single-revision only: ParseRevisionMeta
 // reads one record.
 func RevisionMeta(revision string) CommandArgs {
-	return []string{"log", "-r", revision, "--no-graph", "--color", "never",
+	return []string{"log", "-r", PinRevision(revision), "--no-graph", "--color", "never",
 		"--ignore-working-copy", "-T", `'{"description":' ++ json(description) ++ ',' ++ ` + filesTemplateFields + ` ++ '}' ++ "\n"`}
 }
 

@@ -684,6 +684,39 @@ func TestIntegrationSquash(t *testing.T) {
 	assert.Contains(t, byPath, "b.txt", "parent should now have squashed b.txt")
 }
 
+// A description that opens with a "- " bullet must survive every path that
+// hands it to jj as an option value; as a separate argument jj's parser reads
+// it as an option and refuses the whole command.
+func TestIntegration_MessagesStartingWithDash(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	writeFile(t, r.RepoDir, "a.txt", "aaa")
+	srv := NewServer(r, "")
+	w := apiPost(t, srv, "/api/commit", map[string]any{"message": "- fix typo\n- add test"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	gw := apiGet(t, srv, "/api/description?revision=@-")
+	var resp map[string]string
+	require.NoError(t, json.Unmarshal(gw.Body.Bytes(), &resp))
+	assert.Equal(t, "- fix typo\n- add test", resp["description"])
+
+	// Squash in "source" mode passes the source's description as the message.
+	writeFile(t, r.RepoDir, "b.txt", "bbb")
+	jjExec("describe", "--message=- child bullet") // the same trap as the code under test
+	rows := getLogRows(t, srv, "")
+	child := findRow(t, rows, "- child bullet")
+	parent := findRow(t, rows, "- fix typo")
+	w = apiPost(t, srv, "/api/squash", map[string]any{
+		"revisions":        []string{child.Commit.ChangeId},
+		"destination":      parent.Commit.ChangeId,
+		"description_mode": "source",
+	})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	gw = apiGet(t, srv, "/api/description?revision="+parent.Commit.ChangeId)
+	require.NoError(t, json.Unmarshal(gw.Body.Bytes(), &resp))
+	assert.Equal(t, "- child bullet", resp["description"])
+}
+
 func TestIntegrationUndo(t *testing.T) {
 	r, jjExec := jjTestRepo(t)
 	t.Parallel()
@@ -713,6 +746,61 @@ func TestIntegrationUndo(t *testing.T) {
 // ---------------------------------------------------------------------------
 // Bookmark mutation tests
 // ---------------------------------------------------------------------------
+
+// A remote's name reaches jj as a pattern (bookmark track/untrack --remote,
+// git fetch --remote), and newer jj lists it quoted when it isn't a plain
+// symbol. Neither may change which remote is meant: `a|b` is one remote here,
+// not remotes a and b.
+func TestIntegration_RemoteNamesAreLiteral(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	src := t.TempDir()
+	for _, args := range [][]string{
+		{"init", "-q", "-b", "main"},
+		{"commit", "-q", "--allow-empty", "-m", "remote tip"},
+	} {
+		cmd := exec.Command("git", append([]string{"-C", src, "-c", "user.name=T", "-c", "user.email=t@t"}, args...)...)
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
+	for _, name := range []string{"a", "b", "a|b"} {
+		jjExec("git", "remote", "add", name, src)
+	}
+	srv := NewServer(r, "")
+
+	var remotes remotesResponse
+	require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/remotes").Body.Bytes(), &remotes))
+	assert.ElementsMatch(t, []string{"a", "b", "a|b"}, remotes.Remotes)
+
+	// main@<remote> → tracked, for every remote main exists on.
+	mainRemotes := func() map[string]bool {
+		t.Helper()
+		got := map[string]bool{}
+		for _, rm := range findBookmark(t, getBookmarks(t, srv), "main").Remotes {
+			got[rm.Remote] = rm.Tracked
+		}
+		return got
+	}
+
+	// GitModal's "Fetch from a|b only".
+	w := apiPost(t, srv, "/api/git/fetch", map[string]any{"flags": []string{"--remote", `exact:"a|b"`}})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, map[string]bool{"a|b": false}, mainRemotes())
+
+	jjExec("git", "fetch", "--all-remotes")
+	require.Equal(t, map[string]bool{"a": false, "b": false, "a|b": false}, mainRemotes())
+
+	w = apiPost(t, srv, "/api/bookmark/track", map[string]any{"name": "main", "remote": "a|b"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, map[string]bool{"a": false, "b": false, "a|b": true}, mainRemotes())
+
+	jjExec("bookmark", "track", "main", "--remote", `exact:"a"`)
+	jjExec("bookmark", "track", "main", "--remote", `exact:"b"`)
+	w = apiPost(t, srv, "/api/bookmark/untrack", map[string]any{"name": "main", "remote": "a|b"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, map[string]bool{"a": true, "b": true, "a|b": false}, mainRemotes())
+}
 
 func TestIntegrationBookmarkSet(t *testing.T) {
 	r, jjExec := jjTestRepo(t)
@@ -2107,5 +2195,59 @@ func TestIntegration_ExpectHeader(t *testing.T) {
 	// Malformed or revset-shaped → 400, nothing runs.
 	for _, bad := range []string{"@=" + now.CommitId, "all()=abc", "abc", strings.Repeat("a=b,", 40)} {
 		assert.Equal(t, http.StatusBadRequest, post(srv, bad, "a.txt").Code, bad)
+	}
+}
+
+// A tag or bookmark named like a change or commit id must not redirect what
+// the UI sends: jj resolves a bare symbol tag → bookmark → id, and a tag can
+// arrive with a fetch. Here every id of `target` is also a tag or bookmark on
+// `other`; reads and mutations by those ids must still reach `target`.
+func TestIntegration_IdShadowedByTagOrBookmark(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	writeFile(t, r.RepoDir, "f.txt", "target\n")
+	jjExec("describe", "-m", "target")
+	jjExec("new", "root()", "-m", "other")
+	writeFile(t, r.RepoDir, "f.txt", "other\n")
+	jjExec("new", "root()", "-m", "child")
+
+	srv := NewServer(r, "")
+	rows := getLogRows(t, srv, "revset=all()")
+	target, other := findRow(t, rows, "target").Commit, findRow(t, rows, "other").Commit
+	jjExec("tag", "set", "-r", other.CommitId, target.ChangeId)
+	jjExec("bookmark", "create", "-r", other.CommitId, target.CommitId)
+
+	for _, id := range []string{target.ChangeId, target.CommitId} {
+		w := apiGet(t, srv, "/api/description?revision="+id)
+		var desc map[string]string
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &desc))
+		assert.Equal(t, "target", desc["description"], id)
+		assert.Contains(t, apiGet(t, srv, "/api/diff?revision="+id).Body.String(), "+target", id)
+		w = apiGet(t, srv, "/api/file-show?revision="+id+"&path=f.txt")
+		assert.Contains(t, w.Body.String(), `"content":"target\n"`, id)
+	}
+
+	// Rebase @ (child) onto target, by change id.
+	child := findRow(t, rows, "child").Commit
+	w := apiPost(t, srv, "/api/rebase", map[string]any{
+		"revisions": []string{child.ChangeId}, "destination": target.ChangeId,
+	})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	rows = getLogRows(t, srv, "revset=all()")
+	assert.Equal(t, []string{target.CommitId}, findRow(t, rows, "child").Commit.ParentIds)
+
+	// Describe by change id, then abandon by commit id: both reach target only.
+	w = apiPost(t, srv, "/api/describe", map[string]any{"revision": target.ChangeId, "description": "renamed"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	rows = getLogRows(t, srv, "revset=all()")
+	renamed := findRow(t, rows, "renamed").Commit
+	findRow(t, rows, "other")
+	w = apiPost(t, srv, "/api/abandon", map[string]any{"revisions": []string{renamed.CommitId}})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	rows = getLogRows(t, srv, "revset=all()")
+	findRow(t, rows, "other")
+	for _, row := range rows {
+		assert.NotEqual(t, "renamed", row.Description)
 	}
 }

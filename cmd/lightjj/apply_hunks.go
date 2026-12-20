@@ -40,11 +40,15 @@ func applyHunkSpec(specPath, leftDir, rightDir string) error {
 		return fmt.Errorf("parse spec: %w", err)
 	}
 
-	// Resolve once — rightDir itself might be a symlink (macOS /tmp → /private/tmp).
-	// All per-file containment checks are against this.
+	// Resolve once — either dir might sit under a symlink (macOS /tmp →
+	// /private/tmp). All per-file containment checks are against these.
 	resolvedRight, err := filepath.EvalSymlinks(rightDir)
 	if err != nil {
 		return fmt.Errorf("resolve $right: %w", err)
+	}
+	resolvedLeft, err := filepath.EvalSymlinks(leftDir)
+	if err != nil {
+		return fmt.Errorf("resolve $left: %w", err)
 	}
 
 	for _, f := range spec.Files {
@@ -91,6 +95,12 @@ func applyHunkSpec(specPath, leftDir, rightDir string) error {
 			// case: undo a deletion — jj removed it from $right). Preserve
 			// $left's mode since we might be CREATING the target.
 			left := filepath.Join(leftDir, clean)
+			// The read must stay inside $left too: a symlinked directory on
+			// the way would make it read from wherever that link points. The
+			// leaf may be a symlink — copyPreserve restores it as one.
+			if err := parentWithin(left, resolvedLeft, "$left"); err != nil {
+				return fmt.Errorf("%s: %w", f.Path, err)
+			}
 			if err := copyPreserve(left, right); err != nil {
 				return fmt.Errorf("revert %s: %w", f.Path, err)
 			}
@@ -109,23 +119,12 @@ func applyHunkSpec(specPath, leftDir, rightDir string) error {
 	return nil
 }
 
-// checkContained verifies target doesn't escape root via symlinks. root must
-// already be EvalSymlinks-resolved (callers resolve once, check per-file).
+// checkContained verifies a write to target stays inside $right: its
+// directories resolve inside root, and target itself is not a symlink. root
+// must already be EvalSymlinks-resolved (callers resolve once, check per-file).
 func checkContained(target, root string) error {
-	parent := filepath.Dir(target)
-	resolved, err := filepath.EvalSymlinks(parent)
-	if err != nil {
-		// Parent doesn't exist — can't be a symlink escape. MkdirAll later
-		// creates it under rightDir with no opportunity for the link to
-		// materialize. (D+none case where the whole dir was deleted.)
-		if os.IsNotExist(err) {
-			return nil
-		}
+	if err := parentWithin(target, root, "$right"); err != nil {
 		return err
-	}
-	sep := string(filepath.Separator)
-	if resolved != root && !strings.HasPrefix(resolved+sep, root+sep) {
-		return fmt.Errorf("parent escapes $right")
 	}
 	// Leaf: the file itself might be a symlink. Lstat not Stat — we want
 	// to detect the link, not follow it.
@@ -135,7 +134,41 @@ func checkContained(target, root string) error {
 	return nil
 }
 
+// parentWithin verifies target's directories resolve inside root (resolved),
+// following any symlinks among them; name labels root in the error.
+func parentWithin(target, root, name string) error {
+	// The NEAREST EXISTING ancestor decides where the write lands: the
+	// directories below it don't exist yet, and MkdirAll creates them under
+	// it. A missing parent alone proves nothing — for `link/new/f` with
+	// `link → /elsewhere`, `link/new` is missing and MkdirAll follows `link`.
+	// (A missing parent is otherwise normal: the D+none case where the whole
+	// dir was deleted.) A dangling symlink on the way also reads as missing;
+	// MkdirAll then refuses it, since it exists and isn't a directory.
+	dir := filepath.Dir(target)
+	resolved, err := filepath.EvalSymlinks(dir)
+	for os.IsNotExist(err) && filepath.Dir(dir) != dir {
+		dir = filepath.Dir(dir)
+		resolved, err = filepath.EvalSymlinks(dir)
+	}
+	if err != nil {
+		return err
+	}
+	sep := string(filepath.Separator)
+	if resolved != root && !strings.HasPrefix(resolved+sep, root+sep) {
+		return fmt.Errorf("parent escapes %s", name)
+	}
+	return nil
+}
+
+// copyPreserve restores $left's entry at src into dst. A symlink is restored
+// AS a symlink: os.Open would follow it and commit the bytes of whatever it
+// points at, even a file outside the repo, as a regular file in its place.
 func copyPreserve(src, dst string) error {
+	if fi, err := os.Lstat(src); err != nil {
+		return err
+	} else if fi.Mode()&os.ModeSymlink != 0 {
+		return restoreSymlink(src, dst)
+	}
 	sf, err := os.Open(src)
 	if err != nil {
 		return err
@@ -165,4 +198,21 @@ func copyPreserve(src, dst string) error {
 	// this would mean a full-disk write looks successful and jj commits a
 	// truncated file.
 	return df.Close()
+}
+
+// restoreSymlink recreates the link at src — its target text, unresolved — at
+// dst, replacing a regular file there (this commit turned the link into a
+// file). checkContained has already refused a dst that is itself a symlink.
+func restoreSymlink(src, dst string) error {
+	target, err := os.Readlink(src)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+		return err
+	}
+	if err := os.Remove(dst); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return os.Symlink(target, dst)
 }

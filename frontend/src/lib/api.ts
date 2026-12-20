@@ -967,6 +967,31 @@ export function effectiveId(commit: LogEntry['commit']): string {
   return (commit.divergent || commit.hidden) ? commit.commit_id : commit.change_id
 }
 
+/** A change or commit id as a revset that resolves it as that id. jj reads a
+ *  bare id as a symbol and resolves a symbol tag → bookmark → id, so a tag or
+ *  bookmark named like the id (one fetched from a remote is enough) would
+ *  stand in for it. For ids the frontend writes INTO a revset it composes
+ *  (connected(…), ancestors(…), `x-`). A bare id sent as a revision argument
+ *  needs nothing: the backend pins id-shaped arguments itself (jj.PinRevision,
+ *  revision.go), and the API also takes `@`, bookmarks and revsets there.
+ *  Anything not id-shaped (k–z change id, hex commit id) is returned as is. */
+export function idRevset(id: string): string {
+  if (/^[k-z]+$/.test(id)) return `change_id(${id})`
+  if (/^[0-9a-f]+$/.test(id)) return `commit_id(${id})`
+  return id
+}
+
+/** What the backend makes of a revision argument (jj.PinRevision, revision.go):
+ *  12+ characters of id alphabet → that id, exactly one revision; anything
+ *  else as written. For a frontend lookup that must resolve user-typed text the
+ *  way the action it guards will (typedDestIsSource) — the log endpoint takes
+ *  a revset and doesn't pin. */
+export function pinRevision(rev: string): string {
+  if (/^[k-z]{12,}$/.test(rev)) return `exactly(change_id(${rev}), 1)`
+  if (/^[0-9a-f]{12,}$/.test(rev)) return `exactly(commit_id(${rev}), 1)`
+  return rev
+}
+
 /** Defense-in-depth against duplicate effectiveId()s in a LogEntry[].
  *
  *  Bug class this prevents (do not remove without an equivalent guard):
@@ -1018,14 +1043,37 @@ export function diffTargetKey(t: DiffTarget): string {
   return t.kind === 'single' ? t.commitId : t.revset
 }
 
-/** Builds a diff-safe revset from multiple revision IDs.
+/** "Before" side of the binary-image diff (DiffFileView → ImageDiff). Keyed
+ *  on the PARENT commit_id, not `<commitId>-`: a snapshot/describe of @ mints
+ *  a new child id while the parent tree is unchanged, and the child-keyed
+ *  revset would remount ImageDiff + refetch uncached for nothing. Merge commits
+ *  have no single previous version — say so up front instead of letting a
+ *  multi-rev `jj file show` 404. parentIds absent (older constructors) → the
+ *  child-keyed revset so nothing regresses. Multi-check: parents of the range's
+ *  roots, matching what the text diff compares against; a multi-root range 404s
+ *  → ImageDiff drops the side gracefully. Ids composed into a revset go through
+ *  idRevset — one checked revision's multiRevset is a bare id. */
+export function imageBaseRevision(t: DiffTarget | undefined): { rev?: string; note?: string } {
+  if (!t) return {}
+  if (t.kind === 'multi') return { rev: `roots(${idRevset(t.revset)})-` }
+  const p = t.parentIds
+  if (!p) return { rev: `${idRevset(t.commitId)}-` }
+  if (p.length === 1) return { rev: p[0] }
+  return p.length > 1 ? { note: 'merge commit — no single previous version' } : {}
+}
+
+/** Builds a diff-safe revset from multiple revision IDs. A single id stays
+ *  bare — it is the diff target's cache key, equal to the single target's, so
+ *  checking the row already on screen doesn't refetch; the backend pins it when
+ *  it is sent as is. Anything composing the result further (imageBaseRevision)
+ *  must pass it through idRevset.
  *  connected() fills gaps so jj's "Cannot diff revsets with gaps" error
  *  can't fire. No-op for contiguous/branched selections.
  *  Sorted for stable cache keys (docs/CACHING.md §4). */
 export function multiRevset(ids: string[]): string {
   if (ids.length === 0) return ''
   if (ids.length === 1) return ids[0]
-  return `connected(${ids.toSorted().join('|')})`
+  return `connected(${ids.toSorted().map(idRevset).join('|')})`
 }
 
 /** Computes the connected closure of a set of checked commit IDs over the

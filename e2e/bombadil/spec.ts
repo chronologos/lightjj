@@ -200,7 +200,7 @@ const POPUPS: ReadonlyArray<readonly [string, string]> = [
   ["revset help", ".revset-help-popover"],
   ["review jump list", ".rj-dropdown"],
   ["bookmark picker", ".bm-set-modal"],
-  // The description/commit editor (`e`/`c`, Describe). App's escape stack
+  // The description/commit editor (`e`/`c`, Describe). App's closeDiffLayer
   // closes it on an unfocused Escape (asking first if a draft was typed).
   // Reached only by spec-wide.ts, which presses `e`/`c` and clicks buttons.
   ["description editor", ".desc-editor"],

@@ -22,7 +22,7 @@ func Identity(revision string) CommandArgs {
 // for one round trip.
 func SnapshotIdentity(revision string) CommandArgs {
 	tmpl := `'{"commit_id":' ++ json(commit_id.short()) ++ ',"change_id":' ++ json(change_id.short()) ++ ',"hidden":' ++ json(self.hidden()) ++ "}\n"`
-	return []string{"log", "-r", revision, "--no-graph", "--color", "never", "-T", tmpl}
+	return []string{"log", "-r", PinRevision(revision), "--no-graph", "--color", "never", "-T", tmpl}
 }
 
 // ParseIdentity parses Identity output. false unless it is exactly one revision.

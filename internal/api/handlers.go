@@ -391,15 +391,13 @@ func (s *Server) handleFileShow(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, r, http.StatusOK, resp)
 }
 
-// commitIdRe matches 12+ lowercase hex: Commit.commit_id / parent_ids are jj's
-// `.short()` form (12 hex; full 40 also fine). A hex commit-id prefix is
-// content-addressed — it can become ambiguous (jj errors → 404) but never
-// resolve to different bytes, so the immutable cache is safe PROVIDED jj
-// resolves it as a commit id: bare symbols resolve tag → bookmark → id, so
-// handleFileRaw wraps matches in jj.CommitIdRevset (a bookmark named
-// `deadbeefcafe` can't pin its movable bytes under an immutable URL).
-// Change_ids (z–k alphabet) and symbolic refs aren't pure hex → no cache.
-var commitIdRe = regexp.MustCompile(`^[a-f0-9]{12,}$`)
+// A commit id (jj.IsCommitId: 12+ hex, Commit.commit_id / parent_ids are jj's
+// `.short()` form) is content-addressed — it can become ambiguous (jj errors
+// → 404) but never resolve to different bytes, so the immutable cache is safe
+// PROVIDED jj resolves it as a commit id: bare symbols resolve tag → bookmark
+// → id, and jj.FileShow pins id-shaped revisions (jj.PinRevision), so a
+// bookmark named `deadbeefcafe` can't pin its movable bytes under an immutable
+// URL. Change_ids (z–k alphabet) and symbolic refs aren't pure hex → no cache.
 
 // handleFileRaw serves file bytes at a revision with a browser-usable
 // Content-Type. Feeds <img src> in markdown preview so images work in SSH
@@ -421,15 +419,10 @@ func (s *Server) handleFileRaw(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	// Content-addressed ⇔ pure-hex commit id. Only then is the year-long
-	// immutable cache below sound, and only if jj can't resolve the symbol as
-	// a same-named tag/bookmark instead — so pin resolution with commit_id().
-	immutable := commitIdRe.MatchString(revision)
-	rev := revision
-	if immutable {
-		rev = jj.CommitIdRevset(revision)
-	}
-	output, err := s.Runner.ReadBytes(r.Context(), jj.FileShow(rev, filepath.ToSlash(cleaned), false))
+	// Content-addressed ⇔ pure-hex commit id, which FileShow pins to commit-id
+	// resolution. Only then is the year-long immutable cache below sound.
+	immutable := jj.IsCommitId(revision)
+	output, err := s.Runner.ReadBytes(r.Context(), jj.FileShow(revision, filepath.ToSlash(cleaned), false))
 	if err != nil {
 		s.writeError(w, http.StatusNotFound, err.Error())
 		return
@@ -945,7 +938,7 @@ func (s *Server) handleSquash(w http.ResponseWriter, r *http.Request) {
 }
 
 // composeSquashMessage reads the descriptions a squash will combine and joins
-// them for -m (issue #22). "source" = the source revision(s) only; "combine" =
+// them for --message (issue #22). "source" = the source revision(s) only; "combine" =
 // destination first, then sources. Empty descriptions are skipped so the
 // result never has blank-line padding; if nothing non-empty remains it returns
 // "", and Squash falls back to --use-destination-message (keeping the
@@ -1498,7 +1491,30 @@ func (s *Server) handleGitPush(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if err := validatePushRemotes(req.Flags); err != nil {
+		s.writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	s.streamMutation(w, r, jj.GitPush(req.Flags...))
+}
+
+// validatePushRemotes refuses a push to a remote whose name isn't a plain
+// symbol. From jj 0.46, `git push --remote` reads a string pattern (`a|b` is
+// remotes a and b), as fetch does; jj 0.40 reads a plain name and rejects
+// `exact:"…"`. No argument names such a remote on both, and a wrong guess
+// pushes to remotes the user didn't pick, so the push is refused instead.
+func validatePushRemotes(flags []string) error {
+	for i, f := range flags {
+		remote, ok := strings.CutPrefix(f, "--remote=")
+		if f == "--remote" && i+1 < len(flags) {
+			remote, ok = flags[i+1], true
+		}
+		if ok && !jj.IsBareSymbol(remote) {
+			return fmt.Errorf("can't push to remote %q: newer jj reads that name as a pattern, which may select other remotes. "+
+				"Rename it (jj git remote rename) to letters, digits and _, joined by single . - or +", remote)
+		}
+	}
+	return nil
 }
 
 type splitRequest struct {
