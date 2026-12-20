@@ -467,6 +467,25 @@ func TestLocalRunner_WriteFile_RepoDirThroughSymlink(t *testing.T) {
 	assert.Contains(t, err.Error(), "cannot write to a repository's .git")
 }
 
+func TestLocalRunner_WriteFile_KeepsNamesEndingInASpaceOrPeriod(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows drops a trailing space or period; local_windows_test.go")
+	}
+	// Elsewhere a trailing space or period, or a name that begins with dots,
+	// is part of the name, and such a file saves under exactly that name.
+	dir := t.TempDir()
+	mkdirs(t, dir, "x ", "x.", "...", "..data")
+	r := &LocalRunner{RepoDir: dir}
+
+	for _, p := range []string{"x /probe", "x./probe", "probe.", "probe ", ".../probe", "..data/probe", "..probe"} {
+		p = filepath.FromSlash(p)
+		require.NoError(t, r.WriteFile(context.Background(), p, []byte(p)), p)
+		got, err := os.ReadFile(filepath.Join(dir, p))
+		require.NoError(t, err, p)
+		assert.Equal(t, p, string(got))
+	}
+}
+
 // otherNames, where set (Windows), returns more names the file system keeps for
 // path than the ones respell makes.
 var otherNames func(path string) []string

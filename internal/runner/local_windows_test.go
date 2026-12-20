@@ -72,3 +72,51 @@ func TestLocalRunner_WriteFile_RefusesAJunctionOnTheWay(t *testing.T) {
 		assert.True(t, os.IsNotExist(statErr), "nothing may be written in %s", j.to)
 	}
 }
+
+func TestLocalRunner_WriteFile_RefusesNamesWindowsTrims(t *testing.T) {
+	// Windows drops a trailing space or period from a name, so a path spelled
+	// with one can name another entry than the one it spells. Such a save is
+	// refused before anything is created, and nothing is written anywhere.
+	dir := t.TempDir()
+	mkdirs(t, dir, "x")
+	keep := filepath.Join(dir, "x", "probe")
+	require.NoError(t, os.WriteFile(keep, []byte("keep"), 0o644))
+	r := &LocalRunner{RepoDir: dir}
+
+	for _, p := range []string{
+		`x\probe.`, `x\probe `, `x\new.`, `x\new `,
+		`x \probe`, `x.\probe`, `x \new`, `x.\new`,
+		`...\probe`, `.. \probe`,
+	} {
+		err := r.WriteFile(context.Background(), p, []byte("x"))
+		if assert.Error(t, err, p) {
+			assert.Contains(t, err.Error(), "trailing space or period", p)
+		}
+	}
+	got, err := os.ReadFile(keep)
+	require.NoError(t, err)
+	assert.Equal(t, "keep", string(got))
+	for _, d := range []string{dir, filepath.Join(dir, "x")} {
+		entries, err := os.ReadDir(d)
+		require.NoError(t, err)
+		assert.Len(t, entries, 1, "nothing new may be in %s", d)
+	}
+}
+
+func TestLocalRunner_WriteFile_RefusesAJunctionAsTheFile(t *testing.T) {
+	// The file itself may not be a link of any kind, even one to a harmless
+	// place: the entry the write opens must be the entry its name names.
+	dir := t.TempDir()
+	mkdirs(t, dir, "src", "docs")
+	out, err := exec.Command("cmd", "/c", "mklink", "/J", filepath.Join(dir, "src", "j"), filepath.Join(dir, "docs")).CombinedOutput()
+	require.NoError(t, err, string(out))
+	r := &LocalRunner{RepoDir: dir}
+
+	err = r.WriteFile(context.Background(), filepath.Join("src", "j"), []byte("x"))
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "cannot write to a link")
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, "docs"))
+	require.NoError(t, err)
+	assert.Empty(t, entries)
+}

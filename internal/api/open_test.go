@@ -264,6 +264,9 @@ func TestValidateRepoRelativePath(t *testing.T) {
 		{"a\x00b", "invalid path"},
 		{"/abs", "absolute"},
 		{"../x", "traversal"},
+		{"..", "traversal"},
+		{"a/../../x", "traversal"},
+		{"a/b/../../../x", "traversal"},
 		{".jj", "internal"},
 		{".jj/x", "internal"},
 		{".git/x", "internal"},
@@ -273,6 +276,7 @@ func TestValidateRepoRelativePath(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		// filepath.IsAbs is false for all but the last two.
 		cases = append(cases, []struct{ in, wantErr string }{
+			{`..\x`, "traversal"}, {`a\..\..\x`, "traversal"},
 			{`\abs`, "absolute"}, {`\..\x`, "absolute"}, {"C:x", "absolute"},
 			{`C:\x`, "absolute"}, {`\\srv\share\x`, "absolute"},
 		}...)
@@ -287,7 +291,8 @@ func TestValidateRepoRelativePath(t *testing.T) {
 	cleaned, err := validateRepoRelativePath("src/main.go")
 	require.NoError(t, err)
 	assert.Equal(t, filepath.Join("src", "main.go"), cleaned)
-	for _, ok := range []string{".gitignore", ".jjconfig", "src/.git", "a/.jj/x"} {
+	// A name that only begins with dots stays in the repository.
+	for _, ok := range []string{".gitignore", ".jjconfig", "src/.git", "a/.jj/x", "..data/x", "..data", "..x", "...", ".../x", "a/../..b"} {
 		_, err := validateRepoRelativePath(ok)
 		assert.NoError(t, err, ok)
 	}

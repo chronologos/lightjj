@@ -3903,12 +3903,30 @@ func TestHandleFileWrite(t *testing.T) {
 	t.Run("path traversal", func(t *testing.T) {
 		srv := newFileWriteSrv(t, t.TempDir())
 
-		for _, p := range []string{"../etc/passwd", "foo/../../etc/passwd", "/etc/passwd"} {
+		for _, p := range []string{"../etc/passwd", "foo/../../etc/passwd", "/etc/passwd", "..", "foo/../.."} {
 			body, _ := json.Marshal(fileWriteRequest{Path: p, Content: "pwned"})
 			req := jsonPost("/api/file-write", body)
 			w := httptest.NewRecorder()
 			srv.Mux.ServeHTTP(w, req)
 			assert.Equal(t, http.StatusBadRequest, w.Code, "path %q should be rejected", p)
+		}
+	})
+
+	t.Run("names that begin with two dots", func(t *testing.T) {
+		// Only a whole ".." component leaves the repository.
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "..data"), 0o755))
+		srv := newFileWriteSrv(t, dir)
+
+		for _, p := range []string{"..data/x", "..x"} {
+			body, _ := json.Marshal(fileWriteRequest{Path: p, Content: p})
+			req := jsonPost("/api/file-write", body)
+			w := httptest.NewRecorder()
+			srv.Mux.ServeHTTP(w, req)
+			assert.Equal(t, http.StatusOK, w.Code, "path %q should be accepted: %s", p, w.Body.String())
+			data, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(p)))
+			require.NoError(t, err, p)
+			assert.Equal(t, p, string(data))
 		}
 	})
 
