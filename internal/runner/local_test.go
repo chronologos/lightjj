@@ -2,6 +2,8 @@ package runner
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -549,4 +551,73 @@ func TestLocalRunner_WriteFile_RefusesStoresByAnyName(t *testing.T) {
 		}
 		t.Skip("this file system accepts no other name for a store")
 	}
+}
+
+// literalName, where set (Windows), spells path so the file system takes its
+// last name as written; Windows otherwise drops a trailing space from it.
+var literalName = func(path string) string { return path }
+
+func TestLocalRunner_WriteFile_LandsInTheDirectoryItChecked(t *testing.T) {
+	// The checks resolve the parent's path and compare names, but the write
+	// opens the path as given, and a file system may read a name differently
+	// from both: Windows compares letters that NTFS keeps apart as equal (the
+	// Kelvin sign and k), and keeps a trailing space inside a path that it
+	// drops at the end of one. The write must land in the directory the
+	// checks looked at.
+	base := t.TempDir()
+	dir := filepath.Join(base, "work")
+	mkdirs(t, dir, ".git/hooks", "src", "x/hooks")
+	r := &LocalRunner{RepoDir: dir}
+
+	t.Run("sibling", func(t *testing.T) {
+		sibling := filepath.Join(base, "wor\u212A")
+		if err := os.Mkdir(sibling, 0o755); errors.Is(err, fs.ErrExist) {
+			if runtime.GOOS == "windows" {
+				t.Fatal("NTFS took the two names for one directory; the test checked nothing")
+			}
+			t.Skip("this file system takes the two names for one directory")
+		} else {
+			require.NoError(t, err)
+		}
+		mkdirs(t, sibling, "src")
+		require.NoError(t, os.Symlink(sibling, filepath.Join(dir, "to-sibling")))
+		require.NoError(t, os.Symlink(filepath.Join(sibling, "src"), filepath.Join(dir, "to-sibling-src")))
+
+		for _, c := range []struct{ path, lands string }{
+			{filepath.Join("to-sibling", "probe"), filepath.Join(sibling, "probe")},
+			{filepath.Join("to-sibling-src", "probe"), filepath.Join(sibling, "src", "probe")},
+		} {
+			err := r.WriteFile(context.Background(), c.path, []byte("x"))
+			require.Error(t, err, c.path)
+			_, statErr := os.Lstat(c.lands)
+			assert.True(t, os.IsNotExist(statErr), "nothing may be written at %s", c.lands)
+		}
+	})
+
+	t.Run("trailing space", func(t *testing.T) {
+		require.NoError(t, os.Symlink(".git", literalName(filepath.Join(dir, "x "))))
+		p := filepath.Join("x ", "hooks", "pre-commit")
+		err := r.WriteFile(context.Background(), p, []byte("x"))
+		require.Error(t, err)
+		for _, at := range []string{".git/hooks/pre-commit", "x/hooks/pre-commit"} {
+			_, statErr := os.Lstat(filepath.Join(dir, filepath.FromSlash(at)))
+			assert.True(t, os.IsNotExist(statErr), "nothing may be written at %s", at)
+		}
+	})
+}
+
+func TestLocalRunner_WriteFile_ReportsAFileItCouldNotRemove(t *testing.T) {
+	// A refused file that the write created is removed again. If that fails
+	// (Windows refuses while another program holds the file open), the error
+	// says so as well as why the write was refused.
+	dir := t.TempDir()
+	mkdirs(t, dir, "plain")
+	removeFile = func(string) error { return errors.New("file is held open") }
+	t.Cleanup(func() { removeFile = os.Remove })
+	r := &LocalRunner{RepoDir: dir}
+
+	err := r.WriteFile(context.Background(), filepath.Join("plain", ".git"), []byte("gitdir: /x\n"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot write to a repository's .git")
+	assert.Contains(t, err.Error(), "file is held open")
 }

@@ -331,10 +331,13 @@ func checkWriteTarget(root, target string) error {
 		err = notStore(info, parent)
 	}
 	if err != nil && created {
-		os.Remove(target)
+		removeFile(target)
 	}
 	return err
 }
+
+// removeFile is os.Remove; a var so tests can make the removal fail.
+var removeFile = os.Remove
 
 // notStore refuses info if it is dir's .git or .jj, compared by identity: any
 // name the file system resolves to them, or a symlink to them, counts. One that

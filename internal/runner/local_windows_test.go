@@ -11,7 +11,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func init() { otherNames = shortName }
+func init() {
+	otherNames = shortName
+	literalName = func(path string) string { return `\\?\` + path }
+}
 
 // shortName returns the other name Windows keeps for path, if it keeps one
 // that differs.
