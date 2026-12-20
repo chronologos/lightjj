@@ -9,10 +9,12 @@ name: jj latest
 # same reason govulncheck.yml is: an outside release should show up here, not
 # turn the Test gate red on pull requests that changed nothing.
 #
-# Green with a warning: a jj newer than test.yml's newest entry passes; bump
-# that entry (version and sha256 together). Red: that jj breaks lightjj. Fix
-# it (behaviour differences between supported versions go in the parser, with
-# the versions named; see CLAUDE.md), then bump.
+# Green with a warning: a jj newer than test.yml's newest version passes on
+# Linux; bump that version in both of its entries, Linux and macOS (version
+# and each entry's sha256 together: the digest is the release asset's, so it
+# differs per OS). Red: that jj breaks lightjj. Fix it (behaviour differences
+# between supported versions go in the parser, with the versions named; see
+# CLAUDE.md), then bump.
 
 on:
   schedule:
@@ -103,6 +105,6 @@ jobs:
           LATEST: ${{ steps.jj.outputs.latest }}
           PINNED: ${{ steps.jj.outputs.pinned }}
         run: |
-          msg="jj ${LATEST} passes the integration tests; bump test.yml's newest entry from ${PINNED} (version and sha256)."
+          msg="jj ${LATEST} passes the integration tests on Linux; bump test.yml's newest version from ${PINNED} in both its Linux and macOS entries (version and each entry's own sha256)."
           echo "::warning title=Newer jj passes::${msg}"
           echo "$msg" >> "$GITHUB_STEP_SUMMARY"
