@@ -532,7 +532,8 @@ func findLocale(t *testing.T, dir, name, source, charmap string) (locpath string
 	if err != nil {
 		return "", false
 	}
-	works := func(locpath string) bool {
+	// works reports whether the locale loads, and what `locale charmap` said.
+	works := func(locpath string) (bool, string) {
 		var env []string
 		for _, kv := range os.Environ() {
 			if !strings.HasPrefix(kv, "LOCPATH=") && !strings.HasPrefix(kv, "LC_ALL=") {
@@ -545,19 +546,21 @@ func findLocale(t *testing.T, dir, name, source, charmap string) (locpath string
 		}
 		cmd := exec.Command(tool, "charmap")
 		cmd.Env = env
-		out, err := cmd.Output()
-		return err == nil && strings.TrimSpace(string(out)) == charmap
+		out, err := cmd.CombinedOutput()
+		said := strings.TrimSpace(string(out))
+		return err == nil && said == charmap, fmt.Sprintf("%q (%v)", said, err)
 	}
-	if works("") {
+	if ok, _ := works(""); ok {
 		return "", true
 	}
 	if def, err := exec.LookPath("localedef"); err == nil {
 		// Exit status 1 is only warnings (Shift_JIS's yen sign); check the result instead.
 		out, _ := exec.Command(def, "-i", source, "-f", charmap, filepath.Join(dir, name)).CombinedOutput()
-		if works(dir) {
+		ok, said := works(dir)
+		if ok {
 			return dir, true
 		}
-		t.Logf("localedef -i %s -f %s: %s", source, charmap, bytes.TrimSpace(out))
+		t.Logf("localedef -i %s -f %s: %s; then locale charmap: %s", source, charmap, bytes.TrimSpace(out), said)
 	}
 	return "", false
 }
