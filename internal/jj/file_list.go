@@ -32,7 +32,8 @@ func FileList(revision string) CommandArgs {
 }
 
 // ParseFileList parses FileList output. Lines that don't decode, or carry no
-// path, are skipped. Returns an empty slice, never nil. Order is preserved (jj emits paths in sorted order).
+// path, are skipped. Returns an empty slice, never nil. Order is preserved
+// (jj emits paths in sorted order).
 func ParseFileList(output string) []TreeFile {
 	files := []TreeFile{}
 	for f := range decodeLines[TreeFile](output) {
