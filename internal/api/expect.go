@@ -22,12 +22,10 @@ import (
 // commit. Any endpoint that goes through runMutation honours it.
 //
 // maxExpect is the most rows the log serves (handleLog): a client can only
-// expect what it was shown, so a squash of every row is guarded whole. All
-// entries are checked in one jj command (tested at the cap on jj 0.40 and 0.48),
-// whose revset takes ~64 bytes an entry plus its ids: 76 KB at the cap with the
-// log's 12-character ids. maxExpectBytes keeps longer ids from pushing it past
-// the 128 KiB one argument may hold (SSH hands the whole command to the remote
-// shell as one); at both caps it stays under 100 KB.
+// expect what it was shown, so a squash of every row is guarded whole. Entries
+// are checked a command line's worth at a time (jj.BatchExpectations): one jj
+// call below ~320 entries with the log's 12-character ids, four at the cap.
+// maxExpectBytes bounds the header itself.
 const (
 	expectHeader   = "X-JJ-Expect"
 	maxExpect      = maxLogLimit
@@ -76,15 +74,13 @@ func (s *Server) checkExpect(ctx context.Context, w http.ResponseWriter, r *http
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return false
 	}
-	out, err := s.Runner.Run(ctx, jj.ExpectedIdentities(expected))
-	seen := map[string]bool{}
-	held := err == nil
-	for _, id := range jj.ParseIdentities(string(out)) {
-		seen[id.CommitId] = true
-		held = held && !id.Hidden
-	}
-	for _, e := range expected {
-		held = held && seen[e.CommitId] // the whole id, as the log showed it: commit_id() took a prefix
+	// One jj call per batch that fits a command line (one, below ~320 entries);
+	// the first that doesn't hold decides.
+	held := true
+	for _, batch := range jj.BatchExpectations(expected, jj.ExpectRevsetBudget) {
+		if held = s.expectationsHold(ctx, batch); !held {
+			break
+		}
 	}
 	if !held {
 		s.refreshOpId() // the snapshot may have advanced it; the header tells the client to reload
@@ -94,6 +90,29 @@ func (s *Server) checkExpect(ctx context.Context, w http.ResponseWriter, r *http
 		}
 		s.writeConflict(w, codeRevisionChanged, what+" changed since you opened it")
 		return false
+	}
+	return true
+}
+
+// expectationsHold runs one ExpectedIdentities call: every rev still resolves
+// to its commit, visible, and each expected commit id came back whole (the log
+// showed it so; commit_id() matches a prefix).
+func (s *Server) expectationsHold(ctx context.Context, expected []jj.Expectation) bool {
+	out, err := s.Runner.Run(ctx, jj.ExpectedIdentities(expected))
+	if err != nil {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, id := range jj.ParseIdentities(string(out)) {
+		if id.Hidden {
+			return false
+		}
+		seen[id.CommitId] = true
+	}
+	for _, e := range expected {
+		if !seen[e.CommitId] {
+			return false
+		}
 	}
 	return true
 }

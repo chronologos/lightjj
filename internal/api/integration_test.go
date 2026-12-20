@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -2190,10 +2191,11 @@ func TestIntegration_ExpectHeader(t *testing.T) {
 
 	// The superseded commit id still resolves — as a hidden commit.
 	assert.Equal(t, http.StatusConflict, post(srv, seen.CommitId+"="+seen.CommitId, "a.txt").Code)
+	// The commit as the log showed it, whole: a prefix of it is not what was seen.
+	// (Before the split below, which rewrites @: after it, any stale entry is refused.)
+	assert.Equal(t, http.StatusConflict, post(srv, now.ChangeId+"="+now.CommitId[:4], "a.txt").Code)
 	// Looked at what's there now → goes through.
 	assert.Equal(t, http.StatusOK, post(srv, now.ChangeId+"="+now.CommitId, "a.txt").Code)
-	// The commit as the log showed it, whole: a prefix of it is not what was seen.
-	assert.Equal(t, http.StatusConflict, post(srv, now.ChangeId+"="+now.CommitId[:4], "a.txt").Code)
 	// Malformed, revset-shaped or more than the log ever serves → 400, nothing runs.
 	over := strings.TrimSuffix(strings.Repeat(now.ChangeId+"="+now.CommitId+",", maxExpect+1), ",")
 	long := strings.Repeat("k", 64) + "=" + strings.Repeat("a", 64) + ","
@@ -2244,8 +2246,14 @@ func TestIntegration_ExpectHeaderManyRevisions(t *testing.T) {
 	w := post(sources[0])
 	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
 	expect[n-1] = last
-	// Up to the cap, all of one request is checked in one jj call.
+	// Up to the cap, all of one request is checked, a command line's worth of
+	// entries per jj call: a stale entry in the last call refuses it too.
 	full := strings.TrimSuffix(strings.Repeat(expect[1]+",", maxExpect), ",")
+	staleLast := strings.TrimSuffix(full, expect[1]) + sources[1] + "=" + rows[2].Commit.CommitId
+	rev, cmt, _ := strings.Cut(expect[1], "=")
+	require.Greater(t, len(jj.BatchExpectations(slices.Repeat([]jj.Expectation{{Rev: rev, CommitId: cmt}}, maxExpect), jj.ExpectRevsetBudget)), 1, "the cap takes more than one jj call")
+	w = post2(staleLast, sources[1:2], sources[0])
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
 	w = post2(full, sources[1:2], sources[0])
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	rows = getLogRows(t, srv, "revset="+url.QueryEscape("mutable() & ~@"))

@@ -1211,6 +1211,28 @@ describe('App write targets', () => {
     expect((calls.find(c => c.method === 'rebase')!.args[4] as { expect: object }).expect).toEqual(want)
   })
 
+  // A divergent @ goes by its commit_id: once a snapshot or an outside rewrite
+  // hides that commit, rebasing it would bring it back.
+  it('adding a parent to a divergent @ sends its commit', async () => {
+    const f = defaultFixtures()
+    const wcA = mkRevision({ change_id: 'cwc', commit_id: 'kwca', is_working_copy: true, divergent: true, parent_ids: ['kmid'] })
+    const wcB = mkRevision({ change_id: 'cwc', commit_id: 'kwcb', divergent: true, parent_ids: ['kmid'] })
+    setFixtures({ revisions: [wcA, wcB, f.revisions[1], f.revisions[2]] })
+    render(App)
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 4)
+    await fireEvent.contextMenu(row(3)) // trunk
+    const item = await vi.waitFor(() => {
+      const el = [...document.querySelectorAll('.ctx-item')].find(b => b.textContent?.includes('Add as parent of @'))
+      expect(el).toBeTruthy()
+      return el!
+    })
+    await fireEvent.click(item)
+    await waitFor(() => calls.some(c => c.method === 'rebase'))
+    const call = calls.find(c => c.method === 'rebase')!
+    expect(call.args.slice(0, 4)).toEqual([['kwca'], ['cmid', 'ctrunk'], '-r', '-d'])
+    expect(call.args[4]).toEqual({ expect: { kwca: 'kwca' } })
+  })
+
   it('rebase of revisions named by change_id sends no expectation', async () => {
     await mountApp()
     await fireEvent.click(row(1))
