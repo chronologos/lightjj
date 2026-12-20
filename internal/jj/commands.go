@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -267,6 +268,28 @@ func exactName(name string) string {
 // pattern syntax. Mirrors revsetQuote in the frontend.
 func QuoteSymbol(s string) string {
 	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
+}
+
+// IsBareSymbol reports whether jj reads s, unquoted, as one plain symbol:
+// parts of letters, digits, marks, `_` and `/`, joined by single `.`, `-` or
+// `+` (jj's identifier; BARE in revset-complete.ts). Anything else is quoted
+// or an expression (`a|b`, `(x)`). Go has no XID_Continue table, so the parts
+// use the letter/digit/mark categories; a non-ASCII rune they misjudge can only
+// make jj fail to parse the name, never read it as an operator — those are ASCII.
+func IsBareSymbol(s string) bool {
+	part := false // inside a part: a separator may follow
+	for _, r := range s {
+		switch {
+		case r == '_' || r == '/' || unicode.IsLetter(r) || unicode.IsDigit(r) ||
+			unicode.In(r, unicode.Mn, unicode.Mc, unicode.Nl, unicode.Pc):
+			part = true
+		case (r == '.' || r == '-' || r == '+') && part:
+			part = false
+		default:
+			return false
+		}
+	}
+	return part
 }
 
 // BookmarkSet: `bookmark set` creates by literal name (no globs), but still parses

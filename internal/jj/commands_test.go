@@ -178,6 +178,17 @@ func TestBookmarkTrack(t *testing.T) {
 	assert.Equal(t, []string{"bookmark", "track", `exact:"main"`, "--remote", `exact:"a|b"`}, got)
 }
 
+func TestIsBareSymbol(t *testing.T) {
+	for _, s := range []string{"origin", "my-fork", "fork_1", "up.stream", "a+b", "gh-user.name",
+		"Upstream", "1fork", "ünï", "é", "日本", "a/b", "a-b-c"} {
+		assert.True(t, IsBareSymbol(s), s)
+	}
+	for _, s := range []string{"", "a|b", "(x)", `"q"`, "a..b", "-x", "x-", ".x", "a b", "a,b",
+		"it's", "a@b", "a&b", "a~b", "exact:x", "a*", "x\"y", "a\nb"} {
+		assert.False(t, IsBareSymbol(s), s)
+	}
+}
+
 func TestBookmarkTrack_NoRemote(t *testing.T) {
 	got := BookmarkTrack("main", "")
 	assert.Equal(t, []string{"bookmark", "track", `exact:"main"`}, got)

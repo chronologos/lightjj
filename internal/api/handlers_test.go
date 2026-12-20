@@ -1921,6 +1921,43 @@ func TestHandleRebase_RunnerError(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, w.Code)
 }
 
+// A remote whose name isn't a plain symbol is refused before jj runs: newer jj
+// reads push's --remote as a pattern, where `a|b` is remotes a and b.
+func TestHandleGitPush_RefusesPatternRemote(t *testing.T) {
+	for _, flags := range [][]string{
+		{"--remote", "a|b"},
+		{"--bookmark", `exact:"main"`, "--remote", "(x)"},
+		{"--remote=a|b", "--all"},
+		{"--remote", `exact:"a|b"`},
+	} {
+		runner := testutil.NewMockRunner(t) // no expectations: jj must not run
+		srv := newTestServer(runner)
+		body, _ := json.Marshal(gitFlagsRequest{Flags: flags})
+		w := httptest.NewRecorder()
+		srv.Mux.ServeHTTP(w, jsonPost("/api/git/push", body))
+		assert.Equal(t, http.StatusBadRequest, w.Code, "%q", flags)
+		assert.Contains(t, w.Body.String(), "can't push to remote", "%q", flags)
+		runner.Verify()
+	}
+}
+
+func TestHandleGitPush_PlainRemoteNames(t *testing.T) {
+	for _, flags := range [][]string{
+		{"--remote", "origin"},
+		{"--bookmark", `exact:"a|b"`, "--remote", "gh-user.name"},
+		{"--remote=ünï", "--all"},
+	} {
+		runner := testutil.NewMockRunner(t)
+		runner.Expect(jj.GitPush(flags...)).SetOutput([]byte("Nothing changed.\n"))
+		srv := newTestServer(runner)
+		body, _ := json.Marshal(gitFlagsRequest{Flags: flags})
+		w := httptest.NewRecorder()
+		srv.Mux.ServeHTTP(w, jsonPost("/api/git/push", body))
+		assert.Equal(t, http.StatusOK, w.Code, "%q", flags)
+		runner.Verify()
+	}
+}
+
 func TestHandleGitPush_RunnerError(t *testing.T) {
 	// Real-world failure: jj writes "Error: ..." to stderr (streamed as a line),
 	// then exits non-zero (surfaces on Close). streamMutation echoes the streamed

@@ -56,6 +56,9 @@
 
   function buildOps(bms: Bookmark[], remote: string, allRemotes: string[], changeId: string | null, here: ReadonlySet<string>): GitOp[] {
     const ops: GitOp[] = []
+    // Push sends the name bare: jj 0.40 reads push's --remote as a plain name
+    // and rejects exact:"…", while 0.46+ reads a pattern. Bare means the same
+    // on both only for a plain symbol, so the server refuses any other name.
     const r = ['--remote', remote]
 
     // Common — everyday ops stay above the per-bookmark wall (one entry per
@@ -90,7 +93,7 @@
     ops.push({ type: 'push', group: 'other', title: 'Push deleted bookmarks', hotkey: 'd', scope: 'deleted', flags: ['--deleted', ...r] })
     ops.push({ type: 'push', group: 'other', title: 'Push tracked bookmarks (incl. deleted)', hotkey: 't', scope: 'tracked', flags: ['--tracked', ...r] })
     if (allRemotes.length > 1) {
-      // Fetch's --remote is a pattern (push's is a plain name): bare, a remote
+      // Fetch's --remote is a pattern on every supported jj: bare, a remote
       // called `a|b` would fetch from remotes a and b.
       ops.push({ type: 'fetch', group: 'other', title: `Fetch from ${remote} only`, flags: ['--remote', `exact:${revsetQuote(remote)}`] })
       ops.push({ type: 'fetch', group: 'other', title: 'Fetch from all remotes', hotkey: 'F', scope: 'all-remotes', flags: ['--all-remotes'] })

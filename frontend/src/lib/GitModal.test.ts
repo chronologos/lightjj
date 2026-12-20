@@ -162,14 +162,14 @@ describe('GitModal', () => {
     })
 
     it('fetch from one remote quotes its name: fetch --remote takes a pattern', async () => {
-      // Bare, `a|b` is remotes a OR b to jj. Push's --remote is a plain name.
+      // Bare, `a|b` is remotes a OR b to jj. (Push sends the name bare and the
+      // server refuses names like this one; see validatePushRemotes.)
       mockBookmarks.mockResolvedValue([])
       mockRemotes.mockResolvedValue({ remotes: ['a|b', 'a', 'b'], github_repo: '', forge: '', repo_url: '' })
       const { container } = render(GitModal, { props: defaultProps() })
 
       const cmds = await waitForCmds(container)
       expect(cmds).toContain('git fetch --remote exact:"a|b"')
-      expect(cmds).toContain('git push --remote a|b')
     })
 
     it('single remote → flagless fetch only (no explicit, no all-remotes)', async () => {

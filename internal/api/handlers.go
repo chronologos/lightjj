@@ -1498,7 +1498,30 @@ func (s *Server) handleGitPush(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if err := validatePushRemotes(req.Flags); err != nil {
+		s.writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	s.streamMutation(w, r, jj.GitPush(req.Flags...))
+}
+
+// validatePushRemotes refuses a push to a remote whose name isn't a plain
+// symbol. From jj 0.46, `git push --remote` reads a string pattern (`a|b` is
+// remotes a and b), as fetch does; jj 0.40 reads a plain name and rejects
+// `exact:"…"`. No argument names such a remote on both, and a wrong guess
+// pushes to remotes the user didn't pick, so the push is refused instead.
+func validatePushRemotes(flags []string) error {
+	for i, f := range flags {
+		remote, ok := strings.CutPrefix(f, "--remote=")
+		if f == "--remote" && i+1 < len(flags) {
+			remote, ok = flags[i+1], true
+		}
+		if ok && !jj.IsBareSymbol(remote) {
+			return fmt.Errorf("can't push to remote %q: newer jj reads that name as a pattern, which may select other remotes. "+
+				"Rename it (jj git remote rename) to letters, digits, _ and /, joined by single . - or +", remote)
+		}
+	}
+	return nil
 }
 
 type splitRequest struct {
