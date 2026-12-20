@@ -1,9 +1,6 @@
 package jj
 
-import (
-	"encoding/json"
-	"strings"
-)
+import "slices"
 
 // FileChange represents a file affected by a revision, with per-file stats and
 // conflict info. Populated by ParseFilesTemplate from structured template output.
@@ -76,11 +73,8 @@ type filesRecord struct {
 
 // ParseRevisionMeta parses RevisionMeta output: the first record that decodes.
 func ParseRevisionMeta(output string) (desc string, files []FileChange) {
-	for line := range strings.SplitSeq(output, "\n") {
-		var rec filesRecord
-		if json.Unmarshal([]byte(line), &rec) == nil {
-			return rec.Description, fileChanges([]filesRecord{rec})
-		}
+	for rec := range decodeLines[filesRecord](output) {
+		return rec.Description, fileChanges([]filesRecord{rec})
 	}
 	return "", []FileChange{}
 }
@@ -93,14 +87,7 @@ func ParseRevisionMeta(output string) (desc string, files []FileChange) {
 // paths are summed so {#each} keys stay unique. Lines that don't decode are
 // skipped.
 func ParseFilesTemplate(output string) []FileChange {
-	var recs []filesRecord
-	for line := range strings.SplitSeq(output, "\n") {
-		var rec filesRecord
-		if json.Unmarshal([]byte(line), &rec) == nil {
-			recs = append(recs, rec)
-		}
-	}
-	return fileChanges(recs)
+	return fileChanges(slices.Collect(decodeLines[filesRecord](output)))
 }
 
 func fileChanges(recs []filesRecord) []FileChange {

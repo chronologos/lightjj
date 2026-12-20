@@ -75,14 +75,11 @@ type aliasEntry struct {
 func parseAliasTable(output, prefix string) []*aliasEntry {
 	entries := []*aliasEntry{}
 	byName := map[string]*aliasEntry{}
-	for line := range strings.SplitSeq(output, "\n") {
-		var rec struct {
-			Key   string          `json:"key"`
-			Value json.RawMessage `json:"value"`
-		}
-		if json.Unmarshal([]byte(line), &rec) != nil {
-			continue
-		}
+	type configRecord struct {
+		Key   string          `json:"key"`
+		Value json.RawMessage `json:"value"`
+	}
+	for rec := range decodeLines[configRecord](output) {
 		name, field, ok := splitAliasKey(rec.Key, prefix)
 		if !ok {
 			continue

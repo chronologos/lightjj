@@ -1,10 +1,5 @@
 package jj
 
-import (
-	"encoding/json"
-	"strings"
-)
-
 // TreeFile is one entry of a revision's full tree listing (`jj file list`):
 // every file that EXISTS in the commit, not just the changed ones (that's
 // FileChange). Directories are never emitted by jj — the API layer derives
@@ -36,17 +31,12 @@ func FileList(revision string) CommandArgs {
 	return []string{"file", "list", "-r", revision, "--ignore-working-copy", "--color", "never", "-T", fileListJSONTemplate}
 }
 
-// ParseFileList parses FileList output. Unparseable or path-less
-// lines are skipped (same tolerance as ParseOpLogJSON). Returns an empty
-// slice, never nil. Order is preserved (jj emits paths in sorted order).
+// ParseFileList parses FileList output. Lines that don't decode, or carry no
+// path, are skipped. Returns an empty slice, never nil. Order is preserved (jj emits paths in sorted order).
 func ParseFileList(output string) []TreeFile {
 	files := []TreeFile{}
-	for line := range strings.SplitSeq(output, "\n") {
-		if line == "" {
-			continue
-		}
-		var f TreeFile
-		if err := json.Unmarshal([]byte(line), &f); err != nil || f.Path == "" {
+	for f := range decodeLines[TreeFile](output) {
+		if f.Path == "" {
 			continue
 		}
 		if f.Type == "" {

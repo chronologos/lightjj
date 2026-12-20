@@ -1,10 +1,5 @@
 package jj
 
-import (
-	"encoding/json"
-	"strings"
-)
-
 // DivergenceEntry is one commit in the divergence classification dataset.
 // Emitted for every mutable divergent commit AND their descendants (the
 // descendants may be non-divergent — they're the visible-head pins like
@@ -81,9 +76,8 @@ func Divergence() CommandArgs {
 // Lines that don't decode, or carry no ids, are skipped.
 func ParseDivergence(output string) []DivergenceEntry {
 	entries := []DivergenceEntry{}
-	for line := range strings.SplitSeq(output, "\n") {
-		var e DivergenceEntry
-		if json.Unmarshal([]byte(line), &e) != nil || e.ChangeId == "" || e.CommitId == "" {
+	for e := range decodeLines[DivergenceEntry](output) {
+		if e.ChangeId == "" || e.CommitId == "" {
 			continue
 		}
 		e.ParentCommitIds = nonNil(e.ParentCommitIds)
@@ -143,9 +137,8 @@ func StaleImmutable() CommandArgs {
 // don't decode, or carry no ids, are skipped.
 func ParseStaleImmutable(output string) []StaleImmutableEntry {
 	entries := []StaleImmutableEntry{}
-	for line := range strings.SplitSeq(output, "\n") {
-		var e StaleImmutableEntry
-		if json.Unmarshal([]byte(line), &e) != nil || e.ChangeId == "" || e.CommitId == "" {
+	for e := range decodeLines[StaleImmutableEntry](output) {
+		if e.ChangeId == "" || e.CommitId == "" {
 			continue
 		}
 		e.LocalBookmarks = nonNil(e.LocalBookmarks)
@@ -202,13 +195,4 @@ func GroupStaleImmutable(entries []StaleImmutableEntry) []StaleImmutableGroup {
 		})
 	}
 	return groups
-}
-
-// nonNil turns a list a record left out (decoded as nil) into an empty one, so
-// it serializes as [] rather than null.
-func nonNil(s []string) []string {
-	if s == nil {
-		return []string{}
-	}
-	return s
 }
