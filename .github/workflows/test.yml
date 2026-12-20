@@ -87,8 +87,9 @@ jobs:
       # built that way doesn't load, so install them system-wide. With CI set
       # the test fails rather than skips without them, so the coverage of SSH
       # mode's locale handling can't silently stop running.
-      # Linux only: macOS has no localedef. Its own locales stand in there
-      # (see TestSSHRunner_LegacyLocales for which exist).
+      # Linux only: macOS's localedef has no sources to build from. The test
+      # uses the four of these that macOS ships (all but EUC-TW) and, on CI,
+      # fails if one of those is missing (legacyLocales).
       - name: Install legacy CJK locales
         if: runner.os == 'Linux'
         run: |
