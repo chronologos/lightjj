@@ -549,7 +549,10 @@ func TestLocalRunner_WriteFile_RefusesStoresByAnyName(t *testing.T) {
 			p := filepath.Join(filepath.Dir(store), name, "probe")
 			tried++
 			t.Run(p, func(t *testing.T) {
-				err := r.WriteFile(context.Background(), p, []byte("pwned"))
+				require.Error(t, r.WriteFile(context.Background(), p, []byte("pwned")))
+				// On Windows WriteFile refuses a name ending in a period
+				// first; the store check behind that must refuse it too.
+				err := checkWriteTarget(dir, filepath.Join(dir, p))
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), "cannot write to a repository's")
 				_, statErr := os.Stat(filepath.Join(dir, store, "probe"))
@@ -570,7 +573,10 @@ func TestLocalRunner_WriteFile_RefusesStoresByAnyName(t *testing.T) {
 			p := filepath.Join("plain", name)
 			tried++
 			t.Run(p, func(t *testing.T) {
-				err := r.WriteFile(context.Background(), p, []byte("gitdir: /x\n"))
+				require.Error(t, r.WriteFile(context.Background(), p, []byte("gitdir: /x\n")))
+				// On Windows WriteFile refuses a name ending in a period
+				// first; the store check behind that must refuse it too.
+				err := checkWriteTarget(dir, filepath.Join(dir, p))
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), "cannot write to a repository's")
 				_, statErr := os.Lstat(filepath.Join(dir, "plain", store))

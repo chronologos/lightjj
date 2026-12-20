@@ -349,8 +349,15 @@ func checkWriteTarget(root, target string) error {
 		return fmt.Errorf("path escapes repository")
 	}
 
-	if info, err := os.Lstat(target); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("cannot write to symlink")
+	if self, err := os.Lstat(target); err == nil {
+		if self.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("cannot write to symlink")
+		}
+		// Nor any other link (a junction): refused before the create below,
+		// which can fail on one for its own reasons.
+		if _, err := throughOneEntry(target, self); err != nil {
+			return err
+		}
 	}
 	// O_EXCL: never opens an existing entry, so it creates only what wasn't
 	// there, and the removal below can only undo that.
@@ -374,21 +381,14 @@ func checkWriteTarget(root, target string) error {
 // the file itself: parent is its resolved directory, dir the one the walk
 // reached.
 func checkFile(target, parent, dir string) error {
-	info, err := os.Stat(target)
-	if err != nil {
-		return err
-	}
-	// The symlink test before the create doesn't see a junction, and the
-	// entry may have changed since. Looked at as itself and through it, the
-	// file must be one entry.
+	// Again: the entry may have changed since the test before the create.
 	self, err := os.Lstat(target)
 	if err != nil {
 		return err
 	}
-	if same, err := sameIdentity(self, info); err != nil {
+	info, err := throughOneEntry(target, self)
+	if err != nil {
 		return err
-	} else if !same {
-		return fmt.Errorf("cannot write to a link")
 	}
 	if err := notStore(info, parent); err != nil {
 		return err
@@ -402,6 +402,22 @@ func checkFile(target, parent, dir string) error {
 		return fmt.Errorf("the file the write opens is not the one checked (it may have been replaced meanwhile)")
 	}
 	return nil
+}
+
+// throughOneEntry refuses target, whose own entry is self (os.Lstat), unless
+// the entry a write opens through it (os.Stat, returned) is that one: a link
+// of any kind leads elsewhere.
+func throughOneEntry(target string, self os.FileInfo) (os.FileInfo, error) {
+	info, err := os.Stat(target)
+	if err != nil {
+		return nil, err
+	}
+	if same, err := sameIdentity(self, info); err != nil {
+		return nil, err
+	} else if !same {
+		return nil, fmt.Errorf("cannot write to a link")
+	}
+	return info, nil
 }
 
 // removeFile is os.Remove; a var so tests can make the removal fail.
