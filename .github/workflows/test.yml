@@ -60,15 +60,22 @@ jobs:
           sudo tar xzf "$f" -C /usr/local/bin ./jj
           jj --version
 
-      # TestSSHRunner_LegacyLocales builds GB18030, GBK, Big5, Shift_JIS and
-      # EUC-TW locales with localedef, from glibc's locale sources, which the
-      # runner image lacks. With CI set, the test fails rather than skips
-      # without them, so the coverage of SSH mode's locale handling can't
-      # silently stop running.
-      - name: Install glibc locale sources
+      # TestSSHRunner_LegacyLocales needs the locales in legacyLocales
+      # (ssh_shells_test.go). Outside CI it builds them into a temp dir and
+      # loads them through LOCPATH, but on the ubuntu-26.04 image a locale
+      # built that way doesn't load, so install them system-wide. With CI set
+      # the test fails rather than skips without them, so the coverage of SSH
+      # mode's locale handling can't silently stop running.
+      - name: Install legacy CJK locales
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends locales
+          sudo localedef -i zh_CN -f GB18030 zh_CN.GB18030
+          sudo localedef -i zh_CN -f GBK zh_CN.GBK
+          sudo localedef -i zh_TW -f BIG5 zh_TW.BIG5
+          sudo localedef --no-warnings=ascii -i ja_JP -f SHIFT_JIS ja_JP.SJIS
+          sudo localedef -i zh_TW -f EUC-TW zh_TW.EUC-TW
+          locale -a
 
       - run: go vet ./...
       - run: go vet -tags integration ./...
