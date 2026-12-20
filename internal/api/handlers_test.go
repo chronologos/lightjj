@@ -437,7 +437,7 @@ func TestHandleSquash(t *testing.T) {
 
 func TestHandleSquash_CombineDescriptions(t *testing.T) {
 	// combine: read destination THEN sources, join destination-first with a
-	// blank line, pass via -m (issue #22).
+	// blank line, pass via --message= (issue #22).
 	runner := testutil.NewMockRunner(t)
 	revs := jj.FromIDs([]string{"abc"})
 	runner.Expect(jj.GetDescription("def")).SetOutput([]byte("dest desc\n"))

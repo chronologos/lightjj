@@ -13,6 +13,7 @@ import type {
   LogEntry, FileChange, InfoResponse, WorkspacesResponse, Alias, PullRequest, RevsetSymbols,
   Bookmark, GraphLine, MutationResult, NavigatePayload, EvologEntry,
 } from '../lib/api'
+import { requestBase } from '../lib/tab-scope'
 
 export interface Fixtures {
   revisions: LogEntry[]
@@ -32,7 +33,10 @@ export interface Fixtures {
   descriptions: Record<string, string>
 }
 
-export interface Call { method: string; args: unknown[] }
+/** `base` is the tab the request was addressed to (tab-scope's requestBase()
+ *  when the call was made), so a test can tell a bindTab-pinned write from one
+ *  that followed the active tab. */
+export interface Call { method: string; args: unknown[]; base: string }
 
 // ── Builders ───────────────────────────────────────────────────────────────
 
@@ -167,7 +171,7 @@ const okMutation: MutationResult = { output: '' }
 function namespacedClient(ns: string, methods: Record<string, unknown>) {
   return Object.fromEntries(Object.entries(methods).map(([name, result]) => [
     name,
-    (...args: unknown[]) => { calls.push({ method: `${ns}.${name}`, args }); return Promise.resolve(result) },
+    (...args: unknown[]) => { calls.push({ method: `${ns}.${name}`, args, base: requestBase() }); return Promise.resolve(result) },
   ]))
 }
 const namespacedClients: Record<string, Record<string, (...args: unknown[]) => Promise<unknown>>> = {
@@ -186,7 +190,7 @@ export const mockApi = new Proxy({} as Record<string, (...args: unknown[]) => Pr
     // Namespaced clients are objects, not callables.
     if (method in namespacedClients) return namespacedClients[method]
     return (...args: unknown[]) => {
-      calls.push({ method, args })
+      calls.push({ method, args, base: requestBase() })
       const delay = _delays.get(method)
       return delay === undefined ? respond() : new Promise(r => setTimeout(r, delay)).then(respond)
       function respond(): Promise<unknown> {
