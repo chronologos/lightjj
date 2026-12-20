@@ -980,6 +980,31 @@ export function commitIdOperandsExpect(commits: readonly LogEntry['commit'][]): 
   return expect
 }
 
+/** commitIdOperandsExpect for operands held as effectiveIds (a menu, the
+ *  checks, the cursor): each one's row in `rows` decides. The surfaces that
+ *  hold an id hold the log too, so its row is there; should it be gone, an id
+ *  shaped like a commit id came from a divergent or hidden row and is expected
+ *  visible as it is. A change_id (k–z) never gets an entry. */
+export function idOperandsExpect(rows: readonly LogEntry[], ids: readonly string[]): Expect {
+  const expect: Expect = {}
+  for (const id of ids) {
+    const row = rows.find(r => effectiveId(r.commit) === id)
+    if (row) Object.assign(expect, commitIdOperandsExpect([row.commit]))
+    else if (/^[0-9a-f]+$/.test(id)) expect[id] = id
+  }
+  return expect
+}
+
+/** Expect entries for commits named by full commit_id (the divergence panel's
+ *  ids): each must still be there, visible. The server compares the expected
+ *  commit with jj's 12-character short id (jj.RevIdentity), so the full id goes
+ *  in as the revision and its short form as the commit. */
+export function commitsExpect(commitIds: readonly string[]): Expect {
+  const expect: Expect = {}
+  for (const id of commitIds) expect[id] = id.slice(0, 12)
+  return expect
+}
+
 /** A change or commit id as a revset that resolves it as that id. jj reads a
  *  bare id as a symbol and resolves a symbol tag → bookmark → id, so a tag or
  *  bookmark named like the id (one fetched from a remote is enough) would
@@ -1322,19 +1347,20 @@ export const api = {
   },
 
   // Mutations
-  newRevision: (revisions: string[]) =>
-    post<MutationResult>('/api/new', { revisions }),
+  // expect: the operands named by commit_id (idOperandsExpect), as on rebase.
+  newRevision: (revisions: string[], expect?: Expect) =>
+    post<MutationResult>('/api/new', { revisions }, expect),
 
-  edit: (revision: string, ignoreImmutable = false) =>
-    post<MutationResult>('/api/edit', { revision, ignore_immutable: ignoreImmutable }),
+  edit: (revision: string, ignoreImmutable = false, expect?: Expect) =>
+    post<MutationResult>('/api/edit', { revision, ignore_immutable: ignoreImmutable }, expect),
 
-  abandon: (revisions: string[], ignoreImmutable = false) =>
-    post<MutationResult>('/api/abandon', { revisions, ignore_immutable: ignoreImmutable }),
+  abandon: (revisions: string[], ignoreImmutable = false, expect?: Expect) =>
+    post<MutationResult>('/api/abandon', { revisions, ignore_immutable: ignoreImmutable }, expect),
 
   // Split-identity divergence resolution (jj-guide Strategy 2). Gives one
   // commit a fresh change_id → no longer shares with its divergent sibling.
-  metaeditChangeId: (revision: string) =>
-    post<MutationResult>('/api/metaedit-change-id', { revision }),
+  metaeditChangeId: (revision: string, expect?: Expect) =>
+    post<MutationResult>('/api/metaedit-change-id', { revision }, expect),
 
   restore: (revision: string, files: string[]) =>
     post<MutationResult>('/api/restore', { revision, files }),
@@ -1342,8 +1368,8 @@ export const api = {
   /** baseCommitId: the commit the editor read the description from. The
    *  write is refused (409 content_changed) if the description changed
    *  since — outside, by the CLI or an agent. Omit it to overwrite. */
-  describe: (revision: string, description: string, baseCommitId?: string) =>
-    post<MutationResult>('/api/describe', { revision, description, base_commit_id: baseCommitId }),
+  describe: (revision: string, description: string, baseCommitId?: string, expect?: Expect) =>
+    post<MutationResult>('/api/describe', { revision, description, base_commit_id: baseCommitId }, expect),
 
   // destination: a single revision (rebase/squash/slide) OR an array of
   // revisions that becomes the target's whole parent set in place (megamerge
@@ -1401,8 +1427,8 @@ export const api = {
 
   // revision (optional) becomes the new workspace's working-copy parent —
   // `jj new <revision>` semantics. Omitted = the current @'s parents (sent as `-r @-`).
-  workspaceAdd: (name: string, revision?: string) =>
-    post<MutationResult>('/api/workspace/add', revision ? { name, revision } : { name }),
+  workspaceAdd: (name: string, revision?: string, expect?: Expect) =>
+    post<MutationResult>('/api/workspace/add', revision ? { name, revision } : { name }, expect),
 
   // Forget takes a name → works on any workspace. Rename has no name arg in jj
   // (renames the CURRENT workspace), so the UI only offers it on the current one.
@@ -1421,17 +1447,17 @@ export const api = {
   commit: (message: string = '', baseCommitId?: string) =>
     post<MutationResult>('/api/commit', { message, base_commit_id: baseCommitId }),
 
-  bookmarkSet: (revision: string, name: string) =>
-    post<MutationResult>('/api/bookmark/set', { revision, name }),
+  bookmarkSet: (revision: string, name: string, expect?: Expect) =>
+    post<MutationResult>('/api/bookmark/set', { revision, name }, expect),
 
   bookmarkDelete: (name: string) =>
     post<MutationResult>('/api/bookmark/delete', { name }),
 
-  bookmarkMove: (name: string, revision: string) =>
-    post<MutationResult>('/api/bookmark/move', { name, revision }),
+  bookmarkMove: (name: string, revision: string, expect?: Expect) =>
+    post<MutationResult>('/api/bookmark/move', { name, revision }, expect),
 
-  bookmarkAdvance: (name: string, revision: string) =>
-    post<MutationResult>('/api/bookmark/advance', { name, revision }),
+  bookmarkAdvance: (name: string, revision: string, expect?: Expect) =>
+    post<MutationResult>('/api/bookmark/advance', { name, revision }, expect),
 
   bookmarkForget: (name: string) =>
     post<MutationResult>('/api/bookmark/forget', { name }),

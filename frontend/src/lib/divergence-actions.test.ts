@@ -17,6 +17,7 @@ vi.mock('./api', async (importOriginal) => {
 })
 
 import { api } from './api'
+import { ApiError } from './api-error'
 import { executeKeepPlan, splitIdentity, squashDivergent, abandonMutable } from './divergence-actions'
 import type { KeepPlan } from './divergence'
 
@@ -43,6 +44,7 @@ function plan(overrides: Partial<KeepPlan> = {}): KeepPlan {
     bookmarkRepoints: [],
     nonEmptyDescendants: [],
     rebaseSources: [],
+    seenCommitIds: [],
     ...overrides,
   }
 }
@@ -72,7 +74,7 @@ describe('executeKeepPlan', () => {
         { source: 'desc1111', dest: 'keeper00aabbccdd' },
       ],
     }))
-    expect(mockRebase).toHaveBeenCalledWith(['desc0000', 'desc1111'], 'keeper00aabbccdd', '-s', '-d')
+    expect(mockRebase).toHaveBeenCalledWith(['desc0000', 'desc1111'], 'keeper00aabbccdd', '-s', '-d', { expect: {} })
   })
 
   it('per-dest grouping: mid-stack + tip descendants get separate rebases', async () => {
@@ -86,8 +88,8 @@ describe('executeKeepPlan', () => {
       ],
     }))
     expect(mockRebase).toHaveBeenCalledTimes(2)
-    expect(mockRebase).toHaveBeenCalledWith(['d_root', 'd_mid'], 'keeper_level0', '-s', '-d')
-    expect(mockRebase).toHaveBeenCalledWith(['d_tip'], 'keeper_level2', '-s', '-d')
+    expect(mockRebase).toHaveBeenCalledWith(['d_root', 'd_mid'], 'keeper_level0', '-s', '-d', { expect: {} })
+    expect(mockRebase).toHaveBeenCalledWith(['d_tip'], 'keeper_level2', '-s', '-d', { expect: undefined })
   })
 
   it('skips rebase when rebaseSources is empty', async () => {
@@ -102,7 +104,7 @@ describe('executeKeepPlan', () => {
   // so a regression to abandon([ids[0]]) would still produce 'abandoned 3'.
   it('passes full abandonCommitIds array to api.abandon', async () => {
     await executeKeepPlan(plan({ abandonCommitIds: ['loser0', 'loser1', 'loser2'] }))
-    expect(mockAbandon).toHaveBeenCalledWith(['loser0', 'loser1', 'loser2'])
+    expect(mockAbandon).toHaveBeenCalledWith(['loser0', 'loser1', 'loser2'], false, {})
   })
 
   it('bookmarkSet called once per repoint, serially', async () => {
@@ -151,22 +153,70 @@ describe('executeKeepPlan', () => {
     mockAbandon.mockRejectedValue(new Error('immutable'))
     await expect(executeKeepPlan(plan())).rejects.toThrow('immutable')
   })
+
+  // Bound to what the panel showed. The divergence endpoint gives full commit
+  // ids; the server compares jj's 12-character short id, so each full id goes
+  // in as the revision and its first 12 characters as the commit.
+  describe('binding to the commits the panel showed', () => {
+    const id = (p: string) => p.padEnd(40, '0')
+    const keeper0 = id('aaaa'), keeper1 = id('aaab'), loser0 = id('bbbb'), loser1 = id('bbbc')
+    const desc = id('cccc'), empty = id('dddd')
+    const seen = [keeper0, loser0, keeper1, loser1, desc, empty]
+    const bound = (...ids: string[]) => Object.fromEntries(ids.map(i => [i, i.slice(0, 12)]))
+    const full = () => plan({
+      keeperCommitId: keeper1,
+      abandonCommitIds: [loser0, loser1, empty],
+      rebaseSources: [{ source: desc, dest: keeper1 }],
+      bookmarkRepoints: [{ name: 'feat', targetCommitId: keeper1 }],
+      seenCommitIds: seen,
+    })
+
+    it('the first step checks every commit of the group, so a moved group is refused before anything runs', async () => {
+      await executeKeepPlan(full())
+      expect(mockRebase.mock.calls[0][4]).toEqual({ expect: bound(...seen) })
+    })
+
+    // The steps before a later one rewrite commits of the group themselves
+    // (rebase -s also moves a collateral merge whose other parent is a loser):
+    // a check there would refuse lightjj's own step.
+    it('later steps carry no expectation', async () => {
+      await executeKeepPlan(full())
+      expect(mockAbandon).toHaveBeenCalledWith([loser0, loser1, empty], false, undefined)
+      expect(mockBookmarkSet).toHaveBeenCalledWith(keeper1, 'feat')
+    })
+
+    it('with no rebase, the abandon is the first step and checks the whole group', async () => {
+      await executeKeepPlan({ ...full(), rebaseSources: [] })
+      expect(mockAbandon).toHaveBeenCalledWith([loser0, loser1, empty], false, bound(...seen))
+    })
+
+    it('a refused first step rejects with its code, and no other step runs', async () => {
+      const refused = new ApiError('one of 6 revisions changed since you opened it', 409, 'revision_changed')
+      mockRebase.mockRejectedValue(refused)
+      await expect(executeKeepPlan(full())).rejects.toBe(refused)
+      expect(mockAbandon).not.toHaveBeenCalled()
+      expect(mockBookmarkSet).not.toHaveBeenCalled()
+    })
+
+  })
 })
 
 describe('splitIdentity', () => {
   it('calls metaeditChangeId and wraps result', async () => {
     mockMetaedit.mockResolvedValue(ok('new change_id: xyz'))
     const { text, results } = await splitIdentity('abc12345deadbeef')
-    expect(mockMetaedit).toHaveBeenCalledWith('abc12345deadbeef')
+    expect(mockMetaedit).toHaveBeenCalledWith('abc12345deadbeef', { abc12345deadbeef: 'abc12345dead' })
     expect(text).toBe('Split identity — abc12345 now has a new change_id')
     expect(results).toEqual([ok('new change_id: xyz')])
   })
 })
 
 describe('squashDivergent', () => {
-  it('wraps from in an array and passes no opts', async () => {
+  it('wraps from in an array and binds both sides to the commits the panel showed', async () => {
     await squashDivergent('from0000aabbccdd', 'into0000aabbccdd')
-    expect(mockSquash).toHaveBeenCalledWith(['from0000aabbccdd'], 'into0000aabbccdd')
+    expect(mockSquash).toHaveBeenCalledWith(['from0000aabbccdd'], 'into0000aabbccdd', {
+      expect: { from0000aabbccdd: 'from0000aabb', into0000aabbccdd: 'into0000aabb' },
+    })
   })
 
   it('text shows from → into', async () => {
@@ -176,9 +226,9 @@ describe('squashDivergent', () => {
 })
 
 describe('abandonMutable', () => {
-  it('wraps id in an array', async () => {
+  it('wraps id in an array, bound to the commit the panel showed', async () => {
     await abandonMutable('mut00000aabbccdd')
-    expect(mockAbandon).toHaveBeenCalledWith(['mut00000aabbccdd'])
+    expect(mockAbandon).toHaveBeenCalledWith(['mut00000aabbccdd'], false, { mut00000aabbccdd: 'mut00000aabb' })
   })
 
   it('text says accepting trunk', async () => {

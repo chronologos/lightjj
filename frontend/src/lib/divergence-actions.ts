@@ -6,7 +6,7 @@
 // These are the inner bodies that App.svelte's runDivergenceResolution wraps.
 // Zero App-state reads — just api calls and the plan they operate on. The
 // wrapper stays in App (it owns withMutation/setMessage/loadLog closures).
-import { api as sharedApi, type MutationResult } from './api'
+import { api as sharedApi, commitsExpect, type Expect, type MutationResult } from './api'
 import { bindTab } from './tab-scope'
 import type { KeepPlan } from './divergence'
 
@@ -30,6 +30,15 @@ export interface DivergenceActionResult {
 //
 // Accumulate warnings from each step — divergence rebase is MORE likely
 // than average to conflict (moving commits between stacks).
+//
+// Bound to what the panel showed: the FIRST step carries the expectation for
+// every commit the plan was built from (plan.seenCommitIds, full commit ids),
+// so a group rewritten outside lightjj since the panel loaded is refused (409
+// revision_changed) before anything runs. Acting on a hidden commit by id
+// would otherwise bring it back (rebase, bookmark set) or do nothing
+// (abandon). Later steps carry none: the steps before them rewrite commits of
+// the group themselves (rebase -s also moves a collateral merge whose other
+// parent is a loser), which a check could not tell from a rewrite outside.
 export async function executeKeepPlan(plan: KeepPlan): Promise<DivergenceActionResult> {
   const api = bindTab(sharedApi) // rebase → abandon → repoint must all hit one repo
   const results: MutationResult[] = []
@@ -41,10 +50,12 @@ export async function executeKeepPlan(plan: KeepPlan): Promise<DivergenceActionR
     if (sources) sources.push(source)
     else byDest.set(dest, [source])
   }
+  let first: Expect | undefined = commitsExpect(plan.seenCommitIds)
+  const expect = () => { const e = first; first = undefined; return e }
   for (const [dest, sources] of byDest) {
-    results.push(await api.rebase(sources, dest, '-s', '-d'))
+    results.push(await api.rebase(sources, dest, '-s', '-d', { expect: expect() }))
   }
-  results.push(await api.abandon(plan.abandonCommitIds))
+  results.push(await api.abandon(plan.abandonCommitIds, false, expect()))
   for (const { name, targetCommitId } of plan.bookmarkRepoints) {
     results.push(await api.bookmarkSet(targetCommitId, name))
   }
@@ -57,8 +68,11 @@ export async function executeKeepPlan(plan: KeepPlan): Promise<DivergenceActionR
 // Split-identity (Strategy 2): reroll one commit's change_id. Single-command
 // resolution — no abandons, no bookmark repoint. The re-id'd commit's
 // descendants auto-rebase (metaedit is a rewrite).
+//
+// Like squashDivergent and abandonMutable below, bound to the commit(s) the
+// panel showed: refused if rewritten since.
 export async function splitIdentity(commitId: string): Promise<DivergenceActionResult> {
-  const result = await sharedApi.metaeditChangeId(commitId)
+  const result = await sharedApi.metaeditChangeId(commitId, commitsExpect([commitId]))
   return {
     text: `Split identity — ${commitId.slice(0, 8)} now has a new change_id`,
     results: [result],
@@ -70,7 +84,7 @@ export async function splitIdentity(commitId: string): Promise<DivergenceActionR
 // diff/merge flow. from-side is left emptied → abandoned automatically
 // (not --keep-emptied).
 export async function squashDivergent(from: string, into: string): Promise<DivergenceActionResult> {
-  const result = await sharedApi.squash([from], into)
+  const result = await sharedApi.squash([from], into, { expect: commitsExpect([from, into]) })
   return {
     text: `Squashed ${from.slice(0, 8)} → ${into.slice(0, 8)}`,
     results: [result],
@@ -80,7 +94,7 @@ export async function squashDivergent(from: string, into: string): Promise<Diver
 // Immutable-sibling "accept trunk" — abandon the mutable copy.
 // --retain-bookmarks (baked into jj.Abandon) moves any bookmarks to parent.
 export async function abandonMutable(commitId: string): Promise<DivergenceActionResult> {
-  const result = await sharedApi.abandon([commitId])
+  const result = await sharedApi.abandon([commitId], false, commitsExpect([commitId]))
   return {
     text: `Abandoned mutable ${commitId.slice(0, 8)} — accepting trunk's version`,
     results: [result],

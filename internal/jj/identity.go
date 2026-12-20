@@ -64,8 +64,8 @@ func expectationTerm(e Expectation) string {
 // Windows caps a whole command line at 32,767 characters, and the revset is one
 // argument of it, beside jj's path, the template and the runner's --config. In
 // SSH mode the whole jj command is one argument of ssh, written by the runner's
-// remoteCommand, which spells each ( ) | & ' — and a digit right after one — as
-// a four-byte escape, so the revset takes about 1.6 times its length there.
+// remoteCommand, which spells each ( ) | & ' — and a run of digits right after
+// one — as four-byte escapes, so the revset takes about 1.6 times its length there.
 // 16 KiB fits both (runner's TestExpectationBatchesFitWindowsCommandLine):
 // about 210 expectations with the log's 12-character ids.
 const ExpectRevsetBudget = 16 << 10

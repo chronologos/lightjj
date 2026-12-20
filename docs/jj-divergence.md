@@ -147,6 +147,10 @@ Maps the taxonomy above into a ranked `Strategy[]` — what the panel recommends
 
 `findRoot` checks parent **change_ids** match, but `/N` emission is per-commit index position. A 4-step rebase-then-describe sequence produces crossed columns: `A/0=A₂, A/1=A₁, B/0=B₃(parent A₁), B/1=B₂(parent A₂)`. Without alignment, `buildPlan(0)` keeps `{A₂, B₃}` but abandons B₃'s parent — jj auto-rebases B₃ onto trunk, silently wrong. `alignColumns()` permutes by parent **commit_id**; returns `null` on arity mismatch or non-bijective mapping → `alignable: false` → panel disables Keep.
 
+### Acting on what the panel showed (2026-12)
+
+The panel loads once, and its actions name commits by full commit id. If a copy is rewritten outside lightjj (the CLI, an agent, another workspace) while the panel is open, that id names a hidden commit, and jj acts on it anyway: `jj rebase`, `jj bookmark set`, `jj metaedit` and `jj squash --into` bring it back as one more copy of the change, and `jj abandon` skips it and exits 0 (jj 0.40 and 0.48). So every action sends its commits in `X-JJ-Expect` (`commitsExpect`: the full id as the revision, its 12-character short id as the commit). Keep's plan is bound to the whole group it was built from (`KeepPlan.seenCommitIds`: every version of every column, and the descendants it moves or abandons): its first step checks them all, so a group that moved is refused before anything runs. Later steps check nothing: the steps before them rewrite commits of the group themselves (`rebase -s` also moves a collateral merge whose other parent is a loser), which a check couldn't tell from a rewrite outside. A refusal closes the panel (a retry would be refused again); opening it again loads the divergence as it is now.
+
 ## Stale immutable detection (shipped 2026-03-10)
 
 Force-push from another machine creates immutable divergence: both copies are in trunk, neither clearable by `jj util gc`. The `divergent() & mutable()` revset misses them entirely.
