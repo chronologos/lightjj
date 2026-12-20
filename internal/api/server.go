@@ -103,8 +103,9 @@ func (s *Server) isSSHMode() bool { return s.SSHHost != "" }
 // SECONDARY workspace, .jj/repo is a one-line text FILE containing the path of
 // the primary's store: relative to the .jj/ dir (e.g. "../../lightjj/.jj/repo")
 // since jj 0.39, absolute in workspaces added by older jj, which jj still reads
-// (a relative one joins onto .jj/, an absolute one stands alone). fsnotify
-// on op_heads/ needs the resolved directory; without this, opening a workspace as a tab fails watcher startup
+// (a relative one joins onto .jj/, an absolute one stands alone), and jj
+// resolves symlinks in the result. fsnotify on op_heads/ needs the resolved
+// directory; without this, opening a workspace as a tab fails watcher startup
 // → handleEventsDisabled 204 → frontend shows "disconnected". Memoized: the
 // pointer never changes for a workspace's lifetime.
 func (s *Server) repoStorePath() string {
@@ -116,6 +117,13 @@ func (s *Server) repoStorePath() string {
 				if !filepath.IsAbs(p) {
 					// Relative to the .jj/ dir that contains it.
 					p = filepath.Join(s.RepoDir, ".jj", p)
+				}
+				// Physical, as jj canonicalizes it and as RepoDir (jj workspace
+				// root) already is: an absolute pointer through a symlinked
+				// directory otherwise gives a repoRoot that doesn't match the
+				// primary tab's, so the two don't group.
+				if r, err := filepath.EvalSymlinks(p); err == nil {
+					p = r
 				}
 			}
 		}

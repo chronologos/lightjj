@@ -284,6 +284,38 @@ func TestJSONCollection_UnreadableFileIsNeverOverwritten(t *testing.T) {
 	assert.Equal(t, "keep", items[0].Body)
 }
 
+// A store file without its write bit is neither removed (deleting its last
+// item) nor, when it doesn't parse, moved aside for a fresh writable one — the
+// same rule that keeps atomicWriteFile from replacing it. Even as root.
+func TestJSONCollection_ReadOnlyFileIsNeverRemovedOrMoved(t *testing.T) {
+	col, dir := newTestCollection(t)
+	path := filepath.Join(dir, "k.json")
+
+	_, err := col.Upsert("k", storeItem{ID: "a", Body: "keep"})
+	require.NoError(t, err)
+	require.NoError(t, os.Chmod(path, 0o444))
+	err = col.Delete("k", "a")
+	assert.ErrorContains(t, err, "read-only")
+	assert.Error(t, col.DeleteAll("k"))
+	items, err := col.List("k")
+	require.NoError(t, err)
+	assert.Equal(t, []storeItem{{ID: "a", Body: "keep", CreatedAt: stampedAt}}, items)
+
+	require.NoError(t, os.Chmod(path, 0o644))
+	require.NoError(t, os.WriteFile(path, []byte("{not json"), 0o444))
+	require.NoError(t, os.Chmod(path, 0o444))
+	_, err = col.Upsert("k", storeItem{ID: "b"})
+	assert.ErrorContains(t, err, "read-only")
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, "{not json", string(data))
+	backups, _ := filepath.Glob(path + ".corrupt-*")
+	assert.Empty(t, backups)
+	fi, err := os.Stat(path)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o444), fi.Mode().Perm())
+}
+
 func TestJSONCollection_ZeroByteFileIsFresh(t *testing.T) {
 	col, dir := newTestCollection(t)
 	path := filepath.Join(dir, "k.json")
@@ -410,6 +442,29 @@ func TestAtomicWriteFile_ReadOnlyFileKept(t *testing.T) {
 	data, rerr := os.ReadFile(path)
 	require.NoError(t, rerr)
 	assert.Equal(t, "old", string(data))
+	entries, rerr := os.ReadDir(dir)
+	require.NoError(t, rerr)
+	assert.Len(t, entries, 1, "no temp file left behind")
+}
+
+// A rename refused for a reason the mode bits don't show (an immutable file, a
+// sticky directory where someone else owns the file) is read-only too, named
+// by the target rather than the temp file.
+func TestAtomicWriteFile_RenameRefusedIsReadOnly(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	require.NoError(t, os.WriteFile(path, []byte("old"), 0o644))
+	orig := renameFile
+	renameFile = func(from, to string) error {
+		return &os.LinkError{Op: "rename", Old: from, New: to, Err: syscall.EPERM}
+	}
+	t.Cleanup(func() { renameFile = orig })
+
+	err := atomicWriteFile(path, []byte("new"))
+	var ro *readOnlyError
+	require.ErrorAs(t, err, &ro)
+	assert.Equal(t, path, ro.path)
+	assert.NotContains(t, err.Error(), ".tmp")
 	entries, rerr := os.ReadDir(dir)
 	require.NoError(t, rerr)
 	assert.Len(t, entries, 1, "no temp file left behind")

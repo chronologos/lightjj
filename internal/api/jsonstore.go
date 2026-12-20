@@ -210,6 +210,9 @@ func (c *jsonCollection[T]) DeleteAll(key string) error {
 }
 
 func removeStoreFile(path string) error {
+	if err := writeProtected(path); err != nil {
+		return &storeError{http.StatusInternalServerError, "remove failed: " + err.Error()}
+	}
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return &storeError{http.StatusInternalServerError, "remove failed"}
 	}
@@ -249,6 +252,10 @@ func readForWrite[T any](path string) ([]T, error) {
 	items, err := readJSONStore[T](path)
 	if !errors.Is(err, errCorruptStore) {
 		return items, err
+	}
+	// Moved aside, a read-only file would make way for a writable new one.
+	if werr := writeProtected(path); werr != nil {
+		return nil, &storeError{http.StatusInternalServerError, "backup failed: " + werr.Error()}
 	}
 	backup := fmt.Sprintf("%s.corrupt-%d", path, time.Now().UnixNano())
 	if rerr := os.Rename(path, backup); rerr != nil {
@@ -313,8 +320,10 @@ func atomicWriteFile(path string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, target); err != nil {
-		return err
+	// EPERM here is a target the mode bits don't explain: an immutable file
+	// (chattr +i) or a sticky directory where someone else owns it.
+	if err := renameFile(tmpPath, target); err != nil {
+		return readOnly(target, err)
 	}
 	syncDir(filepath.Dir(target))
 	return nil
@@ -322,6 +331,10 @@ func atomicWriteFile(path string, data []byte) error {
 
 // syncFile is (*os.File).Sync; a var so tests can see when atomicWriteFile syncs.
 var syncFile = (*os.File).Sync
+
+// renameFile is os.Rename; a var so tests can refuse the rename, which takes
+// root (chattr +i) or a second user (a sticky directory) to refuse for real.
+var renameFile = os.Rename
 
 // syncDir makes a rename in dir durable. Best-effort: the rename has already
 // happened, so the write is reported as done either way. Windows has no
@@ -353,8 +366,8 @@ func createTempBeside(path string) (*os.File, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	if fi, err := os.Stat(target); err == nil && fi.Mode().Perm()&0o200 == 0 {
-		return nil, "", &readOnlyError{path: target, err: fs.ErrPermission}
+	if err := writeProtected(target); err != nil {
+		return nil, "", err
 	}
 	dir := filepath.Dir(target)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -365,6 +378,15 @@ func createTempBeside(path string) (*os.File, string, error) {
 		return nil, "", readOnly(target, err)
 	}
 	return tmp, target, nil
+}
+
+// writeProtected returns a *readOnlyError for a file without its owner's write
+// bit, which lightjj neither replaces nor removes (see createTempBeside).
+func writeProtected(path string) error {
+	if fi, err := os.Stat(path); err == nil && fi.Mode().Perm()&0o200 == 0 {
+		return &readOnlyError{path: path, err: fs.ErrPermission}
+	}
+	return nil
 }
 
 // checkWritable reports, as atomicWriteFile would, whether path can be
@@ -407,8 +429,11 @@ func readOnly(path string, err error) error {
 	}
 	reason := err
 	var pe *fs.PathError
+	var le *os.LinkError
 	if errors.As(err, &pe) {
 		reason = pe.Err
+	} else if errors.As(err, &le) {
+		reason = le.Err
 	}
 	return &readOnlyError{path: path, err: reason}
 }
