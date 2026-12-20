@@ -228,14 +228,21 @@ func readRecentActions() recentActionsState {
 // leaves both files alone; leftover legacy keys in config.json are harmless
 // (nothing reads them anymore) and are retried on next startup.
 //
-// Lock order: configMu, then stateMu. Nothing else holds both.
+// Lock order: the config lock (lockConfig), then stateMu. Nothing else holds both.
 func MigrateStateIfNeeded() {
 	cfgPath, err := configPath()
 	if err != nil {
 		return
 	}
-	configMu.Lock()
-	defer configMu.Unlock()
+	if _, err := os.Stat(cfgPath); err != nil {
+		return // no config → nothing to migrate, and no lock file to leave behind
+	}
+	unlock, err := lockConfig(cfgPath)
+	if err != nil {
+		log.Printf("warning: cannot lock config for state migration: %v", err)
+		return
+	}
+	defer unlock()
 
 	data, err := os.ReadFile(cfgPath)
 	if err != nil || len(data) == 0 {
