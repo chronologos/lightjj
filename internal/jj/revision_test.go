@@ -1,6 +1,7 @@
 package jj
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -32,15 +33,28 @@ func TestPinRevision(t *testing.T) {
 	}
 }
 
+// Builders that take no revision: revsets (the log filter, ConflictList,
+// BookmarkList — jj's meaning is the point), operation ids, names, paths, or
+// nothing.
+var builderTakesNoRevision = []string{
+	"BookmarkDelete", "BookmarkForget", "BookmarkList", "BookmarkListAll", "BookmarkSetToRemote",
+	"BookmarkTrack", "BookmarkUntrack", "CommitWorkingCopy", "ConfigGet", "ConfigListAliases",
+	"ConfigRevsetAliases", "ConflictList", "CurrentOpId", "DebugSnapshot", "Divergence", "FileLog",
+	"GitFetch", "GitPush", "GitRemoteList", "IndexChangedPaths", "LogGraph", "OpLog", "OpRestore",
+	"OpRevert", "OpShow", "PollOpId", "StaleImmutable", "TagList", "Undo", "Version",
+	"WorkspaceForget", "WorkspaceList", "WorkspaceRename", "WorkspaceUpdateStale", "WorkspaceUpdateStaleAt",
+}
+
 // Every builder that takes a revision pins an id-shaped one, so no tag or
-// bookmark named like the id can stand in for it.
+// bookmark named like the id can stand in for it. A new builder fails here
+// until it is in the table below or in builderTakesNoRevision.
 func TestBuilders_PinRevisionIds(t *testing.T) {
 	const chg, cmt = "kxyzwvutsrqp", "0123456789ab"
 	pc, pm := ChangeIdRevset(chg), CommitIdRevset(cmt)
 	revs := FromIDs([]string{chg, cmt})
 	describe, _ := SetDescription(chg, "m")
 
-	for name, tt := range map[string]struct {
+	cases := map[string]struct {
 		args CommandArgs
 		want []string // the pinned values, in order
 	}{
@@ -72,7 +86,14 @@ func TestBuilders_PinRevisionIds(t *testing.T) {
 		"ResolveCommitId":        {ResolveCommitId(chg), []string{pc}},
 		"Identity":               {Identity(chg), []string{pc}},
 		"SnapshotIdentity":       {SnapshotIdentity(cmt), []string{pm}},
-	} {
+	}
+	for _, name := range builderNames(t) {
+		_, pinned := cases[name]
+		assert.True(t, pinned || slices.Contains(builderTakesNoRevision, name),
+			"new builder %s: if it takes a revision, pass it through PinRevision and add a row here; otherwise list it in builderTakesNoRevision", name)
+	}
+
+	for name, tt := range cases {
 		var got []string
 		for _, a := range tt.args {
 			switch a {

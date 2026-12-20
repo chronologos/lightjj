@@ -110,6 +110,10 @@ form everywhere — it must byte-match across `file-show` and `doc-comments`.
 bookmark, an expression. A value that looks like an id — 12 or more characters
 of a change id (`k`–`z`) or a commit id (hex), as `/api/log` and `/api/focus`
 report them — is read as that id even if a tag or bookmark has the same name.
+So a bookmark or tag whose name is 12+ such characters (`deadbeefcafe12`, or
+all digits like `202612201200`) must be quoted: `revision="deadbeefcafe12"`;
+bare, it fails as a missing revision. Inside a larger revset, write ids as
+`change_id(…)` / `commit_id(…)`: there a bare id is a name like any other.
 
 ## Anchor model
 

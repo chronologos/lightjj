@@ -2,7 +2,7 @@
   import { tick, untrack, onDestroy } from 'svelte'
   import type { Snippet } from 'svelte'
   import { SvelteSet, SvelteMap } from 'svelte/reactivity'
-  import { api, diffTargetKey, idRevset, FILE_TYPE_LABELS, type FileChange, type DiffTarget, type DiffSide } from './api'
+  import { api, diffTargetKey, imageBaseRevision, FILE_TYPE_LABELS, type FileChange, type DiffTarget, type DiffSide } from './api'
   import { parseDiffContent, firstChangedLine, hunkIndexForLine, type DiffFile, type DiffLine } from './diff-parser'
   import { showsSplit } from './split-view'
   import { expandGaps, type ExpandedDiff } from './context-expand'
@@ -290,23 +290,8 @@
     : undefined
   )
 
-  // "Before" side of the binary-image diff (DiffFileView → ImageDiff). Keyed
-  // on the PARENT commit_id, not `<commitId>-`: a snapshot/describe of @
-  // mints a new child id while the parent tree is unchanged, and the child-
-  // keyed revset would remount ImageDiff + refetch uncached for nothing.
-  // Merge commits have no single previous version — say so up front instead
-  // of letting a multi-rev `jj file show` 404. parentIds absent (older
-  // constructors) → the child-keyed revset so nothing regresses. Multi-check:
-  // parents of the range's roots, matching what the text diff compares
-  // against; a multi-root range 404s → ImageDiff drops the side gracefully.
-  let imageBase = $derived.by((): { rev?: string; note?: string } => {
-    if (!diffTarget) return {}
-    if (diffTarget.kind === 'multi') return { rev: `roots(${diffTarget.revset})-` }
-    const p = diffTarget.parentIds
-    if (!p) return { rev: `${idRevset(diffTarget.commitId)}-` }
-    if (p.length === 1) return { rev: p[0] }
-    return p.length > 1 ? { note: 'merge commit — no single previous version' } : {}
-  })
+  // "Before" side of the binary-image diff — see imageBaseRevision (api.ts).
+  let imageBase = $derived(imageBaseRevision(diffTarget))
 
   // --- Diff line context menu ---
   function openDiffLineContextMenu(e: MouseEvent, info: DiffLineInfo): void {

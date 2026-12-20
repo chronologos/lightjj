@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { api, isCached, getCached, onStale, onStaleWC, onPollFail, onTabsChanged, wireAutoRefresh, multiRevset, computeConnectedCommitIds, prefetchRevision, setActiveTab, listTabs, MAX_CACHE_SIZE, _testInternals, effectiveId, idRevset, prLabel, guardEffectiveIdCollisions, type LogEntry } from './api'
+import { api, isCached, getCached, onStale, onStaleWC, onPollFail, onTabsChanged, wireAutoRefresh, multiRevset, computeConnectedCommitIds, prefetchRevision, setActiveTab, listTabs, MAX_CACHE_SIZE, _testInternals, effectiveId, idRevset, pinRevision, imageBaseRevision, prLabel, guardEffectiveIdCollisions, type LogEntry, type DiffTarget } from './api'
 
 // Mock fetch globally
 const mockFetch = vi.fn()
@@ -733,9 +733,44 @@ describe('idRevset', () => {
   })
 })
 
+describe('pinRevision', () => {
+  // Mirrors jj.PinRevision (revision_test.go): only 12+ id characters.
+  it.each([
+    ['kxyzwvutsrqp', 'exactly(change_id(kxyzwvutsrqp), 1)'],
+    ['0123456789ab', 'exactly(commit_id(0123456789ab), 1)'],
+    ['work', 'work'], ['cafe', 'cafe'], ['kxyzwvutsrq', 'kxyzwvutsrq'],
+    ['@', '@'], ['main', 'main'], ['"0123456789ab"', '"0123456789ab"'], ['abcdefghijkl', 'abcdefghijkl'],
+  ])('%s → %s', (rev, want) => {
+    expect(pinRevision(rev)).toBe(want)
+  })
+})
+
+describe('imageBaseRevision', () => {
+  // Every id written into the revset is resolved as an id: a tag named like
+  // it must not supply the "before" image.
+  const single = (over: Partial<Extract<DiffTarget, { kind: 'single' }>> = {}): DiffTarget =>
+    ({ kind: 'single', commitId: '0123456789ab', changeId: 'kxyzwvutsrqp', isWorkingCopy: false, immutable: false, ...over })
+  it('one checked revision: roots of that id, as an id', () => {
+    expect(imageBaseRevision({ kind: 'multi', revset: multiRevset(['0123456789ab']), commitIds: ['0123456789ab'] }))
+      .toEqual({ rev: 'roots(commit_id(0123456789ab))-' })
+  })
+  it('several checked: roots of the connected range', () => {
+    const ids = ['0123456789ab', 'abcdef012345']
+    expect(imageBaseRevision({ kind: 'multi', revset: multiRevset(ids), commitIds: ids }))
+      .toEqual({ rev: 'roots(connected(commit_id(0123456789ab)|commit_id(abcdef012345)))-' })
+  })
+  it('single: the one parent (sent bare; the backend pins it), else the child-keyed revset, else a note', () => {
+    expect(imageBaseRevision(single({ parentIds: ['fedcba987654'] }))).toEqual({ rev: 'fedcba987654' })
+    expect(imageBaseRevision(single())).toEqual({ rev: 'commit_id(0123456789ab)-' })
+    expect(imageBaseRevision(single({ parentIds: ['a', 'b'] }))).toEqual({ note: 'merge commit — no single previous version' })
+    expect(imageBaseRevision(single({ parentIds: [] }))).toEqual({})
+    expect(imageBaseRevision(undefined)).toEqual({})
+  })
+})
+
 describe('multiRevset', () => {
-  it('returns bare ID for single revision', () => {
-    expect(multiRevset(['abc'])).toBe('abc')
+  it('returns bare ID for single revision (the single target\'s cache key)', () => {
+    expect(multiRevset(['0123456789ab'])).toBe('0123456789ab')
   })
   it('wraps multiple in connected() — sorted for stable cache keys', () => {
     expect(multiRevset(['abc', 'def', '012'])).toBe('connected(commit_id(012)|commit_id(abc)|commit_id(def))')

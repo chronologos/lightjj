@@ -1695,6 +1695,9 @@ describe('App unsaved edits', () => {
     // The repo's revset resolution: every spelling below names one revision.
     const NAMES: Record<string, LogEntry> = {
       cmi: mid, cmid0000: mid, kmid: mid, km: mid, '"feat"': mid, '@': wc, cw: wc, ctr: trunk,
+      // mid's 12-character commit id, which a same-named tag on trunk shadows
+      // when it is resolved bare; the backend pins it, so the action means mid.
+      'exactly(commit_id(c0ffee000012), 1)': mid, c0ffee000012: trunk,
     }
     function resolveLike(revset: string | undefined): Promise<LogEntry[]> {
       if (revset === undefined) return Promise.resolve(f.revisions)
@@ -1736,6 +1739,15 @@ describe('App unsaved edits', () => {
       await sleep(30)
       expect(writes()).toEqual([])
       expect(qs('.message-bar.kind-success')).toBeNull()
+    })
+
+    it('a 12-character id is looked up as the id, as the action will send it — not as a same-named tag', async () => {
+      await enterOn('1', 'S')
+      await typeDest('c0ffee000012')
+      await waitFor(() => modeBadge() === null)
+      expect(qs('.message-bar.kind-warning')?.textContent).toContain('Cannot squash into source revision')
+      await sleep(30)
+      expect(writes()).toEqual([])
     })
 
     it('squash of the working copy into `@` ends the mode and runs nothing', async () => {

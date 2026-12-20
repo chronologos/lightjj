@@ -110,7 +110,9 @@ lightjj api POST /tab/0/api/navigate '{"revset":""}'
 
 # If selecting a commit that may be outside the current view, set revset and
 # change_id together. The frontend applies the revset first, then selects.
-lightjj api POST /tab/0/api/navigate '{"revset":"xyzabc | present(@) | trunk()","change_id":"xyzabc"}'
+# Inside a revset, write an id as change_id(…) / commit_id(…): a bare id is a
+# name, and a tag or bookmark called the same wins over it.
+lightjj api POST /tab/0/api/navigate '{"revset":"change_id(wqnwkozp) | present(@) | trunk()","change_id":"wqnwkozp"}'
 ```
 
 The revset is applied exactly as if the user typed it: their multi-check
@@ -136,8 +138,12 @@ Prefer narrow revsets for user-facing cleanup work:
 
 - `trunk()..@` — current working-copy stack relative to trunk.
 - `mutable()` — local mutable heads and workspace work.
-- `<change_id> | present(@) | trunk()` — a target change with enough working
-  context for focused review.
+- `change_id(<change_id>) | present(@) | trunk()` — a target change with
+  enough working context for focused review.
+
+A `revision=` parameter is a revset too, but there a value of 12+ id
+characters (`k`–`z`, or hex) is read as that id. To name a bookmark or tag
+spelled like that, quote it: `revision="deadbeefcafe12"`.
 
 ## Review loop
 
