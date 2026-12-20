@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -125,10 +126,13 @@ func (r *SSHRunner) RunRaw(ctx context.Context, argv []string) ([]byte, error) {
 	return r.local.Run(ctx, r.sshArgv(r.rawScript(argv)))
 }
 
-// writeFileScript is the remote half of WriteFile: sh points its own stdout
-// at the file, then runs cat, which copies stdin there. relPath is
+// writeFileScript is the remote half of WriteFile. It makes on the remote the
+// checks LocalRunner's checkWriteTarget makes, with the POSIX tools there
+// (writeFileCheck), and, from the file's resolved directory, points sh's own
+// stdout at the file and runs cat, which copies stdin there. The paths are
 // single-quoted: no ~/$VAR expansion, so a file literally named `$HOME`
-// writes as-is under RepoPath.
+// writes as-is under RepoPath. "./" keeps cd from searching CDPATH, and a
+// name from reading as an option or operator.
 //
 // filepath.ToSlash: the handler passes validateRepoRelativePath output,
 // which goes through filepath.Clean → OS-native separators. On a Windows
@@ -136,14 +140,101 @@ func (r *SSHRunner) RunRaw(ctx context.Context, argv []string) ([]byte, error) {
 // POSIX remote writes a literal backslash-in-name file at repo root. Same
 // pattern as open.go:127 for the remote-editor substitution path.
 func (r *SSHRunner) writeFileScript(relPath string) string {
-	return "cd -- " + posixQuote(r.RepoPath) + " && exec > " + posixQuote(filepath.ToSlash(relPath)) + " && set -- cat"
+	dir, name := path.Split(filepath.ToSlash(relPath))
+	return "lightjj_repo=" + posixQuote(r.RepoPath) +
+		" lightjj_dir=" + posixQuote("./"+dir) +
+		" lightjj_file=" + posixQuote("./"+name) + "\n" +
+		writeFileCheck +
+		`exec >"$lightjj_file" && set -- cat`
 }
 
-// WriteFile pipes content through `cat` into <relPath> on the remote host, cwd
-// set to RepoPath. relPath MUST be pre-validated (lexical: no `..`/`.jj`/abs/null) —
-// quoting prevents injection but doesn't reject traversal. Symlink-escape
-// is omitted: SSH mode already grants remote shell; a tracked symlink has the
-// same threat model as any other remote filesystem op the user could run.
+// writeFileCheck refuses the write unless it lands in a working-copy file
+// under the repository, as checkWriteTarget does in local mode:
+//
+//   - The file's directory is resolved (cd -P, pwd -P) and must lie inside
+//     the resolved repository, or the write escapes it.
+//   - No directory between the two, nor the file itself, may be its parent's
+//     .git or .jj, compared by identity (test -ef: device and inode), as
+//     local mode compares them. A file that doesn't exist yet is created
+//     empty (set -C, which opens it O_EXCL) so the check sees the entry the
+//     file system really made, and removed again if refused.
+//   - The file may not be a symlink.
+//
+// The walk names each directory from the file's own, the shell's working
+// directory by then (., ./.., ./../.., …), so the paths it looks at stay
+// short however deep the repository lies. It fails closed: an entry it
+// compares that it can't look at, a .git or .jj that is a symlink it can't
+// follow, a comparison that errs, a repository path pwd -P won't print, or
+// a remote whose test has no -ef (posh's builtin; the test utility on the
+// PATH then stands in) refuses the write. It writes nothing to stdout,
+// which the caller ignores, and its errors go to stderr, which becomes the
+// error WriteFile returns. sh reads it in the C locale (see remoteCommand),
+// so each ? in a pattern is one byte; "$(pwd -P && echo .)" then cutting the
+// two bytes "\n." keeps a name's own trailing newlines. No pattern holds a
+// quoted expansion that can be empty: bash 5.2 matches nothing with one
+// (`case /a in ""/*)`), which would refuse every write in a repository at /.
+const writeFileCheck = `lightjj_fail() { printf '%s\n' "$1" >&2; exit 1; }
+lightjj_store() {
+lightjj_why='cannot check where the file lands'
+[ -e "$1" ] || return 0
+for lightjj_s in .git .jj; do
+lightjj_why="cannot check for $lightjj_s"
+lightjj_p=${2%/}/$lightjj_s
+if [ -e "$lightjj_p" ]; then
+lightjj_same "$1" "$lightjj_p"
+case $? in
+0) lightjj_why="cannot write to a repository's $lightjj_s"; return 0 ;;
+1) ;;
+*) return 0 ;;
+esac
+elif [ -L "$lightjj_p" ]; then
+return 0
+fi
+done
+return 1
+}
+cd -P -- "$lightjj_repo" 2>/dev/null && lightjj_root=$(pwd -P && echo .) || lightjj_fail 'cannot resolve repository path'
+cd -P -- "$lightjj_dir" 2>/dev/null && lightjj_parent=$(pwd -P && echo .) || lightjj_fail 'parent directory does not exist'
+lightjj_root=${lightjj_root%??} lightjj_parent=${lightjj_parent%??}
+case $lightjj_root in
+/*) ;;
+*) lightjj_fail 'cannot resolve repository path' ;;
+esac
+lightjj_pre=${lightjj_root%/}/
+case $lightjj_parent in
+"$lightjj_root") lightjj_rel= ;;
+"$lightjj_pre"*) lightjj_rel=/${lightjj_parent#"$lightjj_pre"} ;;
+*) lightjj_fail 'path escapes repository' ;;
+esac
+if test . -ef . 2>/dev/null; then
+lightjj_same() { test "$1" -ef "$2"; }
+elif env test . -ef . 2>/dev/null; then
+lightjj_same() { env test "$1" -ef "$2"; }
+else
+lightjj_fail 'cannot compare file identities'
+fi
+lightjj_d=.
+while [ -n "$lightjj_rel" ]; do
+if lightjj_store "$lightjj_d" "$lightjj_d/.."; then lightjj_fail "$lightjj_why"; fi
+lightjj_d=$lightjj_d/..
+lightjj_rel=${lightjj_rel%/*}
+done
+[ ! -L "$lightjj_file" ] || lightjj_fail 'cannot write to symlink'
+lightjj_new=
+if [ ! -e "$lightjj_file" ]; then
+(set -C; : >"$lightjj_file") && lightjj_new=1
+[ -e "$lightjj_file" ] || exit 1
+fi
+if lightjj_store "$lightjj_file" .; then
+[ -z "$lightjj_new" ] || rm -f -- "$lightjj_file" || lightjj_why="$lightjj_why; the empty file it created is still there"
+lightjj_fail "$lightjj_why"
+fi
+`
+
+// WriteFile pipes content through `cat` into <relPath> on the remote host,
+// after the remote has checked where the write really lands (writeFileCheck,
+// the same rules as LocalRunner's). relPath MUST be pre-validated (lexical:
+// no `..`/`.jj`/abs/null).
 func (r *SSHRunner) WriteFile(ctx context.Context, relPath string, content []byte) error {
 	if err := r.checkShell(ctx); err != nil {
 		return err

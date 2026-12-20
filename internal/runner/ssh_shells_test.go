@@ -286,7 +286,12 @@ func exercise(t *testing.T, rm *remote) {
 	assert.Equal(t, rm.repo, ds[0].cwd)
 	assert.Equal(t, raw[1:], ds[0].args)
 
-	// WriteFile: the content arrives through stdin, under a hostile name.
+	// WriteFile: the content arrives through stdin, under a hostile name,
+	// once the remote has checked where it lands (ssh_write_test.go), here
+	// beside a repository's stores.
+	for _, store := range []string{".git", ".jj"} {
+		require.NoError(t, os.MkdirAll(filepath.Join(rm.repo, store), 0o755))
+	}
 	name := "f 'it''s' \\ $HOME \"q\" !x ü\n.txt"
 	content := make([]byte, 256)
 	for i := range content {
@@ -296,6 +301,12 @@ func exercise(t *testing.T, rm *remote) {
 	got, err := os.ReadFile(filepath.Join(rm.repo, name))
 	require.NoError(t, err)
 	assert.Equal(t, content, got)
+	require.NoError(t, os.Symlink(".git", filepath.Join(rm.repo, "g")))
+	err = r.WriteFile(ctx, "g/x", content)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot write to a repository's .git")
+	_, err = os.Lstat(filepath.Join(rm.repo, ".git", "x"))
+	assert.True(t, errors.Is(err, os.ErrNotExist), "nothing may be written in .git")
 
 	// ResolveWorkspaceRoot: ~/ is the remote home, the rest literal. Its
 	// first jj runs inside the script (see resolveRootScript), so only the
