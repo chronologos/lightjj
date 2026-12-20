@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -273,6 +274,28 @@ func QuoteSymbol(s string) string {
 	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
 }
 
+// IsBareSymbol reports whether jj reads s, unquoted, as one plain symbol:
+// parts of letters, digits, marks, `_` and `/`, joined by single `.`, `-` or
+// `+` (jj's identifier; BARE in revset-complete.ts). Anything else is quoted
+// or an expression (`a|b`, `(x)`). Go has no XID_Continue table, so the parts
+// use the letter/digit/mark categories; a non-ASCII rune they misjudge can only
+// make jj fail to parse the name, never read it as an operator — those are ASCII.
+func IsBareSymbol(s string) bool {
+	part := false // inside a part: a separator may follow
+	for _, r := range s {
+		switch {
+		case r == '_' || r == '/' || unicode.IsLetter(r) || unicode.IsDigit(r) ||
+			unicode.In(r, unicode.Mn, unicode.Mc, unicode.Nl, unicode.Pc):
+			part = true
+		case (r == '.' || r == '-' || r == '+') && part:
+			part = false
+		default:
+			return false
+		}
+	}
+	return part
+}
+
 // BookmarkSet: `bookmark set` creates by literal name (no globs), but still parses
 // the argument as a symbol, so it is quoted too.
 func BookmarkSet(revision string, name string) CommandArgs {
@@ -318,10 +341,12 @@ func BookmarkForget(name string) CommandArgs {
 	return []string{"bookmark", "forget", exactName(name)}
 }
 
+// BookmarkTrack: --remote is a string pattern too, like the name — a remote
+// called `a|b` would otherwise select remotes a and b — so it is exact-quoted.
 func BookmarkTrack(name string, remote string) CommandArgs {
 	args := []string{"bookmark", "track", exactName(name)}
 	if remote != "" {
-		args = append(args, "--remote", remote)
+		args = append(args, "--remote", exactName(remote))
 	}
 	return args
 }
@@ -329,7 +354,7 @@ func BookmarkTrack(name string, remote string) CommandArgs {
 func BookmarkUntrack(name string, remote string) CommandArgs {
 	args := []string{"bookmark", "untrack", exactName(name)}
 	if remote != "" {
-		args = append(args, "--remote", remote)
+		args = append(args, "--remote", exactName(remote)) // see BookmarkTrack
 	}
 	return args
 }
