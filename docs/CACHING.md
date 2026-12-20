@@ -234,9 +234,9 @@ Per sync, the staleness comparison is
   null (api.ts treats the first observed op-id as the baseline and only fires
   `onStale` on *changes*).
 - **`attempted`** (non-reactive on purpose) — one auto attempt per op-id, so a
-  persistently failing fetch doesn't retry-loop, and the macrotask-deferred
-  re-check can skip the duplicate when a post-mutation flow already called
-  `refresh()` explicitly.
+  persistently failing fetch doesn't retry-loop, and the deferred re-check
+  (a macrotask later, or when the throttle window ends) can skip the
+  duplicate when a post-mutation flow already called `refresh()` explicitly.
 
 The auto-refresh `$effect` is suppressed by the gate
 (`loading || mutating || anyModalOpen || inlineMode`) and the `enabled`
