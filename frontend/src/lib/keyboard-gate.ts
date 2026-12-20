@@ -55,8 +55,8 @@ export type ActiveView = 'log' | 'branches' | 'merge' | 'doc'
  *  whose key types a letter with a diacritic and AltGr the plain letter.
  *  No rule gives those back without reopening AltGr+P, because the events
  *  are identical: Lithuanian AltGr+1 types `1`, German AltGr+1 on Windows
- *  types nothing and falls back to `1`; Hausa AltGr+D types `d` exactly as
- *  German AltGr+P falls back to `p`, same `code` too (and on AZERTY a
+ *  types nothing and falls back to `1`; Hausa AltGr+D types `d`, German
+ *  AltGr+D falls back to `d`, same `code` too (and on AZERTY a
  *  fallback's `code` doesn't even match: Windows French AltGr+A arrives as
  *  `a` on KeyQ). Exempting digits alone isn't safe either — GitModal's 1–9
  *  push a bookmark at once.
