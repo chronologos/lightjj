@@ -1,0 +1,2 @@
+go test fuzz v1
+string("{\"name\":\"default\",\"change_id\":\"vlktuzvontly\",\"commit_id\":\"184f80cddc05\",\"current\":true,\"path\":\"/tmp/TestGenCorpus404130948/001\"}\n{\"name\":\"my ws\",\"change_id\":\"tmskxxqvrsrq\",\"commit_id\":\"e2ec7b917bde\",\"current\":false,\"path\":\"/tmp/TestGenCorpus404130948/002/ws\"}\n")

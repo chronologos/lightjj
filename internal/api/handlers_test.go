@@ -73,9 +73,18 @@ func TestOpIdHeader(t *testing.T) {
 	assert.Equal(t, "abc123", w.Header().Get("X-JJ-Op-Id"))
 }
 
+// wsRow is one line of WorkspaceList output.
+func wsRow(name, changeId, commitId string, current bool, path string) string {
+	b, err := json.Marshal(jj.Workspace{Name: name, ChangeId: changeId, CommitId: commitId, Current: current, Path: path})
+	if err != nil {
+		panic(err)
+	}
+	return string(b) + "\n"
+}
+
 func TestHandleLog(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
-	graphOutput := "@  _PREFIX:abc_PREFIX:xyz_PREFIX:false\x1fabcdefgh\x1fxyz12345\x1fmy commit\x1f\x1f\x1fmain\n"
+	graphOutput := "@  " + jj.JJUIPrefix + `{"change_shortest":"abc","commit_shortest":"xyz","change_id":"abcdefgh","commit_id":"xyz12345","current_working_copy":true,"description":"my commit","local_bookmarks":[{"name":"main","synced":true}]}` + "\n"
 	runner.Expect(jj.LogGraph("@", 500)).SetOutput([]byte(graphOutput))
 	defer runner.Verify()
 
@@ -112,7 +121,7 @@ func TestHandleLog_Empty(t *testing.T) {
 
 func TestHandleBookmarks(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
-	runner.Expect(jj.BookmarkListAll()).SetOutput([]byte("main\x1f.\x1ffalse\x1ffalse\x1fabc\x1fabc\x1f0\x1f0\x1ftrue\x1fdesc\x1fAda Lovelace\x1fada@example.com\x1f1780000000\x1ftrue"))
+	runner.Expect(jj.BookmarkListAll()).SetOutput([]byte(`{"name":"main","remote":null,"tracked":false,"conflict":false,"commit_id":"abc","added_targets":["abc"],"ahead":0,"behind":0,"synced":true,"description":"desc","author_name":"Ada Lovelace","author_email":"ada@example.com","commit_ts":1780000000,"mine":true}` + "\n"))
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -149,7 +158,7 @@ func TestHandleDiff(t *testing.T) {
 
 func TestHandleRevisionMeta_CacheControl(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
-	runner.Allow(jj.RevisionMeta("abc")).SetOutput([]byte("msg\x1C\x1E\x1D"))
+	runner.Allow(jj.RevisionMeta("abc")).SetOutput([]byte(`{"description":"msg","files":[],"conflicts":[]}` + "\n"))
 	srv := newTestServer(runner)
 	srv.cachedOp = "op123" // seed so we can assert suppression
 
@@ -678,9 +687,7 @@ func TestHandleWorkspaceForget_OpenTabConflict(t *testing.T) {
 	// that tab (its Server points at an untracked dir; every request 500s and
 	// the broken tab is restored on every launch) → 409, mutation never runs.
 	runner := testutil.NewMockRunner(t)
-	runner.Expect(jj.WorkspaceList()).SetOutput([]byte(
-		"feat\x1Fxx\x1Fyy\x1Ffalse\x1F/home/u/repo-feat\n" +
-			"default\x1Fzz\x1Fww\x1Ftrue\x1F/home/u/repo\n"))
+	runner.Expect(jj.WorkspaceList()).SetOutput([]byte(wsRow("feat", "xx", "yy", false, "/home/u/repo-feat") + wsRow("default", "zz", "ww", true, "/home/u/repo")))
 	// No Expect for jj.WorkspaceForget — MockRunner fails the test if it runs.
 	defer runner.Verify()
 
@@ -697,9 +704,7 @@ func TestHandleWorkspaceUpdateStaleOther(t *testing.T) {
 	// Resolves the named sibling's path from the workspace list, then runs
 	// update-stale scoped to it via RunRaw (jj -R <path>).
 	runner := testutil.NewMockRunner(t)
-	runner.Expect(jj.WorkspaceList()).SetOutput([]byte(
-		"feat\x1Fxx\x1Fyy\x1Ffalse\x1F/home/u/repo-feat\n" +
-			"default\x1Fzz\x1Fww\x1Ftrue\x1F/home/u/repo\n"))
+	runner.Expect(jj.WorkspaceList()).SetOutput([]byte(wsRow("feat", "xx", "yy", false, "/home/u/repo-feat") + wsRow("default", "zz", "ww", true, "/home/u/repo")))
 	runner.Expect(append([]string{"jj"}, jj.WorkspaceUpdateStaleAt("/home/u/repo-feat")...)).SetOutput([]byte(""))
 	defer runner.Verify()
 
@@ -722,8 +727,7 @@ func TestHandleWorkspaceUpdateStaleOther_UnknownPath(t *testing.T) {
 	// Workspace exists in the list but jj doesn't know its path → 422, update-stale never runs.
 	runner := testutil.NewMockRunner(t)
 	runner.Expect(jj.WorkspaceList()).SetOutput([]byte(
-		"feat\x1Fxx\x1Fyy\x1Ffalse\x1F<Error: Workspace has no recorded path: feat>\n" +
-			"default\x1Fzz\x1Fww\x1Ftrue\x1F/home/u/repo\n"))
+		`{"name":"feat","change_id":"xx","commit_id":"yy","current":false,"path":<Error: Workspace has no recorded path: feat>}` + "\n" + wsRow("default", "zz", "ww", true, "/home/u/repo")))
 	defer runner.Verify() // no WorkspaceUpdateStaleAt
 	srv := newTestServer(runner)
 	w := httptest.NewRecorder()
@@ -734,9 +738,7 @@ func TestHandleWorkspaceUpdateStaleOther_UnknownPath(t *testing.T) {
 func TestHandleWorkspaceForget_NonTabWorkspace(t *testing.T) {
 	// Workspace exists but no open tab is viewing it → forget proceeds.
 	runner := testutil.NewMockRunner(t)
-	runner.Expect(jj.WorkspaceList()).SetOutput([]byte(
-		"feat\x1Fxx\x1Fyy\x1Ffalse\x1F/home/u/repo-feat\n" +
-			"default\x1Fzz\x1Fww\x1Ftrue\x1F/home/u/repo\n"))
+	runner.Expect(jj.WorkspaceList()).SetOutput([]byte(wsRow("feat", "xx", "yy", false, "/home/u/repo-feat") + wsRow("default", "zz", "ww", true, "/home/u/repo")))
 	runner.Expect(jj.WorkspaceForget("feat")).SetOutput([]byte(""))
 	defer runner.Verify()
 
@@ -752,7 +754,7 @@ func TestHandleWorkspaceForget_UnknownPathAllowed(t *testing.T) {
 	// jj doesn't know the workspace's path → can't guard → forget proceeds.
 	runner := testutil.NewMockRunner(t)
 	runner.Expect(jj.WorkspaceList()).SetOutput([]byte(
-		"feat\x1Fxx\x1Fyy\x1Ffalse\x1F<Error: Workspace has no recorded path: feat>\ndefault\x1Fzz\x1Fww\x1Ftrue\x1F\n"))
+		`{"name":"feat","change_id":"xx","commit_id":"yy","current":false,"path":<Error: Workspace has no recorded path: feat>}` + "\n" + wsRow("default", "zz", "ww", true, "")))
 	runner.Expect(jj.WorkspaceForget("feat")).SetOutput([]byte(""))
 	defer runner.Verify()
 
@@ -772,8 +774,7 @@ func TestHandleWorkspaceForget_TabRootNormalization(t *testing.T) {
 	require.NoError(t, err)
 
 	runner := testutil.NewMockRunner(t)
-	runner.Expect(jj.WorkspaceList()).SetOutput([]byte(
-		"feat\x1Fxx\x1Fyy\x1Ffalse\x1F" + wsDir + "\n"))
+	runner.Expect(jj.WorkspaceList()).SetOutput([]byte(wsRow("feat", "xx", "yy", false, wsDir)))
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -1008,8 +1009,8 @@ func TestHandleDivergence(t *testing.T) {
 	// behavior is covered in jj/divergence_test.go; this just checks the
 	// handler wires Run→Parse→JSON without mangling.
 	runner.Expect(jj.Divergence()).SetOutput([]byte(
-		"X\x1Fabc\x1F1\x1Fp1\x1Fpc1\x1F1\x1F\x1Fv0\x1F\x1F\n" +
-			"X\x1Fdef\x1F1\x1Fp2\x1Fpc1\x1F\x1F\x1Fv1\x1F\x1F\n"))
+		`{"change_id":"X","commit_id":"abc","divergent":true,"parent_commit_ids":["p1"],"parent_change_ids":["pc1"],"wc_reachable":true,"bookmarks":[],"description":"v0","empty":false,"is_working_copy":false}` + "\n" +
+			`{"change_id":"X","commit_id":"def","divergent":true,"parent_commit_ids":["p2"],"parent_change_ids":["pc1"],"wc_reachable":false,"bookmarks":[],"description":"v1","empty":false,"is_working_copy":false}` + "\n"))
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -1048,8 +1049,8 @@ func TestHandleDivergence_Empty(t *testing.T) {
 func TestHandleStaleImmutable(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
 	runner.Expect(jj.StaleImmutable()).SetOutput([]byte(
-		"abc\x1F1110000000000000000000000000000000000000\x1F\x1F\x1F1\x1Ffeat A\n" +
-			"abc\x1F2220000000000000000000000000000000000000\x1Fmain\x1Fmain@origin\x1F\x1Ffeat A\n",
+		`{"change_id":"abc","commit_id":"1110000000000000000000000000000000000000","local_bookmarks":[],"remote_bookmarks":[],"is_head":true,"description":"feat A"}` + "\n" +
+			`{"change_id":"abc","commit_id":"2220000000000000000000000000000000000000","local_bookmarks":["main"],"remote_bookmarks":["main@origin"],"is_head":false,"description":"feat A"}` + "\n",
 	))
 	defer runner.Verify()
 
@@ -1082,7 +1083,7 @@ func TestHandleStaleImmutable_Empty(t *testing.T) {
 func TestHandleFiles(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
 	runner.Expect(jj.FilesTemplate("abc")).SetOutput(
-		[]byte("M\x1Fsrc/main.go\x1F7\x1F3\nA\x1Fnew.go\x1F5\x1F0\x1E\x1D"))
+		[]byte(`{"files":[{"status":"M","path":"src/main.go","added":7,"removed":3},{"status":"A","path":"new.go","added":5,"removed":0}],"conflicts":[]}` + "\n"))
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -1115,7 +1116,7 @@ func TestHandleFiles_MissingRevision(t *testing.T) {
 
 func TestHandleFiles_Empty(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
-	runner.Expect(jj.FilesTemplate("abc")).SetOutput([]byte("\x1E\x1D"))
+	runner.Expect(jj.FilesTemplate("abc")).SetOutput([]byte(`{"files":[],"conflicts":[]}` + "\n"))
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -1132,7 +1133,7 @@ func TestHandleFiles_Empty(t *testing.T) {
 func TestHandleConflicts(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
 	runner.Expect(jj.ConflictList("")).SetOutput([]byte(
-		"abc12345\x1Ewlykovwr\x1Erebase\x1Esrc/a.go\x1F2\x1D"))
+		`{"commit_id":"abc12345","change_id":"wlykovwr","description":"rebase","files":[{"path":"src/a.go","sides":2}]}` + "\n"))
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -1209,7 +1210,7 @@ func TestHandleRevisionMeta_Errors(t *testing.T) {
 
 func TestHandleRevisionMeta(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
-	runner.Expect(jj.RevisionMeta("abc")).SetOutput([]byte("Fix the thing\n\x1CM\x1Fsrc/main.go\x1F2\x1F1\x1E\x1D"))
+	runner.Expect(jj.RevisionMeta("abc")).SetOutput([]byte(`{"description":"Fix the thing\n","files":[{"status":"M","path":"src/main.go","added":2,"removed":1}],"conflicts":[]}` + "\n"))
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -1555,8 +1556,8 @@ func TestHandleOpLog(t *testing.T) {
 func TestHandleEvolog(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
 	runner.Expect(jj.Evolog("abc")).SetOutput([]byte(
-		"d00e01ea\x1f2026-02-27 15:03\x1fsnapshot working copy\x1f3e061968\x1fdiff --git a/x b/x\n\x1e" +
-			"3e061968\x1f2026-02-27 15:01\x1fnew empty commit\x1f\x1f\x1e"))
+		`{"commit_id":"d00e01ea","time":"2026-02-27 15:03","operation":"snapshot working copy","predecessor_ids":["3e061968"],"diff":"diff --git a/x b/x\n"}` + "\n" +
+			`{"commit_id":"3e061968","time":"2026-02-27 15:01","operation":"new empty commit","predecessor_ids":[],"diff":""}` + "\n"))
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -2051,7 +2052,7 @@ func TestHandleCommit_RunnerError(t *testing.T) {
 
 func TestHandleBookmarks_WithRevset(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
-	runner.Expect(jj.BookmarkList("main")).SetOutput([]byte("main\x1f.\x1ffalse\x1ffalse\x1fabc\x1fabc\x1f0\x1f0\x1ftrue\x1fdesc\x1f2 days ago"))
+	runner.Expect(jj.BookmarkList("main")).SetOutput([]byte(`{"name":"main","remote":null,"tracked":false,"conflict":false,"commit_id":"abc","added_targets":["abc"],"ahead":0,"behind":0,"synced":true,"description":"desc","author_name":"","author_email":"","commit_ts":0,"mine":false}` + "\n"))
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -2153,7 +2154,7 @@ func TestHandleOpShow_InvalidId(t *testing.T) {
 
 func TestHandleWorkspaces(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
-	runner.Expect(jj.WorkspaceList()).SetOutput([]byte("base2\x1Fskpssuxl\x1Fa14ce848\x1Ffalse\x1F/home/u/repo-b2\ndefault\x1Fqqqqpqpq\x1Fbbbbbbbb\x1Ftrue\x1F/home/u/repo\n"))
+	runner.Expect(jj.WorkspaceList()).SetOutput([]byte(wsRow("base2", "skpssuxl", "a14ce848", false, "/home/u/repo-b2") + wsRow("default", "qqqqpqpq", "bbbbbbbb", true, "/home/u/repo")))
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -2179,8 +2180,7 @@ func TestHandleWorkspaces_SSHTiebreak(t *testing.T) {
 	// Collision: BOTH workspaces report Current=true (same @). Template
 	// paths + RepoPath (SSH-mode signal) break the tie.
 	runner.Expect(jj.WorkspaceList()).SetOutput([]byte(
-		"base2\x1Fxx\x1Fyy\x1Ftrue\x1F/home/u/repo-b2\n" +
-			"default\x1Fxx\x1Fyy\x1Ftrue\x1F/home/u/repo\n"))
+		wsRow("base2", "xx", "yy", true, "/home/u/repo-b2") + wsRow("default", "xx", "yy", true, "/home/u/repo")))
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -2548,7 +2548,7 @@ func TestHandleResolve_RunnerError(t *testing.T) {
 func TestHandleFiles_WithConflicts(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
 	runner.Expect(jj.FilesTemplate("abc")).SetOutput(
-		[]byte("M\x1Fsrc/main.go\x1F7\x1F3\nM\x1Fconflict.go\x1F5\x1F0\x1Econflict.go\x1F2\x1D"))
+		[]byte(`{"files":[{"status":"M","path":"src/main.go","added":7,"removed":3},{"status":"M","path":"conflict.go","added":5,"removed":0}],"conflicts":[{"path":"conflict.go","sides":2}]}` + "\n"))
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -2569,7 +2569,7 @@ func TestHandleFiles_WithConflicts(t *testing.T) {
 func TestHandleFiles_WithConflictOnlyFile(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
 	runner.Expect(jj.FilesTemplate("abc")).SetOutput(
-		[]byte("M\x1Fsrc/main.go\x1F5\x1F0\x1Ephantom.go\x1F2\x1D"))
+		[]byte(`{"files":[{"status":"M","path":"src/main.go","added":5,"removed":0}],"conflicts":[{"path":"phantom.go","sides":2}]}` + "\n"))
 	defer runner.Verify()
 
 	srv := newTestServer(runner)

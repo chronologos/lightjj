@@ -1,6 +1,7 @@
 package jj
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
@@ -23,27 +24,20 @@ func TestLogGraph(t *testing.T) {
 	// Snapshot loop handles WC snapshots; log must not redundantly snapshot
 	// (saves ~485ms/call and avoids WC lock contention with the snapshot loop).
 	assert.Contains(t, args, "--ignore-working-copy")
-	// Template must use \x1F field separator (not tabs, which appear in descriptions)
 	joined := strings.Join(args, " ")
 	assert.Contains(t, joined, "-T ")
-	assert.Contains(t, joined, `\x1F`)
 	assert.Contains(t, joined, JJUIPrefix)
-	assert.Contains(t, joined, "divergent")
-	assert.Contains(t, joined, "empty")
-	// Outside separate() — explicit concat so empty email doesn't shift positions.
-	assert.Contains(t, joined, "stringify(mine)")
-	assert.Contains(t, joined, "author.email()")
-	// self.hidden() marker — REQUIRED so revset-resurrected hidden commits
-	// (normal `○` glyph, glyph inference misses them) are flagged; without it two
-	// rows can share a change_id with hidden=false → duplicate frontend each-keys.
-	// Explicit '++ _PREFIX: ++' concat, NOT separate().
-	assert.Contains(t, joined, "stringify(self.hidden())")
-	assert.Contains(t, joined, "parents")
-	// local_bookmarks + remote_bookmarks concatenated — `bookmarks` alone
+	// Free text goes through json(), so no byte in it can shift a field.
+	assert.Contains(t, joined, "json(author.email())")
+	assert.Contains(t, joined, "json(description.first_line())")
+	// self.hidden() — REQUIRED so revset-resurrected hidden commits (normal
+	// `○` glyph, glyph inference misses them) are flagged; without it two rows
+	// can share a change_id with hidden=false → duplicate frontend each-keys.
+	assert.Contains(t, joined, "json(self.hidden())")
+	// local_bookmarks + remote_bookmarks separately — `bookmarks` alone
 	// collapses tracked-and-synced remotes into the local form.
 	assert.Contains(t, joined, "local_bookmarks.map")
 	assert.Contains(t, joined, "remote_bookmarks.map")
-	assert.Contains(t, joined, `\x1E`) // name/remote separator (git-ref-safe)
 }
 
 func TestLogGraph_NoRevset(t *testing.T) {
@@ -375,9 +369,7 @@ func TestFilesTemplate(t *testing.T) {
 	assert.Contains(t, joined, "lines_removed()")
 	assert.Contains(t, joined, "conflicted_files")
 	assert.Contains(t, joined, "conflict_side_count()")
-	assert.Contains(t, joined, `\x1F`)
-	assert.Contains(t, joined, `\x1E`)
-	assert.Contains(t, joined, `\x1D`)
+	assert.Contains(t, joined, "json(f.path())")
 }
 
 func TestParseFilesTemplate(t *testing.T) {
@@ -388,7 +380,7 @@ func TestParseFilesTemplate(t *testing.T) {
 	}{
 		{
 			name:  "files only, no conflicts",
-			input: "M\x1Fsrc/main.go\x1F7\x1F3\nA\x1Fnew.go\x1F5\x1F0\x1E\x1D",
+			input: `{"files":[{"status":"M","path":"src/main.go","added":7,"removed":3},{"status":"A","path":"new.go","added":5,"removed":0}],"conflicts":[]}` + "\n",
 			want: []FileChange{
 				{Type: "M", Path: "src/main.go", Additions: 7, Deletions: 3},
 				{Type: "A", Path: "new.go", Additions: 5, Deletions: 0},
@@ -396,7 +388,7 @@ func TestParseFilesTemplate(t *testing.T) {
 		},
 		{
 			name:  "file with conflict flag set",
-			input: "M\x1Fa.go\x1F2\x1F1\nM\x1Fb.go\x1F0\x1F0\x1Eb.go\x1F2\x1D",
+			input: `{"files":[{"status":"M","path":"a.go","added":2,"removed":1},{"status":"M","path":"b.go","added":0,"removed":0}],"conflicts":[{"path":"b.go","sides":2}]}`,
 			want: []FileChange{
 				{Type: "M", Path: "a.go", Additions: 2, Deletions: 1},
 				{Type: "M", Path: "b.go", Conflict: true, ConflictSides: 2},
@@ -406,7 +398,7 @@ func TestParseFilesTemplate(t *testing.T) {
 			// Merge commits can have conflicted files with no diff hunks.
 			// They must be appended (not dropped) so the UI can show them.
 			name:  "conflict-only file appended",
-			input: "M\x1Fa.go\x1F1\x1F0\x1Ephantom.go\x1F3\x1D",
+			input: `{"files":[{"status":"M","path":"a.go","added":1,"removed":0}],"conflicts":[{"path":"phantom.go","sides":3}]}`,
 			want: []FileChange{
 				{Type: "M", Path: "a.go", Additions: 1},
 				{Type: "M", Path: "phantom.go", Conflict: true, ConflictSides: 3},
@@ -417,7 +409,7 @@ func TestParseFilesTemplate(t *testing.T) {
 			// separate commits. byPath-keyed merge dedups so {#each} keys
 			// stay unique. Last-write-wins for ConflictSides.
 			name:  "duplicate conflict paths deduped (multi-commit)",
-			input: "\x1Efile.go\x1F2\x1D\x1Efile.go\x1F3\x1D",
+			input: `{"files":[],"conflicts":[{"path":"file.go","sides":2}]}` + "\n" + `{"files":[],"conflicts":[{"path":"file.go","sides":3}]}` + "\n",
 			want: []FileChange{
 				{Type: "M", Path: "file.go", Conflict: true, ConflictSides: 3},
 			},
@@ -428,32 +420,29 @@ func TestParseFilesTemplate(t *testing.T) {
 			// Stats are summed; Type from the first (newest) occurrence.
 			// Without this, duplicate FileChange entries break {#each} keys.
 			name:  "duplicate file paths (multi-rev) — stats summed",
-			input: "M\x1Fa.go\x1F3\x1F1\x1E\x1DA\x1Fa.go\x1F5\x1F0\x1E\x1D",
+			input: `{"files":[{"status":"M","path":"a.go","added":3,"removed":1}],"conflicts":[]}` + "\n" + `{"files":[{"status":"A","path":"a.go","added":5,"removed":0}],"conflicts":[]}` + "\n",
 			want: []FileChange{
 				{Type: "M", Path: "a.go", Additions: 8, Deletions: 1},
 			},
 		},
 		{
-			// Clean revision — both template sections empty but \x1E always present.
 			name:  "empty sections (clean revision)",
-			input: "\x1E\x1D",
+			input: `{"files":[],"conflicts":[]}` + "\n",
 			want:  []FileChange{},
 		},
 		{
 			// DiffStatEntry.path() returns the DESTINATION for renames — no
 			// brace expansion needed. Template output is already the dest path.
 			name:  "rename has destination path (no braces)",
-			input: "R\x1Fnew_name.go\x1F10\x1F0\x1E\x1D",
+			input: `{"files":[{"status":"R","path":"new_name.go","added":10,"removed":0}],"conflicts":[]}`,
 			want: []FileChange{
 				{Type: "R", Path: "new_name.go", Additions: 10},
 			},
 		},
 		{
-			// Multi-commit: each commit produces its own \x1D-terminated chunk.
-			// Without per-commit splitting, commit 2's files land in commit 1's
-			// conflict section and are misinterpreted.
+			// Multi-commit: each commit produces its own record.
 			name:  "multi-commit — files from all commits visible",
-			input: "M\x1Ffoo.go\x1F10\x1F5\x1E\x1DM\x1Fbar.go\x1F3\x1F1\x1E\x1D",
+			input: `{"files":[{"status":"M","path":"foo.go","added":10,"removed":5}],"conflicts":[]}` + "\n" + `{"files":[{"status":"M","path":"bar.go","added":3,"removed":1}],"conflicts":[]}` + "\n",
 			want: []FileChange{
 				{Type: "M", Path: "foo.go", Additions: 10, Deletions: 5},
 				{Type: "M", Path: "bar.go", Additions: 3, Deletions: 1},
@@ -462,7 +451,7 @@ func TestParseFilesTemplate(t *testing.T) {
 		{
 			// Multi-commit where one commit has conflicts and another doesn't.
 			name:  "multi-commit — conflicts correctly separated",
-			input: "M\x1Ffoo.go\x1F10\x1F5\x1Efoo.go\x1F2\x1DM\x1Fbar.go\x1F3\x1F1\x1E\x1D",
+			input: `{"files":[{"status":"M","path":"foo.go","added":10,"removed":5}],"conflicts":[{"path":"foo.go","sides":2}]}` + "\n" + `{"files":[{"status":"M","path":"bar.go","added":3,"removed":1}],"conflicts":[]}` + "\n",
 			want: []FileChange{
 				{Type: "M", Path: "foo.go", Additions: 10, Deletions: 5, Conflict: true, ConflictSides: 2},
 				{Type: "M", Path: "bar.go", Additions: 3, Deletions: 1},
@@ -617,11 +606,12 @@ func TestEvolog(t *testing.T) {
 }
 
 func TestParseEvolog(t *testing.T) {
-	// Diff text (5th field) contains newlines — \x1E record sep keeps it intact.
-	diffText := "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-old\n+new\n"
-	output := "d00e01ea653d\x1f2026-02-27 15:03:07\x1fsnapshot working copy\x1f3e06196802f1\x1f" + diffText + "\x1e" +
-		"3e06196802f1\x1f2026-02-27 15:03:01\x1fsnapshot working copy\x1fb2b7be97c389,abc123\x1f\x1e" +
-		"b48bc18a97e2\x1f2026-02-27 14:49:04\x1fnew empty commit\x1f\x1f\x1e"
+	// The diff holds newlines and, being file content, any other byte.
+	diffText := "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-old\x1e\n+new\x1f\n"
+	diffJSON, _ := json.Marshal(diffText)
+	output := `{"commit_id":"d00e01ea653d","time":"2026-02-27 15:03:07","operation":"snapshot working copy","predecessor_ids":["3e06196802f1"],"diff":` + string(diffJSON) + "}\n" +
+		`{"commit_id":"3e06196802f1","time":"2026-02-27 15:03:01","operation":"snapshot working copy","predecessor_ids":["b2b7be97c389","abc123"],"diff":""}` + "\n" +
+		`{"commit_id":"b48bc18a97e2","time":"2026-02-27 14:49:04","operation":"new empty commit","predecessor_ids":[],"diff":""}` + "\n"
 	entries := ParseEvolog(output)
 	assert.Len(t, entries, 3)
 	assert.Equal(t, "d00e01ea653d", entries[0].CommitId)
@@ -642,22 +632,25 @@ func TestParseEvolog_Empty(t *testing.T) {
 }
 
 func TestParseEvolog_Malformed(t *testing.T) {
-	entries := ParseEvolog("only\x1ftwo\x1ffields\x1e")
-	assert.Empty(t, entries)
+	entries := ParseEvolog("only\x1ftwo\x1ffields\x1e\n{\"commit_id\":\"\"}\n{\"commit_id\":\"abc\"}\n")
+	require.Len(t, entries, 1)
+	assert.Equal(t, []string{}, entries[0].PredecessorIds)
 }
 
 func TestWorkspaceList(t *testing.T) {
 	joined := strings.Join(WorkspaceList(), " ")
 	assert.True(t, strings.HasPrefix(joined, "workspace list "))
-	for _, want := range []string{"--ignore-working-copy", "-T", "name", "target.change_id()", "target.commit_id()", "target.current_working_copy()", `\x1F`, "self.root()"} {
+	for _, want := range []string{"--ignore-working-copy", "-T", "json(name)", "target.change_id()", "target.commit_id()", "target.current_working_copy()", "self.root()"} {
 		assert.Contains(t, joined, want)
 	}
 }
 
-// Verified against jj 0.40/0.43 (error text) and 0.47 (empty).
+// jj < 0.47 renders an unknown root as error text in place of the JSON
+// string (verified: 0.40 for a missing directory; 0.43 for no recorded path).
 func TestParseWorkspaceList_UnknownPath(t *testing.T) {
-	for _, root := range []string{"", "<Error: Workspace has no recorded path: b>", "<Error: Failed to resolve workspace root: b: /x/../b: No such file or directory (os error 2)>"} {
-		ws := ParseWorkspaceList("b\x1Fabc\x1Fdef\x1Ffalse\x1F" + root + "\na\x1Fabc\x1Fdef\x1Ftrue\x1F/repo\n")
+	for _, root := range []string{`""`, "<Error: Workspace has no recorded path: b>", `<Error: Failed to resolve workspace root: "b,\"path\":": /x/../b: No such file or directory (os error 2)>`} {
+		ws := ParseWorkspaceList(`{"name":"b","change_id":"abc","commit_id":"def","current":false,"path":` + root + "}\n" +
+			`{"name":"a","change_id":"abc","commit_id":"def","current":true,"path":"/repo"}` + "\n")
 		assert.Len(t, ws, 2)
 		assert.Empty(t, ws[0].Path)
 		assert.Equal(t, "/repo", ws[1].Path)
@@ -671,7 +664,8 @@ func TestTooOld(t *testing.T) {
 }
 
 func TestParseWorkspaceList(t *testing.T) {
-	output := "base2\x1Fskpssuxl\x1Fa14ce848\x1Ffalse\x1F/b2\ndefault\x1Fqqqqpqpq\x1Fbbbbbbbb\x1Ftrue\x1F/d\n"
+	output := `{"name":"base2","change_id":"skpssuxl","commit_id":"a14ce848","current":false,"path":"/b2"}` + "\n" +
+		`{"name":"default","change_id":"qqqqpqpq","commit_id":"bbbbbbbb","current":true,"path":"/d"}` + "\n"
 	ws := ParseWorkspaceList(output)
 	assert.Len(t, ws, 2)
 	assert.Equal(t, "base2", ws[0].Name)
@@ -684,13 +678,16 @@ func TestParseWorkspaceList(t *testing.T) {
 	assert.True(t, ws[1].Current)
 }
 
-func TestParseWorkspaceList_NameWithColon(t *testing.T) {
-	// Workspace names containing ": " broke the old human-output parser.
-	// Template output is \x1F-delimited so colons are safe.
-	output := "weird: name\x1Fabc\x1Fdef\x1Ffalse\x1F/w\n"
+func TestParseWorkspaceList_OddNames(t *testing.T) {
+	// ": " broke the old human-output parser; a space came out quoted
+	// ("my ws") when the name was rendered as text.
+	output := `{"name":"weird: name","change_id":"abc","commit_id":"def","current":false,"path":"/w"}` + "\n" +
+		`{"name":"my ws","change_id":"abc","commit_id":"def","current":false,"path":"/m"}` + "\n" +
+		`{"name":"","change_id":"abc","commit_id":"def","current":false,"path":"/e"}` + "\n"
 	ws := ParseWorkspaceList(output)
-	assert.Len(t, ws, 1)
+	require.Len(t, ws, 2)
 	assert.Equal(t, "weird: name", ws[0].Name)
+	assert.Equal(t, "my ws", ws[1].Name)
 }
 
 func TestParseWorkspaceList_Empty(t *testing.T) {
@@ -699,7 +696,7 @@ func TestParseWorkspaceList_Empty(t *testing.T) {
 }
 
 func TestParseWorkspaceList_WithRoot(t *testing.T) {
-	output := "default\x1Fabc\x1Fdef\x1Ftrue\x1F/home/u/repo\n"
+	output := `{"name":"default","change_id":"abc","commit_id":"def","current":true,"path":"/home/u/repo"}`
 	ws := ParseWorkspaceList(output)
 	assert.Len(t, ws, 1)
 	assert.Equal(t, "default", ws[0].Name)
@@ -745,10 +742,8 @@ func TestConflictList(t *testing.T) {
 
 func TestParseConflictList(t *testing.T) {
 	// Two commits, first with 2 conflicted files (one 3-way), second with 1.
-	raw := "abc12345\x1Ewlykovwr\x1Erebase stack\x1E" +
-		"src/a.go\x1F2\nsrc/b.go\x1F3\x1D" +
-		"def67890\x1Exyzmnopq\x1Efix\x1E" +
-		"README.md\x1F2\x1D"
+	raw := `{"commit_id":"abc12345","change_id":"wlykovwr","description":"rebase stack","files":[{"path":"src/a.go","sides":2},{"path":"src/b.go","sides":3}]}` + "\n" +
+		`{"commit_id":"def67890","change_id":"xyzmnopq","description":"fix","files":[{"path":"README.md","sides":2}]}` + "\n"
 
 	got := ParseConflictList(raw)
 	assert.Len(t, got, 2)
@@ -810,8 +805,8 @@ func TestIndexChangedPaths(t *testing.T) {
 func TestParseConflictList_EmptyAndMalformed(t *testing.T) {
 	// Parsers must return empty slices, not nil (JSON serializes [] not null).
 	assert.Equal(t, []*ConflictEntry{}, ParseConflictList(""))
-	// Trailing \x1D + malformed record → skipped, good record preserved.
-	got := ParseConflictList("abc\x1Ewlyk\x1Edesc\x1E\x1Dmalformed\x1D")
-	assert.Len(t, got, 1)
+	// Malformed record → skipped, good record preserved; no files → [].
+	got := ParseConflictList(`{"commit_id":"abc","change_id":"wlyk","description":"desc"}` + "\nmalformed\n")
+	require.Len(t, got, 1)
 	assert.Equal(t, []*ConflictFile{}, got[0].Files)
 }

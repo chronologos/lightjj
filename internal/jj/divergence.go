@@ -1,6 +1,9 @@
 package jj
 
-import "strings"
+import (
+	"encoding/json"
+	"strings"
+)
 
 // DivergenceEntry is one commit in the divergence classification dataset.
 // Emitted for every mutable divergent commit AND their descendants (the
@@ -25,13 +28,13 @@ type DivergenceEntry struct {
 	IsWorkingCopy   bool     `json:"is_working_copy"` // @ IS this commit — tautology guard: if true anywhere in group, strip liveVersion hint
 }
 
-// divergenceTemplate is the tested template from docs/jj-divergence.md.
-// 10 fields, \x1F-separated, \n records. Order MUST match ParseDivergence.
+// divergenceTemplate emits one JSON object per commit (the json() template
+// rule, CLAUDE.md); the keys are DivergenceEntry's tags. The \x1F-positional
+// template this replaced DROPPED any commit whose first description line held a
+// \x1F (git accepts one), so the panel classified the group without it.
 //
-// local_bookmarks.map(|b| b.name()) strips @origin tracking and * ahead-marker.
-// Bookmarks join on \x1E (sub-field sep) — commas are valid in git refs so
-// join(",") would split `fix,bug` into phantoms. Parent IDs stay comma-joined
-// (hex strings can't contain commas).
+// local_bookmarks.map(|b| b.name()) strips @origin tracking and * ahead-marker;
+// json() of a name is the bare name, never jj's quoted display form.
 //
 // Full commit_id (not .short()) — these IDs flow into jj abandon/rebase via
 // buildKeepPlan → executeKeepPlan. A short prefix is jj's disambiguating
@@ -39,16 +42,17 @@ type DivergenceEntry struct {
 // ambiguous. Parent commit_ids must match for the Set comparison in
 // classify()'s descendant filter, so they're full too. change_id stays .short()
 // (display-only grouping key, never used in commands).
-const divergenceTemplate = `change_id.short() ++ "\x1F" ++ ` +
-	`commit_id ++ "\x1F" ++ ` +
-	`if(divergent, "1", "") ++ "\x1F" ++ ` +
-	`parents.map(|p| p.commit_id()).join(",") ++ "\x1F" ++ ` +
-	`parents.map(|p| p.change_id().short()).join(",") ++ "\x1F" ++ ` +
-	`if(self.contained_in("::working_copies()"), "1", "") ++ "\x1F" ++ ` +
-	`local_bookmarks.map(|b| b.name()).join("\x1E") ++ "\x1F" ++ ` +
-	`description.first_line() ++ "\x1F" ++ ` +
-	`if(empty, "1", "") ++ "\x1F" ++ ` +
-	`if(current_working_copy, "1", "") ++ "\n"`
+const divergenceTemplate = `'{"change_id":' ++ json(change_id.short()) ++ ` +
+	`',"commit_id":' ++ json(stringify(commit_id)) ++ ` +
+	`',"divergent":' ++ json(divergent) ++ ` +
+	`',"parent_commit_ids":[' ++ parents.map(|p| json(stringify(p.commit_id()))).join(",") ++ ` +
+	`'],"parent_change_ids":[' ++ parents.map(|p| json(p.change_id().short())).join(",") ++ ` +
+	`'],"wc_reachable":' ++ json(self.contained_in("::working_copies()")) ++ ` +
+	`',"bookmarks":[' ++ local_bookmarks.map(|b| json(b.name())).join(",") ++ ` +
+	`'],"description":' ++ json(description.first_line()) ++ ` +
+	`',"empty":' ++ json(empty) ++ ` +
+	`',"is_working_copy":' ++ json(current_working_copy) ++ ` +
+	`'}' ++ "\n"`
 
 // Divergence returns args for the classification log call. Revset captures
 // mutable divergent commits and their descendants (provably also mutable:
@@ -74,28 +78,18 @@ func Divergence() CommandArgs {
 // order — DO NOT sort. This is what /N offsets map to (GlobalCommitPosition
 // descending per lib/src/index.rs:217), not committer_ts, not commit_id.
 // DivergencePanel was sorting by commit_id and mislabeling /0 vs /1.
+// Lines that don't decode, or carry no ids, are skipped.
 func ParseDivergence(output string) []DivergenceEntry {
 	entries := []DivergenceEntry{}
 	for line := range strings.SplitSeq(output, "\n") {
-		if line == "" {
+		var e DivergenceEntry
+		if json.Unmarshal([]byte(line), &e) != nil || e.ChangeId == "" || e.CommitId == "" {
 			continue
 		}
-		f := strings.Split(line, "\x1F")
-		if len(f) != 10 {
-			continue // malformed line — don't let one bad record kill the panel
-		}
-		entries = append(entries, DivergenceEntry{
-			ChangeId:        f[0],
-			CommitId:        f[1],
-			Divergent:       f[2] == "1",
-			ParentCommitIds: splitNonEmpty(f[3], ","),
-			ParentChangeIds: splitNonEmpty(f[4], ","),
-			WCReachable:     f[5] == "1",
-			Bookmarks:       splitNonEmpty(f[6], "\x1E"),
-			Description:     f[7],
-			Empty:           f[8] == "1",
-			IsWorkingCopy:   f[9] == "1",
-		})
+		e.ParentCommitIds = nonNil(e.ParentCommitIds)
+		e.ParentChangeIds = nonNil(e.ParentChangeIds)
+		e.Bookmarks = nonNil(e.Bookmarks)
+		entries = append(entries, e)
 	}
 	return entries
 }
@@ -117,17 +111,20 @@ type StaleImmutableEntry struct {
 	Description string `json:"description"`
 }
 
-// Full commit_id (not .short()) — these IDs flow into jj abandon -r via the
-// cleanup path. Short prefixes risk ambiguity in large repos. change_id stays
-// .short() since it's display-only (the grouping key, never used in commands).
-// Bookmarks join on \x1E — same rationale as divergenceTemplate (commas are
-// valid in git refs; join(",") would split `fix,bug` into phantoms).
-const staleImmutableTemplate = `change_id.short() ++ "\x1F" ++ ` +
-	`commit_id ++ "\x1F" ++ ` +
-	`local_bookmarks.map(|b| b.name()).join("\x1E") ++ "\x1F" ++ ` +
-	`remote_bookmarks.map(|b| b.name() ++ "@" ++ b.remote()).join("\x1E") ++ "\x1F" ++ ` +
-	`if(self.contained_in("visible_heads()"), "1", "") ++ "\x1F" ++ ` +
-	`description.first_line() ++ "\n"`
+// One JSON object per commit (the json() template rule, CLAUDE.md); the keys
+// are StaleImmutableEntry's tags. Full commit_id (not .short()) — these IDs
+// flow into jj abandon -r via the cleanup path. Short prefixes risk ambiguity
+// in large repos. change_id stays .short() since it's display-only (the
+// grouping key, never used in commands). Remote bookmarks are display strings
+// in jj's own `name@remote` form (stringify keeps its quoting of names that
+// need it, so the `@` that splits them stays unambiguous).
+const staleImmutableTemplate = `'{"change_id":' ++ json(change_id.short()) ++ ` +
+	`',"commit_id":' ++ json(stringify(commit_id)) ++ ` +
+	`',"local_bookmarks":[' ++ local_bookmarks.map(|b| json(b.name())).join(",") ++ ` +
+	`'],"remote_bookmarks":[' ++ remote_bookmarks.map(|b| json(stringify(b.name() ++ "@" ++ b.remote()))).join(",") ++ ` +
+	`'],"is_head":' ++ json(self.contained_in("visible_heads()")) ++ ` +
+	`',"description":' ++ json(description.first_line()) ++ ` +
+	`'}' ++ "\n"`
 
 // StaleImmutable returns args for the stale-immutable detection log call.
 // Revset captures immutable divergent commits — these are force-push leftovers.
@@ -142,25 +139,18 @@ func StaleImmutable() CommandArgs {
 	}
 }
 
-// ParseStaleImmutable parses StaleImmutable() output into entries.
+// ParseStaleImmutable parses StaleImmutable() output into entries. Lines that
+// don't decode, or carry no ids, are skipped.
 func ParseStaleImmutable(output string) []StaleImmutableEntry {
 	entries := []StaleImmutableEntry{}
 	for line := range strings.SplitSeq(output, "\n") {
-		if line == "" {
+		var e StaleImmutableEntry
+		if json.Unmarshal([]byte(line), &e) != nil || e.ChangeId == "" || e.CommitId == "" {
 			continue
 		}
-		f := strings.Split(line, "\x1F")
-		if len(f) != 6 {
-			continue
-		}
-		entries = append(entries, StaleImmutableEntry{
-			ChangeId:        f[0],
-			CommitId:        f[1],
-			LocalBookmarks:  splitNonEmpty(f[2], "\x1E"),
-			RemoteBookmarks: splitNonEmpty(f[3], "\x1E"),
-			IsHead:          f[4] == "1",
-			Description:     f[5],
-		})
+		e.LocalBookmarks = nonNil(e.LocalBookmarks)
+		e.RemoteBookmarks = nonNil(e.RemoteBookmarks)
+		entries = append(entries, e)
 	}
 	return entries
 }
@@ -214,11 +204,11 @@ func GroupStaleImmutable(entries []StaleImmutableEntry) []StaleImmutableGroup {
 	return groups
 }
 
-// splitNonEmpty: strings.Split("", ",") returns [""] which would give us
-// phantom single-element parent/bookmark arrays.
-func splitNonEmpty(s, sep string) []string {
-	if s == "" {
+// nonNil turns a list a record left out (decoded as nil) into an empty one, so
+// it serializes as [] rather than null.
+func nonNil(s []string) []string {
+	if s == nil {
 		return []string{}
 	}
-	return strings.Split(s, sep)
+	return s
 }

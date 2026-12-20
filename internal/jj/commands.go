@@ -74,46 +74,56 @@ func LogGraph(revset string, limit int) CommandArgs {
 	if limit > 0 {
 		args = append(args, "--limit", strconv.Itoa(limit))
 	}
-	// Template outputs: _PREFIX:shortestChangeId_PREFIX:shortestCommitId_PREFIX:divergent_PREFIX:empty_PREFIX:mine_PREFIX:author.email_PREFIX:committer.timestamp_PREFIX:hidden_PREFIX:immutable_PREFIX:conflict_PREFIX:current_working_copy \x1F fullShortChangeId \x1F fullShortCommitId \x1F description \x1F working_copies \x1F parent_ids \x1F bookmarks
-	// Uses ASCII unit separator (\x1F) instead of tab to avoid breakage if descriptions contain tabs.
-	// Parent IDs are comma-joined (commit IDs are hex, commas can't appear).
-	// Bookmarks are joined with \x1F and MUST be the last field — the parser's SplitN leaves the tail unsplit.
-	// local_bookmarks + remote_bookmarks are concatenated — `bookmarks` alone collapses
-	// tracked-and-synced remotes into the local form (main@upstream vanishes when local
-	// main is at the same commit). Delimiter hierarchy (git refs can't contain control
-	// chars per git-check-ref-format, all three are collision-safe):
-	//   \x1F — outer field separator
-	//   \x1E — distinguishes remote entries (name\x1Eremote); presence = remote
-	//   \x1D — sub-field within locals (name\x1Dconflict\x1Dsynced); jj's "??"/"*" decorators
-	// @ CAN appear in git-created branch names, which jj imports and RefSymbol-quotes.
-	// .name() quote-wraps names containing revset-special chars; the parser strips
-	// those quotes and filters the @git colocation synthetic remote.
-	// mine + author.email() + committer.timestamp() + self.hidden() + the immutable/
-	// conflict/current_working_copy flags appended via
-	// EXPLICIT '++ _PREFIX: ++' — NOT inside separate(). separate() skips empty args
-	// (see bookmarkListTemplate comment below); a root commit or malformed-import
-	// author.email() would shift field positions. Explicit concat guarantees the
-	// _PREFIX markers are always present even if the value is empty. Parser's
-	// len(prefixParts)>=6/>=7/>=8/>=9/>=12 checks still keep old test fixtures
-	// backward-compatible.
-	//
-	// The three trailing flags gate mutations in the UI (immutable) and the @
-	// fallback, so they come from the template, never from the node glyph.
-	//
-	// self.hidden() (jj ≥ 0.30 template method — well below the 0.39 test baseline,
-	// so no version gate) is REQUIRED for correctness, not just enrichment: a
-	// hidden commit resurrected by an explicit revset reference (e.g.
-	// `ancestors(OLD, 20) | @`) renders with a NORMAL `○` glyph, not `◌`, so the
-	// parser's glyph-only inference (graph.go) misses it. The parser OR-s this
-	// field with the `◌` glyph detection. Without it two rows can share a
-	// change_id yet both report divergent=false && hidden=false → identical
-	// effectiveId() → duplicate Svelte each-keys → crashed reactive flush.
-	tmpl := fmt.Sprintf(
-		`stringify('%s' ++ separate('%s', change_id.shortest(), commit_id.shortest(), divergent, empty)) ++ '%s' ++ stringify(mine) ++ '%s' ++ author.email() ++ '%s' ++ committer.timestamp() ++ '%s' ++ stringify(self.hidden()) ++ '%s' ++ stringify(self.immutable()) ++ '%s' ++ stringify(self.conflict()) ++ '%s' ++ stringify(self.current_working_copy()) ++ "\x1F" ++ change_id.short() ++ "\x1F" ++ commit_id.short() ++ "\x1F" ++ description.first_line() ++ "\x1F" ++ working_copies ++ "\x1F" ++ parents.map(|p| p.commit_id().short()).join(",") ++ "\x1F" ++ local_bookmarks.map(|b| b.name() ++ "\x1D" ++ stringify(b.conflict()) ++ "\x1D" ++ stringify(b.synced())).join("\x1F") ++ "\x1F" ++ remote_bookmarks.map(|b| b.name() ++ "\x1E" ++ b.remote()).join("\x1F") ++ "\n"`,
-		JJUIPrefix, JJUIPrefix, JJUIPrefix, JJUIPrefix, JJUIPrefix, JJUIPrefix, JJUIPrefix, JJUIPrefix, JJUIPrefix)
-	args = append(args, "-T", tmpl)
+	args = append(args, "-T", logGraphTemplate)
 	return args
 }
+
+// logGraphTemplate emits, per node line, the graph gutter (jj's), then
+// JJUIPrefix, then ONE JSON object composed from named fields (the json()
+// template rule, CLAUDE.md) — ParseGraphLog (parser/graph.go) decodes it into
+// its logRecord, whose tags must match these keys.
+//
+// Every free-text value — description, author email, bookmark and workspace
+// names — goes through json(), so no byte in it can shift a field: the
+// \x1F-positional template this replaced let a commit whose author email or
+// first description line contained \x1F or "_PREFIX:" (git accepts both, so a
+// fetched commit can carry them) shift every later field — wrong change/commit
+// ids, and immutable/working-copy flags read from the wrong position. json()
+// of a RefSymbol (bookmark, workspace name) is the bare name; rendered as text
+// it is jj's quoted form ("my ws"), which split workspace names at spaces and
+// left escapes in bookmark names.
+//
+// local_bookmarks + remote_bookmarks are separate lists — `bookmarks` alone
+// collapses tracked-and-synced remotes into the local form (main@upstream
+// vanishes when local main is at the same commit). The parser drops the @git
+// colocation remote.
+//
+// The immutable/conflict/current_working_copy flags gate mutations in the UI,
+// so they come from the template, never from the node glyph (user-configurable
+// in jj; pinned above anyway). self.hidden() is REQUIRED, not enrichment: a
+// hidden commit resurrected by an explicit revset reference (e.g.
+// `ancestors(OLD, 20) | @`) renders with a NORMAL `○` glyph, so without it two
+// rows can share a change_id yet both report divergent=false && hidden=false →
+// identical effectiveId() → duplicate Svelte each-keys → crashed reactive flush.
+const logGraphTemplate = `'` + JJUIPrefix + `{"change_shortest":' ++ json(change_id.shortest().prefix()) ++ ` +
+	`',"commit_shortest":' ++ json(commit_id.shortest().prefix()) ++ ` +
+	`',"change_id":' ++ json(change_id.short()) ++ ` +
+	`',"commit_id":' ++ json(commit_id.short()) ++ ` +
+	`',"divergent":' ++ json(divergent) ++ ` +
+	`',"empty":' ++ json(empty) ++ ` +
+	`',"mine":' ++ json(mine) ++ ` +
+	`',"author_email":' ++ json(author.email()) ++ ` +
+	`',"timestamp":' ++ json(stringify(committer.timestamp())) ++ ` +
+	`',"hidden":' ++ json(self.hidden()) ++ ` +
+	`',"immutable":' ++ json(self.immutable()) ++ ` +
+	`',"conflict":' ++ json(self.conflict()) ++ ` +
+	`',"current_working_copy":' ++ json(self.current_working_copy()) ++ ` +
+	`',"description":' ++ json(description.first_line()) ++ ` +
+	`',"working_copies":[' ++ working_copies.map(|w| json(w.name())).join(",") ++ ` +
+	`'],"parent_ids":[' ++ parents.map(|p| json(p.commit_id().short())).join(",") ++ ` +
+	`'],"local_bookmarks":[' ++ local_bookmarks.map(|b| '{"name":' ++ json(b.name()) ++ ',"conflict":' ++ json(b.conflict()) ++ ',"synced":' ++ json(b.synced()) ++ '}').join(",") ++ ` +
+	`'],"remote_bookmarks":[' ++ remote_bookmarks.map(|b| '{"name":' ++ json(b.name()) ++ ',"remote":' ++ json(b.remote()) ++ '}').join(",") ++ ` +
+	`']}' ++ "\n"`
 
 func New(revisions SelectedRevisions) CommandArgs {
 	args := []string{"new"}
@@ -357,34 +367,51 @@ func DiffRange(from, to string, files []string) CommandArgs {
 	return args
 }
 
-// Explicit concatenation, NOT separate() — separate() skips empty arguments,
-// so if(conflict, "", ...) would shift field positions. Empirically verified.
-// Guards: if(normal_target, ...) because normal_target is absent for BOTH
+// bookmarkListTemplate emits one JSON object per ref, composed from named
+// fields (the json() template rule, CLAUDE.md); ParseBookmarkListOutput's
+// bookmarkRecord tags must match these keys. Every string goes through json():
+// the \x1F-positional template this replaced shifted the author, email, time
+// and "mine" of any ref whose tip's first description line or author name held
+// a \x1F (git accepts both), and left jj's quoting in names (json() of a
+// RefSymbol is the bare name; `q"uote` came out as `q\"uote`).
 //
-//	conflicted AND deleted-local refs (conflict=false in the latter,
-//	so if(conflict, ...) alone leaks "<Error: No Commit available>").
-//	if(tracked, ...) because self.tracking_*_count() errors on
-//	non-tracked refs. self. prefix is required on tracking_* methods.
+// Guards: if(normal_target, ...) because normal_target is absent for BOTH
+// conflicted AND deleted-local refs (conflict=false in the latter, so
+// if(conflict, ...) alone leaks "<Error: No Commit available>").
+// if(tracked, ...) because self.tracking_*_count() errors on non-tracked refs.
+// self. prefix is required on tracking_* methods. remote is null for the
+// local ref.
+//
+// added_targets: jj 0.48 lists an absent "+" side (a bookmark deleted on one
+// side and moved on the other, e.g. a fetch of a remote branch deletion after
+// a local move); calling commit_id() on it renders an inline <Error:>, which
+// makes the record undecodable and the bookmark vanish. jj 0.40 omits that
+// side and types the elements as Commit, not Option<Commit>, so `if(c, …)`
+// doesn't parse there. json(c) is "null" exactly for an absent side on both,
+// so the filter drops it without matching error text. Only the comparison
+// sees json(c): what lands in the record is still the one json() field. A
+// normal target's added_targets is just that target, so it skips the filter,
+// whose json(c) serializes the whole commit (+20% on 3000 bookmarks).
 //
 // .short() (no arg) matches the log template so commit_id strings compare
 // equal across endpoints (jumpToBookmark findIndex depends on this).
-// Fields (14, \x1F-delimited): name, remote, tracked, conflict, commitId,
-// addedTargets, ahead, behind, synced, description, authorName, authorEmail,
-// committerTs, mine. committerTs is epoch SECONDS (format("%s")) — a sortable
-// key for the "Recent" sort mode; the frontend derives the relative age from
-// it via relativeTime(), so no localized ago() string crosses the wire. Per
-// issue #19 we show the AUTHOR (whose work the branch is, stable across
-// rebases) and key recency on the committer timestamp (when the tip was last
-// touched). `mine` (author email == my email) lets the UI suppress the author
-// label on your own branches, where it's just noise.
-//
-// Delimiter safety: name/email and the integer ts can't contain ASCII control
-// chars; description is first_line()-guarded. authorName is the one free-form
-// field — git's commit-object format is line-based so a `\n` is impossible,
-// and a `\x1F` in a name is pathological (assumed absent, same assumption the
-// LogGraph template already makes for author.email()). If that ever bites,
-// the fix is the json() template rule (see CLAUDE.md), not a runtime guard.
-const bookmarkListTemplate = `name ++ "\x1F" ++ if(remote, remote, ".") ++ "\x1F" ++ stringify(tracked) ++ "\x1F" ++ stringify(conflict) ++ "\x1F" ++ if(normal_target, normal_target.commit_id().short(), "") ++ "\x1F" ++ added_targets.map(|c| c.commit_id().short()).join(",") ++ "\x1F" ++ if(tracked, stringify(self.tracking_ahead_count().lower()), "0") ++ "\x1F" ++ if(tracked, stringify(self.tracking_behind_count().lower()), "0") ++ "\x1F" ++ stringify(synced) ++ "\x1F" ++ if(normal_target, normal_target.description().first_line(), "") ++ "\x1F" ++ if(normal_target, normal_target.author().name(), "") ++ "\x1F" ++ if(normal_target, normal_target.author().email(), "") ++ "\x1F" ++ if(normal_target, normal_target.committer().timestamp().format("%s"), "") ++ "\x1F" ++ if(normal_target, stringify(normal_target.mine()), "") ++ "\n"`
+// commit_ts is the committer timestamp in epoch seconds, 0 without a target.
+const bookmarkListTemplate = `'{"name":' ++ json(name) ++ ` +
+	`',"remote":' ++ if(remote, json(remote), "null") ++ ` +
+	`',"tracked":' ++ json(tracked) ++ ` +
+	`',"conflict":' ++ json(conflict) ++ ` +
+	`',"commit_id":' ++ if(normal_target, json(normal_target.commit_id().short()), '""') ++ ` +
+	`',"added_targets":[' ++ if(normal_target, json(normal_target.commit_id().short()), ` +
+	`added_targets.filter(|c| json(c) != "null").map(|c| json(c.commit_id().short())).join(",")) ++ ` +
+	`'],"ahead":' ++ if(tracked, stringify(self.tracking_ahead_count().lower()), "0") ++ ` +
+	`',"behind":' ++ if(tracked, stringify(self.tracking_behind_count().lower()), "0") ++ ` +
+	`',"synced":' ++ json(synced) ++ ` +
+	`',"description":' ++ if(normal_target, json(normal_target.description().first_line()), '""') ++ ` +
+	`',"author_name":' ++ if(normal_target, json(normal_target.author().name()), '""') ++ ` +
+	`',"author_email":' ++ if(normal_target, json(normal_target.author().email()), '""') ++ ` +
+	`',"commit_ts":' ++ if(normal_target, normal_target.committer().timestamp().format("%s"), "0") ++ ` +
+	`',"mine":' ++ if(normal_target, json(normal_target.mine()), "false") ++ ` +
+	`'}' ++ "\n"`
 
 func BookmarkList(revset string) CommandArgs {
 	return []string{"bookmark", "list", "-a", "-r", revset, "--template", bookmarkListTemplate, "--color", "never", "--ignore-working-copy"}
@@ -458,17 +485,23 @@ func Rebase(from SelectedRevisions, destinations []string, source, target string
 	return args
 }
 
-// Evolog emits per-entry records including the rebase-safe inter_diff in git format.
-// inter_diff() diffs the patch each version contributes relative to its own parents
-// (like `jj evolog -p`) — a `diff --from pred --to cur` would instead show parent
-// churn when the revision was rebased between snapshots. Records are \x1E-separated
-// since the embedded diff text contains newlines.
+// Evolog emits one JSON object per entry (the json() template rule,
+// CLAUDE.md), including the rebase-safe inter_diff in git format. inter_diff()
+// diffs the patch each version contributes relative to its own parents (like
+// `jj evolog -p`) — a `diff --from pred --to cur` would instead show parent
+// churn when the revision was rebased between snapshots. The diff is file
+// content, so it can hold any byte: the \x1E-separated records this replaced
+// were cut short at the first \x1E in a file or path, dropping the rest of
+// that diff and the entries after it. An entry whose operation was abandoned
+// (`jj op abandon`) has no operation: jj renders that as an inline <Error:>,
+// which would make the record undecodable, so it falls back to "".
 func Evolog(revision string) CommandArgs {
-	tmpl := `commit.commit_id().short(12) ++ "\x1F" ++ ` +
-		`commit.committer().timestamp() ++ "\x1F" ++ ` +
-		`operation.description() ++ "\x1F" ++ ` +
-		`predecessors.map(|p| p.commit_id().short(12)).join(",") ++ "\x1F" ++ ` +
-		`self.inter_diff().git() ++ "\x1E"`
+	tmpl := `'{"commit_id":' ++ json(commit.commit_id().short(12)) ++ ` +
+		`',"time":' ++ json(stringify(commit.committer().timestamp())) ++ ` +
+		`',"operation":' ++ if(operation, json(operation.description()), '""') ++ ` +
+		`',"predecessor_ids":[' ++ predecessors.map(|p| json(p.commit_id().short(12))).join(",") ++ ` +
+		`'],"diff":' ++ json(stringify(self.inter_diff().git())) ++ ` +
+		`'}' ++ "\n"`
 	return []string{"evolog", "-r", revision, "--no-graph", "--color", "never", "--ignore-working-copy", "--config", pinGitDiffPrefix, "-T", tmpl}
 }
 
@@ -480,23 +513,17 @@ type EvologEntry struct {
 	Diff           string   `json:"diff"`
 }
 
+// ParseEvolog parses Evolog output; the record keys are EvologEntry's tags.
+// Lines that don't decode, or carry no commit id, are skipped.
 func ParseEvolog(output string) []EvologEntry {
 	entries := []EvologEntry{}
-	for record := range strings.SplitSeq(output, "\x1E") {
-		if record == "" {
+	for line := range strings.SplitSeq(output, "\n") {
+		var e EvologEntry
+		if json.Unmarshal([]byte(line), &e) != nil || e.CommitId == "" {
 			continue
 		}
-		parts := strings.SplitN(record, "\x1F", 5)
-		if len(parts) < 5 {
-			continue
-		}
-		entries = append(entries, EvologEntry{
-			CommitId:       parts[0],
-			Time:           parts[1],
-			Operation:      parts[2],
-			PredecessorIds: splitNonEmpty(parts[3], ","),
-			Diff:           parts[4],
-		})
+		e.PredecessorIds = nonNil(e.PredecessorIds)
+		entries = append(entries, e)
 	}
 	return entries
 }
@@ -666,8 +693,10 @@ func IndexChangedPaths() CommandArgs {
 // commit in revset with its conflicted-files list + side counts. Used by
 // the merge-mode conflict queue to show all conflicts in one fetch.
 //
-// Output per commit: commit_id\x1Echange_id\x1Edescription\x1Efiles\x1D
-// Files: path\x1Fside_count\n (joined)
+// One JSON object per commit (the json() template rule, CLAUDE.md); the keys
+// are ConflictEntry's/ConflictFile's tags. A path can hold a newline or any
+// control character and so can a description, which shifted or split the
+// \x1E/\x1F/\x1D-delimited records this replaced.
 //
 // This omits diff stats (additions/deletions) — the queue
 // only needs path + side_count for the list UI.
@@ -679,11 +708,11 @@ func ConflictList(revset string) CommandArgs {
 		// the user can only RESOLVE mutable conflicts anyway.
 		revset = "conflicts() & mutable()"
 	}
-	tmpl := `self.commit_id().short() ++ "\x1E" ++ ` +
-		`self.change_id().short() ++ "\x1E" ++ ` +
-		`self.description().first_line() ++ "\x1E" ++ ` +
-		`conflicted_files.map(|f| f.path() ++ "\x1F" ++ ` +
-		`stringify(f.conflict_side_count())).join("\n") ++ "\x1D"`
+	tmpl := `'{"commit_id":' ++ json(self.commit_id().short()) ++ ` +
+		`',"change_id":' ++ json(self.change_id().short()) ++ ` +
+		`',"description":' ++ json(self.description().first_line()) ++ ` +
+		`',"files":[' ++ conflicted_files.map(|f| '{"path":' ++ json(f.path()) ++ ',"sides":' ++ stringify(f.conflict_side_count()) ++ '}').join(",") ++ ` +
+		`']}' ++ "\n"`
 	return []string{"log", "-r", revset,
 		"--no-graph", "--color", "never", "--ignore-working-copy", "-T", tmpl}
 }
@@ -704,34 +733,22 @@ type ConflictFile struct {
 
 // ParseConflictList parses ConflictList template output into an ordered slice.
 // Order preserves jj log emission order (topological, descendants-first).
+// Lines that don't decode, or carry no commit id, are skipped.
 func ParseConflictList(output string) []*ConflictEntry {
 	entries := []*ConflictEntry{}
-	for record := range strings.SplitSeq(output, "\x1D") {
-		if record == "" {
-			continue
-		}
-		parts := strings.SplitN(record, "\x1E", 4)
-		if len(parts) != 4 {
+	for line := range strings.SplitSeq(output, "\n") {
+		var e ConflictEntry
+		if json.Unmarshal([]byte(line), &e) != nil || e.CommitId == "" {
 			continue
 		}
 		files := []*ConflictFile{}
-		for line := range strings.SplitSeq(parts[3], "\n") {
-			if line == "" {
-				continue
+		for _, f := range e.Files {
+			if f != nil && f.Path != "" {
+				files = append(files, f)
 			}
-			kv := strings.SplitN(line, "\x1F", 2)
-			if len(kv) != 2 {
-				continue
-			}
-			sides, _ := strconv.Atoi(kv[1])
-			files = append(files, &ConflictFile{Path: kv[0], Sides: sides})
 		}
-		entries = append(entries, &ConflictEntry{
-			CommitId:    parts[0],
-			ChangeId:    parts[1],
-			Description: parts[2],
-			Files:       files,
-		})
+		e.Files = files
+		entries = append(entries, &e)
 	}
 	return entries
 }
@@ -823,8 +840,18 @@ func WorkspaceUpdateStaleAt(path string) CommandArgs {
 // against RepoDir. Path-matching was the ORIGINAL approach but broke in SSH
 // mode where --remote path isn't canonical; the hybrid keeps ws.Current as
 // primary signal (works in SSH) and only path-matches on collision.
+//
+// One JSON object per workspace (the json() template rule, CLAUDE.md); the
+// keys are Workspace's tags. json(name) is the bare name: rendered as text jj
+// quotes a name like `my ws` ("my ws"), which no command taking a workspace
+// name accepts back. path is LAST — see ParseWorkspaceList.
 func WorkspaceList() CommandArgs {
-	tmpl := `name ++ "\x1F" ++ target.change_id().short() ++ "\x1F" ++ target.commit_id().short() ++ "\x1F" ++ stringify(target.current_working_copy()) ++ "\x1F" ++ self.root() ++ "\n"`
+	tmpl := `'{"name":' ++ json(name) ++ ` +
+		`',"change_id":' ++ json(target.change_id().short()) ++ ` +
+		`',"commit_id":' ++ json(target.commit_id().short()) ++ ` +
+		`',"current":' ++ json(target.current_working_copy()) ++ ` +
+		`',"path":' ++ json(self.root()) ++ ` +
+		`'}' ++ "\n"`
 	return []string{"workspace", "list", "--color", "never", "--ignore-working-copy", "-T", tmpl}
 }
 
@@ -839,22 +866,27 @@ type Workspace struct {
 	Path string `json:"path,omitempty"`
 }
 
-// ParseWorkspaceList parses WorkspaceList template output.
-// Each line: name\x1Fchange_id\x1Fcommit_id\x1Fcurrent\x1Fpath
+// ParseWorkspaceList parses WorkspaceList template output. Lines that don't
+// decode, or carry no name, are skipped.
 func ParseWorkspaceList(output string) []Workspace {
 	workspaces := []Workspace{}
-	for line := range strings.SplitSeq(strings.TrimSpace(output), "\n") {
-		parts := strings.SplitN(line, "\x1F", 5)
-		if len(parts) < 5 {
+	for line := range strings.SplitSeq(output, "\n") {
+		var ws Workspace
+		if json.Unmarshal([]byte(line), &ws) != nil {
+			// jj < 0.47 renders an unknown root (none recorded, or the
+			// directory is gone) INTO the output as `<Error: …>`, which isn't
+			// JSON; newer jj gives the path, or "". path is the last key and
+			// everything before it is JSON, where a `"` inside a string is
+			// escaped — so the first `,"path":` is ours. Keep the workspace,
+			// without a path.
+			head, tail, ok := strings.Cut(line, `,"path":`)
+			if !ok || !strings.HasPrefix(tail, "<Error:") || json.Unmarshal([]byte(head+"}"), &ws) != nil {
+				continue
+			}
+			ws.Path = ""
+		}
+		if ws.Name == "" {
 			continue
-		}
-		ws := Workspace{
-			Name: parts[0], ChangeId: parts[1], CommitId: parts[2], Current: parts[3] == "true",
-		}
-		// jj < 0.47 renders an unknown root INTO the output: "<Error: Workspace has
-		// no recorded path: x>" (also when the directory is gone). Newer jj: empty.
-		if !strings.HasPrefix(parts[4], "<Error:") {
-			ws.Path = parts[4]
 		}
 		workspaces = append(workspaces, ws)
 	}
