@@ -127,6 +127,11 @@ func (rm *remote) calls(t *testing.T) int {
 // shell; innerSh, if set, is what `sh` on the remote PATH runs.
 func newRemote(t *testing.T, loginShell, innerSh string) *remote {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		// lightjj's SSH remotes are POSIX hosts; this one can't be stood up
+		// on Windows.
+		t.Skip("the stand-in ssh is a shell script, and the repo path holds characters Windows can't put in a file name")
+	}
 	root := t.TempDir()
 	bin := filepath.Join(root, "bin")
 	home := filepath.Join(root, "home")

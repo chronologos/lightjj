@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -14,7 +15,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// skipWithoutSessionFiles skips a test of session files and discovery on
+// Windows, where writeSessionFile is a no-op (see its comment): nothing there
+// writes the files these tests read, so they would test code no user runs.
+func skipWithoutSessionFiles(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("session files are no-op on Windows")
+	}
+}
+
 func TestSessionFileRoundTrip(t *testing.T) {
+	skipWithoutSessionFiles(t)
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 
 	info := sessionInfo{
@@ -63,6 +75,7 @@ func TestSessionFileRoundTrip(t *testing.T) {
 }
 
 func TestSessionFileNilTabsSerializeAsArray(t *testing.T) {
+	skipWithoutSessionFiles(t)
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	path := writeSessionFile(sessionInfo{PID: os.Getpid(), Addr: "127.0.0.1:1", RepoDir: "/r", Mode: "local"})
 	require.NotEmpty(t, path)
@@ -77,6 +90,7 @@ func TestSessionFileNilTabsSerializeAsArray(t *testing.T) {
 // TabManager.OnTabsChange: the snapshot func is re-invoked on every Update so
 // the file tracks opens/closes, identity fields stay fixed, Remove cleans up.
 func TestSessionWriterUpdate(t *testing.T) {
+	skipWithoutSessionFiles(t)
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	tabs := []sessionTab{{ID: "0", Path: "/r"}}
 	w := newSessionWriter(
@@ -118,6 +132,7 @@ func TestSessionWriterUpdate(t *testing.T) {
 }
 
 func TestSessionWriterConcurrentUpdates(t *testing.T) {
+	skipWithoutSessionFiles(t)
 	// Concurrent open/close notifications must never leave a torn or
 	// half-written file: every Update is snapshot+atomic-write under mu.
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
@@ -156,6 +171,7 @@ func TestSessionTabsOf(t *testing.T) {
 }
 
 func TestSweepStaleSessions(t *testing.T) {
+	skipWithoutSessionFiles(t)
 	tmp := t.TempDir()
 	t.Setenv("XDG_RUNTIME_DIR", tmp)
 	dir, err := sessionDir()
@@ -178,11 +194,13 @@ func TestSweepStaleSessions(t *testing.T) {
 }
 
 func TestPidAlive(t *testing.T) {
+	skipWithoutSessionFiles(t)
 	assert.True(t, pidAlive(os.Getpid()))
 	assert.False(t, pidAlive(999999999))
 }
 
 func TestVerifyOwnedDir(t *testing.T) {
+	skipWithoutSessionFiles(t)
 	tmp := t.TempDir()
 
 	tight := filepath.Join(tmp, "tight")

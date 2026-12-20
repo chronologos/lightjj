@@ -190,6 +190,7 @@ func TestReadSessionsMissingDir(t *testing.T) {
 }
 
 func TestDiscoverSession(t *testing.T) {
+	skipWithoutSessionFiles(t)
 	// Real directories under tmp so EvalSymlinks succeeds.
 	tmp := t.TempDir()
 	repoA := filepath.Join(tmp, "a")
@@ -532,9 +533,7 @@ func captureStderr(t *testing.T, fn func()) string {
 // pipeline through runAPISubcommand itself: session dir via XDG_RUNTIME_DIR,
 // a real loopback server recording the path it was hit on, stderr captured.
 func TestRunAPISubcommandMultiTab(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("session files are no-op on Windows")
-	}
+	skipWithoutSessionFiles(t)
 	var gotPath string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.RequestURI()
@@ -646,6 +645,7 @@ func TestRunAPISubcommandMultiTab(t *testing.T) {
 }
 
 func TestRunSessionsSubcommandShowsVersionAndTabs(t *testing.T) {
+	skipWithoutSessionFiles(t)
 	base := t.TempDir()
 	t.Setenv("XDG_RUNTIME_DIR", base)
 	dir := filepath.Join(base, "lightjj", "sessions")
@@ -846,6 +846,7 @@ func TestRunSessionsSubcommand(t *testing.T) {
 	})
 
 	t.Run("with sessions → exit 0", func(t *testing.T) {
+		skipWithoutSessionFiles(t)
 		base := t.TempDir()
 		t.Setenv("XDG_RUNTIME_DIR", base)
 		dir := filepath.Join(base, "lightjj", "sessions")
@@ -871,6 +872,7 @@ func TestSessionDirReadOnly(t *testing.T) {
 	})
 
 	t.Run("XDG path verifies unconditionally", func(t *testing.T) {
+		skipWithoutSessionFiles(t)
 		// The reader verifies on the XDG path too — unlike the writer, which
 		// trusts the spec's user-ownership guarantee. A stray
 		// XDG_RUNTIME_DIR=/tmp would silently disable the only trust check

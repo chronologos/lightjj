@@ -573,7 +573,7 @@ func TestHandleSnapshot(t *testing.T) {
 
 func TestHandleWorkspaceAdd(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
-	runner.Expect(jj.WorkspaceAdd("/tmp/myrepo-feature", "feature", "")).
+	runner.Expect(jj.WorkspaceAdd(filepath.FromSlash("/tmp/myrepo-feature"), "feature", "")).
 		SetOutput([]byte("Created workspace in \"/tmp/myrepo-feature\""))
 	defer runner.Verify()
 
@@ -637,7 +637,7 @@ func TestHandleWorkspaceAddValidation(t *testing.T) {
 
 func TestHandleWorkspaceAddWithRevision(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
-	runner.Expect(jj.WorkspaceAdd("/tmp/myrepo-feature", "feature", "xyz")).
+	runner.Expect(jj.WorkspaceAdd(filepath.FromSlash("/tmp/myrepo-feature"), "feature", "xyz")).
 		SetOutput([]byte("Created workspace"))
 	defer runner.Verify()
 

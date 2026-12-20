@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -19,8 +20,10 @@ func TestCopyOver(t *testing.T) {
 	got, err := os.ReadFile(dst)
 	require.NoError(t, err)
 	assert.Equal(t, "new\r\n\xff", string(got))
-	fi, _ := os.Stat(dst)
-	assert.Equal(t, os.FileMode(0o640), fi.Mode().Perm())
+	if runtime.GOOS != "windows" { // Windows keeps only a read-only flag, which Go reports as 0444 or 0666
+		fi, _ := os.Stat(dst)
+		assert.Equal(t, os.FileMode(0o640), fi.Mode().Perm())
+	}
 
 	assert.Error(t, copyOver(src, filepath.Join(dir, "missing")), "jj creates $output; anything else is a mistake")
 	assert.NoFileExists(t, filepath.Join(dir, "missing"))
