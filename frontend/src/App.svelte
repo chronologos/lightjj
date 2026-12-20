@@ -69,7 +69,7 @@
   // state_referenced_locally warning; we DO want the mount-time snapshot.
   const init = untrack(() => initialState)
 
-  import { api, effectiveId, idRevset, pinRevision, prLabel, prNoun, multiRevset, computeConnectedCommitIds, getCached, prefetchRevision, onStale, onStaleWC, onPollFail, onSSEState, onNavigate, wireAutoRefresh, clearAllCaches, bookmarkPushFlags, agentBaseURL, type LogEntry, type FileChange, type OpEntry, type EvologEntry, type Workspace, type Alias, type PullRequest, type DiffTarget, type Bookmark, type MutationResult, type RemotesResponse, type RevsetSymbols, type StaleImmutableGroup, type NavigatePayload, type TabInfo, type Expect, commitIdOperandsExpect } from './lib/api'
+  import { api, effectiveId, idRevset, pinRevision, prLabel, prNoun, multiRevset, computeConnectedCommitIds, getCached, prefetchRevision, onStale, onStaleWC, onPollFail, onSSEState, onNavigate, wireAutoRefresh, clearAllCaches, bookmarkPushFlags, agentBaseURL, type LogEntry, type FileChange, type OpEntry, type EvologEntry, type Workspace, type Alias, type PullRequest, type DiffTarget, type Bookmark, type MutationResult, type RemotesResponse, type RevsetSymbols, type StaleImmutableGroup, type NavigatePayload, type TabInfo, type Expect, commitIdOperandsExpect, idOperandsExpect } from './lib/api'
   import { groupTabs } from './lib/tab-groups'
   import RevsetInput from './lib/RevsetInput.svelte'
   import { REVSET_FUNCTIONS, aliasDoc, type RevsetSources } from './lib/revset-complete'
@@ -1263,7 +1263,7 @@
     const name = prompt(promptMsg)?.trim()
     if (!name) return
     try {
-      const res = await withMutation(() => api.workspaceAdd(name, revision))
+      const res = await withMutation(() => api.workspaceAdd(name, revision, revision ? operandsExpect([revision]) : undefined))
       if (!res) return
       // refresh() resolves only after the new list is applied — openWorkspaceTab
       // reads workspaceList right after this await.
@@ -2011,18 +2011,24 @@
         setMessage(mutationMessage(successMsg, result))
         opts?.after?.()
         await logSync.refresh()
-      } catch (e) { showError(e) }
+      } catch (e) { showChangedUnderneathError(e, { modeOpen: false }) }
     })
   }
 
+  /** The Expect for operands held as effectiveIds: a divergent row goes by
+   *  commit_id, and acting on that commit once a rewrite outside has hidden it
+   *  brings it back as one more copy (new, edit, describe, bookmarks) or does
+   *  nothing (abandon). See idOperandsExpect. */
+  const operandsExpect = (ids: readonly string[]): Expect => idOperandsExpect(revisions, ids)
+
   const handleAbandon = (id: string) =>
-    runMutation(() => api.abandon([id]), `Abandoned ${id.slice(0, 8)}`)
+    runMutation(() => api.abandon([id], false, operandsExpect([id])), `Abandoned ${id.slice(0, 8)}`)
 
   const handleNew = (id: string) =>
-    runMutation(() => api.newRevision([id]), `Created new revision from ${id.slice(0, 8)}`)
+    runMutation(() => api.newRevision([id], operandsExpect([id])), `Created new revision from ${id.slice(0, 8)}`)
 
   const handleEdit = (id: string) =>
-    runMutation(() => api.edit(id), `Editing ${id.slice(0, 8)}`)
+    runMutation(() => api.edit(id, false, operandsExpect([id])), `Editing ${id.slice(0, 8)}`)
 
   const handleUndo = () =>
     runMutation(() => api.undo(), 'Undo successful')
@@ -2195,14 +2201,14 @@
     const revs = effectiveRevisions
     if (revs.length === 0) return
     const msg = revs.length > 1 ? `Abandoned ${revs.length} revisions` : `Abandoned ${revs[0].slice(0, 8)}`
-    runMutation(() => api.abandon(revs), msg, { after: clearChecks })
+    runMutation(() => api.abandon(revs, false, operandsExpect(revs)), msg, { after: clearChecks })
   }
 
   function handleNewFromChecked() {
     const revs = effectiveRevisions
     if (revs.length === 0) return
     const msg = revs.length > 1 ? `Created new revision from ${revs.length} revisions` : `Created new revision from ${revs[0].slice(0, 8)}`
-    runMutation(() => api.newRevision(revs), msg, { after: clearChecks })
+    runMutation(() => api.newRevision(revs, operandsExpect(revs)), msg, { after: clearChecks })
   }
 
   /** A save refused because the description changed outside since the editor
@@ -2222,7 +2228,7 @@
     const cid = selectedRevision?.commit.commit_id
     return withMutation(async () => {
       try {
-        const result = await api.describe(targetId, draft, baseCommitId)
+        const result = await api.describe(targetId, draft, baseCommitId, operandsExpect([targetId]))
         setMessage(mutationMessage(`Updated description for ${targetId.slice(0, 8)}`, result))
         // Only poke the loader if selection unchanged — otherwise we'd write
         // the old revision's draft into the new selection's description loader.
@@ -2240,7 +2246,7 @@
           descEdit.baseCommitId = revisions.find(r => effectiveId(r.commit) === targetId)?.commit.commit_id
         }
       } catch (e) {
-        if (!descriptionChangedOutside(e, targetId, 'Not saved')) showError(e)
+        if (!descriptionChangedOutside(e, targetId, 'Not saved')) showChangedUnderneathError(e, { modeOpen: false })
       }
     })
   }
@@ -2362,7 +2368,7 @@
     const target = bookmarkInputTarget
     if (!target) return
     runMutation(
-      () => api.bookmarkSet(target, name),
+      () => api.bookmarkSet(target, name, operandsExpect([target])),
       `Set bookmark ${name}`,
       { before: () => { bookmarkInputOpen = false } },
     )
@@ -2381,8 +2387,8 @@
     if ((op.action === 'move' || op.action === 'advance') && !selectedRevision) return
     const changeId = selectedRevision ? effectiveId(selectedRevision.commit) : ''
     const actions: Record<Exclude<BookmarkOp['action'], 'push' | 'push-delete'>, () => Promise<MutationResult>> = {
-      move: () => api.bookmarkMove(op.bookmark, changeId),
-      advance: () => api.bookmarkAdvance(op.bookmark, changeId),
+      move: () => api.bookmarkMove(op.bookmark, changeId, operandsExpect([changeId])),
+      advance: () => api.bookmarkAdvance(op.bookmark, changeId, operandsExpect([changeId])),
       delete: () => api.bookmarkDelete(op.bookmark),
       forget: () => api.bookmarkForget(op.bookmark),
       track: () => api.bookmarkTrack(op.bookmark, op.remote!),
@@ -2413,8 +2419,16 @@
         setMessage(mutationMessage(text, { output: outputs, warnings: warnings || undefined }))
         await logSync.refresh()
       } catch (e) {
-        // Don't close panel on error — let user see state and retry
-        showError(e)
+        if (apiErrorCode(e) === 'revision_changed') {
+          // Refused before anything ran (divergence-actions.ts): the panel's
+          // commits were rewritten since it loaded, so a retry would be refused
+          // again. Close it; opening it again loads the divergence as it is now.
+          divergence.cancel()
+          setMessage({ kind: 'warning', text: 'Cancelled — this divergence changed since the panel opened. Open it again to see it as it is now.' })
+        } else {
+          // Don't close panel on error — let user see state and retry
+          showError(e)
+        }
         await logSync.refresh()
       }
     })
@@ -2488,7 +2502,7 @@
     if (revs.length === 0) return
     cancelInlineModes()
     switchToLogView()
-    rebaseExpect = commitIdOperandsExpect(revisions.map(r => r.commit).filter(c => revs.includes(effectiveId(c))))
+    rebaseExpect = operandsExpect(revs)
     rebase.enter(revs)
   }
 
@@ -2618,12 +2632,6 @@
     return { ids, expect }
   }
 
-  /** The Expect for the revision a parent edit rewrites, when it goes by commit_id. */
-  function targetExpect(target: string): Expect {
-    const row = revisions.find(r => effectiveId(r.commit) === target)
-    return row ? commitIdOperandsExpect([row.commit]) : {}
-  }
-
   async function executeMegamerge() {
     const target = megamerge.target
     if (!target) return
@@ -2640,7 +2648,7 @@
     if (unchanged) { leaveInlineMode(); return }
     if (!mayLeaveFrozenMode()) return
     const { ids, expect } = parentOperands(parents)
-    Object.assign(expect, targetExpect(target))
+    Object.assign(expect, operandsExpect([target]))
     megamerge.cancel()
     return withMutation(async () => {
       try {
@@ -2877,9 +2885,11 @@
   let splitExpect: Expect = {}
 
   /** For a mutation sent with the commits its mode was opened on (splitExpect,
-   *  squashExpect, rebaseExpect): revision_changed ends the mode and reloads
-   *  the log. Rebase mode closes before its request is sent, so by the answer
-   *  another mode may be open, which isn't the rebase's to end: modeOpen false. */
+   *  squashExpect, rebaseExpect) or the rows it was invoked on (runMutation,
+   *  operandsExpect): revision_changed ends the mode and reloads the log.
+   *  Rebase mode closes before its request is sent, so by the answer another
+   *  mode may be open, which isn't the rebase's to end: modeOpen false, as for
+   *  every one-shot action. */
   function showChangedUnderneathError(e: unknown, { modeOpen = true } = {}) {
     if (apiErrorCode(e) !== 'revision_changed') return showError(e)
     if (modeOpen) cancelInlineModes()

@@ -563,6 +563,25 @@ describe('buildKeepPlan', () => {
     expect(plan.nonEmptyDescendants.map(d => d.commit_id)).toEqual(['d_loser'])
   })
 
+  it('seenCommitIds: every version of both columns and the descendants the plan touches, not the keeper\'s own', () => {
+    // executeKeepPlan binds its first step to these: if any was rewritten
+    // outside since the panel loaded, nothing runs.
+    const g = mkGroup({
+      changeIds: ['A', 'B'],
+      versions: [
+        [e({ change_id: 'A', commit_id: 'a0' }), e({ change_id: 'A', commit_id: 'a1' })],
+        [e({ change_id: 'B', commit_id: 'b0' }), e({ change_id: 'B', commit_id: 'b1' })],
+      ],
+      descendants: [
+        e({ commit_id: 'd_keeper', parent_commit_ids: ['b1'], divergent: false, empty: false }),
+        e({ commit_id: 'd_moved', parent_commit_ids: ['b0'], divergent: false, empty: false }),
+        e({ commit_id: 'd_empty', parent_commit_ids: ['a0'], divergent: false, empty: true }),
+      ],
+    })
+    const plan = buildKeepPlan(g, 1)
+    expect(new Set(plan.seenCommitIds)).toEqual(new Set(['a0', 'a1', 'b0', 'b1', 'd_moved', 'd_empty']))
+  })
+
   it('mid-stack descendant → rebaseTarget is keeper at SAME level, not tip', () => {
     // 3-level stack, 2 columns. D branches off level-0 of the loser column.
     // Old behavior: D rebased onto c1 (tip) — wrong, adds b+c's changes to D's base.

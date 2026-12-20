@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { api, isCached, getCached, onStale, onStaleWC, onPollFail, onTabsChanged, wireAutoRefresh, multiRevset, computeConnectedCommitIds, prefetchRevision, setActiveTab, listTabs, MAX_CACHE_SIZE, _testInternals, effectiveId, idRevset, pinRevision, imageBaseRevision, prLabel, guardEffectiveIdCollisions, commitIdOperandsExpect, type LogEntry, type DiffTarget } from './api'
+import { api, isCached, getCached, onStale, onStaleWC, onPollFail, onTabsChanged, wireAutoRefresh, multiRevset, computeConnectedCommitIds, prefetchRevision, setActiveTab, listTabs, MAX_CACHE_SIZE, _testInternals, effectiveId, idRevset, pinRevision, imageBaseRevision, prLabel, guardEffectiveIdCollisions, commitIdOperandsExpect, idOperandsExpect, commitsExpect, type LogEntry, type DiffTarget } from './api'
 
 // Mock fetch globally
 const mockFetch = vi.fn()
@@ -1100,5 +1100,56 @@ describe('commitIdOperandsExpect', () => {
       commit({ change_id: 'cb', commit_id: 'kb2', divergent: true, hidden: true }), // can't change; server refuses hidden
       commit({ change_id: 'cc', commit_id: 'kc', hidden: true }),
     ])).toEqual({ kb1: 'kb1' })
+  })
+})
+
+describe('idOperandsExpect', () => {
+  const row = (over: Partial<LogEntry['commit']>): LogEntry => ({
+    commit: {
+      change_id: 'kx', commit_id: '0x', change_prefix: 1, commit_prefix: 1, is_working_copy: false,
+      hidden: false, immutable: false, conflicted: false, divergent: false, empty: false, mine: true, ...over,
+    },
+    description: '', graph_lines: [],
+  } as unknown as LogEntry)
+  const rows = [
+    row({ change_id: 'kaaa', commit_id: '1aaa' }),
+    row({ change_id: 'kbbb', commit_id: '2bbb', divergent: true }),
+    row({ change_id: 'kbbb', commit_id: '3bbb', divergent: true, hidden: true }),
+  ]
+  it("binds each operand by its row: a divergent one by commit, a change_id or hidden one not at all", () => {
+    expect(idOperandsExpect(rows, ['kaaa', '2bbb', '3bbb'])).toEqual({ '2bbb': '2bbb' })
+  })
+  it('expects an operand shaped like a commit id that names no row as it is; a change_id not', () => {
+    expect(idOperandsExpect(rows, ['4ccc', 'kzzz'])).toEqual({ '4ccc': '4ccc' })
+  })
+})
+
+describe('commitsExpect', () => {
+  it('a full commit id goes in as the revision, its 12-character short id as the commit', () => {
+    const full = '0123456789abcdef0123456789abcdef01234567'
+    expect(commitsExpect([full])).toEqual({ [full]: '0123456789ab' })
+  })
+})
+
+describe('one-shot mutations carry their expectation', () => {
+  const header = () => (mockFetch.mock.calls[0][1].headers as Record<string, string>)['X-JJ-Expect']
+  beforeEach(() => mockFetch.mockResolvedValue(mockResponse({ output: '' })))
+  it.each([
+    ['newRevision', () => api.newRevision(['k1'], { k1: 'k1' })],
+    ['edit', () => api.edit('k1', false, { k1: 'k1' })],
+    ['abandon', () => api.abandon(['k1'], false, { k1: 'k1' })],
+    ['metaeditChangeId', () => api.metaeditChangeId('k1', { k1: 'k1' })],
+    ['describe', () => api.describe('k1', 'text', undefined, { k1: 'k1' })],
+    ['bookmarkSet', () => api.bookmarkSet('k1', 'bm', { k1: 'k1' })],
+    ['bookmarkMove', () => api.bookmarkMove('bm', 'k1', { k1: 'k1' })],
+    ['bookmarkAdvance', () => api.bookmarkAdvance('bm', 'k1', { k1: 'k1' })],
+    ['workspaceAdd', () => api.workspaceAdd('ws', 'k1', { k1: 'k1' })],
+  ] as const)('%s sends X-JJ-Expect', async (_, call) => {
+    await call()
+    expect(header()).toBe('k1=k1')
+  })
+  it('an empty expectation sends no header', async () => {
+    await api.newRevision(['kabc'], {})
+    expect(header()).toBeUndefined()
   })
 })

@@ -321,6 +321,11 @@ export interface KeepPlan {
   // so D's own descendants follow. dest is per-source — for the common
   // tip-only case all dests match; mid-stack branches have their own level.
   rebaseSources: { source: string; dest: string }[]
+  // Every commit the plan was computed from — all versions of the group, both
+  // columns, and the descendants it moves or abandons. Executing binds to them
+  // (executeKeepPlan): if one was rewritten since the panel loaded, the plan
+  // is refused before its first step.
+  seenCommitIds: string[]
 }
 
 // Compute the execution plan for "keep column keeperIdx, abandon the rest".
@@ -396,5 +401,6 @@ export function buildKeepPlan(g: DivergenceGroup, keeperIdx: number): KeepPlan {
     bookmarkRepoints,
     nonEmptyDescendants,
     rebaseSources: [],
+    seenCommitIds: [...g.versions.flat().map(v => v.commit_id), ...collateral.map(d => d.commit_id)],
   }
 }

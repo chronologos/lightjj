@@ -847,7 +847,7 @@ describe('App write targets', () => {
     await type('new text')
     await save()
     await waitFor(() => writes().length === 1)
-    expect(writes()[0]).toMatchObject({ method: 'describe', args: ['cmid', 'new text', 'kmid'] })
+    expect(writes()[0]).toMatchObject({ method: 'describe', args: ['cmid', 'new text', 'kmid', {}] })
   })
 
   // The save carries the commit the editor read its text from, and the server
@@ -870,10 +870,11 @@ describe('App write targets', () => {
     await waitFor(() => qs('.message-text')?.textContent?.includes(notDone) === true)
     expect(qs('.message-text')!.textContent).toContain('save again to overwrite')
     expect(editor()!.value).toBe('DRAFT')
-    expect(writes()).toMatchObject([{ method, args: [...args, base] }])
+    const bound = method === 'describe' ? [{}] : [] // cmid goes by change_id: nothing to bind
+    expect(writes()).toMatchObject([{ method, args: [...args, base, ...bound] }])
     await save()
     await waitFor(() => writes().length === 2)
-    expect(writes()[1]).toMatchObject({ method, args: [...args, undefined] })
+    expect(writes()[1]).toMatchObject({ method, args: [...args, undefined, ...bound] })
   })
 
   it("'c' off @ opens the commit editor on @, with @'s own description", async () => {
@@ -940,7 +941,7 @@ describe('App write targets', () => {
     expect(document.activeElement).not.toBe(editor()) // j/k onto it stays j/k
     await save()
     await waitFor(() => writes().length === 1)
-    expect(writes()[0]).toMatchObject({ method: 'describe', args: ['cmid', 'DRAFT', 'kmid'] })
+    expect(writes()[0]).toMatchObject({ method: 'describe', args: ['cmid', 'DRAFT', 'kmid', {}] })
   })
 
   it('agent navigate is refused while a description is being edited', async () => {
@@ -964,7 +965,7 @@ describe('App write targets', () => {
     await fireEvent.input(input)
     await fireEvent.keyDown(input, { key: 'Enter' })
     await waitFor(() => writes().length === 1)
-    expect(writes()[0]).toMatchObject({ method: 'bookmarkSet', args: ['cmid', 'bm'] })
+    expect(writes()[0]).toMatchObject({ method: 'bookmarkSet', args: ['cmid', 'bm', {}] })
   })
 
   it('Enter in the Files overlay does not execute the rebase pending behind it', async () => {
@@ -1259,6 +1260,134 @@ describe('App write targets', () => {
     const call = calls.find(c => c.method === 'rebase')!
     expect(call.args.slice(0, 4)).toEqual([['cwc'], 'kdiva', '-r', '--insert-before'])
     expect(call.args[4]).toEqual({ expect: { kdiva: 'kdiva' } })
+  })
+
+  // New, Edit, Abandon and the other one-shot actions name a divergent row by
+  // commit_id too. Once an outside rewrite hides that commit, jj new / edit /
+  // describe / bookmark set / workspace add bring it back as one more copy of
+  // the change, and jj abandon does nothing while lightjj reports success.
+  const menuItem = (text: string) => vi.waitFor(() => {
+    const el = [...document.querySelectorAll('.ctx-item')].find(b => b.textContent?.includes(text))
+    expect(el).toBeTruthy()
+    return el as HTMLElement
+  })
+  const expectArg = (method: string): unknown => {
+    const call = calls.find(c => c.method === method)!
+    return call.args[{ newRevision: 1, edit: 2, abandon: 2, describe: 3, bookmarkSet: 2, workspaceAdd: 2 }[method]!]
+  }
+
+  it.each([
+    ['New revision', 'newRevision'],
+    ['Edit working copy', 'edit'],
+    ['Abandon', 'abandon'],
+  ] as const)('%s on a divergent row sends its commit', async (item, method) => {
+    await mountDivergent()
+    await fireEvent.contextMenu(row(1)) // cmid as kmid2
+    await fireEvent.click(await menuItem(item))
+    await waitFor(() => calls.some(c => c.method === method))
+    expect(calls.find(c => c.method === method)!.args[0]).toEqual(method === 'edit' ? 'kmid2' : ['kmid2'])
+    expect(expectArg(method)).toEqual({ kmid2: 'kmid2' })
+  })
+
+  it.each([
+    ['New revision', 'newRevision'],
+    ['Abandon', 'abandon'],
+  ] as const)('%s on a row named by change_id sends no expectation', async (item, method) => {
+    await mountApp()
+    await fireEvent.contextMenu(row(1))
+    await fireEvent.click(await menuItem(item))
+    await waitFor(() => calls.some(c => c.method === method))
+    expect(expectArg(method)).toEqual({})
+  })
+
+  it("'n' on a divergent row sends its commit; revision_changed says so and reloads", async () => {
+    setMutationError('newRevision', new ApiError('kmid2 changed since you opened it', 409, 'revision_changed'))
+    await mountDivergent()
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await sleep(120)
+    const logsBefore = calls.filter(c => c.method === 'log').length
+    await press('n')
+    await waitFor(() => qs('.message-text')?.textContent?.includes('revision changed underneath') === true)
+    expect(expectArg('newRevision')).toEqual({ kmid2: 'kmid2' })
+    await waitFor(() => calls.filter(c => c.method === 'log').length > logsBefore)
+  })
+
+  it.each([
+    ['new', 'newRevision', async () => { await press('n') }],
+    ['abandon', 'abandon', async () => { await fireEvent.click(qs('.btn.btn-danger[title="Abandon checked"]')!) }],
+  ] as const)('%s from checked rows sends the commits of the divergent ones', async (_, method, act) => {
+    await mountDivergent()
+    for (const i of [1, 2, 3]) {
+      await fireEvent.click(row(i))
+      await waitFor(() => selectedEntry() === String(i))
+      await press(' ')
+    }
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row.checked').length === 3)
+    await act()
+    await waitFor(() => calls.some(c => c.method === method))
+    expect(calls.find(c => c.method === method)!.args[0]).toEqual(['kmid2', 'kmid3', 'ctrunk'])
+    expect(expectArg(method)).toEqual({ kmid2: 'kmid2', kmid3: 'kmid3' })
+  })
+
+  it('describing a divergent row sends its commit', async () => {
+    await mountDivergent()
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await press('e')
+    await waitFor(() => qs('.desc-editor textarea') !== null)
+    const editor = qs('.desc-editor textarea') as HTMLTextAreaElement
+    editor.value = 'new text'
+    await fireEvent.input(editor)
+    await fireEvent.keyDown(editor, { key: 'Enter', metaKey: true })
+    await waitFor(() => calls.some(c => c.method === 'describe'))
+    expect(calls.find(c => c.method === 'describe')!.args.slice(0, 2)).toEqual(['kmid2', 'new text'])
+    expect(expectArg('describe')).toEqual({ kmid2: 'kmid2' })
+  })
+
+  it('setting a bookmark on a divergent row sends its commit', async () => {
+    await mountDivergent()
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await press('B')
+    await waitFor(() => qs('.bm-set-input') !== null)
+    const input = qs('.bm-set-input') as HTMLInputElement
+    input.value = 'bm'
+    await fireEvent.input(input)
+    await fireEvent.keyDown(input, { key: 'Enter' })
+    await waitFor(() => calls.some(c => c.method === 'bookmarkSet'))
+    expect(calls.find(c => c.method === 'bookmarkSet')!.args.slice(0, 2)).toEqual(['kmid2', 'bm'])
+    expect(expectArg('bookmarkSet')).toEqual({ kmid2: 'kmid2' })
+  })
+
+  it('adding a workspace on a divergent row sends its commit', async () => {
+    const prompt = vi.spyOn(window, 'prompt').mockReturnValue('ws2')
+    onTestFinished(() => prompt.mockRestore())
+    await mountDivergent()
+    await fireEvent.contextMenu(row(1))
+    await fireEvent.click(await menuItem('Add workspace here'))
+    await waitFor(() => calls.some(c => c.method === 'workspaceAdd'))
+    expect(calls.find(c => c.method === 'workspaceAdd')!.args.slice(0, 2)).toEqual(['ws2', 'kmid2'])
+    expect(expectArg('workspaceAdd')).toEqual({ kmid2: 'kmid2' })
+  })
+
+  // The panel's actions are bound to the commits it loaded (divergence-actions.ts).
+  // Refused, a retry from the same panel would be refused again: it closes, and
+  // says why.
+  it('a divergence-panel action refused as changed closes the panel and says so', async () => {
+    setApiHandler('divergence', async () => [{
+      change_id: 'cmid', commit_id: 'kmid2'.padEnd(40, '0'), divergent: true, parent_commit_ids: ['ktrunk'.padEnd(40, '0')],
+      parent_change_ids: ['ctrunk'], wc_reachable: false, bookmarks: [], description: 'mid', empty: false, is_working_copy: false,
+    }])
+    setMutationError('abandon', new ApiError('kmid2000 changed since you opened it', 409, 'revision_changed'))
+    await mountDivergent()
+    await fireEvent.click(row(1).querySelector('.alert-badge-click')!)
+    await waitFor(() => qs('.divergence-panel .strategy-pill') !== null)
+    await fireEvent.click(qs('.divergence-panel .strategy-pill')!) // Abandon mutable
+    await waitFor(() => qs('.divergence-panel') === null)
+    expect(qs('.message-text')!.textContent).toContain('this divergence changed since the panel opened')
+    const full = 'kmid2'.padEnd(40, '0')
+    expect(calls.find(c => c.method === 'abandon')!.args).toEqual([[full], false, { [full]: full.slice(0, 12) }])
   })
 })
 
