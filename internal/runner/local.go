@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // LocalRunner executes jj commands as local subprocesses.
@@ -164,23 +165,44 @@ func (r *LocalRunner) runSeparate(ctx context.Context, args []string, stdin stri
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
-			stderrStr := strings.TrimSpace(stderr.String())
-			if stderrStr != "" {
-				return nil, nil, fmt.Errorf("exit code %d: %s", exitErr.ExitCode(), stderrStr)
+			// Empty stderr — include stdout (some jj errors print there).
+			// Neither: the message names the command instead.
+			msg := strings.TrimSpace(stderr.String())
+			if msg == "" {
+				msg = strings.TrimSpace(string(output))
 			}
-			// Empty stderr — include stdout (some jj errors print there)
-			stdout := strings.TrimSpace(string(output))
-			if stdout != "" {
-				return nil, nil, fmt.Errorf("exit code %d: %s", exitErr.ExitCode(), stdout)
-			}
-			// Triple-empty: no stderr, no stdout. Include args so the user
-			// at least knows which operation failed silently.
-			return nil, nil, fmt.Errorf("%s %s: exit code %d (no output)",
-				r.Binary, strings.Join(args, " "), exitErr.ExitCode())
+			return nil, nil, &exitError{code: exitErr.ExitCode(), output: msg, cmd: r.Binary + " " + strings.Join(args, " ")}
 		}
 		return nil, nil, err
 	}
 	return bytes.TrimRight(output, "\n"), bytes.TrimRight(stderr.Bytes(), "\n"), nil
+}
+
+// exitError is a command's non-zero exit as runSeparate reports it: its
+// output when it printed any, else the command it ran, which ends at
+// maxErrorCmd bytes (an SSH command's script is kilobytes of octal escapes).
+// code is -1 when a signal ended the process (a cancelled context).
+type exitError struct {
+	code   int
+	output string // stderr, else stdout, trimmed
+	cmd    string // binary and args
+}
+
+const maxErrorCmd = 300
+
+func (e *exitError) Error() string {
+	if e.output != "" {
+		return fmt.Sprintf("exit code %d: %s", e.code, e.output)
+	}
+	cmd := e.cmd
+	if len(cmd) > maxErrorCmd {
+		n := maxErrorCmd
+		for n > 0 && !utf8.RuneStart(cmd[n]) {
+			n--
+		}
+		cmd = cmd[:n] + "…"
+	}
+	return fmt.Sprintf("%s: exit code %d (no output)", cmd, e.code)
 }
 
 func (r *LocalRunner) run(ctx context.Context, args []string, stdin string) ([]byte, error) {

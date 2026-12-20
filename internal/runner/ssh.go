@@ -21,12 +21,13 @@ import (
 // in "$@", and the login shell gets only a fixed trampoline that hands the
 // script to sh and runs that argv (remoteCommand). Before its first command a
 // runner checks that the trampoline really delivers argv unchanged
-// (checkShell), and runs nothing if it doesn't.
+// (checkShell), and runs nothing if it doesn't. The runners ForRepo derives
+// share that check: it depends on the account, not the repo.
 type SSHRunner struct {
 	Host     string
 	RepoPath string
 	local    *LocalRunner
-	shellOK  atomic.Bool // checkShell passed; never reset
+	shellOK  *atomic.Bool // checkShell passed for Host; shared with ForRepo's runners, never reset
 }
 
 // LogLevel=ERROR suppresses SSH's own Warning:/INFO stderr lines
@@ -42,7 +43,18 @@ func NewSSHRunner(host string, repoPath string) *SSHRunner {
 		Host:     host,
 		RepoPath: repoPath,
 		local:    &LocalRunner{Binary: "ssh"},
+		shellOK:  new(atomic.Bool),
 	}
+}
+
+// ForRepo returns a runner for another repo on the same host. It shares r's
+// shell check, so a new tab doesn't pay the probe's round trip again once any
+// of these runners has passed it, and none skips it before then. What the
+// check tests, the login shell and the sh on its PATH, belongs to the account
+// Host names: sh starts before any script's cd.
+func (r *SSHRunner) ForRepo(repoPath string) *SSHRunner {
+	local := *r.local
+	return &SSHRunner{Host: r.Host, RepoPath: repoPath, local: &local, shellOK: r.shellOK}
 }
 
 // sshArgv runs the sh script on the host.
@@ -120,7 +132,7 @@ func (r *SSHRunner) RunRaw(ctx context.Context, argv []string) ([]byte, error) {
 //
 // filepath.ToSlash: the handler passes validateRepoRelativePath output,
 // which goes through filepath.Clean → OS-native separators. On a Windows
-// host, `src/main.go` → `src\main.go`, and `cat > 'src\main.go'` on the
+// host, `src/main.go` → `src\main.go`, and `exec > 'src\main.go'` on the
 // POSIX remote writes a literal backslash-in-name file at repo root. Same
 // pattern as open.go:127 for the remote-editor substitution path.
 func (r *SSHRunner) writeFileScript(relPath string) string {
@@ -215,11 +227,14 @@ func quoteAll(args []string) string {
 // which reads it.
 //
 // sh reads the script in the C locale, byte by byte. In a multibyte locale
-// bash and ksh93 lex characters, not bytes, and in GB18030, GBK, Big5 or
-// Shift_JIS a byte above 0x80 can take the quote or other special character
-// after it into one character, which changes or merges arguments. The command still gets the user's own locale: if
-// LC_ALL was set, the assignment on exec, which applies after "$@" is
-// expanded, puts its value back; if it wasn't, the C value was never exported.
+// bash and ksh93 lex characters, not bytes, and in GB18030, GBK, Big5,
+// Shift_JIS or EUC-TW a byte above 0x80 can take the quote or other special
+// character after it into one character, which changes or merges arguments. The command
+// still gets the user's own locale: if LC_ALL was set, the assignment on exec,
+// which applies after "$@" is expanded, puts its value back; if it wasn't, the
+// C value was never exported. (One exception: ksh93 as sh refuses to assign an
+// LC_ALL naming a locale the remote doesn't have, so the command gets C, which
+// is what libc makes of the missing locale anyway.)
 // `|| exit` keeps a failed script (a cd that fails) from exec'ing an empty
 // "$@", which would succeed.
 //
@@ -263,15 +278,25 @@ func plainByte(c byte) bool {
 // command unchanged, so lightjj runs nothing there.
 var ErrLoginShell = errors.New("the remote shell changed lightjj's test command")
 
+// ErrRemoteRefused means the remote ran lightjj's test command and it failed:
+// ssh exited with a status of the remote's, not its own 255 for a connection
+// that failed. Something there won't run the trampoline (no sh or printf on
+// the PATH, an account or key limited to jj, a login shell that can't take
+// the command), so every command would fail the same way.
+var ErrRemoteRefused = errors.New("the remote refused lightjj's test command")
+
 // probeWords are the test command's arguments. The first is every byte but
-// NUL, the backquote first: a shell that decoded the escapes itself would hand
-// sh an unclosed backquote, which sh refuses to parse, so not even the probe
-// runs anything there. The rest, on a line of their own, put what real
-// arguments hold next to each other: an escaped digit after an escape, valid
-// UTF-8 before a digit, and a byte above 0x80 before a digit, a quote, a
-// backslash or another character sh treats specially. An sh that read the
-// script in a legacy CJK locale despite the trampoline's LC_ALL=C, as bash and
-// ksh93 do without it, would change some of those.
+// NUL, the backquote first. A login shell that decoded the escapes itself, as
+// xonsh does, would put that word's raw quotes, parentheses and backquotes
+// inside the trampoline's "$(printf "…")", and sh can't parse the result (dash,
+// bash, zsh, ksh93, mksh and busybox all stop at a syntax error), so not even
+// the probe runs anything there. The rest, on a line of their own, put what
+// real arguments hold next to each other: an escaped digit after an escape,
+// valid UTF-8 before a digit, and a byte above 0x80 (or EUC-TW's 0x8E 0xA2)
+// before a digit, a quote, a backslash, another character sh treats specially
+// or the word's closing quote. An sh that read the script in a legacy CJK locale despite the
+// trampoline's LC_ALL=C, as bash and ksh93 do without it, would change some of
+// those.
 var probeWords = func() []string {
 	all := []byte{'`'}
 	for c := 1; c < 256; c++ {
@@ -280,7 +305,8 @@ var probeWords = func() []string {
 		}
 	}
 	words := []string{string(all), "'1", "1'", "日2", "ü'2"}
-	for _, lead := range []string{"\x81", "\xa5", "\xe6\x97", "\xfe"} {
+	for _, lead := range []string{"\x81", "\x8e\xa2", "\xa5", "\xe6\x97", "\xfe"} {
+		words = append(words, lead) // the word's closing quote after it
 		for _, c := range "09'\\\"$`*?&()|;<>[]{}~#!^= \t\n" {
 			words = append(words, lead+string(c))
 		}
@@ -295,16 +321,25 @@ var (
 	probeWant   = "[" + strings.Join(probeWords, "][") + "]"
 )
 
-// checkShell runs probeScript through the trampoline once per runner and
-// requires probeWant back. Contains, not equality: an rc file that prints a
-// banner on every ssh command doesn't change what the command receives. Only
-// success is remembered — a failed connection is retried next call.
-// Concurrent first calls may each probe; that is harmless.
+// checkShell runs probeScript through the trampoline once per host (see
+// ForRepo) and requires probeWant back. Contains, not equality: an rc file
+// that prints a banner on every ssh command doesn't change what the command
+// receives. Only success is remembered — a failed connection, a refusal or a
+// changed result is checked again next call. Concurrent first calls may each
+// probe; that is harmless.
 func (r *SSHRunner) checkShell(ctx context.Context) error {
 	if r.shellOK.Load() {
 		return nil
 	}
 	out, err := r.local.Run(ctx, r.sshArgv(probeScript))
+	var exit *exitError
+	if errors.As(err, &exit) && exit.code >= 0 && exit.code != 255 {
+		output := exit.output
+		if output == "" {
+			output = "no output"
+		}
+		return fmt.Errorf("ssh %s: %w (exit code %d: %s), so lightjj won't run commands there. It needs a login shell that hands its command to sh as written (sh, bash, zsh, ksh, fish, nushell, tcsh and csh do), sh and printf on the remote PATH, and an account allowed to run them: one limited to running jj alone (rbash, or a ForceCommand or command= key) can't", r.Host, ErrRemoteRefused, exit.code, output)
+	}
 	if err != nil {
 		return fmt.Errorf("ssh %s: lightjj runs nothing until it has checked that the remote shell passes its commands on unchanged, and that check failed: %w", r.Host, err)
 	}

@@ -134,20 +134,9 @@ func main() {
 		}
 		sshHost = host // full user@host spec → Server.SSHHost → {host} placeholder
 		sshRunner = runner.NewSSHRunner(host, rawPath)
-		// Canonicalize: jj workspace root on the remote. One startup round trip.
-		// Makes tab-dedup work (findByPath compares canonical paths) and fixes
-		// ~/ in RepoPath breaking readWorkspaceStore's cat. Fallback to raw
-		// path if resolve fails (not a jj repo — first jj log will error).
-		// A login shell that would misread lightjj's commands is refused here,
-		// before anything else runs (see SSHRunner).
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		canonical, err := sshRunner.ResolveWorkspaceRoot(ctx, rawPath)
-		cancel()
-		if errors.Is(err, runner.ErrLoginShell) {
-			log.Fatalf("%v", err)
-		}
+		canonical, err := remoteRoot(sshRunner, rawPath)
 		if err != nil {
-			canonical = rawPath
+			log.Fatalf("%v", err)
 		}
 		// Same runner, so its login-shell check isn't repeated; nothing
 		// else uses it yet.
@@ -239,8 +228,9 @@ func main() {
 		resolve = runner.ResolveLocalTabPath
 	} else {
 		newTab = func(root string) *api.Server {
-			r := runner.NewSSHRunner(sshRunner.Host, root)
-			return makeServer(r, "", root, true) // repoDir="" → SSH mode
+			// ForRepo: the tab shares the startup runner's shell check, so
+			// it isn't repeated for each tab once it has passed.
+			return makeServer(sshRunner.ForRepo(root), "", root, true) // repoDir="" → SSH mode
 		}
 		resolve = func(path string) (string, error) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -361,6 +351,28 @@ func main() {
 	if err := httpServer.Serve(listener); err != nil {
 		log.Fatalf("server error: %v", err)
 	}
+}
+
+// remoteRoot canonicalizes the --remote path to the jj workspace root on the
+// remote: two startup round trips, the runner's shell check and then the
+// resolve. Makes tab-dedup work (findByPath compares canonical paths), and a
+// ~/ path reaches later commands as an absolute one. It fails only when lightjj
+// can't work on the host at all, before anything else runs there: the remote
+// changed the check's command (ErrLoginShell) or refused it (ErrRemoteRefused).
+// Anything else, a connection that failed (ssh's own exit status 255) or a path
+// that isn't a jj repo, falls back to the raw path, and the first request
+// reports it.
+func remoteRoot(r *runner.SSHRunner, rawPath string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	canonical, err := r.ResolveWorkspaceRoot(ctx, rawPath)
+	if errors.Is(err, runner.ErrLoginShell) || errors.Is(err, runner.ErrRemoteRefused) {
+		return "", err
+	}
+	if err != nil {
+		return rawPath, nil
+	}
+	return canonical, nil
 }
 
 // hostList is the repeatable, comma-separated --allowed-host flag value.
