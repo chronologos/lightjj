@@ -79,6 +79,7 @@
   import { clearDiffCaches, parseDiffCached } from './lib/diff-cache'
   import { withRenameSources } from './lib/diff-parser'
   import { apiErrorCode } from './lib/api-error'
+  import { bindTab } from './lib/tab-scope'
   import { notUtf8Message } from './lib/eol'
   import { createUnsaved, provideUnsaved, type UnsavedHandle } from './lib/unsaved'
   import { hunkKey, fileSelectionState, planHunkSpec, resolvePlan, normalizeFileType } from './lib/hunk-apply'
@@ -729,11 +730,17 @@
   // could fire two abandon requests against the same (now-stale) revision.
   let mutating = $state(false)
 
+  /** True, and says so, while an operation holds the lock. An execute whose
+   *  checks change state before its withMutation (leaving or cancelling the
+   *  mode) asks this first, so a refused second submit leaves things as they were. */
+  function refuseWhileMutating(): boolean {
+    if (!mutating) return false
+    setMessage({ kind: 'warning', text: 'Operation in progress — wait for it to finish' })
+    return true
+  }
+
   async function withMutation<T>(fn: () => Promise<T>): Promise<T | undefined> {
-    if (mutating) {
-      setMessage({ kind: 'warning', text: 'Operation in progress — wait for it to finish' })
-      return
-    }
+    if (refuseWhileMutating()) return
     mutating = true
     setMessage(null)
     try { return await fn() }
@@ -2464,17 +2471,55 @@
     rebase.enter(revs)
   }
 
+  /** Whether a destination typed into the `/` picker names one of the mode's
+   *  sources. The text is a revset — a change_id or commit_id prefix, a full
+   *  id, a quoted bookmark, `@` — so matching it as text against the sources'
+   *  effectiveIds caught only the exact spelling: any other let a squash into
+   *  its own source run (jj answers "Nothing changed.") and report success.
+   *  Resolve it to the revision it names and compare identities. Text that
+   *  names no single revision (or fails to parse) is no source: the mutation
+   *  goes ahead and jj reports the error itself.
+   *
+   *  The lookup holds the mutation lock, so an Enter on the cursor row while
+   *  it is out can't run in place of the typed destination ("Operation in
+   *  progress", as for any second submit), and goes through the caller's
+   *  tab-bound client. null = the caller must stop: another operation held the
+   *  lock (withMutation warned), the tab was switched away or closed (the mode
+   *  died with this instance), or the mode was left or re-entered meanwhile. */
+  async function typedDestIsSource(
+    tabApi: typeof api, typedDest: string, mode: { readonly sources: readonly string[] },
+  ): Promise<boolean | null> {
+    const sources = mode.sources
+    if (sources.includes(typedDest)) return true
+    const named = await withMutation(async () => {
+      try {
+        const rows = await tabApi.log(typedDest, 2)
+        return rows.length === 1 && sources.includes(effectiveId(rows[0].commit))
+      } catch {
+        return false
+      }
+    })
+    if (named === undefined || destroyed || mode.sources !== sources) return null
+    return named
+  }
+
   // typedDest: from DestinationInput (`/` in rebase mode) — bookmark name,
   // change_id, or revset. Overrides the j/k cursor; lets you target commits
-  // not in the current revset (the freshly-synced-upstream-main case). The
-  // sources.includes() self-target guard still works for change_ids; for
-  // bookmark names it's a no-op (different namespace) but jj rejects with a
-  // clear error if you try to rebase X onto a bookmark pointing at X.
+  // not in the current revset (the freshly-synced-upstream-main case). A
+  // typed destination is checked against the sources by what it resolves to
+  // (typedDestIsSource): jj refuses -r/-s onto a source, but takes -b and
+  // --insert-after/--insert-before onto one as a no-op and exits 0.
   async function executeRebase(typedDest?: string) {
     if (rebase.sources.length === 0) return
+    if (refuseWhileMutating()) return
     if (!typedDest && !selectedRevision) return
     const destination = typedDest ?? effectiveId(selectedRevision!.commit)
-    if (rebase.sources.includes(destination)) {
+    const tabApi = bindTab(api) // a typed destination makes this two requests
+    const ontoSource = typedDest
+      ? await typedDestIsSource(tabApi, typedDest, rebase)
+      : rebase.sources.includes(destination)
+    if (ontoSource === null) return
+    if (ontoSource) {
       setMessage({ kind: 'warning', text: 'Cannot rebase onto source revision' })
       return
     }
@@ -2484,7 +2529,7 @@
     rebase.cancel()
     return withMutation(async () => {
       try {
-        const result = await api.rebase(sources, destination, sourceMode, targetMode, {
+        const result = await tabApi.rebase(sources, destination, sourceMode, targetMode, {
           skipEmptied: skipEmptied || undefined,
           ignoreImmutable: ignoreImmutable || undefined,
           simplifyParents: simplifyParents || undefined,
@@ -2636,12 +2681,18 @@
 
   async function executeSquash(typedDest?: string) {
     if (squash.sources.length === 0) return
+    if (refuseWhileMutating()) return
     if (!typedDest && !selectedRevision) return
     const destination = typedDest ?? effectiveId(selectedRevision!.commit)
+    const tabApi = bindTab(api) // a typed destination makes this two requests
+    const intoSource = typedDest
+      ? await typedDestIsSource(tabApi, typedDest, squash)
+      : squash.sources.includes(destination)
+    if (intoSource === null) return
     // C2: exit mode before guard so user isn't stuck. leaveInlineMode, not
     // cancelInlineModes: a typed destination leaves the cursor wherever j/k put
     // it, so the diff has to come back to the cursor, asking first as Escape does.
-    if (squash.sources.includes(destination)) {
+    if (intoSource) {
       leaveInlineMode()
       setMessage({ kind: 'warning', text: 'Cannot squash into source revision' })
       return
@@ -2665,7 +2716,7 @@
         // which would otherwise make the combined message depend on click order.
         const orderedSources = [...sources].sort((a, b) =>
           revisions.findIndex(r => effectiveId(r.commit) === a) - revisions.findIndex(r => effectiveId(r.commit) === b))
-        const result = await api.squash(orderedSources, destination, {
+        const result = await tabApi.squash(orderedSources, destination, {
           files,
           keepEmptied: keepEmptied || undefined,
           ignoreImmutable: ignoreImmutable || undefined,
