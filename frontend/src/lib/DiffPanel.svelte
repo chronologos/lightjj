@@ -82,6 +82,10 @@
     /** App's withMutation wrapper — serializes jj mutations across the app.
      *  Returns undefined if blocked (another mutation in flight). */
     onjjmutation?: <T>(fn: () => Promise<T>) => Promise<T | undefined>
+    /** A file action refused because the (divergent) target was rewritten
+     *  outside since it was shown (409 revision_changed): App reports it and
+     *  reloads the log. Unset, the panel's error banner shows it. */
+    onrevisionchanged?: (e: unknown) => void
     /** Singleton context-menu dispatcher — items built here (component owns
      *  domain data), rendered by App's single <ContextMenu>. */
     oncontextmenu?: ContextMenuHandler
@@ -101,7 +105,7 @@
     diffContent, changedFiles, diffTarget,
     diffLoading, diffPending = false, diffContentKey, splitView = $bindable(false), vis, header,
     fileSelectionMode, selectedFiles, ontogglefile, hunkReview = null,
-    onfilesaved, onjjmutation, oncontextmenu, onopenfile, onfilehistory, onopendoc,
+    onfilesaved, onjjmutation, onrevisionchanged, oncontextmenu, onopenfile, onfilehistory, onopendoc,
     covered = false,
   }: Props = $props()
 
@@ -256,6 +260,7 @@
     getOnFileSaved: () => onfilesaved,
     revealFile: (path) => revealFile(path),
     setScrollTop: (v) => { if (panelContentEl) panelContentEl.scrollTop = v },
+    getOnRevisionChanged: () => onrevisionchanged,
   })
 
   // --- Inline compare picker ---

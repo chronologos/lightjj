@@ -121,4 +121,21 @@ describe('EvologPanel', () => {
       expect(container.querySelector('.diff-area')?.textContent).toContain('No changes')
     })
   })
+
+  describe('restore gate', () => {
+    const entries = [makeEntry('aaa', ['bbb']), makeEntry('bbb', [])]
+    const commit = (over: Record<string, unknown>) => ({ commit: { change_id: 'c', commit_id: 'aaa', divergent: false, hidden: false, ...over } })
+    async function restoreItem(selectedRevision: unknown) {
+      const oncontextmenu = vi.fn()
+      const { container } = render(EvologPanel, { props: defaultProps({ entries, selectedRevision, onrestoreversion: vi.fn(), oncontextmenu }) })
+      await fireEvent.contextMenu(container.querySelectorAll('.evolog-entry')[1])
+      return (oncontextmenu.mock.calls[0][0] as { label?: string, disabled?: boolean }[]).find(i => i.label?.startsWith('Restore'))!
+    }
+    it('an earlier version of a visible revision can be restored', async () => {
+      expect((await restoreItem(commit({}))).disabled).toBe(false)
+    })
+    it.each([['divergent', { divergent: true }], ['hidden', { hidden: true }]])('not into a %s row', async (_, over) => {
+      expect((await restoreItem(commit(over))).disabled).toBe(true)
+    })
+  })
 })

@@ -2187,10 +2187,16 @@
   const handleOpRestore = (id: string) =>
     runMutation(() => api.opRestore(id), `Restored to operation ${id.slice(0, 8)}`)
 
+  /** Bound to the version the evolog listed as current (its first entry):
+   *  restoring over a newer one the user hasn't seen — a snapshot, a rewrite
+   *  outside — is refused, and so is a target named by a commit_id that was
+   *  rewritten since (a divergent row), which `jj restore --to` would bring
+   *  back as one more copy of the change. The evolog reloads after every log
+   *  load, so the refusal's reload shows the list as it is now. */
   function handleRestoreVersion(fromCommitId: string) {
-    const to = evolog.value.id
-    if (!to) return
-    runMutation(() => api.restoreFrom(fromCommitId, to), `Restored version ${fromCommitId.slice(0, 8)}`)
+    const { id: to, entries } = evolog.value
+    if (!to || entries.length === 0) return
+    runMutation(() => api.restoreFrom(fromCommitId, to, { [to]: entries[0].commit_id }), `Restored version ${fromCommitId.slice(0, 8)}`)
   }
 
   function handleOpenFile(path: string, line?: number) {
@@ -4341,6 +4347,7 @@
             ontogglefile={fileSel.toggle}
             onfilesaved={async () => { await logSync.refresh() }}
             onjjmutation={withMutation}
+            onrevisionchanged={(e) => showChangedUnderneathError(e, { modeOpen: false })}
             oncontextmenu={showContextMenu}
             onopenfile={editorConfigured ? handleOpenFile : undefined}
             onfilehistory={openFileHistory}

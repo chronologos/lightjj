@@ -56,7 +56,7 @@ describe('resolveConflictFile — strategy table', () => {
   it('passes baseCommitId to jj resolve at a non-@ target and returns its new commit', async () => {
     mergeResolve.mockResolvedValueOnce({ output: '', commit_id: 'rewritten' })
     const r = await resolveConflictFile(deps(), { ...target, baseCommitId: 'readfrom' }, 'a.go', 'fixed')
-    expect(mergeResolve).toHaveBeenCalledWith('cafe1234', 'a.go', 'fixed', { baseCommitId: 'readfrom' })
+    expect(mergeResolve).toHaveBeenCalledWith('cafe1234', 'a.go', 'fixed', { baseCommitId: 'readfrom' }, undefined)
     expect(fileWrite).not.toHaveBeenCalled()
     expect(r).toEqual({ ok: true, commitId: 'rewritten', movedWorkingCopy: false })
   })
@@ -88,7 +88,7 @@ describe('resolveConflictFile — strategy table', () => {
   it('non-@ target, local mode → mergeResolve at the revision; @ never moves', async () => {
     const r = await resolveConflictFile(deps(), target, 'a.go', 'fixed')
     expect(r).toEqual({ ok: true, movedWorkingCopy: false })
-    expect(mergeResolve).toHaveBeenCalledWith('cafe1234', 'a.go', 'fixed', { baseCommitId: undefined })
+    expect(mergeResolve).toHaveBeenCalledWith('cafe1234', 'a.go', 'fixed', { baseCommitId: undefined }, undefined)
     expect(fileWrite).not.toHaveBeenCalled()
     expect(edit).not.toHaveBeenCalled()
   })
@@ -97,10 +97,28 @@ describe('resolveConflictFile — strategy table', () => {
     mergeResolve.mockRejectedValueOnce(localModeError())
     const r = await resolveConflictFile(deps(), target, 'a.go', 'fixed')
     expect(r).toEqual({ ok: true, movedWorkingCopy: true })
-    expect(edit).toHaveBeenCalledWith('cafe1234')
+    expect(edit).toHaveBeenCalledWith('cafe1234', false, undefined)
     expect(fileWrite).toHaveBeenCalledWith('a.go', 'fixed', { expectChangeId: undefined })
     // Order matters: edit BEFORE write (the write lands in @ = the target).
     expect(edit.mock.invocationCallOrder[0]).toBeLessThan(fileWrite.mock.invocationCallOrder[0])
+  })
+
+  it("a target's expect binds both non-@ ops: jj resolve and the SSH fallback's jj edit", async () => {
+    const bound = { cafe1234: 'cafe1234' }
+    await resolveConflictFile(deps(), { ...target, expect: bound }, 'a.go', 'fixed')
+    expect(mergeResolve).toHaveBeenLastCalledWith('cafe1234', 'a.go', 'fixed', { baseCommitId: undefined }, bound)
+    mergeResolve.mockRejectedValueOnce(localModeError())
+    await resolveConflictFile(deps(), { ...target, expect: bound }, 'a.go', 'fixed')
+    expect(edit).toHaveBeenCalledWith('cafe1234', false, bound)
+  })
+
+  it('the fallback edit refused (the revision changed): no write, @ not reported moved', async () => {
+    mergeResolve.mockRejectedValueOnce(localModeError())
+    const refused = new Error('cafe1234 changed since you opened it')
+    edit.mockRejectedValueOnce(refused)
+    const r = await resolveConflictFile(deps(), { ...target, expect: { cafe1234: 'cafe1234' } }, 'a.go', 'fixed')
+    expect(r).toEqual({ ok: false, reason: 'error', error: refused })
+    expect(fileWrite).not.toHaveBeenCalled()
   })
 })
 

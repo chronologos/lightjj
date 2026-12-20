@@ -25,7 +25,7 @@
 import { tick, untrack } from 'svelte'
 import { SvelteSet } from 'svelte/reactivity'
 import { apiErrorCode } from './api-error'
-import { api as sharedApi, IMAGE_RE, type DiffTarget } from './api'
+import { api as sharedApi, IMAGE_RE, targetExpect, type DiffTarget } from './api'
 import { bindTab } from './tab-scope'
 import { notUtf8Message, withEol } from './eol'
 import { reconstructSides, type MergeSides } from './conflict-extract'
@@ -67,6 +67,12 @@ export interface FileActionsDeps {
   confirmDiscard?: () => boolean
   /** Restore the diff panel's scrollTop (refreshPreviews' post-write restore). */
   setScrollTop: (v: number) => void
+  /** A write refused because its divergent target was rewritten outside since
+   *  it was shown (409 revision_changed, targetExpect). App reports it and
+   *  reloads the log; the row is gone, so the panel's own error banner, which
+   *  the move to another revision clears, would never be seen. Live prop,
+   *  read through a closure; undefined (test mounts): the banner shows it. */
+  getOnRevisionChanged?: () => ((e: unknown) => void) | undefined
 }
 
 export interface FileActions {
@@ -164,6 +170,17 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
    *  real change_id can be a write precondition. */
   const realChangeId = (t: { changeId: string; commitId: string }) => t.changeId === t.commitId ? undefined : t.changeId
 
+  /** The banner text for a failed action, or the app-level report when the
+   *  target itself changed underneath (deps.onRevisionChanged). */
+  function failed(prefix: string, e: unknown): void {
+    const onRevisionChanged = deps.getOnRevisionChanged?.()
+    if (apiErrorCode(e) === 'revision_changed' && onRevisionChanged) {
+      onRevisionChanged(e)
+      return
+    }
+    editError = `${prefix} failed: ${e instanceof Error ? e.message : String(e)}`
+  }
+
   function stillOn(revId: string): boolean {
     const t = deps.getDiffTarget()
     return t?.kind === 'single' && t.changeId === revId
@@ -241,9 +258,10 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
     editError = ''
     try {
       const lock = deps.getMutationLock()
+      const expect = targetExpect(target)
       const result = lock
-        ? await lock(() => api.restore(revId, files))
-        : await api.restore(revId, files)
+        ? await lock(() => api.restore(revId, files, expect))
+        : await api.restore(revId, files, expect)
       // undefined = withMutation rejected (busy). It already setMessage'd the
       // warning at App.svelte — don't duplicate it in editError.
       if (result === undefined && lock) return
@@ -255,7 +273,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
       // keeps the deferred auto pass from refreshing a second time.
       await deps.getOnFileSaved()?.()
     } catch (e) {
-      editError = `Discard failed: ${e instanceof Error ? e.message : String(e)}`
+      failed('Discard', e)
     } finally {
       editBusy.delete(path)
     }
@@ -282,6 +300,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
     const target = deps.getDiffTarget()
     if (target?.kind !== 'single' || editBusy.has(path)) return undefined
     const { changeId: revId, commitId, isWorkingCopy } = target
+    const expect = targetExpect(target)
     editBusy.add(path)
     editError = ''
     try {
@@ -304,15 +323,15 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
         // prevent races with keyboard-triggered mutations (e.g. 'u' undo).
         const lock = deps.getMutationLock()
         const result = lock
-          ? await lock(() => api.edit(revId))
-          : await api.edit(revId)
+          ? await lock(() => api.edit(revId, false, expect))
+          : await api.edit(revId, false, expect)
         if (result === undefined && lock) return undefined
       }
       // Post-await identity guard — j/k navigation is possible during await.
       if (!stillOn(revId)) return undefined
       return { content: resp.content, readAt: commitId, changeId: realChangeId(target) }
     } catch (e) {
-      editError = `${errorPrefix} failed: ${e instanceof Error ? e.message : String(e)}`
+      failed(errorPrefix, e)
       return undefined
     } finally {
       editBusy.delete(path)
@@ -361,8 +380,12 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
           // j/k nav during the await → the SSH fallback must not move @.
           isStale: () => !stillOn(revId),
         },
-        // effectiveId for non-@ ops: follows rewrites, commit_id when divergent.
-        { changeId: target.changeId, revision: target.changeId, expectChangeId: realChangeId(target), baseCommitId },
+        // effectiveId for non-@ ops: follows rewrites, commit_id when divergent
+        // — then bound to it, so a copy rewritten outside isn't brought back.
+        {
+          changeId: target.changeId, revision: target.changeId, expectChangeId: realChangeId(target), baseCommitId,
+          expect: targetExpect(target),
+        },
         path, content,
       )
       // jj mutations (resolve/edit) go through App's mutation lock, same as
@@ -380,8 +403,14 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
             // Resolved or edited outside since the conflict was read.
             editError = `Not saved — ${msg}.` + (onChanged ? ' Save again to overwrite it (the other version stays in jj evolog).' : '')
             onChanged?.()
+          } else if (onChanged && apiErrorCode(e) === 'revision_changed') {
+            // The 3-pane merge holds the user's result (onChanged = saveMerge),
+            // so the diff is held on this revision and its banner stays: say
+            // here that no Save can land, rather than hand off to App, whose
+            // reload would only report the edits as kept.
+            editError = `Not saved — ${msg}. Saving again would be refused: copy your result, then close the merge and open the file again.`
           } else {
-            editError = `${errorPrefix} failed: ${msg}`
+            failed(errorPrefix, e)
           }
           // The SSH fallback's `jj edit` may have run BEFORE the failure —
           // the working copy moved even though the write failed. Append the

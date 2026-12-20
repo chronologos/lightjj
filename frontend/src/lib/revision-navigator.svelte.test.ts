@@ -151,6 +151,12 @@ describe('progressive load', () => {
   it('singleTarget uses effectiveId (divergent → commit_id)', () => {
     expect(mk().singleTarget({ ...mkCommit('D'), divergent: true }).changeId).toBe('D')
   })
+
+  it('singleTarget marks a visible divergent row, so its writes bind it (targetExpect)', () => {
+    expect(mk().singleTarget({ ...mkCommit('D'), divergent: true }).divergent).toBe(true)
+    expect(mk().singleTarget({ ...mkCommit('D'), divergent: true, hidden: true }).divergent).toBe(false)
+    expect(mk().singleTarget(mkCommit('A')).divergent).toBe(false)
+  })
 })
 
 describe('same-change refresh keeps content on screen', () => {
