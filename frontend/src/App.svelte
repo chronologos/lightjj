@@ -69,7 +69,7 @@
   // state_referenced_locally warning; we DO want the mount-time snapshot.
   const init = untrack(() => initialState)
 
-  import { api, effectiveId, idRevset, pinRevision, prLabel, prNoun, multiRevset, computeConnectedCommitIds, getCached, prefetchRevision, onStale, onStaleWC, onPollFail, onSSEState, onNavigate, wireAutoRefresh, clearAllCaches, bookmarkPushFlags, agentBaseURL, type LogEntry, type FileChange, type OpEntry, type EvologEntry, type Workspace, type Alias, type PullRequest, type DiffTarget, type Bookmark, type MutationResult, type RemotesResponse, type RevsetSymbols, type StaleImmutableGroup, type NavigatePayload, type TabInfo, type Expect, EXPECT_MAX } from './lib/api'
+  import { api, effectiveId, idRevset, pinRevision, prLabel, prNoun, multiRevset, computeConnectedCommitIds, getCached, prefetchRevision, onStale, onStaleWC, onPollFail, onSSEState, onNavigate, wireAutoRefresh, clearAllCaches, bookmarkPushFlags, agentBaseURL, type LogEntry, type FileChange, type OpEntry, type EvologEntry, type Workspace, type Alias, type PullRequest, type DiffTarget, type Bookmark, type MutationResult, type RemotesResponse, type RevsetSymbols, type StaleImmutableGroup, type NavigatePayload, type TabInfo, type Expect, commitIdOperandsExpect } from './lib/api'
   import { groupTabs } from './lib/tab-groups'
   import RevsetInput from './lib/RevsetInput.svelte'
   import { REVSET_FUNCTIONS, aliasDoc, type RevsetSources } from './lib/revset-complete'
@@ -2477,11 +2477,18 @@
     if (!ok && activeView === 'merge') activeView = 'log'
   }
 
+  // Sources the rebase names by commit_id, with the commits the user saw. The
+  // log is held for the whole mode, so an outside rewrite meanwhile isn't
+  // shown, and the rebase would bring the hidden commit back
+  // (commitIdOperandsExpect). Sources named by change_id need no entry.
+  let rebaseExpect: Expect = {}
+
   function enterRebaseMode() {
     const revs = effectiveRevisions
     if (revs.length === 0) return
     cancelInlineModes()
     switchToLogView()
+    rebaseExpect = commitIdOperandsExpect(revisions.map(r => r.commit).filter(c => revs.includes(effectiveId(c))))
     rebase.enter(revs)
   }
 
@@ -2531,6 +2538,9 @@
     if (refuseWhileMutating()) return
     if (!typedDest && !selectedRevision) return
     const destination = typedDest ?? effectiveId(selectedRevision!.commit)
+    // A destination picked on a row is bound to it as the sources are; a typed
+    // one is resolved by jj as typed.
+    const expect = typedDest ? rebaseExpect : { ...rebaseExpect, ...commitIdOperandsExpect([selectedRevision!.commit]) }
     const tabApi = bindTab(api) // a typed destination makes this two requests
     const ontoSource = typedDest
       ? await typedDestIsSource(tabApi, typedDest, rebase)
@@ -2550,6 +2560,7 @@
           skipEmptied: skipEmptied || undefined,
           ignoreImmutable: ignoreImmutable || undefined,
           simplifyParents: simplifyParents || undefined,
+          expect,
         })
         const msg = sources.length > 1
           ? `Rebased ${sources.length} revisions ${modeLabel} ${destination.slice(0, 8)}`
@@ -2558,7 +2569,7 @@
         clearChecks()
         await logSync.refresh()
       } catch (e) {
-        showError(e)
+        showChangedUnderneathError(e, { modeOpen: false })
       }
     })
   }
@@ -2591,16 +2602,26 @@
   // rebase destinations.
   // parent_ids are commit_ids captured earlier; a rewrite since then leaves them
   // hidden, and rebasing onto a hidden commit resurrects it (divergence). Rows in
-  // view go by change_id; off-screen parents are checked by the server.
+  // view go by effectiveId (a divergent one by commit_id, so it is checked too);
+  // off-screen parents are checked by the server.
   function parentOperands(commitIds: string[]): { ids: string[]; expect: Expect } {
     const expect: Expect = {}
     const ids = commitIds.map(cid => {
       const row = revisions.find(r => r.commit.commit_id === cid)
-      if (row) return effectiveId(row.commit)
+      if (row) {
+        Object.assign(expect, commitIdOperandsExpect([row.commit]))
+        return effectiveId(row.commit)
+      }
       expect[cid] = cid
       return cid
     })
     return { ids, expect }
+  }
+
+  /** The Expect for the revision a parent edit rewrites, when it goes by commit_id. */
+  function targetExpect(target: string): Expect {
+    const row = revisions.find(r => effectiveId(r.commit) === target)
+    return row ? commitIdOperandsExpect([row.commit]) : {}
   }
 
   async function executeMegamerge() {
@@ -2619,6 +2640,7 @@
     if (unchanged) { leaveInlineMode(); return }
     if (!mayLeaveFrozenMode()) return
     const { ids, expect } = parentOperands(parents)
+    Object.assign(expect, targetExpect(target))
     megamerge.cancel()
     return withMutation(async () => {
       try {
@@ -2651,6 +2673,7 @@
     return withMutation(async () => {
       try {
         const { ids, expect } = parentOperands(next)
+        Object.assign(expect, commitIdOperandsExpect([wc.commit]))
         const result = await api.rebase([effectiveId(wc.commit)], ids, '-r', '-d', { expect })
         const verb = op === 'add' ? 'Added' : 'Removed'
         setMessage(mutationMessage(`${verb} parent ${xCommitId.slice(0, 8)} ${op === 'add' ? 'to' : 'from'} @`, result))
@@ -2669,15 +2692,18 @@
   async function handleSlide(dir: SlideDir) {
     const s = computeSlide(revisions, selectedIndex, dir)
     if (!s.ok) return setMessage({ kind: 'warning', text: s.reason })
-    const changeId = effectiveId(revisions[selectedIndex].commit)
+    const moved = revisions[selectedIndex].commit
+    const changeId = effectiveId(moved)
+    const dest = revisions.find(r => effectiveId(r.commit) === s.dest)?.commit
+    const expect = commitIdOperandsExpect(dest ? [moved, dest] : [moved])
     return withMutation(async () => {
       try {
-        const r = await api.rebase([changeId], s.dest, '-r', s.targetMode)
+        const r = await api.rebase([changeId], s.dest, '-r', s.targetMode, { expect })
         setMessage(mutationMessage(`Slid ${changeId.slice(0, 8)} ${dir}`, r))
         await logSync.refresh()
         selectByChangeId(changeId)
       } catch (e) {
-        showError(e)
+        showChangedUnderneathError(e, { modeOpen: false })
       }
     })
   }
@@ -2685,7 +2711,7 @@
   // The commits squash mode was opened on, as for splitExpect: the file list is a
   // snapshot of them, and refresh is gated for the whole mode, so without it a
   // file that landed meanwhile would be moved though the list never showed it.
-  // The server checks at most EXPECT_MAX; a larger squash goes unchecked.
+  // Every source is sent: the server takes as many as the log can show.
   let squashExpect: Expect = {}
 
   function enterSquashMode() {
@@ -2695,11 +2721,9 @@
     if (!filesReady()) return
     fileSel.init(changedFiles)
     squashExpect = {}
-    if (revs.length <= EXPECT_MAX) {
-      for (const id of revs) {
-        const row = revisions.find(r => effectiveId(r.commit) === id)
-        if (row) squashExpect[id] = row.commit.commit_id
-      }
+    for (const id of revs) {
+      const row = revisions.find(r => effectiveId(r.commit) === id)
+      if (row) squashExpect[id] = row.commit.commit_id
     }
     squash.enter(revs)
     // Move cursor to parent of first source (default squash target)
@@ -2714,6 +2738,9 @@
     if (refuseWhileMutating()) return
     if (!typedDest && !selectedRevision) return
     const destination = typedDest ?? effectiveId(selectedRevision!.commit)
+    // A destination picked on a row is bound to it when it goes by commit_id
+    // (squashing into a hidden commit brings it back); a typed one goes as typed.
+    const expect = typedDest ? squashExpect : { ...squashExpect, ...commitIdOperandsExpect([selectedRevision!.commit]) }
     const tabApi = bindTab(api) // a typed destination makes this two requests
     const intoSource = typedDest
       ? await typedDestIsSource(tabApi, typedDest, squash)
@@ -2748,7 +2775,7 @@
           revisions.findIndex(r => effectiveId(r.commit) === a) - revisions.findIndex(r => effectiveId(r.commit) === b))
         const result = await tabApi.squash(orderedSources, destination, {
           files,
-          expect: squashExpect,
+          expect,
           keepEmptied: keepEmptied || undefined,
           ignoreImmutable: ignoreImmutable || undefined,
           // Default 'destination' = jj's --use-destination-message; omit it so
@@ -2850,10 +2877,12 @@
   let splitExpect: Expect = {}
 
   /** For a mutation sent with the commits its mode was opened on (splitExpect,
-   *  squashExpect): revision_changed ends the mode and reloads the log. */
-  function showChangedUnderneathError(e: unknown) {
+   *  squashExpect, rebaseExpect): revision_changed ends the mode and reloads
+   *  the log. Rebase mode closes before its request is sent, so by the answer
+   *  another mode may be open, which isn't the rebase's to end: modeOpen false. */
+  function showChangedUnderneathError(e: unknown, { modeOpen = true } = {}) {
     if (apiErrorCode(e) !== 'revision_changed') return showError(e)
-    cancelInlineModes()
+    if (modeOpen) cancelInlineModes()
     setMessage({ kind: 'warning', text: 'Cancelled — the revision changed underneath. Review it again.' })
     void logSync.refresh()
   }

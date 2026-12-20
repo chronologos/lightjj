@@ -13,19 +13,94 @@ type RevIdentity struct {
 	Hidden   bool   `json:"hidden"`
 }
 
-// Identity resolves one revision. --ignore-working-copy: callers snapshot first.
-func Identity(revision string) CommandArgs {
-	return append(SnapshotIdentity(revision), "--ignore-working-copy")
-}
+// identityTemplate prints one RevIdentity per revision.
+const identityTemplate = `'{"commit_id":' ++ json(commit_id.short()) ++ ',"change_id":' ++ json(change_id.short()) ++ ',"hidden":' ++ json(self.hidden()) ++ "}\n"`
 
 // SnapshotIdentity snapshots the working copy, then resolves one revision: two things
 // for one round trip.
 func SnapshotIdentity(revision string) CommandArgs {
-	tmpl := `'{"commit_id":' ++ json(commit_id.short()) ++ ',"change_id":' ++ json(change_id.short()) ++ ',"hidden":' ++ json(self.hidden()) ++ "}\n"`
-	return []string{"log", "-r", PinRevision(revision), "--no-graph", "--color", "never", "-T", tmpl}
+	return []string{"log", "-r", PinRevision(revision), "--no-graph", "--color", "never", "-T", identityTemplate}
 }
 
-// ParseIdentity parses Identity output. false unless it is exactly one revision.
+// Expectation is a revision the client looked at, and the commit it saw there.
+type Expectation struct{ Rev, CommitId string }
+
+// ExpectedIdentities checks many expectations in one jj call (each would
+// otherwise be a subprocess, and over SSH a round trip); a caller with more
+// than fit one command line splits them first (BatchExpectations). Each is the term exactly(<rev> & commit_id(<commit>), 1),
+// so jj fails the whole command unless every rev still resolves to the commit
+// the client saw; rev is pinned as everywhere else, so a divergent change id
+// fails too, and any other rev must name one revision. commit_id() matches a
+// prefix and finds hidden commits, so the caller must also find each expected
+// commit id, whole, among the rows ParseIdentities returns, and refuse any row
+// reported hidden. Revs and commits must be ids or plain symbols, never revset
+// syntax (expect.go admits [a-z0-9] only). --ignore-working-copy: callers
+// snapshot first.
+func ExpectedIdentities(expected []Expectation) CommandArgs {
+	terms := make([]string, len(expected))
+	for i, e := range expected {
+		terms[i] = expectationTerm(e)
+	}
+	return []string{"log", "-r", strings.Join(terms, expectationSep), "--no-graph", "--color", "never", "--ignore-working-copy", "-T", identityTemplate}
+}
+
+const expectationSep = " | "
+
+func expectationTerm(e Expectation) string {
+	rev := PinRevision(e.Rev)
+	if rev == e.Rev { // a symbol (`@`, a bookmark): it must name one revision, as an id does
+		rev = "exactly(" + rev + ", 1)"
+	}
+	return "exactly(" + rev + " & commit_id(" + e.CommitId + "), 1)"
+}
+
+// ExpectRevsetBudget is the most bytes one ExpectedIdentities revset may take.
+// Windows caps a whole command line at 32,767 characters, and the revset is one
+// argument of it, beside jj's path, the template and the runner's --config. In
+// SSH mode the whole jj command is one argument of ssh, written by the runner's
+// remoteCommand, which spells each ( ) | & ' — and a digit right after one — as
+// a four-byte escape, so the revset takes about 1.6 times its length there.
+// 16 KiB fits both (runner's TestExpectationBatchesFitWindowsCommandLine):
+// about 210 expectations with the log's 12-character ids.
+const ExpectRevsetBudget = 16 << 10
+
+// BatchExpectations splits expected, in order, into as few runs as keep each
+// one's ExpectedIdentities revset within budget bytes. Every expectation is in
+// exactly one batch; a lone term longer than budget gets a batch of its own.
+// Checking the batches one after another gives one call's verdict: each term
+// stands alone (exactly(…, 1) of its own), and a union's rows are its terms'.
+func BatchExpectations(expected []Expectation, budget int) [][]Expectation {
+	var batches [][]Expectation
+	start, size := 0, 0
+	for i, e := range expected {
+		n := len(expectationTerm(e))
+		if i > start && size+len(expectationSep)+n > budget {
+			batches = append(batches, expected[start:i])
+			start, size = i, 0
+		}
+		if i > start {
+			size += len(expectationSep)
+		}
+		size += n
+	}
+	if start < len(expected) {
+		batches = append(batches, expected[start:])
+	}
+	return batches
+}
+
+// ParseIdentities parses ExpectedIdentities output: one RevIdentity per revision.
+func ParseIdentities(output string) []RevIdentity {
+	ids := []RevIdentity{}
+	for id := range decodeLines[RevIdentity](output) {
+		if id.CommitId != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// ParseIdentity parses SnapshotIdentity output. false unless it is exactly one revision.
 func ParseIdentity(output string) (RevIdentity, bool) {
 	var id RevIdentity
 	line := strings.TrimSpace(output)

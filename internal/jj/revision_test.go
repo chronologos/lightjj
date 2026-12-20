@@ -1,6 +1,7 @@
 package jj
 
 import (
+	"regexp"
 	"slices"
 	"testing"
 
@@ -54,6 +55,8 @@ func TestBuilders_PinRevisionIds(t *testing.T) {
 	revs := FromIDs([]string{chg, cmt})
 	describe, _ := SetDescription(chg, "m")
 
+	pinnedIn := regexp.MustCompile(regexp.QuoteMeta(pc) + "|" + regexp.QuoteMeta(pm))
+
 	cases := map[string]struct {
 		args CommandArgs
 		want []string // the pinned values, in order
@@ -84,8 +87,8 @@ func TestBuilders_PinRevisionIds(t *testing.T) {
 		"RevisionMeta":           {RevisionMeta(cmt), []string{pm}},
 		"FileList":               {FileList(cmt), []string{pm}},
 		"ResolveCommitId":        {ResolveCommitId(chg), []string{pc}},
-		"Identity":               {Identity(chg), []string{pc}},
 		"SnapshotIdentity":       {SnapshotIdentity(cmt), []string{pm}},
+		"ExpectedIdentities":     {ExpectedIdentities([]Expectation{{chg, "fedcba987654"}, {cmt, "fedcba987654"}}), []string{pc, pm}},
 	}
 	for _, name := range builderNames(t) {
 		_, pinned := cases[name]
@@ -96,12 +99,11 @@ func TestBuilders_PinRevisionIds(t *testing.T) {
 	for name, tt := range cases {
 		var got []string
 		for _, a := range tt.args {
-			switch a {
-			case chg, cmt:
+			if a == chg || a == cmt {
 				t.Errorf("%s: bare id %q in %q", name, a, tt.args)
-			case pc, pm:
-				got = append(got, a)
 			}
+			// Whole arguments, or terms of a revset a builder composes.
+			got = append(got, pinnedIn.FindAllString(a, -1)...)
 		}
 		assert.Equal(t, tt.want, got, name)
 	}
