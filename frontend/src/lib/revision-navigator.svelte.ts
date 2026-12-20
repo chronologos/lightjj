@@ -144,6 +144,7 @@ export function createRevisionNavigator(opts: {
       isWorkingCopy: c.is_working_copy,
       immutable: c.immutable,
       parentIds: c.parent_ids,
+      divergent: c.divergent && !c.hidden,
     }
   }
 

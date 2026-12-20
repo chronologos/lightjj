@@ -28,9 +28,9 @@ export interface ResolveConflictApi {
    *  revision WITHOUT moving @. Local-only: rejects with a "local mode"
    *  error (HTTP 501) in SSH mode. Resolves to the revision's resulting
    *  commit_id (api.mergeResolve). */
-  mergeResolve: (revision: string, path: string, content: string, guard?: { baseCommitId?: string }) => Promise<{ commit_id?: string } | undefined>
+  mergeResolve: (revision: string, path: string, content: string, guard?: { baseCommitId?: string }, expect?: Record<string, string>) => Promise<{ commit_id?: string } | undefined>
   /** `jj edit <revision>` — moves @. Only used by the SSH fallback. */
-  edit: (revision: string) => Promise<unknown>
+  edit: (revision: string, ignoreImmutable?: boolean, expect?: Record<string, string>) => Promise<unknown>
 }
 
 export interface ResolveConflictDeps {
@@ -71,6 +71,12 @@ export interface ResolveTarget {
    *  in a terminal, by an agent, or its conflict changed by a rewritten
    *  parent. Omit to overwrite whatever is there. */
   baseCommitId?: string
+  /** X-JJ-Expect entries for the non-@ ops (`jj resolve -r`, the SSH
+   *  fallback's `jj edit`) when `revision` is a commit_id: that id names its
+   *  commit even after a rewrite outside has hidden it, and resolving or
+   *  editing a hidden commit brings it back as one more copy of the change.
+   *  The server refuses (409 revision_changed) instead. */
+  expect?: Record<string, string>
 }
 
 export type ResolveOutcome =
@@ -128,7 +134,7 @@ export async function resolveConflictFile(
     // Non-@ → `jj resolve --tool` at the target. The canonical strategy: does
     // NOT move @.
     try {
-      const res = await deps.api.mergeResolve(target.revision, path, content, { baseCommitId: target.baseCommitId })
+      const res = await deps.api.mergeResolve(target.revision, path, content, { baseCommitId: target.baseCommitId }, target.expect)
       return { ok: true, commitId: res?.commit_id, movedWorkingCopy: false }
     } catch (e) {
       if (!isLocalOnlyError(e)) throw e
@@ -136,7 +142,7 @@ export async function resolveConflictFile(
       // target, then write. This is the ONLY path that moves the working
       // copy, and it reports doing so.
       if (deps.isStale?.()) return { ok: false, reason: 'stale' }
-      await deps.api.edit(target.revision)
+      await deps.api.edit(target.revision, false, target.expect)
       let res: { commit_id?: string } | undefined
       try {
         res = await deps.api.fileWrite(path, content, guard)

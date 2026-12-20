@@ -161,6 +161,7 @@ export function createMergeController(deps: MergeControllerDeps): MergeControlle
     if (!cur) return false
     const key = `${cur.commitId}:${cur.path}`
     const base = writeBases.has(key) ? writeBases.get(key) : cur.commitId
+    const byCommitId = queue.filter(e => e.change_id === cur.changeId).length > 1
     // bug_048/051: shared gen + withMutation mutex.
     const g = ++gen
     const result = await deps.withMutation(async () => {
@@ -179,12 +180,16 @@ export function createMergeController(deps: MergeControllerDeps): MergeControlle
           },
           // change_id for non-@ ops: `current` keeps its pre-save commit_id (see
           // below), so re-saving the same item by commit_id would resolve a
-          // hidden commit. Divergent change_ids are ambiguous → commit_id.
+          // hidden commit. Divergent change_ids are ambiguous → commit_id,
+          // bound to it: a copy rewritten outside since the queue loaded is
+          // refused (revision_changed), not brought back by `jj resolve -r` or
+          // the SSH fallback's `jj edit`.
           {
             changeId: cur.changeId,
-            revision: queue.filter(e => e.change_id === cur.changeId).length > 1 ? cur.commitId : cur.changeId,
+            revision: byCommitId ? cur.commitId : cur.changeId,
             expectChangeId: cur.changeId,
             baseCommitId: base,
+            expect: byCommitId ? { [cur.commitId]: cur.commitId } : undefined,
           },
           cur.path, content,
         )
@@ -207,14 +212,31 @@ export function createMergeController(deps: MergeControllerDeps): MergeControlle
         if (outcome.ok) written?.()
         if (g !== gen) return false  // superseded — not an error (@ move reported above)
         if (!outcome.ok) {
-          if (outcome.reason === 'error' && apiErrorCode(outcome.error) === 'content_changed') {
+          if (outcome.reason !== 'error') return false  // 'stale' is silent: gen check above already covers it
+          const code = apiErrorCode(outcome.error)
+          const msg = outcome.error instanceof Error ? outcome.error.message : String(outcome.error)
+          if (code === 'content_changed') {
             // Changed outside since it was read (resolved by hand, `jj resolve`):
             // the panel's result was built from the old conflict.
             writeBases.set(key, undefined)
-            const msg = outcome.error instanceof Error ? outcome.error.message : String(outcome.error)
             deps.onError(new Error(`Not saved — ${msg}. Save again to overwrite it (the other version stays in jj evolog).`))
-          } else if (outcome.reason === 'error') deps.onError(outcome.error)
-          return false  // 'stale' is silent: gen check above already covers it
+          } else if (code === 'revision_changed') {
+            // The revision itself was rewritten or abandoned outside (or, for a
+            // divergent item, by this panel's own earlier save): saving again
+            // would be refused again. The panel (and its buffer) stays; the
+            // reloaded list holds the conflicts as they are now.
+            deps.onError(new Error(`Not saved — ${msg}. The list now shows its conflicts as they are; saving this panel again would be refused.`))
+          } else {
+            deps.onError(outcome.error)
+            return false
+          }
+          // Refused: the list shows what was read before the outside change
+          // (a file resolved outside, a commit rewritten), so reload it — the
+          // conflict as it is now is one click away. The panel stays put, as
+          // after a save, so the user's result isn't lost. A failed reload
+          // keeps the old list and the message above.
+          await refreshQueue(g).catch(() => {})
+          return false
         }
         resolved = new Set([...resolved, `${cur.commitId}:${cur.path}`])
         // issue #24: the resolve REWROTE cur's commit (and possibly auto-
