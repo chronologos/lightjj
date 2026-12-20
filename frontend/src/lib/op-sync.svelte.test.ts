@@ -305,6 +305,55 @@ describe('createOpSync — throttle', () => {
     expect(h.run).toHaveBeenCalledTimes(2)
   })
 
+  it('an op-id inside the window is fetched when the window ends, with no further op-id', async () => {
+    // An outside `jj git fetch` soon after a refresh: nothing else may happen in the
+    // repo for a long time, so waiting for the NEXT op-id can mean never.
+    vi.useFakeTimers()
+    try {
+      const h = tracked(makeHarness({ throttleMs: 60_000 }))
+      h.setOpId('op1')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(h.run).toHaveBeenCalledTimes(1)
+      h.runs[0].resolve(true)
+      await vi.advanceTimersByTimeAsync(0)
+      flushSync()
+      await vi.advanceTimersByTimeAsync(10_000)
+      h.setOpId('op2')
+      await vi.advanceTimersByTimeAsync(49_000)
+      expect(h.run).toHaveBeenCalledTimes(1) // still inside the window
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(h.run).toHaveBeenCalledTimes(2)
+      h.runs[1].resolve(true)
+      await vi.advanceTimersByTimeAsync(0)
+      flushSync()
+      await vi.advanceTimersByTimeAsync(120_000)
+      expect(h.run).toHaveBeenCalledTimes(2) // fresh now: nothing more
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('the window-end fetch still yields to a gate that closed meanwhile', async () => {
+    vi.useFakeTimers()
+    try {
+      const h = tracked(makeHarness({ throttleMs: 60_000 }))
+      h.setOpId('op1')
+      await vi.advanceTimersByTimeAsync(0)
+      h.runs[0].resolve(true)
+      await vi.advanceTimersByTimeAsync(0)
+      flushSync()
+      h.setOpId('op2')
+      h.setGate(true)
+      await vi.advanceTimersByTimeAsync(70_000)
+      expect(h.run).toHaveBeenCalledTimes(1)
+      h.setGate(false)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(h.run).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('explicit refresh() ignores the throttle and stamps it', async () => {
     let now = 1_000_000
     vi.spyOn(Date, 'now').mockImplementation(() => now)

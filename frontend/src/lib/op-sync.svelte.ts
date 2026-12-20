@@ -120,36 +120,44 @@ export function createOpSync(o: OpSyncOptions): OpSync {
     return applied
   }
 
-  /** The auto-refresh decision, shared by the effect body and the deferred re-check. */
-  function shouldAttempt(op: string | null, reflects: string | null): boolean {
+  /**
+   * The auto-refresh decision, shared by the effect body and the deferred re-check:
+   * null = no attempt (fresh, or suppressed by something reactive, whose change
+   * re-runs the effect); otherwise the ms to wait first — 0, or what is left of the
+   * throttle window. Time passing changes nothing reactive, so the window's end
+   * must be waited for: dropping it left a resource stale until the next op-id.
+   */
+  function attemptDelay(op: string | null, reflects: string | null): number | null {
     const stale = !hasApplied || (op !== null && op !== reflects)
-    if (!stale) return false
-    if (o.enabled && !o.enabled()) return false
-    if (o.gate && o.gate()) return false
-    if (inFlight) return false // completion bumps epoch → the effect re-enters
-    if (o.throttleMs && Date.now() - lastRun < o.throttleMs) return false
-    if (attempted === op) return false // one auto attempt per (op-id, never-attempted)
-    return true
+    if (!stale) return null
+    if (o.enabled && !o.enabled()) return null
+    if (o.gate && o.gate()) return null
+    if (inFlight) return null // completion bumps epoch → the effect re-enters
+    if (attempted === op) return null // one auto attempt per (op-id, never-attempted)
+    return o.throttleMs ? Math.max(0, lastRun + o.throttleMs - Date.now()) : 0
   }
 
   $effect(() => {
     // RAW reads — the always-on dependencies (see header). The suppression reads
-    // inside shouldAttempt() become dependencies only when execution reaches them,
+    // inside attemptDelay() become dependencies only when execution reaches them,
     // i.e. only while stale.
     const op = o.opId()
     const reflects = reflectsOpId
     void epoch
 
-    if (!shouldAttempt(op, reflects)) return
+    const delay = attemptDelay(op, reflects)
+    if (delay === null) return
 
-    // Defer one macrotask and re-check: post-mutation flows call refresh() right after
-    // the mutation's response; their attempted stamp lands inside this window and the
-    // re-check skips the duplicate fetch.
+    // Wait out the throttle window (or one macrotask) and re-check: post-mutation
+    // flows call refresh() right after the mutation's response; their attempted
+    // stamp lands inside this window and the re-check skips the duplicate fetch.
     const t = setTimeout(() => {
       // Runs outside the effect's tracked scope — these reads create no dependencies.
-      if (!shouldAttempt(o.opId(), reflectsOpId)) return
+      // Any wait still reported is clock granularity: whatever restamps lastRun (an
+      // attempt) either stamps this op-id too or bumps epoch, which reruns the effect.
+      if (attemptDelay(o.opId(), reflectsOpId) === null) return
       void attempt()
-    }, 0)
+    }, delay)
     return () => clearTimeout(t)
   })
 
