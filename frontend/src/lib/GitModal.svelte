@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick } from 'svelte'
   import { api, bookmarkPushFlags, type Bookmark, type RemotesResponse } from './api'
+  import { revsetQuote } from './remote-visibility'
   import { createLoader } from './loader.svelte'
   import { fuzzyMatch } from './fuzzy'
   import { groupByWithIndex } from './group-by'
@@ -89,7 +90,9 @@
     ops.push({ type: 'push', group: 'other', title: 'Push deleted bookmarks', hotkey: 'd', scope: 'deleted', flags: ['--deleted', ...r] })
     ops.push({ type: 'push', group: 'other', title: 'Push tracked bookmarks (incl. deleted)', hotkey: 't', scope: 'tracked', flags: ['--tracked', ...r] })
     if (allRemotes.length > 1) {
-      ops.push({ type: 'fetch', group: 'other', title: `Fetch from ${remote} only`, flags: r })
+      // Fetch's --remote is a pattern (push's is a plain name): bare, a remote
+      // called `a|b` would fetch from remotes a and b.
+      ops.push({ type: 'fetch', group: 'other', title: `Fetch from ${remote} only`, flags: ['--remote', `exact:${revsetQuote(remote)}`] })
       ops.push({ type: 'fetch', group: 'other', title: 'Fetch from all remotes', hotkey: 'F', scope: 'all-remotes', flags: ['--all-remotes'] })
     }
 

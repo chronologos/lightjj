@@ -172,7 +172,10 @@ func TestBookmarkSetToRemote(t *testing.T) {
 
 func TestBookmarkTrack(t *testing.T) {
 	got := BookmarkTrack("main", "origin")
-	assert.Equal(t, []string{"bookmark", "track", `exact:"main"`, "--remote", "origin"}, got)
+	assert.Equal(t, []string{"bookmark", "track", `exact:"main"`, "--remote", `exact:"origin"`}, got)
+	// --remote is a pattern: bare, `a|b` would mean remotes a and b.
+	got = BookmarkTrack("main", "a|b")
+	assert.Equal(t, []string{"bookmark", "track", `exact:"main"`, "--remote", `exact:"a|b"`}, got)
 }
 
 func TestBookmarkTrack_NoRemote(t *testing.T) {
@@ -496,7 +499,9 @@ func TestBookmarkDelete_GlobCharName(t *testing.T) {
 
 func TestBookmarkUntrack(t *testing.T) {
 	got := BookmarkUntrack("main", "origin")
-	assert.Equal(t, []string{"bookmark", "untrack", `exact:"main"`, "--remote", "origin"}, got)
+	assert.Equal(t, []string{"bookmark", "untrack", `exact:"main"`, "--remote", `exact:"origin"`}, got)
+	got = BookmarkUntrack("main", "a|b")
+	assert.Equal(t, []string{"bookmark", "untrack", `exact:"main"`, "--remote", `exact:"a|b"`}, got)
 }
 
 func TestBookmarkUntrack_NoRemote(t *testing.T) {

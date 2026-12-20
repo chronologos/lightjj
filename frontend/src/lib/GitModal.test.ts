@@ -67,7 +67,7 @@ describe('GitModal', () => {
       // Flagless: jj applies git.fetch config (or origin default). Single-remote
       // = behaviorally identical to --remote origin, so no explicit entry.
       expect(cmds).toContain('git fetch')
-      expect(cmds).not.toContain('git fetch --remote origin')
+      expect(cmds).not.toContain('git fetch --remote exact:"origin"')
       expect(cmds).not.toContain('git fetch --all-remotes')
     })
 
@@ -157,8 +157,19 @@ describe('GitModal', () => {
 
       const cmds = await waitForCmds(container)
       expect(cmds).toContain('git fetch')
-      expect(cmds).toContain('git fetch --remote origin')
+      expect(cmds).toContain('git fetch --remote exact:"origin"')
       expect(cmds).toContain('git fetch --all-remotes')
+    })
+
+    it('fetch from one remote quotes its name: fetch --remote takes a pattern', async () => {
+      // Bare, `a|b` is remotes a OR b to jj. Push's --remote is a plain name.
+      mockBookmarks.mockResolvedValue([])
+      mockRemotes.mockResolvedValue({ remotes: ['a|b', 'a', 'b'], github_repo: '', forge: '', repo_url: '' })
+      const { container } = render(GitModal, { props: defaultProps() })
+
+      const cmds = await waitForCmds(container)
+      expect(cmds).toContain('git fetch --remote exact:"a|b"')
+      expect(cmds).toContain('git push --remote a|b')
     })
 
     it('single remote → flagless fetch only (no explicit, no all-remotes)', async () => {

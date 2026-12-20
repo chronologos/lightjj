@@ -314,10 +314,12 @@ func BookmarkForget(name string) CommandArgs {
 	return []string{"bookmark", "forget", exactName(name)}
 }
 
+// BookmarkTrack: --remote is a string pattern too, like the name — a remote
+// called `a|b` would otherwise select remotes a and b — so it is exact-quoted.
 func BookmarkTrack(name string, remote string) CommandArgs {
 	args := []string{"bookmark", "track", exactName(name)}
 	if remote != "" {
-		args = append(args, "--remote", remote)
+		args = append(args, "--remote", exactName(remote))
 	}
 	return args
 }
@@ -325,7 +327,7 @@ func BookmarkTrack(name string, remote string) CommandArgs {
 func BookmarkUntrack(name string, remote string) CommandArgs {
 	args := []string{"bookmark", "untrack", exactName(name)}
 	if remote != "" {
-		args = append(args, "--remote", remote)
+		args = append(args, "--remote", exactName(remote)) // see BookmarkTrack
 	}
 	return args
 }

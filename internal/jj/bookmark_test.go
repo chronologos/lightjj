@@ -290,6 +290,11 @@ func TestParseRemoteListOutput(t *testing.T) {
 		{"non-origin default", "origin https://o.git\nupstream https://u.git\n", "upstream", []string{"upstream", "origin"}},
 		// git remote -v emits (fetch) and (push) lines per remote — dedup.
 		{"git remote -v dedup", "origin\tgit@h:a/b (fetch)\norigin\tgit@h:a/b (push)\nup\tu (fetch)\nup\tu (push)\n", "origin", []string{"origin", "up"}},
+		// jj 0.48 quotes a name that isn't a plain symbol; 0.40 prints it raw.
+		// Either way the result is the name jj takes back.
+		{"jj 0.48 quoted names", "\"a|b\" u1\n\"x\\\"y\" u2\n\"ünï\" u3\norigin u4\n", "origin", []string{"origin", "a|b", `x"y`, "ünï"}},
+		{"jj 0.40 raw names", "a|b u1\nx\"y u2\nünï u3\n", "origin", []string{"a|b", `x"y`, "ünï"}},
+		{"quoted default remote", "o u1\n\"a@b\" u2\n", "a@b", []string{"a@b", "o"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -318,6 +323,7 @@ func TestParseRemoteURLs(t *testing.T) {
 		{"distinct push URL → fetch wins", "origin\tgit@github.com:a/b.git (fetch)\norigin\tgit@internal:mirror (push)\n",
 			map[string]string{"origin": "git@github.com:a/b.git"}},
 		{"empty", "", map[string]string{}},
+		{"jj 0.48 quoted name", "\"a@b\" https://github.com/x/y.git\n", map[string]string{"a@b": "https://github.com/x/y.git"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
