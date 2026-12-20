@@ -258,14 +258,8 @@ func (r *LocalRunner) RunRaw(ctx context.Context, argv []string) ([]byte, error)
 // top) — this layer checks what the file system says the path names
 // (checkWriteTarget), which no check of its spelling can.
 func (r *LocalRunner) WriteFile(_ context.Context, relPath string, content []byte) error {
-	// IsLocal adds nothing to the handler's checks on Unix. On Windows it also
-	// refuses a colon (the name of a stream inside another file) and device
-	// names (NUL, COM1), none of which is a working-copy file.
-	if !filepath.IsLocal(relPath) {
-		return fmt.Errorf("invalid path")
-	}
-	if TrimmedOnWindows(relPath) {
-		return fmt.Errorf("invalid path: Windows drops a name's trailing space or period")
+	if err := CheckLocalName(relPath); err != nil {
+		return err
 	}
 	target := filepath.Join(r.RepoDir, relPath)
 	if err := checkWriteTarget(r.RepoDir, target); err != nil {
@@ -274,12 +268,47 @@ func (r *LocalRunner) WriteFile(_ context.Context, relPath string, content []byt
 	return os.WriteFile(target, content, 0o644)
 }
 
-// TrimmedOnWindows reports whether relPath has a part that ends in a space or
+// CheckLocalName refuses a repo-relative path, already through the API's
+// lexical checks, that this machine's file system would not read as the
+// working-copy file it spells. Everything that writes or opens a file on
+// this machine by such a path (WriteFile; the editor open in local mode)
+// goes through it, so they refuse the same names.
+//
+// On Unix it adds nothing to the API's checks. On Windows it refuses:
+//   - a colon, which marks a drive or a stream inside another file;
+//   - a device name (NUL, CON, COM1, …) as any part of the path;
+//   - a part that ends in a space or a period (trimmedOnWindows).
+//
+// None of these is a working-copy file there. Each gets its own message;
+// filepath.IsLocal stays the final word on what is refused.
+func CheckLocalName(relPath string) error {
+	if runtime.GOOS == "windows" {
+		if strings.ContainsRune(relPath, ':') {
+			return fmt.Errorf("invalid path: Windows reads a colon in a name as a drive or a stream")
+		}
+		for _, name := range strings.Split(filepath.Clean(relPath), string(filepath.Separator)) {
+			if name != "" && name != "." && name != ".." && !filepath.IsLocal(name) {
+				return fmt.Errorf("invalid path: %q is a device name on Windows", name)
+			}
+		}
+	}
+	if !filepath.IsLocal(relPath) {
+		return fmt.Errorf("invalid path")
+	}
+	if trimmedOnWindows(relPath) {
+		return fmt.Errorf("invalid path: Windows drops a name's trailing space or period")
+	}
+	return nil
+}
+
+// trimmedOnWindows reports whether relPath has a part that ends in a space or
 // a period, on Windows; elsewhere it is false. Windows trims those from a
 // path's last name, and a lone trailing period from any, so such a path can
 // name another entry than the one it spells (`a.` is `a`), or none. No such
-// name is a working-copy file there.
-func TrimmedOnWindows(relPath string) bool {
+// name is a working-copy file there. CheckLocalName refuses colons first:
+// filepath.Clean puts a `.` part in front of a path whose first part holds
+// one, which this would read as a trailing period.
+func trimmedOnWindows(relPath string) bool {
 	if runtime.GOOS != "windows" {
 		return false
 	}

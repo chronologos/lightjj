@@ -54,6 +54,35 @@ func TestLocalRunner_WriteFile_RefusesNamesThatAreNotFiles(t *testing.T) {
 	assert.Empty(t, entries)
 }
 
+func TestCheckLocalName_Windows(t *testing.T) {
+	// Every name Windows reads as something other than the working-copy file
+	// it spells is refused, each with a message that says why. A colon is
+	// refused as a colon even where filepath.Clean puts a `.` part in front
+	// of the path, which would otherwise read as a trailing period.
+	for _, c := range []struct{ path, want string }{
+		{`src\a.go:x`, "colon"},
+		{`a.go::$DATA`, "colon"},
+		{`aa:b\c`, "colon"},
+		{`..:x`, "colon"},
+		{`nul`, `"nul" is a device name`},
+		{`src\con`, `"con" is a device name`},
+		{`COM1\x`, `"COM1" is a device name`},
+		{`src\a.go.`, "trailing space or period"},
+		{`src \a.go`, "trailing space or period"},
+		{`.. \x`, "trailing space or period"},
+		{`...`, "trailing space or period"},
+	} {
+		err := CheckLocalName(c.path)
+		if assert.Error(t, err, c.path) {
+			assert.Contains(t, err.Error(), "invalid path", c.path)
+			assert.Contains(t, err.Error(), c.want, c.path)
+		}
+	}
+	for _, p := range []string{`a.go`, `src\a.go`, `..data\x`, `..x`, `null`, `nul_x\a`, `.gitignore`} {
+		assert.NoError(t, CheckLocalName(p), p)
+	}
+}
+
 func TestLocalRunner_WriteFile_RefusesAJunctionOnTheWay(t *testing.T) {
 	// A junction leads somewhere the walk never went, so a write may not go
 	// through one, even where it leads somewhere harmless.

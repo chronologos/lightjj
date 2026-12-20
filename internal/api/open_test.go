@@ -191,6 +191,7 @@ func TestEditorTemplate_ModeSelection(t *testing.T) {
 }
 
 func TestHandleOpenFile_PathValidation(t *testing.T) {
+	withConfigDir(t) // a path these rows let through must not reach a real editor config
 	runner := testutil.NewMockRunner(t)
 	defer runner.Verify()
 	srv := NewServer(runner, t.TempDir())
@@ -208,6 +209,11 @@ func TestHandleOpenFile_PathValidation(t *testing.T) {
 			{`{"path":"..."}`, "trailing space or period"},
 			{`{"path":"src/a.go."}`, "trailing space or period"},
 			{`{"path":"src /a.go"}`, "trailing space or period"},
+			// Not a working-copy file there: the local writer refuses the same.
+			{`{"path":"src/a.go:x"}`, "colon"},
+			{`{"path":"aa:b/c"}`, "colon"},
+			{`{"path":"nul"}`, "device name"},
+			{`{"path":"src/con"}`, "device name"},
 		}...)
 	}
 	for _, c := range cases {
