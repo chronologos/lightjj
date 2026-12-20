@@ -18,8 +18,9 @@ vi.mock('./api', async (importOriginal) => {
 
 import { api } from './api'
 import { ApiError } from './api-error'
-import { executeKeepPlan, splitIdentity, squashDivergent, abandonMutable } from './divergence-actions'
-import type { KeepPlan } from './divergence'
+import { executeKeepPlan, KeepStopped, splitIdentity, squashDivergent, abandonMutable } from './divergence-actions'
+import { classify, buildKeepPlan, type KeepPlan } from './divergence'
+import { entry as e } from './divergence.fixtures'
 
 const mockRebase = api.rebase as Mock
 const mockAbandon = api.abandon as Mock
@@ -40,11 +41,13 @@ beforeEach(() => {
 function plan(overrides: Partial<KeepPlan> = {}): KeepPlan {
   return {
     keeperCommitId: 'keeper00aabbccdd',
+    keptCommitIds: [],
     abandonCommitIds: ['loser000aabbccdd'],
     bookmarkRepoints: [],
     nonEmptyDescendants: [],
     rebaseSources: [],
     seenCommitIds: [],
+    entries: [],
     ...overrides,
   }
 }
@@ -60,7 +63,7 @@ describe('executeKeepPlan', () => {
     mockBookmarkSet.mockImplementation(async () => { order.push('bookmark'); return ok() })
 
     await executeKeepPlan(plan({
-      rebaseSources: [{ source: 'desc0000', dest: 'keeper00aabbccdd' }],
+      rebaseSources: [{ source: 'desc0000', dests: ['keeper00aabbccdd'] }],
       bookmarkRepoints: [{ name: 'feat', targetCommitId: 'keeper00aabbccdd' }],
     }))
 
@@ -70,11 +73,11 @@ describe('executeKeepPlan', () => {
   it('rebase passes -s (not -r) so descendants follow', async () => {
     await executeKeepPlan(plan({
       rebaseSources: [
-        { source: 'desc0000', dest: 'keeper00aabbccdd' },
-        { source: 'desc1111', dest: 'keeper00aabbccdd' },
+        { source: 'desc0000', dests: ['keeper00aabbccdd'] },
+        { source: 'desc1111', dests: ['keeper00aabbccdd'] },
       ],
     }))
-    expect(mockRebase).toHaveBeenCalledWith(['desc0000', 'desc1111'], 'keeper00aabbccdd', '-s', '-d', { expect: {} })
+    expect(mockRebase).toHaveBeenCalledWith(['desc0000', 'desc1111'], ['keeper00aabbccdd'], '-s', '-d', expect.anything())
   })
 
   it('per-dest grouping: mid-stack + tip descendants get separate rebases', async () => {
@@ -82,14 +85,14 @@ describe('executeKeepPlan', () => {
     // Serial (for-of over Map), not parallel — concurrent jj mutations diverge.
     await executeKeepPlan(plan({
       rebaseSources: [
-        { source: 'd_root', dest: 'keeper_level0' },
-        { source: 'd_tip',  dest: 'keeper_level2' },
-        { source: 'd_mid',  dest: 'keeper_level0' },  // same dest as d_root → batched
+        { source: 'd_root', dests: ['keeper_level0'] },
+        { source: 'd_tip',  dests: ['keeper_level2'] },
+        { source: 'd_mid',  dests: ['keeper_level0'] },  // same dest as d_root → batched
       ],
     }))
     expect(mockRebase).toHaveBeenCalledTimes(2)
-    expect(mockRebase).toHaveBeenCalledWith(['d_root', 'd_mid'], 'keeper_level0', '-s', '-d', { expect: {} })
-    expect(mockRebase).toHaveBeenCalledWith(['d_tip'], 'keeper_level2', '-s', '-d', { expect: undefined })
+    expect(mockRebase).toHaveBeenCalledWith(['d_root', 'd_mid'], ['keeper_level0'], '-s', '-d', expect.anything())
+    expect(mockRebase).toHaveBeenCalledWith(['d_tip'], ['keeper_level2'], '-s', '-d', expect.anything())
   })
 
   it('skips rebase when rebaseSources is empty', async () => {
@@ -104,7 +107,7 @@ describe('executeKeepPlan', () => {
   // so a regression to abandon([ids[0]]) would still produce 'abandoned 3'.
   it('passes full abandonCommitIds array to api.abandon', async () => {
     await executeKeepPlan(plan({ abandonCommitIds: ['loser0', 'loser1', 'loser2'] }))
-    expect(mockAbandon).toHaveBeenCalledWith(['loser0', 'loser1', 'loser2'], false, {})
+    expect(mockAbandon).toHaveBeenCalledWith(['loser0', 'loser1', 'loser2'], false, expect.anything())
   })
 
   it('bookmarkSet called once per repoint, serially', async () => {
@@ -115,8 +118,8 @@ describe('executeKeepPlan', () => {
       ],
     }))
     expect(mockBookmarkSet).toHaveBeenCalledTimes(2)
-    expect(mockBookmarkSet).toHaveBeenNthCalledWith(1, 'ta000000', 'a')
-    expect(mockBookmarkSet).toHaveBeenNthCalledWith(2, 'tb000000', 'b')
+    expect(mockBookmarkSet).toHaveBeenNthCalledWith(1, 'ta000000', 'a', expect.anything())
+    expect(mockBookmarkSet).toHaveBeenNthCalledWith(2, 'tb000000', 'b', expect.anything())
   })
 
   // Divergence rebase is MORE likely than average to conflict (moving commits
@@ -128,7 +131,7 @@ describe('executeKeepPlan', () => {
     mockBookmarkSet.mockResolvedValue(ok('moved'))
 
     const { results } = await executeKeepPlan(plan({
-      rebaseSources: [{ source: 'desc', dest: 'keeper00aabbccdd' }],
+      rebaseSources: [{ source: 'desc', dests: ['keeper00aabbccdd'] }],
       bookmarkRepoints: [{ name: 'feat', targetCommitId: 't' }],
     }))
 
@@ -143,7 +146,7 @@ describe('executeKeepPlan', () => {
     expect(minimal).toBe('Resolved divergence — kept keeper00')
 
     const { text: full } = await executeKeepPlan(plan({
-      rebaseSources: [{ source: 'a', dest: 'k' }, { source: 'b', dest: 'k' }],
+      rebaseSources: [{ source: 'a', dests: ['k'] }, { source: 'b', dests: ['k'] }],
       abandonCommitIds: ['x', 'y', 'z'],
     }))
     expect(full).toBe('Resolved divergence — kept keeper00, rebased 2, abandoned 3')
@@ -165,8 +168,9 @@ describe('executeKeepPlan', () => {
     const bound = (...ids: string[]) => Object.fromEntries(ids.map(i => [i, i.slice(0, 12)]))
     const full = () => plan({
       keeperCommitId: keeper1,
+      keptCommitIds: [keeper0, keeper1],
       abandonCommitIds: [loser0, loser1, empty],
-      rebaseSources: [{ source: desc, dest: keeper1 }],
+      rebaseSources: [{ source: desc, dests: [keeper1] }],
       bookmarkRepoints: [{ name: 'feat', targetCommitId: keeper1 }],
       seenCommitIds: seen,
     })
@@ -176,13 +180,34 @@ describe('executeKeepPlan', () => {
       expect(mockRebase.mock.calls[0][4]).toEqual({ expect: bound(...seen) })
     })
 
-    // The steps before a later one rewrite commits of the group themselves
-    // (rebase -s also moves a collateral merge whose other parent is a loser):
-    // a check there would refuse lightjj's own step.
-    it('later steps carry no expectation', async () => {
+    // An outside rewrite can land between the steps, too: each later step
+    // checks the commits it names by id. None of them is one lightjj's own
+    // earlier steps rewrote (keepSteps names those by change id).
+    it('later steps check the commits they name, and the kept versions', async () => {
       await executeKeepPlan(full())
-      expect(mockAbandon).toHaveBeenCalledWith([loser0, loser1, empty], false, undefined)
-      expect(mockBookmarkSet).toHaveBeenCalledWith(keeper1, 'feat')
+      expect(mockAbandon).toHaveBeenCalledWith([loser0, loser1, empty], false, bound(loser0, loser1, empty, keeper0, keeper1))
+      expect(mockBookmarkSet).toHaveBeenCalledWith(keeper1, 'feat', bound(keeper1, keeper0))
+    })
+
+    it('a later step refused as changed stops the plan: KeepStopped says what was done and what was left', async () => {
+      const refused = new ApiError('aaab0000 changed since you opened it', 409, 'revision_changed')
+      mockRebase.mockResolvedValue({ output: '', warnings: 'Warning: conflict in d.txt' })
+      mockBookmarkSet.mockRejectedValue(refused)
+      const err = await executeKeepPlan(full()).catch(e => e)
+      expect(err).toBeInstanceOf(KeepStopped)
+      expect(err.done).toEqual(['rebased 1 descendant onto the kept version', 'abandoned 3 commits'])
+      expect(err.left).toEqual(['move bookmark feat'])
+      expect(err.failure).toBe(refused)
+      expect(err.results.map((r: { warnings?: string }) => r.warnings)).toEqual(['Warning: conflict in d.txt', undefined])
+      expect(err.message).toBe('Keep stopped partway: rebased 1 descendant onto the kept version, abandoned 3 commits; not done: move bookmark feat.')
+    })
+
+    it('any failure after the first step is a KeepStopped; at the first, the error itself', async () => {
+      mockAbandon.mockRejectedValueOnce(new Error('jj exploded'))
+      const err = await executeKeepPlan(full()).catch(e => e)
+      expect(err).toBeInstanceOf(KeepStopped)
+      expect(err.left).toEqual(['abandon 3 commits', 'move bookmark feat'])
+      expect(mockBookmarkSet).not.toHaveBeenCalled()
     })
 
     it('with no rebase, the abandon is the first step and checks the whole group', async () => {
@@ -198,6 +223,46 @@ describe('executeKeepPlan', () => {
       expect(mockBookmarkSet).not.toHaveBeenCalled()
     })
 
+  })
+})
+
+// The shape the review of #143 reproduced on jj 0.40 and 0.48: x and y are a
+// divergent stack (x1→y1 kept, x2→y2 dropped); on the dropped side sit D, a
+// merge M of D and y2, and S, which shares D's destination and is listed
+// first. The rebase that moves S and D also moves M; sending M's old commit id
+// to the next rebase brought the hidden M back (two copies of M), and that
+// rebase, setting M's parents to y1 alone, dropped D from M's tree.
+describe('executeKeepPlan — a collateral merge', () => {
+  const id = (p: string) => p.padEnd(40, '0')
+  const [x1, x2, y1, y2, d, m, sib] = ['aaa1', 'aaa2', 'bbb1', 'bbb2', 'ddd0', 'eee0', 'fff0'].map(id)
+  const changeOf: Record<string, string> = { [x1]: 'xchange', [x2]: 'xchange', [y1]: 'ychange', [y2]: 'ychange', [d]: 'dchange', [id('0')]: 'zzzzroot' }
+  const node = (change: string, commit: string, parents: string[], divergent: boolean) =>
+    e({ change_id: change, commit_id: commit, parent_commit_ids: parents, parent_change_ids: parents.map(p => changeOf[p]), divergent })
+  const entries = [ // jj's emission order
+    node('schange', sib, [x2], false),
+    node('mchange', m, [d, y2], false),
+    node('dchange', d, [x2], false),
+    node('ychange', y1, [x1], true), node('ychange', y2, [x2], true),
+    node('xchange', x1, [id('0')], true), node('xchange', x2, [id('0')], true),
+  ]
+  const keepFirstColumn = () => {
+    const groups = classify(entries)
+    expect(groups.map(g => g.changeIds)).toEqual([['xchange', 'ychange']])
+    const [group] = groups
+    const plan = buildKeepPlan(group, 0)
+    // The panel's "Rebase onto keeper" (confirmRebaseDescendants).
+    return { ...plan, rebaseSources: plan.nonEmptyDescendants.map(n => ({ source: n.commit_id, dests: n.rebaseDests })), nonEmptyDescendants: [] }
+  }
+
+  it('M keeps D as a parent, and is named by change id once the first rebase has moved it', async () => {
+    await executeKeepPlan(keepFirstColumn())
+    expect(mockRebase.mock.calls.map(c => [c[0], c[1]])).toEqual([
+      [[sib, d], [x1]],
+      [['mchange'], ['dchange', y1]],
+    ])
+    // The second rebase binds the kept x1 and y1 only: M and D are lightjj's own rewrites by then.
+    expect(mockRebase.mock.calls[1][4]).toEqual({ expect: { [y1]: y1.slice(0, 12), [x1]: x1.slice(0, 12) } })
+    expect(mockAbandon).toHaveBeenCalledWith([x2, y2], false, { [x2]: x2.slice(0, 12), [y2]: y2.slice(0, 12), [x1]: x1.slice(0, 12), [y1]: y1.slice(0, 12) })
   })
 })
 

@@ -1410,6 +1410,27 @@ describe('App write targets', () => {
     const full = 'kmid2'.padEnd(40, '0')
     expect(calls.find(c => c.method === 'abandon')!.args).toEqual([[full], false, { [full]: full.slice(0, 12) }])
   })
+
+  // A Keep refused after some of its steps went through (a commit it names
+  // moved outside lightjj while it ran): the panel's plan no longer matches
+  // the repo, so it closes, and the message says what was done and what wasn't.
+  it('a Keep stopped partway closes the panel and says what was done', async () => {
+    const version = (commit: string, bookmarks: string[]) => ({
+      change_id: 'cmid', commit_id: commit.padEnd(40, '0'), divergent: true, parent_commit_ids: ['ktrunk'.padEnd(40, '0')],
+      parent_change_ids: ['ctrunk'], wc_reachable: false, bookmarks, description: 'mid', empty: false, is_working_copy: false,
+    })
+    setApiHandler('divergence', async () => [version('kmid2', []), version('kmid3', ['feat'])])
+    setMutationError('bookmarkSet', new ApiError('kmid2000 changed since you opened it', 409, 'revision_changed'))
+    await mountDivergent()
+    await fireEvent.click(row(1).querySelector('.alert-badge-click')!)
+    await waitFor(() => qs('.divergence-panel .keep-btn') !== null)
+    await fireEvent.click(qs('.divergence-panel .keep-btn')!) // keep kmid2, drop kmid3
+    await waitFor(() => qs('.divergence-panel') === null)
+    expect(qs('.message-text')!.textContent).toContain(
+      'Keep stopped partway: abandoned 1 commit; not done: move bookmark feat. A commit it acts on changed outside lightjj while it ran.')
+    const kept = 'kmid2'.padEnd(40, '0')
+    expect(calls.find(c => c.method === 'bookmarkSet')!.args).toEqual([kept, 'feat', { [kept]: kept.slice(0, 12) }])
+  })
 })
 
 // ── What's displayed vs what's loaded ───────────────────────────────────────

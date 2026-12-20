@@ -1,18 +1,21 @@
 import { describe, it, expect } from 'vitest'
 import fc from 'fast-check'
-import { classify, refineRebaseKind, buildKeepPlan, computeRefinedKind, findCrossColumnMerge, type DivergenceGroup, type RefinedKind } from './divergence'
+import { classify, refineRebaseKind, buildKeepPlan, keepSteps, computeRefinedKind, findCrossColumnMerge, type DivergenceGroup, type RefinedKind } from './divergence'
 import type { DivergenceEntry } from './api'
-import { entry as e, group as g } from './divergence.fixtures'
+import { entry as e, group as g, groupEntries } from './divergence.fixtures'
 
 // Hand-built DivergenceGroup builder — buildKeepPlan tests want empty-versions
 // default (override per test), unlike the shared fixture's 2-col default.
 // Shared between buildKeepPlan describe + invariant sweep describe below.
-const mkGroup = (over: Partial<DivergenceGroup>): DivergenceGroup => ({
-  rootChangeId: 'A', changeIds: ['A'], versions: [],
-  kind: 'same-parent', alignable: true, liveVersion: null,
-  descendants: [], conflictedBookmarks: [],
-  ...over,
-})
+const mkGroup = (over: Partial<DivergenceGroup>): DivergenceGroup => {
+  const grp = {
+    rootChangeId: 'A', changeIds: ['A'], versions: [],
+    kind: 'same-parent' as const, alignable: true, liveVersion: null,
+    descendants: [], conflictedBookmarks: [],
+    ...over,
+  }
+  return { ...grp, entries: over.entries ?? groupEntries(grp) }
+}
 
 describe('classify — single change', () => {
   it('same-parent: concurrent edit (--at-op case)', () => {
@@ -582,7 +585,7 @@ describe('buildKeepPlan', () => {
     expect(new Set(plan.seenCommitIds)).toEqual(new Set(['a0', 'a1', 'b0', 'b1', 'd_moved', 'd_empty']))
   })
 
-  it('mid-stack descendant → rebaseTarget is keeper at SAME level, not tip', () => {
+  it('mid-stack descendant → rebased onto the keeper at SAME level, not tip', () => {
     // 3-level stack, 2 columns. D branches off level-0 of the loser column.
     // Old behavior: D rebased onto c1 (tip) — wrong, adds b+c's changes to D's base.
     // Correct: D rebases onto a1 (keeper's level 0).
@@ -600,13 +603,13 @@ describe('buildKeepPlan', () => {
       ],
     })
     const plan = buildKeepPlan(g, 1)
-    const targets = Object.fromEntries(plan.nonEmptyDescendants.map(d => [d.commit_id, d.rebaseTarget]))
-    expect(targets.d_root).toBe('a1')  // keeper's level 0
-    expect(targets.d_mid).toBe('b1')   // keeper's level 1
-    expect(targets.d_tip).toBe('c1')   // keeper's level 2 (= tip — old behavior was correct here)
+    const targets = Object.fromEntries(plan.nonEmptyDescendants.map(d => [d.commit_id, d.rebaseDests]))
+    expect(targets.d_root).toEqual(['a1'])  // keeper's level 0
+    expect(targets.d_mid).toEqual(['b1'])   // keeper's level 1
+    expect(targets.d_tip).toEqual(['c1'])   // keeper's level 2 (= tip — old behavior was correct here)
   })
 
-  it('merge descendant (parents at level 0 AND 2) → rebaseTarget is keeper at MAX level', () => {
+  it('merge descendant (parents at level 0 AND 2) → rebased onto the keeper at MAX level', () => {
     // D merges a0 (level 0) and c0 (level 2). Its base includes a+b+c's content.
     // Rebasing onto keeper[2] preserves that; keeper[0] would drop b+c from D's base.
     const g = mkGroup({
@@ -621,7 +624,7 @@ describe('buildKeepPlan', () => {
       ],
     })
     const plan = buildKeepPlan(g, 1)
-    expect(plan.nonEmptyDescendants[0].rebaseTarget).toBe('c1')  // MAX(0,2)=2 → keeper[2]
+    expect(plan.nonEmptyDescendants[0].rebaseDests).toEqual(['c1'])  // MAX(0,2)=2 → keeper[2]
   })
 
   it('descendant of keeper ROOT (not tip) → ALSO excluded (multi-level stack)', () => {
@@ -674,6 +677,115 @@ describe('buildKeepPlan', () => {
     expect(buildKeepPlan(g, 1).rebaseSources).toEqual([])
   })
 })
+describe('buildKeepPlan — a merge descendant keeps its other parents', () => {
+  // `rebase -s D -d <keeper>` would set D's whole parent set to the keeper:
+  // a megamerge on the losing copy would lose its other branches, and their
+  // content with them.
+  it('replaces only the losing parent, in its place', () => {
+    const g = mkGroup({
+      changeIds: ['X'],
+      versions: [[e({ commit_id: 'x0' }), e({ commit_id: 'x1' })]],
+      descendants: [e({ commit_id: 'mega', parent_commit_ids: ['main', 'x0', 'feature'], divergent: false })],
+    })
+    expect(buildKeepPlan(g, 1).nonEmptyDescendants[0].rebaseDests).toEqual(['main', 'x1', 'feature'])
+  })
+  it('several losing parents become the one keeper at their deepest level', () => {
+    const g = mkGroup({
+      changeIds: ['A', 'B'],
+      versions: [
+        [e({ commit_id: 'a0' }), e({ commit_id: 'a1' })],
+        [e({ commit_id: 'b0' }), e({ commit_id: 'b1' })],
+      ],
+      descendants: [e({ commit_id: 'm', parent_commit_ids: ['a0', 'other', 'b0'], divergent: false })],
+    })
+    expect(buildKeepPlan(g, 1).nonEmptyDescendants[0].rebaseDests).toEqual(['b1', 'other'])
+  })
+})
+
+describe('keepSteps', () => {
+  // Builds a plan whose non-empty descendants were confirmed as "Rebase onto keeper".
+  const confirmed = (g: DivergenceGroup, k: number) => {
+    const plan = buildKeepPlan(g, k)
+    return { ...plan, rebaseSources: plan.nonEmptyDescendants.map(n => ({ source: n.commit_id, dests: n.rebaseDests })), nonEmptyDescendants: [] }
+  }
+  const x = (over: Partial<DivergenceEntry>) => e({ change_id: 'X', ...over })
+  const versions = () => [[x({ commit_id: 'x0', bookmarks: ['feat'] }), x({ commit_id: 'x1' })]]
+
+  it('rebase, abandon, bookmark — the first binds the whole group, each later one the commits it names and the kept versions', () => {
+    const g = mkGroup({
+      changeIds: ['X'], versions: versions(),
+      descendants: [e({ change_id: 'D', commit_id: 'd', parent_commit_ids: ['x0'], divergent: false })],
+    })
+    expect(keepSteps(confirmed(g, 1))).toEqual([
+      { kind: 'rebase', sources: ['d'], dests: ['x1'], bound: ['x0', 'x1', 'd'] },
+      { kind: 'abandon', revisions: ['x0'], bound: ['x0', 'x1'] },
+      { kind: 'bookmark', name: 'feat', target: 'x1', bound: ['x1'] },
+    ])
+  })
+
+  it('with nothing to rebase, the abandon is first and binds the whole group', () => {
+    const g = mkGroup({ changeIds: ['X'], versions: versions() })
+    expect(keepSteps(buildKeepPlan(g, 1))[0]).toEqual({ kind: 'abandon', revisions: ['x0'], bound: ['x0', 'x1'] })
+  })
+
+  // The review of #143's shape: S and D share a destination and are listed
+  // before M, a merge of D and the losing y0. The first rebase moves S, D and
+  // M; M's old id names a hidden commit, and rebasing it brought it back.
+  it('a commit an earlier step rewrote is named by its change id, and not bound', () => {
+    const g = mkGroup({
+      changeIds: ['X', 'Y'],
+      versions: [
+        [x({ commit_id: 'x0' }), x({ commit_id: 'x1' })],
+        [e({ change_id: 'Y', commit_id: 'y0', parent_commit_ids: ['x0'] }), e({ change_id: 'Y', commit_id: 'y1', parent_commit_ids: ['x1'] })],
+      ],
+      descendants: [
+        e({ change_id: 'S', commit_id: 's', parent_commit_ids: ['x0'], divergent: false }),
+        e({ change_id: 'M', commit_id: 'm', parent_commit_ids: ['d', 'y0'], divergent: false }),
+        e({ change_id: 'D', commit_id: 'd', parent_commit_ids: ['x0'], divergent: false }),
+      ],
+    })
+    const steps = keepSteps(confirmed(g, 1))
+    expect(steps.slice(0, 2)).toEqual([
+      { kind: 'rebase', sources: ['s', 'd'], dests: ['x1'], bound: ['x0', 'x1', 'y0', 'y1', 's', 'm', 'd'] },
+      { kind: 'rebase', sources: ['M'], dests: ['D', 'y1'], bound: ['y1', 'x1'] },
+    ])
+    expect(steps[2]).toEqual({ kind: 'abandon', revisions: ['x0', 'y0'], bound: ['x0', 'y0', 'x1', 'y1'] })
+  })
+
+  it('an empty descendant a rebase moved is abandoned by change id', () => {
+    const g = mkGroup({
+      changeIds: ['X'], versions: versions(),
+      descendants: [
+        e({ change_id: 'D', commit_id: 'd', parent_commit_ids: ['x0'], divergent: false }),
+        e({ change_id: 'E', commit_id: 'empty', parent_commit_ids: ['d', 'x0'], divergent: false, empty: true }),
+      ],
+    })
+    expect(keepSteps(confirmed(g, 1))[1]).toEqual({ kind: 'abandon', revisions: ['x0', 'E'], bound: ['x0', 'x1'] })
+  })
+
+  // No name is safe for a divergent commit lightjj rewrote: its commit id is
+  // hidden by then, its change id names two copies. Here the kept x1 sits on
+  // P, an empty descendant of the dropped x0: the abandon moves x1, and the
+  // bookmark step would bring the old x1 back.
+  it('throws, before anything runs, when a later step would name a divergent commit an earlier one rewrote', () => {
+    const g = mkGroup({
+      changeIds: ['X'],
+      versions: [[x({ commit_id: 'x0', bookmarks: ['feat'] }), x({ commit_id: 'x1', parent_commit_ids: ['p'] })]],
+      descendants: [e({ change_id: 'P', commit_id: 'p', parent_commit_ids: ['x0'], divergent: false, empty: true })],
+    })
+    expect(() => keepSteps(buildKeepPlan(g, 1))).toThrow(/rewritten by an earlier step/)
+  })
+
+  it('a parent outside the group is named and bound by commit id', () => {
+    const g = mkGroup({
+      changeIds: ['X'], versions: versions(),
+      descendants: [e({ change_id: 'M', commit_id: 'mega', parent_commit_ids: ['main', 'x0'], divergent: false })],
+    })
+    expect(keepSteps(confirmed(g, 1))[0]).toMatchObject({ sources: ['mega'], dests: ['main', 'x1'] })
+    expect(keepSteps(confirmed(g, 1))[0].bound).toContain('main')
+  })
+})
+
 // --- buildKeepPlan — invariant sweeps (hand-enumerated + fast-check) ---
 // The hand-picked cases document intent with named shapes. The fast-check
 // block re-runs the SAME invariants over generated shapes — the win is
@@ -754,13 +866,13 @@ function checkKeepPlanInvariants(shape: SweepShape, k: number): void {
   }
   // 7: rebaseSources starts empty (pre-confirm).
   expect(plan.rebaseSources).toEqual([])
-  // 8: nonEmptyDescendants rebaseTarget is keeper at the descendant's parent
+  // 8: nonEmptyDescendants rebase onto the keeper at the descendant's parent
   // level (NOT always tip) — mid-stack branch-offs land at the right height.
   for (let di = 0; di < shape.descendants.length; di++) {
     const sd = shape.descendants[di]
     if (sd.parentCol === k || sd.empty) continue
     const d = plan.nonEmptyDescendants.find(n => n.commit_id === `desc${di}`)
-    expect(d?.rebaseTarget).toBe(`L${sd.parentLevel}c${k}`)
+    expect(d?.rebaseDests).toEqual([`L${sd.parentLevel}c${k}`])
   }
 }
 

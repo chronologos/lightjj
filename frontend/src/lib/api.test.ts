@@ -1122,6 +1122,12 @@ describe('idOperandsExpect', () => {
   it('expects an operand shaped like a commit id that names no row as it is; a change_id not', () => {
     expect(idOperandsExpect(rows, ['4ccc', 'kzzz'])).toEqual({ '4ccc': '4ccc' })
   })
+  // The server compares jj's 12-character short id (jj.RevIdentity): a longer
+  // id expected as itself would never match, and the action would always be refused.
+  it('a commit id longer than 12 characters is expected as its first 12, like commitsExpect', () => {
+    const full = '0123456789abcdef0123456789abcdef01234567'
+    expect(idOperandsExpect(rows, [full])).toEqual({ [full]: '0123456789ab' })
+  })
 })
 
 describe('commitsExpect', () => {
