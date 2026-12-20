@@ -1,173 +1,165 @@
 package runner
 
 import (
-	"os/exec"
+	"math/rand/v2"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 )
 
-// Both wrap* helpers go through sshArgv → prepend LogLevel=ERROR then host.
-// Indices: [0..len(sshBaseOpts)-1]=opts, [n]=host, [n+1]=remoteCmd.
+// Every ssh invocation is sshBaseOpts, then host, then the trampoline.
+// Indices: [0..len(sshBaseOpts)-1]=opts, [n]=host, [n+1]=remote command.
 var n = len(sshBaseOpts)
 
-func TestSSHRunner_wrapArgs(t *testing.T) {
+func TestSSHRunner_sshArgv(t *testing.T) {
 	r := NewSSHRunner("user@host", "/home/user/repo")
 	got := r.wrapArgs([]string{"log", "-r", "@"})
 
 	assert.Equal(t, sshBaseOpts, got[:n])
 	assert.Equal(t, "user@host", got[n])
-	assert.Contains(t, got[n+1], "jj -R '/home/user/repo'")
-	assert.Contains(t, got[n+1], "'log'")
-	assert.Contains(t, got[n+1], "'-r'")
-	assert.Contains(t, got[n+1], "'@'")
+	assert.Equal(t, remoteCommand(r.jjScript([]string{"log", "-r", "@"})), got[n+1])
+	assert.Len(t, got, n+2)
+}
+
+func TestSSHRunner_jjScript(t *testing.T) {
+	r := NewSSHRunner("user@host", "/home/user/repo")
 	// jjNoWrap injected at the runner boundary so every jj command gets
 	// wrap-safe output without per-builder overrides.
-	assert.Contains(t, got[n+1], "'--config=ui.log-word-wrap=false'")
+	assert.Equal(t,
+		"exec jj -R '/home/user/repo' '--config=ui.log-word-wrap=false' 'log' '-r' '@'",
+		r.jjScript([]string{"log", "-r", "@"}))
 }
 
-func TestSSHRunner_wrapRaw_NoJJFlagInjection(t *testing.T) {
-	// RunRaw is for non-jj binaries (gh). Prepending a jj flag would break
-	// argv — verify wrapRaw leaves it alone.
-	r := NewSSHRunner("user@host", "/home/user/repo")
-	got := r.wrapRaw([]string{"gh", "pr", "list"})
-	assert.NotContains(t, got[n+1], "log-word-wrap")
-}
-
-func TestSSHRunner_wrapRaw(t *testing.T) {
-	r := NewSSHRunner("user@host", "/home/user/repo")
-	got := r.wrapRaw([]string{"gh", "pr", "list", "--author", "@me"})
-
-	assert.Equal(t, sshBaseOpts, got[:n])
-	assert.Equal(t, "user@host", got[n])
+func TestSSHRunner_rawScript(t *testing.T) {
 	// cd into the repo so gh can infer owner/repo from the git remote.
 	// -- terminates option parsing in case RepoPath starts with a dash.
-	assert.Equal(t, "cd -- '/home/user/repo' && 'gh' 'pr' 'list' '--author' '@me'", got[n+1])
-}
-
-func TestSSHRunner_wrapRaw_QuotesRepoPath(t *testing.T) {
+	// RunRaw is for non-jj binaries (gh): no jj flag is prepended.
 	r := NewSSHRunner("user@host", "/home/user/it's mine")
-	got := r.wrapRaw([]string{"gh", "pr", "list"})
-
-	assert.Contains(t, got[n+1], `cd -- '/home/user/it'\''s mine' &&`)
+	assert.Equal(t,
+		`cd -- '/home/user/it'\''s mine' && exec 'gh' 'pr' 'list' '--author' '@me'`,
+		r.rawScript([]string{"gh", "pr", "list", "--author", "@me"}))
 }
 
-func TestShellQuote(t *testing.T) {
-	assert.Equal(t, "''", shellQuote(""))
-	assert.Equal(t, "'simple'", shellQuote("simple"))
-	assert.Equal(t, `'it'\''s'`, shellQuote("it's"))
-	assert.Equal(t, "'hello world'", shellQuote("hello world"))
-	assert.Equal(t, `'a'\\'b'`, shellQuote(`a\b`))
-	assert.Equal(t, `\'\\`, shellQuote(`'\`))
+func TestSSHRunner_writeFileScript(t *testing.T) {
+	r := NewSSHRunner("user@host", "/repo")
+	assert.Equal(t, "cd -- '/repo' && exec cat > 'src/main.go'", r.writeFileScript("src/main.go"))
+	// Single quotes make ;|&$`* literals for sh; a ' is closed, escaped, reopened.
+	assert.Equal(t, "cd -- '/repo' && exec cat > 'foo; rm -rf /'", r.writeFileScript("foo; rm -rf /"))
+	assert.Equal(t, `cd -- '/repo' && exec cat > 'it'\''s.txt'`, r.writeFileScript("it's.txt"))
 }
 
-// hostileWords are values a remote shell must receive byte for byte. Commit
-// messages, file names and descriptions reach the remote command line, and
-// git accepts every one of these characters in them.
-var hostileWords = []string{
-	`it's`, `a\b`, `a\\b`, `tail\`, `\`, `'`, `''`, `x\'y`, `a"b`, `"`,
-	`$HOME`, "`id`", `$(id)`, `(id)`, `;`, `#c`, `a b`, "a\nb", `{a,b}`, `~`, `*`, `ü`, `-n`, `%s`,
-}
-
-// Fish reads a single-quoted word literally only when it holds no backslash
-// (`\\` and `\'` are escapes inside fish's single quotes); outside quotes,
-// `\'` and `\\` mean the same in sh, bash, zsh and fish. Checking that shape
-// pins fish-safety without fish installed; the exec test below confirms it
-// against the real shells that are.
-func TestShellQuote_NoBackslashInsideQuotes(t *testing.T) {
-	for _, w := range hostileWords {
-		q := shellQuote(w)
-		in := false
-		for i := 0; i < len(q); i++ {
-			switch c := q[i]; {
-			case c == '\'' && !in:
-				in = true
-			case c == '\'' && in:
-				in = false
-			case c == '\\' && in:
-				t.Errorf("shellQuote(%q) = %s: backslash inside single quotes", w, q)
-			case c == '\\':
-				i++ // the escaped character
-				if i == len(q) || (q[i] != '\'' && q[i] != '\\') {
-					t.Errorf("shellQuote(%q) = %s: unexpected escape", w, q)
-				}
-			case !in:
-				t.Errorf("shellQuote(%q) = %s: %q outside quotes", w, q, c)
-			}
-		}
-		assert.False(t, in, "shellQuote(%q) = %s: quote left open", w, q)
-	}
-}
-
-// TestShellQuote_RoundTrip runs each quoted word through real shells, as sshd
-// would (`$SHELL -c`). fish runs only where it is installed.
-func TestShellQuote_RoundTrip(t *testing.T) {
-	for _, sh := range []string{"sh", "bash", "zsh", "fish"} {
-		if _, err := exec.LookPath(sh); err != nil {
-			continue
-		}
-		t.Run(sh, func(t *testing.T) {
-			for _, w := range hostileWords {
-				out, err := exec.Command(sh, "-c", "printf %s "+shellQuote(w)).CombinedOutput()
-				if assert.NoError(t, err, "%s: %q → %s: %s", sh, w, shellQuote(w), out) {
-					assert.Equal(t, w, string(out), "%s: %q", sh, shellQuote(w))
-				}
-			}
-		})
-	}
-}
-
-func TestSSHRunner_writeFileCmd(t *testing.T) {
-	r := NewSSHRunner("user@host", "/home/user/repo")
-	got := r.writeFileCmd("src/main.go")
-	assert.Equal(t, "cd -- '/home/user/repo' && cat > 'src/main.go'", got)
-}
-
-func TestSSHRunner_writeFileCmd_ToSlash(t *testing.T) {
+func TestSSHRunner_writeFileScript_ToSlash(t *testing.T) {
 	// filepath.ToSlash is a no-op unless the host separator is '\' — so this
 	// test only exercises the conversion on Windows. Scenario: filepath.Clean
 	// on the handler side turns `src/main.go` into `src\main.go` on Windows;
-	// writeFileCmd must undo that so the POSIX remote doesn't create a file
+	// writeFileScript must undo that so the POSIX remote doesn't create a file
 	// literally named `src\main.go` at repo root. Same pattern as open.go:127.
 	if filepath.Separator == '/' {
 		t.Skip("filepath.ToSlash is a no-op on this platform; conversion only applies on Windows")
 	}
 	r := NewSSHRunner("user@host", "/repo")
-	got := r.writeFileCmd(`src\main.go`)
-	assert.Equal(t, "cd -- '/repo' && cat > 'src/main.go'", got)
-}
-
-func TestSSHRunner_writeFileCmd_QuotesInjectionAttempts(t *testing.T) {
-	// relPath is handler-validated (no .., no .jj, no abs) but shellQuote is
-	// the second defense for anything lexical checks don't catch. Single-quotes
-	// suppress all metachar interpretation — ;|&$`* become literals.
-	r := NewSSHRunner("user@host", "/repo")
-	got := r.writeFileCmd("foo; rm -rf /")
-	assert.Equal(t, "cd -- '/repo' && cat > 'foo; rm -rf /'", got)
-
-	// Embedded single-quote: written outside the quotes as \'. The escaping
-	// must be correct — if `'` broke out of the quote, arbitrary shell runs.
-	got = r.writeFileCmd("it's.txt")
-	assert.Equal(t, `cd -- '/repo' && cat > 'it'\''s.txt'`, got)
+	assert.Equal(t, "cd -- '/repo' && exec cat > 'src/main.go'", r.writeFileScript(`src\main.go`))
 }
 
 func TestQuoteRemotePath(t *testing.T) {
-	// ~/ expands to "$HOME"/ (double-quoted so remote shell evaluates it);
-	// rest is single-quoted. Adjacent quoted strings concatenate.
+	// ~/ expands to "$HOME"/ (double-quoted so sh evaluates it); the rest is
+	// single-quoted. Adjacent quoted strings concatenate.
 	assert.Equal(t, `"$HOME"`, quoteRemotePath("~"))
 	assert.Equal(t, `"$HOME"/'repo'`, quoteRemotePath("~/repo"))
 	assert.Equal(t, `"$HOME"/'repo/sub dir'`, quoteRemotePath("~/repo/sub dir"))
-	// Absolute paths: plain shellQuote, no expansion.
+	// Absolute paths: plain posixQuote, no expansion.
 	assert.Equal(t, `'/abs/path'`, quoteRemotePath("/abs/path"))
 	// ~user/ form is NOT expanded (bash-specific, not POSIX). Falls through
-	// to shellQuote — jj will error with a clear message, which is fine.
+	// to posixQuote — jj will error with a clear message, which is fine.
 	assert.Equal(t, `'~alice/repo'`, quoteRemotePath("~alice/repo"))
 }
 
-func TestResolveRootCmd(t *testing.T) {
+func TestResolveRootScript(t *testing.T) {
 	// The @ probe comes first: `workspace root` alone succeeds in a forgotten workspace.
 	assert.Equal(t,
-		`jj -R "$HOME"/'re po' log -r @ --no-graph --ignore-working-copy --color never -T '""' && jj -R "$HOME"/'re po' workspace root`,
-		resolveRootCmd("~/re po"))
+		`jj -R "$HOME"/'re po' log -r @ --no-graph --ignore-working-copy --color never -T '""' && exec jj -R "$HOME"/'re po' workspace root`,
+		resolveRootScript("~/re po"))
+}
+
+func TestPosixQuote(t *testing.T) {
+	assert.Equal(t, "''", posixQuote(""))
+	assert.Equal(t, "'simple'", posixQuote("simple"))
+	assert.Equal(t, `'it'\''s'`, posixQuote("it's"))
+	assert.Equal(t, `'a\b'`, posixQuote(`a\b`))
+	assert.Equal(t, "'a\nb'", posixQuote("a\nb"))
+}
+
+func TestRemoteCommand(t *testing.T) {
+	assert.Equal(t, `sh -c 'eval "$(printf "exec jj")"'`, remoteCommand("exec jj"))
+	// ' is \047, a newline \012, % \045, \ \134, ! \041, ü two bytes.
+	assert.Equal(t, `sh -c 'eval "$(printf "\047a\012b\045s\134\041\303\274\047")"'`, remoteCommand("'a\nb%s\\!ü'"))
+	// A digit after an escape is escaped too: "\0471" could read as \0471.
+	assert.Equal(t, `sh -c 'eval "$(printf "\047\061\062\062a1")"'`, remoteCommand("'122a1"))
+}
+
+// trampolineRe is the whole of what remoteCommand may hand the login shell.
+var trampolineRe = regexp.MustCompile(`^sh -c 'eval "\$\(printf "((?:[A-Za-z0-9 ,./:=@_+-]|\\[0-3][0-7][0-7])*)"\)"'$`)
+
+// TestRemoteCommand_Shape pins, without any shell installed, what every login
+// shell is given: inside the one pair of single quotes, only letters, digits,
+// a few marks, `"$()` and backslash-octal escapes — no quote (ends it
+// anywhere), no backslash-backslash or backslash-quote (fish's escapes), no
+// newline or `!` (csh/tcsh). The shell tests in ssh_shells_test.go then check
+// it against the real shells, where they are installed.
+func TestRemoteCommand_Shape(t *testing.T) {
+	scripts := append([]string{probeScript}, hostileWords...)
+	rng := rand.New(rand.NewPCG(1, 2))
+	for range 500 {
+		scripts = append(scripts, randomWord(rng))
+	}
+	for _, s := range scripts {
+		if strings.IndexByte(s, 0) >= 0 {
+			continue // NUL stays raw, for exec to refuse; see TestSSHRunner_NULIsRefused
+		}
+		got := remoteCommand(s)
+		m := trampolineRe.FindStringSubmatch(got)
+		if !assert.NotNil(t, m, "remoteCommand(%q) = %s", s, got) {
+			continue
+		}
+		body := m[1]
+		assert.NotRegexp(t, `\\[0-7]{3}[0-9]`, body, "a digit follows an escape: %s", got)
+		for _, bad := range []string{"'", `\\`, "!", "\n", "%"} {
+			assert.NotContains(t, body, bad, "remoteCommand(%q)", s)
+		}
+	}
+}
+
+// hostileWords are values the remote must receive byte for byte. Commit
+// messages, file names and descriptions reach the remote command line, and
+// git accepts every one of these characters in them.
+var hostileWords = []string{
+	``, `it's`, `a\b`, `a\\b`, `tail\`, `\`, `'`, `''`, `x\'y`, `a"b`, `"`, `"'"`, `'"'"'`,
+	`$HOME`, "`id`", `$(id)`, `(id)`, `;`, `#c`, `a b`, "a\nb", "a\r\nb", "\t", `{a,b}`, `~`, `*`, `?`,
+	`[a]`, `^x`, `!`, `!!`, `!$`, `a!b`, `ü`, `日本`, "🙂", "\xff\xfe", "\x80", "\x1b[31m", "\x7f",
+	`-n`, `-e`, `--`, `%s`, `%`, `%%`, `%b`, `\n`, `\x41`, `\101`, `\0`, `\c`, `\u00e9`,
+	`$'x'`, `$"x"`, `r'x'`, `'x'r`, `a&&b`, `a||b`, `a|b`, `a>b`, `<a`, `$PWD`, `${HOME}`, `$0`,
+	`@`, `=x`, `x=y`, `#`, `a #b`, `{`, `}`, `(`, `)`, `^`,
+}
+
+// randomWord draws from the characters shells treat specially, plus plain
+// text, control bytes, multi-byte UTF-8 and invalid UTF-8 — never NUL.
+func randomWord(rng *rand.Rand) string {
+	pieces := []string{
+		`'`, `"`, `\`, `$`, "`", `!`, "\n", "\r", "\t", `*`, `?`, `[`, `]`, `{`, `}`, `~`, `#`,
+		`;`, `&`, `|`, `(`, `)`, `<`, `>`, ` `, `-`, `%`, `^`, `=`, `@`, `,`, `.`, `/`, `:`,
+		"a", "Z", "0", "7", "9", "n", "x", "ü", "日", "🙂", "\x01", "\x1b", "\x7f", "\x80", "\xc3", "\xff",
+		`\n`, `\x41`, `\101`, `%s`, `$(`, `'\''`, `"'"`,
+	}
+	var b strings.Builder
+	for range rng.IntN(24) {
+		if rng.IntN(8) == 0 {
+			b.WriteByte(byte(1 + rng.IntN(255)))
+			continue
+		}
+		b.WriteString(pieces[rng.IntN(len(pieces))])
+	}
+	return b.String()
 }

@@ -256,7 +256,7 @@ type CommandRunner interface {
 
 Two implementations:
 - **LocalRunner** — executes `jj <args>` as a local subprocess with `Dir` set to the repo path. `RunRaw` execs `argv[0]` directly in the same dir.
-- **SSHRunner** — wraps jj commands as `ssh <host> "jj -R <path> <args>"`, delegates to LocalRunner with `Binary: "ssh"`. `RunRaw` wraps as `ssh <host> "cd -- <path> && <argv>"` — `gh` has no `-R` equivalent, it infers the repo from cwd.
+- **SSHRunner** — runs jj commands as the sh script `exec jj -R <path> <args>`, delegating to LocalRunner with `Binary: "ssh"`. `RunRaw` runs `cd -- <path> && exec <argv>` — `gh` has no `-R` equivalent, it infers the repo from cwd. The remote login shell never reads the script itself: it gets a fixed `sh -c` trampoline holding the script as printf octal escapes (`remoteCommand`), and each runner first checks that the login shell passes that through unchanged, refusing to run anything where it doesn't.
 
 `RunRaw` exists so sidecar tooling runs **where the repo lives**. `gh pr list` on your laptop against an SSH-remote repo would look for a `.git` in the wrong place; routing it through the runner sends the command to the remote host with its `gh auth` state.
 

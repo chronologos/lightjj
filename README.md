@@ -95,7 +95,7 @@ ssh -L 3001:localhost:3001 user@host \
 lightjj --remote user@host:/path
 ```
 
-SSH proxy mode adds ~400ms per command (reduce to ~20ms with ControlMaster). Auto-refresh polls on `--snapshot-interval` (default 5s), snapshotting the remote working copy automatically.
+SSH proxy mode adds ~400ms per command (reduce to ~20ms with ControlMaster). Auto-refresh polls on `--snapshot-interval` (default 5s), snapshotting the remote working copy automatically. The remote needs `jj` and `sh` on the login shell's PATH; any login shell that leaves a single-quoted word alone works (sh, bash, zsh, ksh, fish, nushell, tcsh and csh do), and lightjj checks that once before its first command and refuses to run on one that doesn't.
 
 **Updating:** re-run the install command. Check your version with `lightjj --version`.
 

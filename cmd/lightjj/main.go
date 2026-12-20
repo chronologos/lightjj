@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -137,15 +138,20 @@ func main() {
 		// Makes tab-dedup work (findByPath compares canonical paths) and fixes
 		// ~/ in RepoPath breaking readWorkspaceStore's cat. Fallback to raw
 		// path if resolve fails (not a jj repo — first jj log will error).
+		// A login shell that would misread lightjj's commands is refused here,
+		// before anything else runs (see SSHRunner).
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		canonical, err := sshRunner.ResolveWorkspaceRoot(ctx, rawPath)
 		cancel()
+		if errors.Is(err, runner.ErrLoginShell) {
+			log.Fatalf("%v", err)
+		}
 		if err != nil {
 			canonical = rawPath
-		} else if canonical != rawPath {
-			// Rebuild runner with canonical path so all wrapArgs/wrapRaw use it.
-			sshRunner = runner.NewSSHRunner(host, canonical)
 		}
+		// Same runner, so its login-shell check isn't repeated; nothing
+		// else uses it yet.
+		sshRunner.RepoPath = canonical
 		cmdRunner = sshRunner
 		// Strip user@ prefix for display
 		displayHost = host
