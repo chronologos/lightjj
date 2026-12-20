@@ -12,21 +12,40 @@ permissions:
 
 jobs:
   go:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # macOS (arm64) is lightjj's main platform, so every Go test, the
+    # integration suite included, runs there as well as on Linux. Bugs that
+    # only show off Linux (macOS's TMPDIR is a symlink, #140) used to be caught
+    # only by a reviewer who thought of them.
+    name: go (${{ matrix.os }}, jj ${{ matrix.jj }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        # Floor and newest supported jj. The integration suite runs every command
-        # builder against the real binary, so a subcommand jj removed fails here
-        # instead of in the UI. Bump the second entry (version + digest together);
-        # jj-latest.yml tests jj's newest release daily and warns when this
-        # entry falls behind it. Keep the newest entry last: jj-latest.yml reads it.
+        # Floor and newest supported jj, on each OS. The integration suite runs
+        # every command builder against the real binary, so a subcommand jj
+        # removed fails here instead of in the UI. Bump the newest version on
+        # both OS entries (version + each digest together; the digest is the
+        # release asset's, so it differs per OS); jj-latest.yml tests jj's
+        # newest release daily and warns when this entry falls behind it. Keep
+        # the newest entries last: jj-latest.yml reads the last `- jj:` line.
         include:
           - jj: v0.40.0
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
             sha256: 5c8979f46873e052f59bdd9535636dca6e6f9f70571b73f6d63c3b92acfaa037
+          - jj: v0.40.0
+            os: macos-latest
+            target: aarch64-apple-darwin
+            sha256: 8a1d713103bb968c771617c9b2c48b0b5982193090ee74dec935bff710af2082
           - jj: v0.48.0
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
             sha256: 8b9f6a597d9c06a6e12cc4462438ce0b19c8bf493344423f8d66a099601ffd2e
+          - jj: v0.48.0
+            os: macos-latest
+            target: aarch64-apple-darwin
+            sha256: b07c08bb399066b4997322f368a2b55c0cac904e20027a2cd8ba0dbbcca65ede
     steps:
       - uses: actions/checkout@v7
 
@@ -49,14 +68,16 @@ jobs:
           fi
 
       # Release assets are mutable: verify the pinned digest before executing.
+      # shasum ships with both runner images; sha256sum isn't on macOS.
       - name: Install jj
         env:
           JJ: ${{ matrix.jj }}
+          TARGET: ${{ matrix.target }}
           SHA256: ${{ matrix.sha256 }}
         run: |
-          f="jj-${JJ}-x86_64-unknown-linux-musl.tar.gz"
+          f="jj-${JJ}-${TARGET}.tar.gz"
           curl -fsSLO "https://github.com/jj-vcs/jj/releases/download/${JJ}/${f}"
-          echo "${SHA256}  ${f}" | sha256sum -c -
+          echo "${SHA256}  ${f}" | shasum -a 256 -c -
           sudo tar xzf "$f" -C /usr/local/bin ./jj
           jj --version
 
@@ -66,7 +87,10 @@ jobs:
       # built that way doesn't load, so install them system-wide. With CI set
       # the test fails rather than skips without them, so the coverage of SSH
       # mode's locale handling can't silently stop running.
+      # Linux only: macOS has no localedef. Its own locales stand in there
+      # (see TestSSHRunner_LegacyLocales for which exist).
       - name: Install legacy CJK locales
+        if: runner.os == 'Linux'
         run: |
           if [ ! -e /usr/share/i18n/charmaps/GB18030.gz ]; then
             sudo apt-get update -qq
@@ -85,6 +109,34 @@ jobs:
       # inputs (installed locales and shells) Go's test cache doesn't track.
       - run: go test -count=1 ./...
       - run: go test -count=1 -tags integration ./internal/...
+
+  # Windows ships as experimental. A trial: its failures show on the pull
+  # request but don't fail the workflow (continue-on-error), so they block no
+  # merge and no release. Unit tests only, no jj: the integration suite isn't
+  # run here yet. Make it blocking once it has stayed green.
+  go-windows:
+    name: go (windows-latest, unit tests, trial)
+    runs-on: windows-latest
+    continue-on-error: true
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Check out the files byte for byte, as Linux and macOS do. The runner's
+      # git turns LF into CRLF on checkout (core.autocrlf), which would fail
+      # tests that read files from the repo for a reason that isn't lightjj's.
+      - run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - run: go vet ./...
+      - run: go test -count=1 ./...
 
   frontend:
     runs-on: ubuntu-latest
