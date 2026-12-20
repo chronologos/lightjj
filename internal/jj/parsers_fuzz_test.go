@@ -68,7 +68,7 @@ func FuzzParsers(f *testing.F) {
 		_, files := ParseRevisionMeta(s)
 		checkFiles(t, files)
 		for _, e := range nonNilSlice(t, "divergence", ParseDivergence(s)) {
-			if e.ChangeId == "" || e.CommitId == "" || e.ParentCommitIds == nil || e.ParentChangeIds == nil || e.Bookmarks == nil {
+			if e.ChangeId == "" || e.CommitId == "" || e.ParentCommitIds == nil || e.ParentChangeIds == nil || e.ParentDescriptions == nil || e.Bookmarks == nil {
 				t.Fatalf("divergence entry %+v", e)
 			}
 		}
@@ -194,7 +194,7 @@ func FuzzRecordRoundTrip(f *testing.F) {
 		}
 
 		// Divergence / StaleImmutable.
-		de := DivergenceEntry{ChangeId: "k1", CommitId: "c1", Divergent: flag, ParentCommitIds: []string{"p"}, ParentChangeIds: []string{"q"}, AnyWorkingCopy: flag, Bookmarks: []string{name, text}, Description: text}
+		de := DivergenceEntry{ChangeId: "k1", CommitId: "c1", Divergent: flag, ParentCommitIds: []string{"p"}, ParentChangeIds: []string{"q"}, ParentDescriptions: []string{text}, AnyWorkingCopy: flag, Bookmarks: []string{name, text}, Description: text}
 		if got := ParseDivergence(jsonLines(de)); len(got) != 1 || !reflect.DeepEqual(got[0], de) {
 			t.Fatalf("divergence: %+v", got)
 		}

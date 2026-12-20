@@ -821,6 +821,25 @@ describe('a divergent target is bound to its commit_id', () => {
     expect(mockApi.edit).toHaveBeenCalledWith(D, false, bound)
   })
 
+  // `@` is this copy: its change_id names the other copies too, whose file
+  // holds the same bytes, so only the commit keeps a write off the other copy
+  // something outside moved `@` to before the log caught up.
+  it("Edit's Save on `@` lands on this copy or is refused", async () => {
+    liveTarget = target(D, D, { divergent: true, isWorkingCopy: true })
+    const fa = createFileActions(deps)
+    await fa.startEdit('a.go')
+    await fa.saveFile('a.go', 'x')
+    expect(mockApi.fileWrite).toHaveBeenCalledWith('a.go', 'x', { expectChangeId: undefined, expectCommitId: D, baseCommitId: D })
+  })
+
+  it('a conflict resolution written to `@` lands on this copy or is refused', async () => {
+    liveTarget = target(D, D, { divergent: true, isWorkingCopy: true })
+    mockApi.fileShow.mockResolvedValue({ content: conflictContent })
+    const fa = createFileActions(deps)
+    await fa.quickResolve('a.go', 'ours')
+    expect(mockApi.fileWrite).toHaveBeenCalledWith('a.go', 'OURS', { expectChangeId: undefined, expectCommitId: D, baseCommitId: D })
+  })
+
   it('a hidden row (divergent false) is not bound: its commit cannot change', async () => {
     liveTarget = target(D, D)
     const fa = createFileActions(deps)

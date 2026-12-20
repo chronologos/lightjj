@@ -224,18 +224,37 @@ describe('DivergencePanel — confirm flow', () => {
 
   // The review of #151, finding 2: "Abandon anyway" also moved the work on
   // top of the listed commits (to trunk, here p) without the confirm saying so.
+  // Each destination as the rows above it: id, then first line (the review of
+  // #154, finding 4 — a side branch appears nowhere else in the panel).
   it('the confirm names what Abandon anyway moves, and where', async () => {
     mockDivergence.mockResolvedValue([
-      ...withDescendant,
-      e({ change_id: 'W', commit_id: 'onTop', parent_commit_ids: ['desc', 'z'], parent_change_ids: ['D', 'Z'], divergent: false, description: 'more work' }),
+      ...withDescendant.map(en => en.change_id === 'X' ? { ...en, parent_descriptions: ['trunk tip'] } : en),
+      e({ change_id: 'W', commit_id: 'onTop', parent_commit_ids: ['desc', 'z'], parent_change_ids: ['D', 'Z'], parent_descriptions: ['user work', 'side branch'], divergent: false, description: 'more work' }),
     ])
     const h = handlers()
     const { container } = render(DivergencePanel, { props: { changeId: 'X', ...h } })
     await settle()
     await fireEvent.click(container.querySelectorAll('.keep-btn')[1])
-    const carried = [...container.querySelectorAll('.confirm-carried')].map(el => el.textContent?.replace(/\s+/g, ' ').trim())
-    expect(carried).toEqual(['onTop more work → p, z'])
+    const rows = [...container.querySelectorAll('.confirm-carried .confirm-item')].map(el => el.textContent?.replace(/\s+/g, ' ').trim())
+    expect(rows).toEqual(['onTop more work', '→ p trunk tip', '→ z side branch'])
     expect(container.querySelector('.confirm-overlay')?.textContent).toContain('Abandon anyway keeps the commit on top of them, moved onto what they sat on:')
+  })
+
+  // The review of #154, finding 3: a merge with a side branch, on a stack
+  // based at the root commit, goes onto the side branch alone.
+  it('the confirm names no root beside another destination', async () => {
+    const root = '0'.repeat(40)
+    mockDivergence.mockResolvedValue([
+      e({ change_id: 'X', commit_id: 'x0', parent_commit_ids: [root], parent_change_ids: ['zzzzzzzzzzzz'], parent_descriptions: [''] }),
+      e({ change_id: 'X', commit_id: 'x1', parent_commit_ids: [root], parent_change_ids: ['zzzzzzzzzzzz'], parent_descriptions: [''] }),
+      e({ change_id: 'D', commit_id: 'desc', parent_commit_ids: ['x0'], parent_change_ids: ['X'], divergent: false, description: 'user work' }),
+      e({ change_id: 'W', commit_id: 'onTop', parent_commit_ids: ['desc', 'z'], parent_change_ids: ['D', 'Z'], parent_descriptions: ['user work', 'side branch'], divergent: false, description: 'more work' }),
+    ])
+    const { container } = render(DivergencePanel, { props: { changeId: 'X', ...handlers() } })
+    await settle()
+    await fireEvent.click(container.querySelectorAll('.keep-btn')[1])
+    const rows = [...container.querySelectorAll('.confirm-carried .confirm-item')].map(el => el.textContent?.replace(/\s+/g, ' ').trim())
+    expect(rows).toEqual(['onTop more work', '→ z side branch'])
   })
 
   it('the confirm names nothing more when nothing sits on them', async () => {

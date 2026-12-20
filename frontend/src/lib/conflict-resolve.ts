@@ -20,10 +20,13 @@
 // testable and each caller keeps its own race protection (gen counter or
 // target-identity comparison) via the isStale hook.
 
+/** api.fileWrite's guard (FileWriteGuard in api.ts), spelled out here. */
+export interface WriteGuard { expectChangeId?: string; expectCommitId?: string; baseCommitId?: string }
+
 export interface ResolveConflictApi {
   /** Write content into the working copy (snapshots @). SSH-compatible.
    *  Resolves to the resulting @ commit_id (api.fileWrite). */
-  fileWrite: (path: string, content: string, guard?: { expectChangeId?: string; baseCommitId?: string }) => Promise<{ commit_id?: string } | undefined>
+  fileWrite: (path: string, content: string, guard?: WriteGuard) => Promise<{ commit_id?: string } | undefined>
   /** `jj resolve -r <revision> --tool` apply — resolves at any mutable
    *  revision WITHOUT moving @. Local-only: rejects with a "local mode"
    *  error (HTTP 501) in SSH mode. Resolves to the revision's resulting
@@ -65,6 +68,13 @@ export interface ResolveTarget {
    *  @/non-@ decision above is made from a possibly stale view). Omit when only
    *  a commit_id is known. */
   expectChangeId?: string
+  /** The commit the working-copy write must land on, or a later version of it
+   *  (server-checked, 409 wc_moved): set for a copy of a divergent change, which
+   *  expectChangeId can't tell from the other copies. Something outside may
+   *  have moved @ onto another copy since the caller decided this one is @, and
+   *  copies of one conflict usually hold the same bytes, so baseCommitId
+   *  wouldn't notice. */
+  expectCommitId?: string
   /** The commit the conflict was read from — the resolution was built from
    *  that file. Every strategy's write is refused (409 content_changed) if the
    *  file has changed since: resolved by hand in an editor, by `jj resolve`
@@ -120,9 +130,9 @@ export async function resolveConflictFile(
   content: string,
 ): Promise<ResolveOutcome> {
   const isWorkingCopy = target.changeId === deps.getWorkingCopyChangeId()
-  const guard = target.baseCommitId
-    ? { expectChangeId: target.expectChangeId, baseCommitId: target.baseCommitId }
-    : { expectChangeId: target.expectChangeId }
+  const guard: WriteGuard = { expectChangeId: target.expectChangeId }
+  if (target.expectCommitId) guard.expectCommitId = target.expectCommitId
+  if (target.baseCommitId) guard.baseCommitId = target.baseCommitId
   try {
     if (isWorkingCopy) {
       // @ → plain working-copy write. SSH-compatible, handles empty content

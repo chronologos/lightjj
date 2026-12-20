@@ -117,11 +117,18 @@ func (s *Server) expectationsHold(ctx context.Context, expected []jj.Expectation
 	return true
 }
 
-// checkFileWrite enforces file-write's expect_change_id / base_commit_id. The
-// base comparison is byte-exact via `jj file show`, so it works over SSH and
-// needs no hashing in the browser.
+// checkFileWrite enforces file-write's expect_change_id / expect_commit_id /
+// base_commit_id. The base comparison is byte-exact via `jj file show`, so it
+// works over SSH and needs no hashing in the browser.
+//
+// expect_commit_id binds the write to one copy of a divergent change, which a
+// change id can't: every copy has it, and divergent copies of one conflict
+// usually hold the same bytes, so the other two checks pass on the other copy
+// too (`jj edit` onto it outside, before the client's log caught up). @ must be
+// that commit, or a later version of the same copy (a snapshot of it,
+// inLineage).
 func (s *Server) checkFileWrite(ctx context.Context, w http.ResponseWriter, req fileWriteRequest, path string) bool {
-	if req.ExpectChangeId == "" && req.BaseCommitId == "" {
+	if req.ExpectChangeId == "" && req.ExpectCommitId == "" && req.BaseCommitId == "" {
 		return true
 	}
 	// Snapshots too — also the safety net for the write itself: whatever is on disk now
@@ -137,6 +144,11 @@ func (s *Server) checkFileWrite(ctx context.Context, w http.ResponseWriter, req 
 		s.writeConflict(w, codeWCMoved, fmt.Sprintf("the working copy is no longer at %s", shortID(req.ExpectChangeId)))
 		return false
 	}
+	if req.ExpectCommitId != "" && !(ok && s.inLineage(ctx, id, req.ExpectCommitId)) {
+		s.refreshOpId()
+		s.writeConflict(w, codeWCMoved, fmt.Sprintf("the working copy is no longer at %s", shortID(req.ExpectCommitId)))
+		return false
+	}
 	// Same commit = same content. Otherwise something else changed: was it this file?
 	if req.BaseCommitId != "" && !(ok && id.CommitId == req.BaseCommitId) && !s.fileUnchanged(ctx, "@", req.BaseCommitId, path) {
 		s.refreshOpId()
@@ -144,6 +156,30 @@ func (s *Server) checkFileWrite(ctx context.Context, w http.ResponseWriter, req 
 		return false
 	}
 	return true
+}
+
+// inLineage reports whether commit is at, or a version at was made from and
+// replaced (jj.Lineage): hidden, and of at's change. A snapshot, describe or
+// rebase of a copy hides the version it replaces, keeping the change. An
+// earlier version still visible is another copy (`jj edit` of a rewritten
+// commit revives it, divergent with what it became, whose evolog lists it),
+// and one of another change was split off (`jj split` of @ leaves @ on a new
+// change whose evolog lists the commit it split). The evolog is read only
+// when at isn't commit itself.
+func (s *Server) inLineage(ctx context.Context, at jj.RevIdentity, commit string) bool {
+	if at.CommitId == commit {
+		return true
+	}
+	out, err := s.Runner.Run(ctx, jj.Lineage(at.CommitId))
+	if err != nil {
+		return false
+	}
+	for _, id := range jj.ParseIdentities(string(out)) {
+		if id.CommitId == commit {
+			return id.Hidden && id.ChangeId == at.ChangeId
+		}
+	}
+	return false
 }
 
 // fileUnchanged reports whether path holds the same bytes at rev as at base.

@@ -2104,6 +2104,140 @@ func TestIntegration_FileWritePreconditions(t *testing.T) {
 	})
 }
 
+// file-write's expect_commit_id against real jj: `@` is one copy of a divergent
+// conflicted change, and the client writes that copy's resolution to `@`. The
+// copies share the change id and the conflicted file's bytes, so only the
+// commit tells them apart (review of #154, finding 1).
+func TestIntegration_FileWriteDivergentCopy(t *testing.T) {
+	setup := func(t *testing.T) (srv *Server, jjExec func(...string) string, change, one, two string) {
+		r, jjExec := jjTestRepo(t)
+		writeFile(t, r.RepoDir, "f.txt", "base\n")
+		jjExec("commit", "-m", "base")
+		writeFile(t, r.RepoDir, "f.txt", "left\n")
+		jjExec("commit", "-m", "L")
+		jjExec("new", `description(exact:"base\n")`, "-m", "R")
+		writeFile(t, r.RepoDir, "f.txt", "right\n")
+		jjExec("new", `description(exact:"L\n")`, `description(exact:"R\n")`, "-m", "C")
+		op := strings.TrimSpace(jjExec("op", "log", "--no-graph", "--limit", "1", "-T", "id.short()"))
+		jjExec("describe", "-r", `description(exact:"C\n")`, "-m", "C one")
+		jjExec("describe", "-r", `description(exact:"C\n")`, "-m", "C two", "--at-op", op)
+		one, two = copyOf(t, jjExec, "C one").CommitId, copyOf(t, jjExec, "C two").CommitId
+		change = copyOf(t, jjExec, "C one").ChangeId
+		require.Equal(t, change, copyOf(t, jjExec, "C two").ChangeId, "the copies share the change id")
+		return NewServer(r, r.RepoDir), jjExec, change, one, two
+	}
+	show := func(jjExec func(...string) string, desc string) string {
+		return jjExec("file", "show", "--ignore-working-copy", "-r", `description(exact:"`+desc+`\n")`, "f.txt")
+	}
+	write := func(t *testing.T, srv *Server, change, copy string) *httptest.ResponseRecorder {
+		return apiPost(t, srv, "/api/file-write", fileWriteRequest{Path: "f.txt", Content: "resolved\n", ExpectChangeId: change, ExpectCommitId: copy, BaseCommitId: copy})
+	}
+
+	t.Run("@ moved outside onto the other copy: refused, neither copy written", func(t *testing.T) {
+		srv, jjExec, change, one, two := setup(t)
+		jjExec("edit", jj.PinRevision(two)) // the user opened C two's conflict at @ …
+		jjExec("edit", jj.PinRevision(one)) // … then @ moved outside, before the log caught up
+		w := write(t, srv, change, two)
+		assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+		assert.Contains(t, w.Body.String(), codeWCMoved)
+		assert.Contains(t, show(jjExec, "C one"), "<<<<<<<", "C one is untouched")
+		assert.Contains(t, show(jjExec, "C two"), "<<<<<<<", "C two is untouched")
+	})
+	t.Run("@ is the copy: written there", func(t *testing.T) {
+		srv, jjExec, change, _, two := setup(t)
+		jjExec("edit", jj.PinRevision(two))
+		w := write(t, srv, change, two)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.Equal(t, "resolved\n", show(jjExec, "C two"))
+		assert.Contains(t, show(jjExec, "C one"), "<<<<<<<")
+	})
+	// The diff panel's divergent writes send no change id (a divergent row has
+	// none it can name), so the commit binding is all there is. `jj split` of
+	// @ outside leaves @ on a new change whose evolog lists the opened copy:
+	// that half is another change, not a later version of the copy.
+	t.Run("@ split outside, its other half now @: refused", func(t *testing.T) {
+		srv, jjExec, change, _, two := setup(t)
+		jjExec("edit", jj.PinRevision(two))
+		writeFile(t, srv.RepoDir, "other.txt", "x\n")
+		jjExec("split", "-m", "first half", `root-file:"other.txt"`)
+		at := strings.Split(strings.TrimSpace(jjExec(jj.Identity("@")...)), "\n")
+		atId, ok := jj.ParseIdentity(at[len(at)-1])
+		require.True(t, ok)
+		require.NotEqual(t, change, atId.ChangeId, "@ is the split's new change")
+		require.Contains(t, jjExec(jj.Lineage(atId.CommitId)...), two, "whose evolog lists the opened copy")
+		w := apiPost(t, srv, "/api/file-write", fileWriteRequest{Path: "f.txt", Content: "resolved\n", ExpectCommitId: two, BaseCommitId: two})
+		assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+		assert.NotContains(t, jjExec("file", "show", "--ignore-working-copy", "-r", "@", "f.txt"), "resolved")
+	})
+	t.Run("@ is the copy, snapshotted since (another file changed): written there", func(t *testing.T) {
+		srv, jjExec, change, _, two := setup(t)
+		jjExec("edit", jj.PinRevision(two))
+		writeFile(t, srv.RepoDir, "other.txt", "x\n")
+		jjExec("util", "snapshot")
+		require.NotEqual(t, two, copyOf(t, jjExec, "C two").CommitId, "the snapshot gave the copy a new commit")
+		w := write(t, srv, change, two)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.Equal(t, "resolved\n", show(jjExec, "C two"))
+		assert.Contains(t, show(jjExec, "C one"), "<<<<<<<")
+	})
+}
+
+// file-write's expect_commit_id when one copy is an earlier version of the
+// other: X described to X1, then `jj edit X` brings X back, divergent with X1,
+// whose evolog lists X. Bound to X, a write must not land on X1 (review of
+// #157, finding 1); bound to X1, not on X.
+func TestIntegration_FileWriteRevivedCopy(t *testing.T) {
+	setup := func(t *testing.T) (srv *Server, jjExec func(...string) string, x, x1 jj.RevIdentity) {
+		r, jjExec := jjTestRepo(t)
+		writeFile(t, r.RepoDir, "f.txt", "base\n")
+		jjExec("commit", "-m", "base")
+		writeFile(t, r.RepoDir, "f.txt", "left\n")
+		jjExec("commit", "-m", "L")
+		jjExec("new", `description(exact:"base\n")`, "-m", "R")
+		writeFile(t, r.RepoDir, "f.txt", "right\n")
+		jjExec("new", `description(exact:"L\n")`, `description(exact:"R\n")`, "-m", "X")
+		x = copyOf(t, jjExec, "X")
+		jjExec("describe", "-r", "@", "-m", "X1")
+		x1 = copyOf(t, jjExec, "X1")
+		jjExec("edit", jj.PinRevision(x.CommitId)) // X is visible again: divergent with X1
+		require.Contains(t, jjExec(jj.Lineage(x1.CommitId)...), x.CommitId, "X1's evolog lists X")
+		return NewServer(r, r.RepoDir), jjExec, x, x1
+	}
+	show := func(jjExec func(...string) string, desc string) string {
+		return jjExec("file", "show", "--ignore-working-copy", "-r", `description(exact:"`+desc+`\n")`, "f.txt")
+	}
+	write := func(t *testing.T, srv *Server, copy jj.RevIdentity) *httptest.ResponseRecorder {
+		return apiPost(t, srv, "/api/file-write", fileWriteRequest{Path: "f.txt", Content: "resolved\n", ExpectChangeId: copy.ChangeId, ExpectCommitId: copy.CommitId, BaseCommitId: copy.CommitId})
+	}
+
+	t.Run("opened the earlier version, @ moved outside to the later one: refused", func(t *testing.T) {
+		srv, jjExec, x, x1 := setup(t)
+		jjExec("edit", jj.PinRevision(x1.CommitId))
+		w := write(t, srv, x)
+		assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+		assert.Contains(t, show(jjExec, "X"), "<<<<<<<", "X is untouched")
+		assert.Contains(t, show(jjExec, "X1"), "<<<<<<<", "X1 is untouched")
+	})
+	t.Run("opened the later version, @ moved outside to the earlier one: refused", func(t *testing.T) {
+		srv, jjExec, _, x1 := setup(t)
+		w := write(t, srv, x1) // @ is X
+		assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+		assert.Contains(t, show(jjExec, "X"), "<<<<<<<")
+		assert.Contains(t, show(jjExec, "X1"), "<<<<<<<")
+	})
+}
+
+// copyOf is the one visible commit described desc. The last line: jj's first
+// command after a concurrent operation reports, before its output, that it
+// resolved it.
+func copyOf(t *testing.T, jjExec func(...string) string, desc string) jj.RevIdentity {
+	t.Helper()
+	lines := strings.Split(strings.TrimSpace(jjExec(jj.Identity(`description(exact:"`+desc+`\n")`)...)), "\n")
+	id, ok := jj.ParseIdentity(lines[len(lines)-1])
+	require.True(t, ok, "one commit described %q", desc)
+	return id
+}
+
 // merge-resolve's base_commit_id against real jj: a conflict at a revision other
 // than @ that changed outside after lightjj read it is not replaced; one whose
 // revision was only rewritten (the file the same) is resolved.

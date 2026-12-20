@@ -3756,6 +3756,72 @@ func TestHandleFileWrite_RoundTrips(t *testing.T) {
 	})
 }
 
+// expect_commit_id: @ must be the commit the client named, or a later version
+// of it — a divergent change's copies share the change id.
+func TestHandleFileWrite_ExpectCommitId(t *testing.T) {
+	ident := func(commit string) runReply {
+		return runReply{out: `{"commit_id":"` + commit + `","change_id":"z1","hidden":false}`}
+	}
+	// @'s evolog: @ itself, then the versions it replaced (hidden, same change).
+	lineage := func(commits ...string) runReply {
+		out := ""
+		for i, c := range commits {
+			out += fmt.Sprintf(`{"commit_id":%q,"change_id":"z1","hidden":%t}`, c, i > 0) + "\n"
+		}
+		return runReply{out: out}
+	}
+	post := func(t *testing.T, r *replyRunner) *httptest.ResponseRecorder {
+		r.WriteDir = t.TempDir()
+		body, _ := json.Marshal(fileWriteRequest{Path: "f.txt", Content: "mine", ExpectChangeId: "z1", ExpectCommitId: "c2", BaseCommitId: "c2"})
+		w := httptest.NewRecorder()
+		NewServer(r, "").Mux.ServeHTTP(w, jsonPost("/api/file-write", body))
+		return w
+	}
+	op := runReply{out: "op2"}
+
+	t.Run("@ is that commit: no evolog read", func(t *testing.T) {
+		r := &replyRunner{MockRunner: testutil.NewMockRunner(t), replies: []runReply{ident("c2"), ident("c3"), op}}
+		require.Equal(t, http.StatusOK, post(t, r).Code)
+		assert.Equal(t, [][]string{jj.SnapshotIdentity("@"), jj.SnapshotIdentity("@"), jj.CurrentOpId()}, r.ran)
+	})
+	t.Run("@ was made from it (a snapshot): writes", func(t *testing.T) {
+		r := &replyRunner{MockRunner: testutil.NewMockRunner(t), replies: []runReply{ident("c2s"), lineage("c2s", "c2", "c0"), ident("c3"), op}}
+		r.Expect(jj.FileShow("@", "f.txt", false)).SetOutput([]byte("same"))
+		r.Expect(jj.FileShow("c2", "f.txt", false)).SetOutput([]byte("same"))
+		defer r.Verify()
+		require.Equal(t, http.StatusOK, post(t, r).Code)
+		assert.Equal(t, jj.Lineage("c2s"), r.ran[1])
+	})
+	t.Run("@ is the other copy, its file the same bytes: refused", func(t *testing.T) {
+		r := &replyRunner{MockRunner: testutil.NewMockRunner(t), replies: []runReply{ident("c1"), lineage("c1", "c0"), op}}
+		w := post(t, r)
+		assert.Equal(t, http.StatusConflict, w.Code)
+		assert.JSONEq(t, `{"error":"the working copy is no longer at c2","code":"wc_moved"}`, w.Body.String())
+		assert.NoFileExists(t, filepath.Join(r.WriteDir, "f.txt"))
+	})
+	// `jj edit` of a rewritten commit makes it visible again, divergent with
+	// what it became: an earlier version still visible is another copy.
+	t.Run("@ was made from it, but it is still visible (another copy): refused", func(t *testing.T) {
+		r := &replyRunner{MockRunner: testutil.NewMockRunner(t), replies: []runReply{ident("c3"), {out: `{"commit_id":"c3","change_id":"z1","hidden":false}` + "\n" + `{"commit_id":"c2","change_id":"z1","hidden":false}` + "\n"}, op}}
+		assert.Equal(t, http.StatusConflict, post(t, r).Code)
+	})
+	// `jj split` of @ leaves @ on a new change whose evolog lists the copy.
+	t.Run("@ was made from it as another change (a split): refused", func(t *testing.T) {
+		r := &replyRunner{MockRunner: testutil.NewMockRunner(t), replies: []runReply{ident("c3"), {out: `{"commit_id":"c3","change_id":"z1","hidden":false}` + "\n" + `{"commit_id":"c2","change_id":"y9","hidden":true}` + "\n"}, op}}
+		assert.Equal(t, http.StatusConflict, post(t, r).Code)
+	})
+	t.Run("the evolog can't be read: refused", func(t *testing.T) {
+		r := &replyRunner{MockRunner: testutil.NewMockRunner(t), replies: []runReply{ident("c1"), {err: errors.New("boom")}, op}}
+		assert.Equal(t, http.StatusConflict, post(t, r).Code)
+	})
+	t.Run("revset syntax is not an id", func(t *testing.T) {
+		body, _ := json.Marshal(fileWriteRequest{Path: "f.txt", Content: "mine", ExpectCommitId: "all()"})
+		w := httptest.NewRecorder()
+		NewServer(testutil.NewMockRunner(t), "").Mux.ServeHTTP(w, jsonPost("/api/file-write", body))
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+	})
+}
+
 // TestHandleFileWrite covers handler-layer concerns: lexical validation +
 // delegation to Runner.WriteFile. Where a write really lands is a runner-layer
 // concern — tested in internal/runner/local_test.go (TestLocalRunner_WriteFile_*)

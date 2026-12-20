@@ -1,6 +1,6 @@
 // Shared test fixtures for divergence tests — imported by divergence.test.ts,
 // divergence-strategy.test.ts, DivergencePanel.test.ts.
-// DivergenceEntry has 11 required fields; every test redefining a builder
+// DivergenceEntry has 12 required fields; every test redefining a builder
 // violates DRY and makes field additions painful (miss one test file → type error).
 
 import type { DivergenceEntry } from './api'
@@ -11,7 +11,7 @@ import type { DivergenceGroup } from './divergence'
 export function entry(over: Partial<DivergenceEntry>): DivergenceEntry {
   return {
     change_id: '', commit_id: '', divergent: true,
-    parent_commit_ids: [], parent_change_ids: [],
+    parent_commit_ids: [], parent_change_ids: [], parent_descriptions: [],
     wc_reachable: false, any_working_copy: false, bookmarks: [], description: '', empty: false,
     is_working_copy: false,
     ...over,
