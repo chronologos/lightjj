@@ -85,8 +85,8 @@ jobs:
       - name: Install legacy CJK locales
         run: |
           if [ ! -e /usr/share/i18n/charmaps/GB18030.gz ]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq --no-install-recommends locales
+            sudo apt-get update -qq -o Acquire::Retries=3
+            sudo apt-get install -y -qq --no-install-recommends -o Acquire::Retries=3 locales
           fi
           sudo localedef -i zh_CN -f GB18030 zh_CN.GB18030
           sudo localedef -i zh_CN -f GBK zh_CN.GBK
