@@ -12,7 +12,7 @@
 // the browser-typed extract/actions/weighted (State/Action-aware) and the
 // default browser properties moved under `@antithesishq/bombadil/browser`.
 import { always, eventually, next, now } from "@antithesishq/bombadil";
-import { extract, actions, weighted } from "@antithesishq/bombadil/browser";
+import { extract, actions, weighted, getFingerprint } from "@antithesishq/bombadil/browser";
 
 // Default PROPERTIES only — noHttpErrorCodes, noUncaughtExceptions,
 // noUnhandledPromiseRejections, noConsoleErrors. NOT /browser/defaults/actions:
@@ -185,19 +185,33 @@ const VIEWS: ReadonlyArray<readonly [string, string]> = [
 // it too. No action in THIS spec opens any of them. They're listed so that a
 // generator which does (spec-wide.ts) can't flag a correct Escape as a trap.
 //
-// The diff panel's layers close on an unfocused Escape too, through App's
-// closeDiffLayer, ahead of an inline mode or drawer: the search results list
-// (`.sr-dropdown`, also the first Escape in the search input), a review
-// comment (`.annotation-bubble`) and the compare picker (`.fcp-root`).
+// BookmarkModal's and BookmarksPanel's armed delete/forget/untrack confirm
+// (`d`/`f`/`t` once: "d again to delete … · Esc to cancel") is a layer too:
+// the first Escape disarms it.
 //
-// Still unmodelled, for whoever widens the action pool: DiffPanel's search
-// bar itself takes Escape only from its own input (the focused-field layer
-// below); BookmarkModal's and BookmarksPanel's armed delete/forget/untrack
-// confirm (d/f/t, kept out of the pool on purpose) is disarmed by the first
-// Escape; MergePanel ignores Escape while a save is in flight. Each of these
-// is a correct Escape that this list would see as changing nothing.
+// The diff panel's layers close on an unfocused Escape too, ahead of an
+// inline mode or drawer: through App's closeDiffLayer, the search results list
+// (`.sr-dropdown`, also the first Escape in the search input), the inline
+// review comment and the compare picker; through closeUnfocusedModal, the
+// review comment's popup (a modal since #118). The review comment
+// (`.annotation-bubble`) and the compare picker (`.fcp-root`) are
+// role="dialog", so OVERLAYS counts them too; their entries here only name
+// them in a violation. The
+// search bar itself takes Escape only from its own input (the focused-field
+// layer below).
+//
+// Doc mode's comment box (select a word → 💬 Comment) closes on Escape before
+// doc mode does, focused or not (it asks first if a comment was typed). The
+// command palette is already a layer (the "dialog" overlay), but its submenus
+// (Theme… ›) are a layer inside it: Escape there goes back to the full list,
+// same dialog, same empty input.
+//
+// MergePanel ignores Escape while a save is in flight: escapeInert (below)
+// exempts that Escape instead of a layer here.
 const POPUPS: ReadonlyArray<readonly [string, string]> = [
   ["revset help", ".revset-help-popover"],
+  ["doc comment box", ".doc-comment-bubble"],
+  ["palette submenu", ".palette-crumb"],
   ["review jump list", ".rj-dropdown"],
   ["bookmark picker", ".bm-set-modal"],
   // The description/commit editor (`e`/`c`, Describe). App's closeDiffLayer
@@ -207,6 +221,7 @@ const POPUPS: ReadonlyArray<readonly [string, string]> = [
   ["search results", ".sr-dropdown"],
   ["review comment", ".annotation-bubble"],
   ["compare picker", ".fcp-root"],
+  ["armed confirm", ".bm-confirm, .bp-confirm"],
 ];
 
 // Everything open that Escape is supposed to back out of, one entry per
@@ -237,6 +252,15 @@ const escapeLayers = extract((s) => {
   }
   return layers.sort();
 });
+
+// Escape is deliberately inert here: the merge panel ignores it while its save
+// is in flight, the same way it disables its Cancel button (MergePanel's
+// tryCancel returns while busy). Over SSH a save is slow enough for the fuzzer
+// to press Escape into it, and that is not a trap: Escape works again once the
+// save lands.
+const escapeInert = extract((s) =>
+  s.document.querySelector('.merge-panel button[title="Cancel (Esc)"]:disabled') !== null
+);
 
 // The action that produced this state was Escape.
 const escapePressed = extract((s) => {
@@ -286,10 +310,11 @@ export const appMounts = eventually(() =>
 // which can be a text field; leaving the merge or branches view shows the
 // oplog/evolog drawers again, which stay open but render only in the log
 // view. Nor does it check that Escape closes the TOP layer, or only one: an
-// Escape that also cancels the mode beneath a panel passes here.
+// Escape that also cancels the mode beneath a panel passes here. An Escape
+// pressed while the merge panel is saving is exempt (escapeInert).
 export const escapeUnwindsLayers = always(now(() => {
   const before = escapeLayers.current;
-  if (before.length === 0) return true;
+  if (before.length === 0 || escapeInert.current) return true;
   return next(() => {
     if (!escapePressed.current) return true;
     const after = escapeLayers.current;
@@ -453,45 +478,25 @@ export const escapeKeys = actions(() => [press(KEY.ESC)]);
 // If we want mutation coverage, that's a separate spec against a
 // `jj op restore`-on-loop fixture.
 //
-// IMPORTANT — these press LOWERCASE keys. Bombadil's PressKey carries only a
-// keyCode with no shift/modifier, and a letter keyCode emits the lowercase char
-// (verified: 0.6.1 logs "Pressing m (code: 77)"). So keyCode 82/83 dispatch
-// `r`/`s`, NOT `R`/`S`: `r` is REFRESH and `s` is SPLIT (an inline mode — this
-// is what actually exercises escapeUnwindsLayers), while lightjj's `R` (rebase)
-// and `S` (squash) are uppercase and CANNOT be driven by 0.6.1 — the same
-// hard limit that blocks megamerge's `M` (see megamergeKeys below). `b` opens
-// the bookmark modal (lowercase, reachable).
+// These press LOWERCASE keys on purpose: keyCode 82/83 without `shift` are
+// `r` (REFRESH) and `s` (SPLIT — an inline mode, which is what exercises
+// escapeUnwindsLayers). Uppercase `R` (rebase) and `S` (squash) need
+// `shift: true`, which PressKey takes since Bombadil 0.9; spec-wide.ts's
+// shiftKeys drives them, CI's pool doesn't. `b` opens the bookmark modal.
 export const modeKeys = actions(() => [
-  press(KEY.r),  // 'r' → refresh (NOT rebase; uppercase R is undriveable)
+  press(KEY.r),  // 'r' → refresh (NOT rebase — that's Shift+R, in spec-wide.ts)
   press(KEY.s),  // 's' → split mode (an inline mode — reachable)
   press(KEY.b),  // 'b' → bookmark modal
 ]);
 
-// Megamerge entry. The mode is bound to uppercase `M` (matching jjui). PressKey
-// carries only a keyCode with no modifier state, and a letter keyCode emits the
-// LOWERCASE char (keyCode 77 → `m`, markdown preview) — so `TypeText` is the
-// only in-vocabulary action that could deliver an uppercase character to the
-// `<svelte:window onkeydown>` handler. Once in the mode, Space (navKeys) toggles
-// the cursor row in/out of the parent set, Enter (commitKeys) executes, Escape
+// Megamerge entry: Shift+M (keyCode 77 with `shift`, Bombadil 0.9+). Before
+// 0.9, PressKey had no modifiers and TypeText("M") sent no keydown, so the
+// mode was reachable only through clickEditParents (below), which stays in
+// the pool as the mouse path. Once in the mode, Space (navKeys) toggles the
+// cursor row in/out of the parent set, Enter (commitKeys) executes, Escape
 // cancels.
-//
-// KNOWN REACHABILITY GAP — confirmed by focused probe on BOTH Bombadil 0.4.2
-// AND 0.6.1: `TypeText("M")` does NOT enter megamerge (`megamergeActive` stayed
-// false across every captured state, 4 attempts total), while the control
-// `PressKey('s')` DID reach split — so the harness can drive lowercase-key
-// inline modes, just not uppercase. 0.6.0's keyboard rework (#199, "only emit
-// text for text-producing keys") did not change this: `TypeText` still injects
-// text without a window `keydown` for the shortcut, and `PressKey` has no shift
-// field (Action type is `{ code }` only). Megamerge's three real entry points
-// (uppercase `M`, right-click "Edit parents…", Cmd+K) each need input 0.6.1
-// cannot produce (Shift, contextmenu, meta). REACHABILITY IS NOW PROVIDED BY THE
-// `clickEditParents` GENERATOR (below): a real RevisionHeader "Edit parents"
-// button that Bombadil's Click action can drive. This keyboard generator is kept
-// as a forward-compatible best effort (a future Bombadil whose TypeText
-// dispatches real key events, or which grows modifier support, would drive the
-// `M` shortcut with no spec change) but is currently a no-op for mode entry.
 export const megamergeKeys = actions(() => [
-  { TypeText: { text: "M", delayMillis: 10 } } as const,
+  { PressKey: { code: 77, shift: true } } as const,
 ]);
 
 // Enter — executes the active inline mode (megamerge → rebase the parent set;
@@ -504,28 +509,34 @@ export const megamergeKeys = actions(() => [
 // MessageBar — messageBarDismissable already guards that path.
 export const commitKeys = actions(() => [press(KEY.ENTER)]);
 
-// Selector → array of center points for visible (width>0) elements.
-// Capped at 20 — virtualized lists can be arbitrarily long and we only
-// need "somewhere to click", not every row.
+// Selector → click targets (center point + element fingerprint) for visible
+// elements whose center is inside the viewport (Bombadil 0.9 rejects a
+// negative coordinate, and ends the run on it: a graph row scrolled above the
+// panel has one). Capped at 20 — virtualized lists can be arbitrarily long
+// and we only need "somewhere to click", not every row. 0.9's Click takes the
+// element's fingerprint (it names the action in the trace and lets shrinking
+// and replay match the same element again); getFingerprint runs in the page,
+// so it has to be called here, inside the extractor.
 const centers = (selector: string) => extract((s) =>
   Array.from(s.document.querySelectorAll(selector))
-    .slice(0, 20)
     .map((el) => {
       const r = (el as HTMLElement).getBoundingClientRect();
-      return r.width > 0
-        ? { x: r.left + r.width / 2, y: r.top + r.height / 2 }
+      const x = r.left + r.width / 2, y = r.top + r.height / 2;
+      return r.width > 0 && r.height > 0 && x >= 0 && y >= 0 && x < s.window.innerWidth && y < s.window.innerHeight
+        ? { fingerprint: getFingerprint(el), point: { x, y } }
         : null;
     })
-    .filter((p): p is { x: number; y: number } => p !== null)
+    .filter((t) => t !== null)
+    .slice(0, 20)
 );
 type Centers = ReturnType<typeof centers>;
-const clicks = (name: string, cs: Centers) => actions(() =>
-  cs.current.map((point, i) => ({ Click: { name: `${name}-${i}`, point } }))
+const clicks = (cs: Centers) => actions(() =>
+  cs.current.map(({ fingerprint, point }) => ({ Click: { fingerprint, point } }))
 );
 
 // Revision rows — exercises mouse selection + onselect → selectRevision.
 const rowCenters = centers(".graph-row[data-entry]");
-export const clickRows = clicks("row", rowCenters);
+export const clickRows = clicks(rowCenters);
 
 // Dismiss buttons — welcome modal, message bar ✕. Keeps the explorer from
 // getting stuck behind a first-run welcome screen. Panel close buttons
@@ -533,7 +544,7 @@ export const clickRows = clicks("row", rowCenters);
 // test *keyboard* closure. At weight 30 Escape gets ~3× the attempts of
 // any click, so keyboard is the primary close path under test.
 const dismissCenters = centers(".dismiss, .welcome-dismiss");
-export const clickDismiss = clicks("dismiss", dismissCenters);
+export const clickDismiss = clicks(dismissCenters);
 
 // Panel-entry buttons — the reachability layer for escapeUnwindsLayers on
 // DivergencePanel. `.alert-badge-click` is the per-row "Resolve divergence"
@@ -544,7 +555,7 @@ export const clickDismiss = clicks("dismiss", dismissCenters);
 // `.alert-badge` (no `-click`) is a display-only conflict label `<span>`,
 // deliberately excluded — clicking it does nothing, just wastes budget.
 const triggerCenters = centers(".alert-badge-click");
-export const clickTriggers = clicks("trigger", triggerCenters);
+export const clickTriggers = clicks(triggerCenters);
 
 // "Edit parents" button (RevisionHeader) — the mouse-driven megamerge entry.
 // This is what makes megamerge REACHABLE by Bombadil: the mode's `M` shortcut
@@ -556,15 +567,13 @@ export const clickTriggers = clicks("trigger", triggerCenters);
 // non-vacuously. Weighted a bit higher than clickTriggers so the mode is reached
 // with reasonable density.
 const editParentsCenters = centers(".edit-parents-btn");
-export const clickEditParents = clicks("editparents", editParentsCenters);
+export const clickEditParents = clicks(editParentsCenters);
 
-// Not yet in the action pool: doc-mode entry (the "Doc" button in
-// DiffFileView's header has no stable test selector — just `.btn.btn-sm`)
-// and symbol-peek (⌘+hover an identifier — Bombadil's `PressKey: {code}`
-// carries no modifier flags). So the `.doc-view` / `.sym-card` layers of
-// escapeUnwindsLayers are currently only exercised if a future generator gets
-// added or Bombadil grows modifier support. The properties stay correct
-// (vacuously true until reached); the gap is reachability, not soundness.
+// Not in THIS action pool: doc mode (the "Open as document" button) and the
+// symbol peek (Ctrl+pointer over an identifier). spec-wide.ts reaches both
+// (bombadil 0.9's PressKey takes modifiers, and a custom action sends the
+// Ctrl+pointermove), so the `.doc-view` / `.sym-card` layers of
+// escapeUnwindsLayers are exercised in soaks, not in CI's 60 s run.
 
 // Text inputs — reachability for focusEscapable. Without this the property
 // is vacuous (no action focuses an input). .revset-input is the v1.12.1
@@ -573,7 +582,7 @@ export const clickEditParents = clicks("editparents", editParentsCenters);
 // input focus occasionally, not type into it (keypresses while focused
 // type chars into the field, harmless but wastes action budget).
 const inputCenters = centers('.revset-input, .modal-input, input[type="text"]');
-export const clickInputs = clicks("input", inputCenters);
+export const clickInputs = clicks(inputCenters);
 
 // `◇N` workspace icon (left-click) → opens the tab workspace menu. This is the
 // reachability layer for the tab-workspace surface: the fixture's second
@@ -581,14 +590,14 @@ export const clickInputs = clicks("input", inputCenters);
 // vocabulary (unlike the right-click tab menu — #251). Opening it exercises
 // escapeUnwindsLayers's menu layer and tabCountMonotonic non-vacuously.
 const wsIconCenters = centers(".ws-tab-icon");
-export const clickWsIcon = clicks("wsicon", wsIconCenters);
+export const clickWsIcon = clicks(wsIconCenters);
 
 // Workspace-menu items. `.ctx-item` is ONLY ever the workspace menu here (all
 // other ctx-menus are right-click-only → unreachable), so this drives the menu's
 // actions: switch to / open a workspace (tab churn), Add (prompt — auto-accepted
 // empty → no-op), Update all (idempotent update-stale). Disabled items excluded.
 const wsMenuItemCenters = centers(".ctx-item:not(.ctx-item-disabled)");
-export const clickWsMenuItem = clicks("wsmenu", wsMenuItemCenters);
+export const clickWsMenuItem = clicks(wsMenuItemCenters);
 
 // Weighted composition. Escape is weighted highest — it's the universal
 // "get me out" key, and the more often it lands while layers are open, the
@@ -603,7 +612,7 @@ export const lightjjActions = weighted([
   [9,  clickWsIcon],    // open the tab workspace menu (◇N icon — left-click)
   [8,  clickDismiss],
   [7,  clickWsMenuItem],// drive the workspace menu's actions (switch/open/add)
-  [6,  megamergeKeys],  // reach megamerge (TypeText 'M') — see generator note; undriveable on 0.6.1
+  [6,  megamergeKeys],  // reach megamerge by keyboard (Shift+M)
   [5,  modeKeys],
   [4,  clickInputs],
   [3,  commitKeys],     // Enter — execute inline modes (megamerge/split)
