@@ -2426,7 +2426,7 @@
           const why = apiErrorCode(e.failure) === 'revision_changed'
             ? 'A commit it acts on changed outside lightjj while it ran.'
             : errorMessage(e.failure).text
-          const details = [...e.results.flatMap(r => [r.warnings, r.output]), errorMessage(e.failure).text].filter(Boolean).join('\n')
+          const details = e.results.flatMap(r => [r.warnings, r.output]).filter(Boolean).join('\n') || undefined
           setMessage({ kind: 'warning', text: `${e.message} ${why} Open the divergence again to see it as it is now.`, details })
         } else if (apiErrorCode(e) === 'revision_changed') {
           // Refused before anything ran (divergence-actions.ts): the panel's

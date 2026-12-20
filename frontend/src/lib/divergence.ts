@@ -366,15 +366,23 @@ export function buildKeepPlan(g: DivergenceGroup, keeperIdx: number): KeepPlan {
     for (const v of g.versions[li]) commitIdToLevel.set(v.commit_id, li)
   }
   const collateral = g.descendants.filter(d => !d.parent_commit_ids.some(p => keeperCommitIds.has(p)))
+  // An empty descendant is abandoned with the losers, so as a parent of a merge
+  // descendant it counts as one of them (below): kept as a parent, the abandon
+  // would move the merge onto the losers' own parents.
+  const maxLevelOf = (parents: string[]) => {
+    let maxLevel = 0
+    for (const p of parents) {
+      const li = commitIdToLevel.get(p)
+      if (li !== undefined && li > maxLevel) maxLevel = li
+    }
+    return maxLevel
+  }
+  for (const d of collateral) if (d.empty) commitIdToLevel.set(d.commit_id, maxLevelOf(d.parent_commit_ids))
   const nonEmptyDescendants = collateral.filter(d => !d.empty).map(d => {
     // MAX level for merge descendants: if D merges level-0 and level-2, D's
     // base already includes level-0+1+2's content. Rebasing onto keeper[2]
     // preserves that; keeper[0] would drop levels 1+2 from D's base.
-    let maxLevel = 0
-    for (const p of d.parent_commit_ids) {
-      const li = commitIdToLevel.get(p)
-      if (li !== undefined && li > maxLevel) maxLevel = li
-    }
+    const maxLevel = maxLevelOf(d.parent_commit_ids)
     // Its parents, with the losing ones replaced by that keeper (once, where
     // the first stood): `rebase -s D -d <parent>…` sets D's whole parent set,
     // so a merge descendant keeps its other parents — another collateral

@@ -700,6 +700,24 @@ describe('buildKeepPlan — a merge descendant keeps its other parents', () => {
     })
     expect(buildKeepPlan(g, 1).nonEmptyDescendants[0].rebaseDests).toEqual(['b1', 'other'])
   })
+  // The empty one is abandoned with the losers: kept as M's parent, the abandon
+  // would move M onto x0's own parent (on root(), jj 0.40 refuses the merge).
+  it('an empty descendant parent counts as a losing one: it is abandoned', () => {
+    const g = mkGroup({
+      changeIds: ['A', 'B'],
+      versions: [
+        [e({ commit_id: 'a0' }), e({ commit_id: 'a1' })],
+        [e({ commit_id: 'b0', parent_commit_ids: ['a0'] }), e({ commit_id: 'b1', parent_commit_ids: ['a1'] })],
+      ],
+      descendants: [
+        e({ commit_id: 'm', parent_commit_ids: ['empty', 'a0'], divergent: false }),
+        e({ commit_id: 'empty', parent_commit_ids: ['b0'], divergent: false, empty: true }),
+      ],
+    })
+    const plan = buildKeepPlan(g, 1)
+    expect(plan.abandonCommitIds).toContain('empty')
+    expect(plan.nonEmptyDescendants[0].rebaseDests).toEqual(['b1'])
+  })
 })
 
 describe('keepSteps', () => {
@@ -750,6 +768,26 @@ describe('keepSteps', () => {
       { kind: 'rebase', sources: ['M'], dests: ['D', 'y1'], bound: ['y1', 'x1'] },
     ])
     expect(steps[2]).toEqual({ kind: 'abandon', revisions: ['x0', 'y0'], bound: ['x0', 'y0', 'x1', 'y1'] })
+  })
+
+  // jj lists M before D unless another source shares D's destination: M's
+  // rebase runs first, by commit id, and D's rebase then moves M again.
+  it('with the merge first, every step names commit ids, none rewritten yet', () => {
+    const g = mkGroup({
+      changeIds: ['X', 'Y'],
+      versions: [
+        [x({ commit_id: 'x0' }), x({ commit_id: 'x1' })],
+        [e({ change_id: 'Y', commit_id: 'y0', parent_commit_ids: ['x0'] }), e({ change_id: 'Y', commit_id: 'y1', parent_commit_ids: ['x1'] })],
+      ],
+      descendants: [
+        e({ change_id: 'M', commit_id: 'm', parent_commit_ids: ['d', 'y0'], divergent: false }),
+        e({ change_id: 'D', commit_id: 'd', parent_commit_ids: ['x0'], divergent: false }),
+      ],
+    })
+    expect(keepSteps(confirmed(g, 1)).slice(0, 2).map(s => s.kind === 'rebase' && [s.sources, s.dests])).toEqual([
+      [['m'], ['d', 'y1']],
+      [['d'], ['x1']],
+    ])
   })
 
   it('an empty descendant a rebase moved is abandoned by change id', () => {
