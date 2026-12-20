@@ -36,6 +36,7 @@ import { EditorView } from '@codemirror/view'
 import { ApiError } from './lib/api-error'
 import { config } from './lib/config.svelte'
 import { APP_VERSION } from './lib/version'
+import { setActiveBase } from './lib/tab-scope'
 
 // Dispatch on body, not window: event.target must be an HTMLElement for
 // App's isInInput(t) (calls t.closest). The event bubbles to window so
@@ -846,7 +847,7 @@ describe('App write targets', () => {
     await type('new text')
     await save()
     await waitFor(() => writes().length === 1)
-    expect(writes()[0]).toEqual({ method: 'describe', args: ['cmid', 'new text', 'kmid'] })
+    expect(writes()[0]).toMatchObject({ method: 'describe', args: ['cmid', 'new text', 'kmid'] })
   })
 
   // The save carries the commit the editor read its text from, and the server
@@ -869,10 +870,10 @@ describe('App write targets', () => {
     await waitFor(() => qs('.message-text')?.textContent?.includes(notDone) === true)
     expect(qs('.message-text')!.textContent).toContain('save again to overwrite')
     expect(editor()!.value).toBe('DRAFT')
-    expect(writes()).toEqual([{ method, args: [...args, base] }])
+    expect(writes()).toMatchObject([{ method, args: [...args, base] }])
     await save()
     await waitFor(() => writes().length === 2)
-    expect(writes()[1]).toEqual({ method, args: [...args, undefined] })
+    expect(writes()[1]).toMatchObject({ method, args: [...args, undefined] })
   })
 
   it("'c' off @ opens the commit editor on @, with @'s own description", async () => {
@@ -939,7 +940,7 @@ describe('App write targets', () => {
     expect(document.activeElement).not.toBe(editor()) // j/k onto it stays j/k
     await save()
     await waitFor(() => writes().length === 1)
-    expect(writes()[0]).toEqual({ method: 'describe', args: ['cmid', 'DRAFT', 'kmid'] })
+    expect(writes()[0]).toMatchObject({ method: 'describe', args: ['cmid', 'DRAFT', 'kmid'] })
   })
 
   it('agent navigate is refused while a description is being edited', async () => {
@@ -963,7 +964,7 @@ describe('App write targets', () => {
     await fireEvent.input(input)
     await fireEvent.keyDown(input, { key: 'Enter' })
     await waitFor(() => writes().length === 1)
-    expect(writes()[0]).toEqual({ method: 'bookmarkSet', args: ['cmid', 'bm'] })
+    expect(writes()[0]).toMatchObject({ method: 'bookmarkSet', args: ['cmid', 'bm'] })
   })
 
   it('Enter in the Files overlay does not execute the rebase pending behind it', async () => {
@@ -1043,7 +1044,7 @@ describe('App write targets', () => {
     })
     await fireEvent.click(item)
     await waitFor(() => writes().length === 1)
-    expect(writes()[0]).toEqual({ method: 'restoreFrom', args: ['kmidold', 'cmid'] })
+    expect(writes()[0]).toMatchObject({ method: 'restoreFrom', args: ['kmidold', 'cmid'] })
   })
 
   it('squashing part of a commit with a rename moves both halves of the rename', async () => {
@@ -1317,7 +1318,7 @@ describe('App unsaved edits', () => {
   })
 
   // The description editor's cancel paths: the Cancel button, Escape in its
-  // textarea, and an Escape pressed with focus elsewhere (App's escape stack).
+  // textarea, and an Escape pressed with focus elsewhere (App's closeDiffLayer).
   // The last one used to drop a typed draft silently — found by the E2E fuzz,
   // with focus on the graph and the oplog drawer open beneath.
   describe('description draft', () => {
@@ -1795,6 +1796,25 @@ describe('App unsaved edits', () => {
       land()
       await sleep(30)
       expect(writes()).toEqual([])
+    })
+
+    // The same, with the remount's `destroyed` stop taken out of the way: the
+    // active tab moves while App stays mounted, so only bindTab keeps the write
+    // in the tab where Enter was pressed. Without it the write follows the
+    // active tab — one repo's revisions squashed or rebased in another's.
+    it.each([['squash', 'S'], ['rebase', 'R']])('%s: the lookup and the write both go to the tab where Enter was pressed', async (method, key) => {
+      const land = await typeHeld(key)
+      const lookup = calls.find(c => c.method === 'log' && c.args[0] === 'ctr')
+      expect(lookup?.base).toBe('/tab/0')
+      setActiveBase('/tab/1')
+      try {
+        land()
+        await waitFor(() => writes().length === 1)
+      } finally {
+        setActiveBase('/tab/0')
+      }
+      expect(writes()[0]).toMatchObject({ method, base: '/tab/0' })
+      expect(writes()[0].args.slice(0, 2)).toEqual([['cmid'], 'ctr'])
     })
 
     // The lookup holds the mutation lock: an Enter on the cursor row meanwhile

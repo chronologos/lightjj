@@ -1,6 +1,7 @@
 package jj
 
 import (
+	"strconv"
 	"strings"
 )
 
@@ -145,9 +146,13 @@ func ParseRemoteListOutput(output string, defaultRemote string) []string {
 	remotes := []string{}
 	seen := map[string]bool{}
 	for line := range strings.SplitSeq(strings.TrimSpace(output), "\n") {
-		if f := strings.Fields(line); len(f) > 0 && !seen[f[0]] {
-			seen[f[0]] = true
-			remotes = append(remotes, f[0])
+		f := strings.Fields(line)
+		if len(f) == 0 {
+			continue
+		}
+		if name := remoteName(f[0]); !seen[name] {
+			seen[name] = true
+			remotes = append(remotes, name)
 		}
 	}
 	// Move defaultRemote to front if present
@@ -173,10 +178,25 @@ func ParseRemoteURLs(output string) map[string]string {
 		// push URL (git remote set-url --push) is possible. The fetch URL is
 		// what PR badges need — that's where PRs live.
 		if len(f) >= 2 {
-			if _, seen := m[f[0]]; !seen {
-				m[f[0]] = f[1]
+			name := remoteName(f[0])
+			if _, seen := m[name]; !seen {
+				m[name] = f[1]
 			}
 		}
 	}
 	return m
+}
+
+// remoteName reads the name column of a remote listing. jj 0.48 prints a name
+// that isn't a plain symbol in quoted form (`"a|b"`, `"ünï"`, `"x\"y"`); jj
+// 0.40 and `git remote -v` print every name raw. Unquoting gives callers the
+// name jj takes back as a remote, the same one `bookmark list` reports. The
+// cost: under 0.40, a raw name that itself starts and ends with `"` loses them.
+func remoteName(field string) string {
+	if len(field) >= 2 && field[0] == '"' && field[len(field)-1] == '"' {
+		if name, err := strconv.Unquote(field); err == nil {
+			return name
+		}
+	}
+	return field
 }

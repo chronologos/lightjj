@@ -747,6 +747,61 @@ func TestIntegrationUndo(t *testing.T) {
 // Bookmark mutation tests
 // ---------------------------------------------------------------------------
 
+// A remote's name reaches jj as a pattern (bookmark track/untrack --remote,
+// git fetch --remote), and newer jj lists it quoted when it isn't a plain
+// symbol. Neither may change which remote is meant: `a|b` is one remote here,
+// not remotes a and b.
+func TestIntegration_RemoteNamesAreLiteral(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	src := t.TempDir()
+	for _, args := range [][]string{
+		{"init", "-q", "-b", "main"},
+		{"commit", "-q", "--allow-empty", "-m", "remote tip"},
+	} {
+		cmd := exec.Command("git", append([]string{"-C", src, "-c", "user.name=T", "-c", "user.email=t@t"}, args...)...)
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
+	for _, name := range []string{"a", "b", "a|b"} {
+		jjExec("git", "remote", "add", name, src)
+	}
+	srv := NewServer(r, "")
+
+	var remotes remotesResponse
+	require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/remotes").Body.Bytes(), &remotes))
+	assert.ElementsMatch(t, []string{"a", "b", "a|b"}, remotes.Remotes)
+
+	// main@<remote> → tracked, for every remote main exists on.
+	mainRemotes := func() map[string]bool {
+		t.Helper()
+		got := map[string]bool{}
+		for _, rm := range findBookmark(t, getBookmarks(t, srv), "main").Remotes {
+			got[rm.Remote] = rm.Tracked
+		}
+		return got
+	}
+
+	// GitModal's "Fetch from a|b only".
+	w := apiPost(t, srv, "/api/git/fetch", map[string]any{"flags": []string{"--remote", `exact:"a|b"`}})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, map[string]bool{"a|b": false}, mainRemotes())
+
+	jjExec("git", "fetch", "--all-remotes")
+	require.Equal(t, map[string]bool{"a": false, "b": false, "a|b": false}, mainRemotes())
+
+	w = apiPost(t, srv, "/api/bookmark/track", map[string]any{"name": "main", "remote": "a|b"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, map[string]bool{"a": false, "b": false, "a|b": true}, mainRemotes())
+
+	jjExec("bookmark", "track", "main", "--remote", `exact:"a"`)
+	jjExec("bookmark", "track", "main", "--remote", `exact:"b"`)
+	w = apiPost(t, srv, "/api/bookmark/untrack", map[string]any{"name": "main", "remote": "a|b"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, map[string]bool{"a": true, "b": true, "a|b": false}, mainRemotes())
+}
+
 func TestIntegrationBookmarkSet(t *testing.T) {
 	r, jjExec := jjTestRepo(t)
 	t.Parallel()

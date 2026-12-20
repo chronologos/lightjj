@@ -176,7 +176,21 @@ func TestBookmarkSetToRemote(t *testing.T) {
 
 func TestBookmarkTrack(t *testing.T) {
 	got := BookmarkTrack("main", "origin")
-	assert.Equal(t, []string{"bookmark", "track", `exact:"main"`, "--remote", "origin"}, got)
+	assert.Equal(t, []string{"bookmark", "track", `exact:"main"`, "--remote", `exact:"origin"`}, got)
+	// --remote is a pattern: bare, `a|b` would mean remotes a and b.
+	got = BookmarkTrack("main", "a|b")
+	assert.Equal(t, []string{"bookmark", "track", `exact:"main"`, "--remote", `exact:"a|b"`}, got)
+}
+
+func TestIsBareSymbol(t *testing.T) {
+	for _, s := range []string{"origin", "my-fork", "fork_1", "up.stream", "a+b", "gh-user.name",
+		"Upstream", "1fork", "ünï", "é", "日本", "a/b", "a-b-c"} {
+		assert.True(t, IsBareSymbol(s), s)
+	}
+	for _, s := range []string{"", "a|b", "(x)", `"q"`, "a..b", "-x", "x-", ".x", "a b", "a,b",
+		"it's", "a@b", "a&b", "a~b", "exact:x", "a*", "x\"y", "a\nb"} {
+		assert.False(t, IsBareSymbol(s), s)
+	}
 }
 
 func TestBookmarkTrack_NoRemote(t *testing.T) {
@@ -505,7 +519,9 @@ func TestBookmarkDelete_GlobCharName(t *testing.T) {
 
 func TestBookmarkUntrack(t *testing.T) {
 	got := BookmarkUntrack("main", "origin")
-	assert.Equal(t, []string{"bookmark", "untrack", `exact:"main"`, "--remote", "origin"}, got)
+	assert.Equal(t, []string{"bookmark", "untrack", `exact:"main"`, "--remote", `exact:"origin"`}, got)
+	got = BookmarkUntrack("main", "a|b")
+	assert.Equal(t, []string{"bookmark", "untrack", `exact:"main"`, "--remote", `exact:"a|b"`}, got)
 }
 
 func TestBookmarkUntrack_NoRemote(t *testing.T) {
