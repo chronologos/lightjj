@@ -110,6 +110,7 @@ export interface DivergenceEntry {
   parent_commit_ids: string[]
   parent_change_ids: string[]
   wc_reachable: boolean     // contained_in("::working_copies()") — needs tautology guard, see divergence.ts
+  any_working_copy: boolean // SOME workspace's @ IS this commit (is_working_copy is this one's) — Keep holds an empty descendant up on it (buildKeepPlan)
   bookmarks: string[]
   description: string
   empty: boolean            // for descendant-confirm: empty → silent abandon, non-empty → prompt

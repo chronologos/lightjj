@@ -216,6 +216,8 @@ func TestParsers_HostileDivergence(t *testing.T) {
 	var got, descs []string
 	for _, e := range entries {
 		got = append(got, e.CommitId)
+		// The one workspace's @ (the working_copies keyword is empty here).
+		assert.Equal(t, e.IsWorkingCopy, e.AnyWorkingCopy, e.Description)
 		if e.Divergent {
 			descs = append(descs, e.Description)
 			assert.Equal(t, []string{"a b"}, e.Bookmarks)
@@ -225,6 +227,20 @@ func TestParsers_HostileDivergence(t *testing.T) {
 	assert.Equal(t, want, got)
 	slices.Sort(descs)
 	assert.Equal(t, []string{hostileLine + " A", hostileLine + " B"}, descs)
+
+	// Another workspace's @, a new commit on version A: some workspace's @
+	// too, though not this one's.
+	run("workspace", "add", "--name", "ws2", "-r", `exactly(description(substring:" A"), 1)`, filepath.Join(t.TempDir(), "ws2"))
+	var anyWC, thisWC int
+	for _, e := range jj.ParseDivergence(run(jj.Divergence()...)) {
+		if e.AnyWorkingCopy {
+			anyWC++
+		}
+		if e.IsWorkingCopy {
+			thisWC++
+		}
+	}
+	assert.Equal(t, []int{2, 1}, []int{anyWC, thisWC})
 
 	run("config", "set", "--repo", `revset-aliases."immutable_heads()"`, "all()")
 	stale := jj.ParseStaleImmutable(run(jj.StaleImmutable()...))

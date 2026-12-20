@@ -25,11 +25,12 @@ func jsonLine(v any) string {
 	return string(b) + "\n"
 }
 
-// divLines builds Divergence output from rows written as the template's 10
-// fields in order, \x1F-separated for brevity: change_id, commit_id,
-// divergent ("1"), parent commit ids (comma-joined), parent change ids,
-// wc_reachable ("1"), bookmarks (\x1E-joined), description, empty ("1"),
-// is_working_copy ("1"). Each row becomes the JSON record the template emits.
+// divLines builds Divergence output from rows written as 10 of the template's
+// fields in order (any_working_copy is left false), \x1F-separated for
+// brevity: change_id, commit_id, divergent ("1"), parent commit ids
+// (comma-joined), parent change ids, wc_reachable ("1"), bookmarks
+// (\x1E-joined), description, empty ("1"), is_working_copy ("1"). Each row
+// becomes the JSON record the template emits.
 func divLines(rows ...string) string {
 	var out string
 	for _, r := range rows {
@@ -119,6 +120,16 @@ func TestParseDivergence_IsWorkingCopy(t *testing.T) {
 	got := ParseDivergence(output)
 	assert.True(t, got[0].WCReachable)
 	assert.True(t, got[0].IsWorkingCopy)
+}
+
+func TestParseDivergence_AnyWorkingCopy(t *testing.T) {
+	// Some workspace's @, the current one or not: Keep holds an empty
+	// descendant up on it (buildKeepPlan). The revset, not the working_copies
+	// keyword, which is empty in a single-workspace repo.
+	got := ParseDivergence(jsonLine(DivergenceEntry{ChangeId: "E", CommitId: "e", AnyWorkingCopy: true}))
+	require.Len(t, got, 1)
+	assert.True(t, got[0].AnyWorkingCopy)
+	assert.Contains(t, Divergence()[len(Divergence())-1], `json(self.contained_in("working_copies()"))`)
 }
 
 func TestParseDivergence_PreservesOrder(t *testing.T) {

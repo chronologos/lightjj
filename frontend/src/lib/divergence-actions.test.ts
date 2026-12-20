@@ -307,9 +307,8 @@ describe('executeKeepPlan — a collateral merge', () => {
     const groups = classify(entries)
     expect(groups.map(g => g.changeIds)).toEqual([['xchange', 'ychange']])
     const [group] = groups
-    const plan = buildKeepPlan(group, 0)
     // The panel's "Rebase onto keeper" (confirmRebaseDescendants).
-    return { ...plan, rebaseSources: plan.nonEmptyDescendants.map(n => ({ source: n.commit_id, dests: n.rebaseDests })), nonEmptyDescendants: [] }
+    return buildKeepPlan(group, 0, 'rebase')
   }
 
   it('M keeps D as a parent, and is named by change id once the first rebase has moved it', async () => {
