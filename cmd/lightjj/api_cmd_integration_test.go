@@ -6,7 +6,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -21,9 +20,7 @@ import (
 // `[::1]:N` form that validateAddr rejects, or url.Parse mishandling the
 // query string a real route uses.
 func TestAPIPipelineRoundTrip(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("session files are no-op on Windows")
-	}
+	skipWithoutSessionFiles(t)
 
 	// Real HTTP server. httptest.NewServer binds 127.0.0.1:<random> so the
 	// discovered addr passes validateAddr without any test stubbing.
@@ -106,9 +103,7 @@ func TestAPIPipelineRoundTrip(t *testing.T) {
 // and is covered by api_cmd_test.go's exit-code table; this test guards the
 // step BEFORE it — that doAPIRequest doesn't eat the status.
 func TestAPIPipelineStatusMapping(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("session files are no-op on Windows")
-	}
+	skipWithoutSessionFiles(t)
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {

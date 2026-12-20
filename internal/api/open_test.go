@@ -267,6 +267,15 @@ func TestValidateRepoRelativePath(t *testing.T) {
 		{".jj", "internal"},
 		{".jj/x", "internal"},
 		{".git/x", "internal"},
+		{".GIT/hooks/pre-commit", "internal"},
+		{".Jj", "internal"},
+	}
+	if runtime.GOOS == "windows" {
+		// filepath.IsAbs is false for all but the last two.
+		cases = append(cases, []struct{ in, wantErr string }{
+			{`\abs`, "absolute"}, {`\..\x`, "absolute"}, {"C:x", "absolute"},
+			{`C:\x`, "absolute"}, {`\\srv\share\x`, "absolute"},
+		}...)
 	}
 	for _, c := range cases {
 		_, err := validateRepoRelativePath(c.in)
@@ -278,4 +287,8 @@ func TestValidateRepoRelativePath(t *testing.T) {
 	cleaned, err := validateRepoRelativePath("src/main.go")
 	require.NoError(t, err)
 	assert.Equal(t, filepath.Join("src", "main.go"), cleaned)
+	for _, ok := range []string{".gitignore", ".jjconfig", "src/.git", "a/.jj/x"} {
+		_, err := validateRepoRelativePath(ok)
+		assert.NoError(t, err, ok)
+	}
 }

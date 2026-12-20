@@ -1842,16 +1842,21 @@ func validateRepoRelativePath(p string) (cleaned string, err error) {
 	if strings.ContainsRune(p, 0) {
 		return "", fmt.Errorf("invalid path")
 	}
-	if filepath.IsAbs(p) {
+	// On Windows IsAbs is false for a rooted path (`\x`, `/x`) and a
+	// drive-relative one (`C:x`); neither names a file in the repo, and over
+	// SSH a rooted one reaches the POSIX remote as an absolute path.
+	if filepath.IsAbs(p) || filepath.VolumeName(p) != "" || os.IsPathSeparator(p[0]) {
 		return "", fmt.Errorf("absolute paths are not allowed")
 	}
 	cleaned = filepath.Clean(p)
 	if strings.HasPrefix(cleaned, "..") {
 		return "", fmt.Errorf("path traversal is not allowed")
 	}
-	sep := string(filepath.Separator)
-	if cleaned == ".jj" || strings.HasPrefix(cleaned, ".jj"+sep) ||
-		cleaned == ".git" || strings.HasPrefix(cleaned, ".git"+sep) {
+	// Any case: macOS's and Windows' file systems ignore it by default, so
+	// `.GIT/hooks/x` is `.git/hooks/x` there (and over SSH the remote may be
+	// a Mac whatever this host is).
+	top, _, _ := strings.Cut(cleaned, string(filepath.Separator))
+	if strings.EqualFold(top, ".jj") || strings.EqualFold(top, ".git") {
 		return "", fmt.Errorf("internal directories are not allowed")
 	}
 	return cleaned, nil

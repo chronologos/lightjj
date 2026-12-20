@@ -54,13 +54,14 @@ func applyHunkSpec(specPath, leftDir, rightDir string) error {
 	for _, f := range spec.Files {
 		// Reject escapes. Paths come from our own frontend (trusted boundary)
 		// but the spec file sat in /tmp between write and read — defense in
-		// depth against a local attacker racing the tmpfile. Clean collapses
-		// ../; check Abs and that we didn't climb out.
-		clean := filepath.Clean(f.Path)
-		if filepath.IsAbs(clean) || clean == ".." ||
-			len(clean) >= 3 && clean[:3] == ".."+string(filepath.Separator) {
+		// depth against a local attacker racing the tmpfile. IsLocal refuses
+		// an absolute path, one that climbs out once cleaned, and on Windows
+		// a rooted (`\x`) or drive-relative (`C:x`) one too, which IsAbs
+		// lets through.
+		if !filepath.IsLocal(f.Path) {
 			return fmt.Errorf("path escape: %q", f.Path)
 		}
+		clean := filepath.Clean(f.Path)
 
 		right := filepath.Join(rightDir, clean)
 

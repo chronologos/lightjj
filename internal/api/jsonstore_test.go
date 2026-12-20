@@ -258,12 +258,24 @@ func TestJSONCollection_ConcurrentUpserts(t *testing.T) {
 	assert.Len(t, items, n, "no upsert may be lost to a concurrent write")
 }
 
+// skipUnlessChmodDenies skips a test that makes a file unreadable or a
+// directory unwritable with chmod where that denies nothing: as root, and on
+// Windows, where chmod only sets a file's read-only flag (a directory ignores
+// it, and nothing makes a file unreadable).
+func skipUnlessChmodDenies(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod can't deny reading a file, or writing a directory, on Windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file modes")
+	}
+}
+
 // "Couldn't read it" must never become "it was empty": the next write would
 // replace every stored comment with the one being posted.
 func TestJSONCollection_UnreadableFileIsNeverOverwritten(t *testing.T) {
-	if os.Getuid() == 0 {
-		t.Skip("root ignores file modes")
-	}
+	skipUnlessChmodDenies(t)
 	col, dir := newTestCollection(t)
 	_, err := col.Upsert("k", storeItem{ID: "a", Body: "keep"})
 	require.NoError(t, err)
@@ -352,7 +364,9 @@ func TestMergeAndWriteConfig_WritesThroughSymlink(t *testing.T) {
 	assert.Equal(t, "{\n  // mine\n  \"theme\": \"light\"\n}\n", string(data))
 	fi, err = os.Stat(target)
 	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o640), fi.Mode().Perm())
+	if runtime.GOOS != "windows" { // Windows keeps only a read-only flag, which Go reports as 0444 or 0666
+		assert.Equal(t, os.FileMode(0o640), fi.Mode().Perm())
+	}
 	entries, err := os.ReadDir(dotfiles)
 	require.NoError(t, err)
 	assert.Len(t, entries, 1, "no temp file left beside the target")
@@ -372,6 +386,9 @@ func TestAtomicWriteFile_DanglingSymlink(t *testing.T) {
 
 // Rewriting a file keeps its permission bits.
 func TestAtomicWriteFile_KeepsMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows keeps only a read-only flag, which Go reports as 0444 or 0666")
+	}
 	path := filepath.Join(t.TempDir(), "state.json")
 	require.NoError(t, os.WriteFile(path, []byte("{}"), 0o644))
 	require.NoError(t, atomicWriteFile(path, []byte(`{"a":1}`)))
