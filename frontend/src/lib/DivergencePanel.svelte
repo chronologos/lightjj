@@ -262,33 +262,22 @@
     try { await onabandon(immutableSibling) } finally { strategyBusy = false }
   }
 
+  // Both answers plan again rather than patch pendingPlan: "Abandon anyway"
+  // counts the descendants as losing, so an empty descendant only they sit on
+  // is dropped too, and one that stays no longer keeps them as a parent (the
+  // abandon would move it onto their own parents). "Rebase onto keeper" moves
+  // them to the keeper at their ORIGINAL parent's level (a merge keeps its
+  // other parents), next to the plan's own rebaseSources (empty descendants
+  // something hangs on); keepSteps runs one rebase per distinct parent set,
+  // BEFORE the abandon.
   function confirmAbandonDescendants() {
-    if (!pendingPlan) return
-    execute({
-      ...pendingPlan,
-      abandonCommitIds: [
-        ...pendingPlan.abandonCommitIds,
-        ...pendingPlan.nonEmptyDescendants.map(d => d.commit_id),
-      ],
-      nonEmptyDescendants: [],
-    }, pendingKeeperIdx)
+    if (!pendingPlan || !group) return
+    execute(buildKeepPlan(group, pendingKeeperIdx, 'abandon'), pendingKeeperIdx)
   }
 
   function confirmRebaseDescendants() {
-    if (!pendingPlan) return
-    // Descendants move to the keeper at their ORIGINAL parent's level (a
-    // merge keeps its other parents); the stale stack is then abandoned with
-    // no children pinning it visible. keepSteps groups them by parent set and
-    // runs one rebase per distinct set, BEFORE the abandon. The plan's own
-    // rebaseSources (empty descendants something hangs on) stay.
-    execute({
-      ...pendingPlan,
-      rebaseSources: [...pendingPlan.rebaseSources, ...pendingPlan.nonEmptyDescendants.map(d => ({
-        source: d.commit_id,
-        dests: d.rebaseDests,
-      }))],
-      nonEmptyDescendants: [],
-    }, pendingKeeperIdx)
+    if (!pendingPlan || !group) return
+    execute(buildKeepPlan(group, pendingKeeperIdx, 'rebase'), pendingKeeperIdx)
   }
 
   // RefinedKind → badge text. Shown in the header; updates as cross-diff lands.
