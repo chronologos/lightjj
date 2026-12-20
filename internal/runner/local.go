@@ -257,6 +257,12 @@ func (r *LocalRunner) RunRaw(ctx context.Context, argv []string) ([]byte, error)
 // top) — this layer checks what the file system says the path names
 // (checkWriteTarget), which no check of its spelling can.
 func (r *LocalRunner) WriteFile(_ context.Context, relPath string, content []byte) error {
+	// IsLocal adds nothing to the handler's checks on Unix. On Windows it also
+	// refuses a colon (the name of a stream inside another file) and device
+	// names (NUL, COM1), none of which is a working-copy file.
+	if !filepath.IsLocal(relPath) {
+		return fmt.Errorf("invalid path")
+	}
 	target := filepath.Join(r.RepoDir, relPath)
 	if err := checkWriteTarget(r.RepoDir, target); err != nil {
 		return err
@@ -267,42 +273,45 @@ func (r *LocalRunner) WriteFile(_ context.Context, relPath string, content []byt
 // checkWriteTarget refuses a write to target unless it lands in a working-copy
 // file under root. A path's spelling can't settle that: a symlink in the tree
 // (`src/link → /`) leads elsewhere, and a file system may accept more than one
-// name for the same directory. So directories are compared by identity
-// (os.SameFile), never by name:
+// name for the same directory. So:
 //
-//   - the parent is resolved and its real ancestors walked up until one IS
-//     root; never reaching root means the write escapes the repository.
-//   - no directory on that walk may be its parent's .git or .jj, nor may the
-//     file itself: jj's own rule for the paths it checks out, at every depth
-//     (jj tracks nothing in a nested repository's store either). A file that
-//     doesn't exist yet is created empty first, so the check sees the entry
-//     the file system really made, and removed again if refused.
+//   - the parent is resolved (EvalSymlinks) and must lie inside the resolved
+//     root, or the write escapes the repository.
+//   - no directory between the two, nor the file itself, may be its parent's
+//     .git or .jj, at any depth, as jj refuses for the paths it checks out
+//     (it tracks nothing in a nested repository's store either). They are
+//     compared by identity (os.SameFile), never by name, so every name the
+//     file system accepts for a store, and every symlink leading into one,
+//     counts. A file that doesn't exist yet is created empty first, so the
+//     check sees the entry the file system really made, and removed again if
+//     refused.
 //   - the file may not be a symlink (`link.txt → /etc/shadow`).
 func checkWriteTarget(root, target string) error {
-	rootInfo, err := os.Stat(root)
+	resolvedRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		return fmt.Errorf("cannot resolve repository path")
 	}
-	dir, err := filepath.EvalSymlinks(filepath.Dir(target))
+	parent, err := filepath.EvalSymlinks(filepath.Dir(target))
 	if err != nil {
 		return fmt.Errorf("parent directory does not exist")
 	}
-	for {
-		info, err := os.Stat(dir)
-		if err != nil {
-			return err
+	rel, err := filepath.Rel(resolvedRoot, parent)
+	if err != nil || !filepath.IsLocal(rel) {
+		return fmt.Errorf("path escapes repository")
+	}
+	if rel != "." {
+		dir := resolvedRoot
+		for _, name := range strings.Split(rel, string(filepath.Separator)) {
+			below := filepath.Join(dir, name)
+			info, err := os.Stat(below)
+			if err != nil {
+				return err
+			}
+			if err := notStore(info, dir); err != nil {
+				return err
+			}
+			dir = below
 		}
-		if os.SameFile(info, rootInfo) {
-			break
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return fmt.Errorf("path escapes repository")
-		}
-		if err := notStore(info, parent); err != nil {
-			return err
-		}
-		dir = parent
 	}
 
 	if info, err := os.Lstat(target); err == nil && info.Mode()&os.ModeSymlink != 0 {
@@ -319,7 +328,7 @@ func checkWriteTarget(root, target string) error {
 	}
 	info, err := os.Stat(target)
 	if err == nil {
-		err = notStore(info, filepath.Dir(target))
+		err = notStore(info, parent)
 	}
 	if err != nil && created {
 		os.Remove(target)
@@ -329,7 +338,8 @@ func checkWriteTarget(root, target string) error {
 
 // notStore refuses info if it is dir's .git or .jj, compared by identity: any
 // name the file system resolves to them, or a symlink to them, counts. One that
-// can't be looked at counts too, since the write can't be shown to miss it.
+// can't be looked at, or whose identity the file system won't give, counts
+// too, since the write can't be shown to miss it.
 func notStore(info os.FileInfo, dir string) error {
 	for _, name := range [...]string{".git", ".jj"} {
 		store, err := os.Stat(filepath.Join(dir, name))
@@ -338,6 +348,11 @@ func notStore(info os.FileInfo, dir string) error {
 		}
 		if err != nil {
 			return fmt.Errorf("cannot check for %s: %w", name, err)
+		}
+		// SameFile also says false when it can't read an identity (Windows
+		// reads them lazily); comparing each with itself tells the two apart.
+		if !os.SameFile(info, info) || !os.SameFile(store, store) {
+			return fmt.Errorf("cannot check for %s: no file identity", name)
 		}
 		if os.SameFile(info, store) {
 			return fmt.Errorf("cannot write to a repository's %s", name)

@@ -446,8 +446,9 @@ func TestLocalRunner_WriteFile_OrdinaryPathsStillWrite(t *testing.T) {
 
 func TestLocalRunner_WriteFile_RepoDirThroughSymlink(t *testing.T) {
 	// RepoDir as spelled may go through a symlink (macOS's TMPDIR does, and a
-	// user may open the repo by a linked path): containment is by identity, so
-	// it still contains its own files.
+	// user may open the repo by a linked path): both sides of the containment
+	// check are resolved, so it still contains its own files, and its stores
+	// are still found.
 	repoDir := t.TempDir()
 	mkdirs(t, repoDir, ".git", "src")
 	link := filepath.Join(t.TempDir(), "repo")
