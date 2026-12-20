@@ -153,6 +153,31 @@ jobs:
       - run: go test -count=1 -skip "$SHELL_TESTS" ./...
       - run: go test -count=1 -tags integration -skip "$SHELL_TESTS" ./internal/...
 
+      # The divergence panel's Keep on this entry's jj: the real planner
+      # (TypeScript) through a lightjj server, on ~70 shapes built in real
+      # repos (frontend/src/lib/divergence-keep.jj.test.ts). It skips without
+      # LIGHTJJ_BIN, so the frontend job, which has no jj, passes it over.
+      # Linux only: what it tests is the planner and jj's rebase and abandon,
+      # neither of which differs by OS; the macOS runs would add their slowest
+      # minutes for no coverage.
+      - uses: pnpm/action-setup@v6
+        if: runner.os == 'Linux'
+        with:
+          package_json_file: frontend/package.json
+      - uses: actions/setup-node@v4
+        if: runner.os == 'Linux'
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - name: Keep on real jj
+        if: runner.os == 'Linux'
+        working-directory: frontend
+        run: |
+          pnpm install --frozen-lockfile
+          go build -o "$RUNNER_TEMP/lightjj" ../cmd/lightjj
+          LIGHTJJ_BIN="$RUNNER_TEMP/lightjj" pnpm exec vitest run --reporter=verbose src/lib/divergence-keep.jj.test.ts
+
   # Windows ships as experimental. A trial: its failures show on the pull
   # request but don't fail the workflow (continue-on-error), so they block no
   # merge and no release. Unit tests only, no jj: the integration suite isn't

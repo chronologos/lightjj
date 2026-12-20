@@ -10,6 +10,7 @@ go test -tags integration ./internal/...             # real-jj tests; run after 
 go vet ./...                                         # static analysis
 cd frontend && pnpm install && pnpm run build        # build frontend
 cd frontend && pnpm check                            # svelte-check type-check (not run by vite build or vitest — run it before shipping)
+cd frontend && LIGHTJJ_BIN=<go build ./cmd/lightjj> pnpm exec vitest run src/lib/divergence-keep.jj.test.ts  # Keep planner on real jj (jj on PATH); run after changing divergence*.ts (CI: floor + newest jj)
 cd frontend && pnpm run bench                        # diff perf benchmarks (see docs/design-notes/diff-perf-benchmarks.md)
 go build -tags embed ./cmd/lightjj                   # build binary (needs frontend build first; no tag = stub)
 
