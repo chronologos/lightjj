@@ -29,7 +29,7 @@ func TestSSHRunner_jjScript(t *testing.T) {
 	// jjNoWrap injected at the runner boundary so every jj command gets
 	// wrap-safe output without per-builder overrides.
 	assert.Equal(t,
-		"exec jj -R '/home/user/repo' '--config=ui.log-word-wrap=false' 'log' '-r' '@'",
+		"set -- jj -R '/home/user/repo' '--config=ui.log-word-wrap=false' 'log' '-r' '@'",
 		r.jjScript([]string{"log", "-r", "@"}))
 }
 
@@ -39,16 +39,16 @@ func TestSSHRunner_rawScript(t *testing.T) {
 	// RunRaw is for non-jj binaries (gh): no jj flag is prepended.
 	r := NewSSHRunner("user@host", "/home/user/it's mine")
 	assert.Equal(t,
-		`cd -- '/home/user/it'\''s mine' && exec 'gh' 'pr' 'list' '--author' '@me'`,
+		`cd -- '/home/user/it'\''s mine' && set -- 'gh' 'pr' 'list' '--author' '@me'`,
 		r.rawScript([]string{"gh", "pr", "list", "--author", "@me"}))
 }
 
 func TestSSHRunner_writeFileScript(t *testing.T) {
 	r := NewSSHRunner("user@host", "/repo")
-	assert.Equal(t, "cd -- '/repo' && exec cat > 'src/main.go'", r.writeFileScript("src/main.go"))
+	assert.Equal(t, "cd -- '/repo' && exec > 'src/main.go' && set -- cat", r.writeFileScript("src/main.go"))
 	// Single quotes make ;|&$`* literals for sh; a ' is closed, escaped, reopened.
-	assert.Equal(t, "cd -- '/repo' && exec cat > 'foo; rm -rf /'", r.writeFileScript("foo; rm -rf /"))
-	assert.Equal(t, `cd -- '/repo' && exec cat > 'it'\''s.txt'`, r.writeFileScript("it's.txt"))
+	assert.Equal(t, "cd -- '/repo' && exec > 'foo; rm -rf /' && set -- cat", r.writeFileScript("foo; rm -rf /"))
+	assert.Equal(t, `cd -- '/repo' && exec > 'it'\''s.txt' && set -- cat`, r.writeFileScript("it's.txt"))
 }
 
 func TestSSHRunner_writeFileScript_ToSlash(t *testing.T) {
@@ -61,7 +61,7 @@ func TestSSHRunner_writeFileScript_ToSlash(t *testing.T) {
 		t.Skip("filepath.ToSlash is a no-op on this platform; conversion only applies on Windows")
 	}
 	r := NewSSHRunner("user@host", "/repo")
-	assert.Equal(t, "cd -- '/repo' && exec cat > 'src/main.go'", r.writeFileScript(`src\main.go`))
+	assert.Equal(t, "cd -- '/repo' && exec > 'src/main.go' && set -- cat", r.writeFileScript(`src\main.go`))
 }
 
 func TestQuoteRemotePath(t *testing.T) {
@@ -80,7 +80,7 @@ func TestQuoteRemotePath(t *testing.T) {
 func TestResolveRootScript(t *testing.T) {
 	// The @ probe comes first: `workspace root` alone succeeds in a forgotten workspace.
 	assert.Equal(t,
-		`jj -R "$HOME"/'re po' log -r @ --no-graph --ignore-working-copy --color never -T '""' && exec jj -R "$HOME"/'re po' workspace root`,
+		`jj -R "$HOME"/'re po' log -r @ --no-graph --ignore-working-copy --color never -T '""' && set -- jj -R "$HOME"/'re po' workspace root`,
 		resolveRootScript("~/re po"))
 }
 
@@ -93,24 +93,38 @@ func TestPosixQuote(t *testing.T) {
 }
 
 func TestRemoteCommand(t *testing.T) {
-	assert.Equal(t, `sh -c 'eval "$(printf "exec jj")"'`, remoteCommand("exec jj"))
+	// sh reads the script in the C locale, then the command runs with the
+	// user's LC_ALL: put back if it was set, never exported if it wasn't.
+	assert.Equal(t,
+		`sh -c 'lightjj_lc=${LC_ALL-} lightjj_lc_set=${LC_ALL+1}; LC_ALL=C; eval "$(printf "set -- jj")" || exit; [ -z "$lightjj_lc_set" ] || LC_ALL=$lightjj_lc exec "$@"; exec "$@"'`,
+		remoteCommand("set -- jj"))
+	body := func(s string) string {
+		return strings.TrimSuffix(strings.TrimPrefix(remoteCommand(s), trampolineStart), trampolineEnd)
+	}
 	// ' is \047, a newline \012, % \045, \ \134, ! \041, ü two bytes.
-	assert.Equal(t, `sh -c 'eval "$(printf "\047a\012b\045s\134\041\303\274\047")"'`, remoteCommand("'a\nb%s\\!ü'"))
+	assert.Equal(t, `\047a\012b\045s\134\041\303\274\047`, body("'a\nb%s\\!ü'"))
 	// A digit after an escape is escaped too: "\0471" could read as \0471.
-	assert.Equal(t, `sh -c 'eval "$(printf "\047\061\062\062a1")"'`, remoteCommand("'122a1"))
+	assert.Equal(t, `\047\061\062\062a1`, body("'122a1"))
 }
 
 // trampolineRe is the whole of what remoteCommand may hand the login shell.
-var trampolineRe = regexp.MustCompile(`^sh -c 'eval "\$\(printf "((?:[A-Za-z0-9 ,./:=@_+-]|\\[0-3][0-7][0-7])*)"\)"'$`)
+var trampolineRe = regexp.MustCompile("^" + regexp.QuoteMeta(trampolineStart) +
+	`((?:[A-Za-z0-9 ,./:=@_+-]|\\[0-3][0-7][0-7])*)` + regexp.QuoteMeta(trampolineEnd) + "$")
 
 // TestRemoteCommand_Shape pins, without any shell installed, what every login
-// shell is given: inside the one pair of single quotes, only letters, digits,
-// a few marks, `"$()` and backslash-octal escapes — no quote (ends it
-// anywhere), no backslash-backslash or backslash-quote (fish's escapes), no
-// newline or `!` (csh/tcsh). The shell tests in ssh_shells_test.go then check
-// it against the real shells, where they are installed.
+// shell is given: inside the one pair of single quotes, the trampoline's fixed
+// text, letters, digits, a few marks and backslash-octal escapes — no quote
+// (ends it anywhere), no backslash-backslash or backslash-quote (fish's
+// escapes), no newline or `!` (csh/tcsh). The shell tests in
+// ssh_shells_test.go then check it against the real shells, where they are
+// installed.
 func TestRemoteCommand_Shape(t *testing.T) {
+	fixed := strings.TrimPrefix(trampolineStart, "sh -c '") + strings.TrimSuffix(trampolineEnd, "'")
+	for _, bad := range []string{"'", `\`, "!", "\n", "%", "`"} {
+		assert.NotContains(t, fixed, bad)
+	}
 	scripts := append([]string{probeScript}, hostileWords...)
+	scripts = append(scripts, localeWords...)
 	rng := rand.New(rand.NewPCG(1, 2))
 	for range 500 {
 		scripts = append(scripts, randomWord(rng))
@@ -144,14 +158,28 @@ var hostileWords = []string{
 	`@`, `=x`, `x=y`, `#`, `a #b`, `{`, `}`, `(`, `)`, `^`,
 }
 
+// localeWords put a byte above 0x80 before a digit, a quote or a backslash,
+// next to each other and to quotes: in GB18030, GBK, Big5 and Shift_JIS such a
+// byte starts a two- or four-byte character, and an sh that read the script
+// in that locale (bash and ksh93 would, but for the trampoline's C locale)
+// takes the quote into the character and merges words.
+var localeWords = []string{
+	"日2", "日2'", "'日2", "\xa52", "\xa52'", "x\x810", "\x810'", "\x81\x30\x81\x30", "'\xa5", "\xa5'",
+	"\x83\\", "\x83\\'", "\xa5\\", "\xa5\\'", "\x81'", "\x81\\'", "\xfe9'", "'9\xfe", "\xe6\x97", "\xe6\x97'",
+	"\x8e\xa1'", "a\x81", "\x81 '", "\xa52\xa52", "ü'2", "\xa5$x", "\xa5`x`", "\xa5\"x",
+}
+
 // randomWord draws from the characters shells treat specially, plus plain
-// text, control bytes, multi-byte UTF-8 and invalid UTF-8 — never NUL.
+// text, control bytes, multi-byte UTF-8 and invalid UTF-8, and, as in
+// localeWords, bytes that start a character in a legacy CJK locale — never
+// NUL.
 func randomWord(rng *rand.Rand) string {
 	pieces := []string{
 		`'`, `"`, `\`, `$`, "`", `!`, "\n", "\r", "\t", `*`, `?`, `[`, `]`, `{`, `}`, `~`, `#`,
 		`;`, `&`, `|`, `(`, `)`, `<`, `>`, ` `, `-`, `%`, `^`, `=`, `@`, `,`, `.`, `/`, `:`,
 		"a", "Z", "0", "7", "9", "n", "x", "ü", "日", "🙂", "\x01", "\x1b", "\x7f", "\x80", "\xc3", "\xff",
 		`\n`, `\x41`, `\101`, `%s`, `$(`, `'\''`, `"'"`,
+		"\x81", "\x83", "\xa5", "\xfe", "日2", "\x810",
 	}
 	var b strings.Builder
 	for range rng.IntN(24) {

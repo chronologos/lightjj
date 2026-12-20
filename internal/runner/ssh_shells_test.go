@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -21,8 +22,8 @@ import (
 
 // These tests run SSHRunner end to end against real login shells. A stand-in
 // `ssh` does what sshd does — `cd $HOME; <login shell> -c <command>` — and on
-// the "remote", `jj` and `gh` are this test binary, which prints its cwd, argv
-// and stdin hex-encoded, so every comparison is byte for byte.
+// the "remote", `jj` and `gh` are this test binary, which prints its cwd, argv,
+// stdin and LC_ALL hex-encoded, so every comparison is byte for byte.
 //
 // Each shell runs where it is installed (CI has sh, dash and bash); add others
 // with LIGHTJJ_TEST_SHELLS=/path/to/nu:/path/to/fish4.
@@ -41,6 +42,9 @@ func dumpArgv() {
 	wd, _ := os.Getwd()
 	in, _ := io.ReadAll(os.Stdin)
 	fmt.Fprintf(&b, "name %x\ncwd %x\nstdin %x\n", filepath.Base(os.Args[0]), wd, in)
+	if v, ok := os.LookupEnv("LC_ALL"); ok {
+		fmt.Fprintf(&b, "lc_all %x\n", v)
+	}
 	for _, a := range os.Args[1:] {
 		fmt.Fprintf(&b, "arg %x\n", a)
 	}
@@ -53,6 +57,7 @@ func dumpArgv() {
 type dump struct {
 	name, cwd, stdin string
 	args             []string
+	lcAll            *string // nil: LC_ALL unset
 }
 
 func parseDumps(t *testing.T, out []byte) []dump {
@@ -72,6 +77,9 @@ func parseDumps(t *testing.T, out []byte) []dump {
 			cur.stdin = string(b)
 		case "arg":
 			cur.args = append(cur.args, string(b))
+		case "lc_all":
+			v := string(b)
+			cur.lcAll = &v
 		case "end":
 			ds = append(ds, cur)
 		case "":
@@ -171,23 +179,49 @@ func exercise(t *testing.T, rm *remote) {
 	wantJJ := func(args []string) []string {
 		return append([]string{"-R", rm.repo, jjNoWrap}, args...)
 	}
+	// The command runs with the caller's own LC_ALL, set or not, whatever
+	// locale sh read the script in.
+	lcAll, lcAllSet := os.LookupEnv("LC_ALL")
+	dumps := func(out []byte) []dump {
+		t.Helper()
+		ds := parseDumps(t, out)
+		for _, d := range ds {
+			if lcAllSet {
+				if assert.NotNil(t, d.lcAll, "LC_ALL was dropped") {
+					assert.Equal(t, lcAll, *d.lcAll)
+				}
+			} else {
+				assert.Nil(t, d.lcAll, "LC_ALL leaked into the command")
+			}
+		}
+		return ds
+	}
 	runJJ := func(args []string) {
 		t.Helper()
 		out, err := r.Run(ctx, args)
 		require.NoError(t, err)
-		ds := parseDumps(t, out)
+		ds := dumps(out)
 		require.Len(t, ds, 1)
 		assert.Equal(t, wantJJ(args), ds[0].args)
 	}
 
 	// Hostile words, one call each, then all of them as one argv — adjacent
 	// arguments are where a quote left open by one would swallow the next.
-	words := append(append([]string{}, hostileWords...), injectionWords(rm.marker)...)
+	inject := injectionWords(rm.marker)
+	words := append(append(append([]string{}, hostileWords...), localeWords...), inject...)
 	for _, w := range words {
 		runJJ([]string{"describe", "-m", w})
 	}
 	runJJ(words)
 	assert.Equal(t, 1+len(words)+1, rm.calls(t), "the login shell is checked once, before the first command")
+
+	// Each injection word right after a word that ends in a byte above 0x80
+	// and a digit or quote, and before another.
+	var mixed []string
+	for i, w := range inject {
+		mixed = append(mixed, localeWords[i%len(localeWords)], w)
+	}
+	runJJ(append(mixed, localeWords[0]))
 
 	// 40 random words per command; LIGHTJJ_TEST_RANDOM_BATCHES runs more.
 	batches := 8
@@ -212,30 +246,30 @@ func exercise(t *testing.T, rm *remote) {
 	msg := "line 1\nline 'two' \\ $HOME\n\x01\xff"
 	out, err := r.RunWithInput(ctx, []string{"describe", "--stdin"}, msg)
 	require.NoError(t, err)
-	ds := parseDumps(t, out)
+	ds := dumps(out)
 	require.Len(t, ds, 1)
 	assert.Equal(t, msg, ds[0].stdin)
 
 	stdout, _, err := r.RunForMutation(ctx, []string{"new", "-m", "it's"}, "")
 	require.NoError(t, err)
-	assert.Equal(t, wantJJ([]string{"new", "-m", "it's"}), parseDumps(t, stdout)[0].args)
+	assert.Equal(t, wantJJ([]string{"new", "-m", "it's"}), dumps(stdout)[0].args)
 
 	b, err := r.ReadBytes(ctx, []string{"file", "show", "a b's"})
 	require.NoError(t, err)
-	assert.Equal(t, wantJJ([]string{"file", "show", "a b's"}), parseDumps(t, b)[0].args)
+	assert.Equal(t, wantJJ([]string{"file", "show", "a b's"}), dumps(b)[0].args)
 
 	rc, err := r.StreamCombined(ctx, []string{"git", "push", "--remote", "a'b"})
 	require.NoError(t, err)
 	b, err = io.ReadAll(rc)
 	require.NoError(t, err)
 	require.NoError(t, rc.Close())
-	assert.Equal(t, wantJJ([]string{"git", "push", "--remote", "a'b"}), parseDumps(t, b)[0].args)
+	assert.Equal(t, wantJJ([]string{"git", "push", "--remote", "a'b"}), dumps(b)[0].args)
 
 	// RunRaw: cd into the repo, no jj flags.
 	raw := append([]string{"gh", "pr", "list"}, words...)
 	out, err = r.RunRaw(ctx, raw)
 	require.NoError(t, err)
-	ds = parseDumps(t, out)
+	ds = dumps(out)
 	require.Len(t, ds, 1)
 	assert.Equal(t, "gh", ds[0].name)
 	assert.Equal(t, rm.repo, ds[0].cwd)
@@ -252,12 +286,15 @@ func exercise(t *testing.T, rm *remote) {
 	require.NoError(t, err)
 	assert.Equal(t, content, got)
 
-	// ResolveWorkspaceRoot: ~/ is the remote home, the rest literal.
+	// ResolveWorkspaceRoot: ~/ is the remote home, the rest literal. Its
+	// first jj runs inside the script (see resolveRootScript), so only the
+	// second is checked for LC_ALL.
 	sub := "sub 'x' $y"
 	out2, err := r.ResolveWorkspaceRoot(ctx, "~/"+sub)
 	require.NoError(t, err)
 	ds = parseDumps(t, []byte(out2+"\n"))
 	require.Len(t, ds, 2)
+	dumps([]byte(strings.SplitAfter(out2, "end\n")[1] + "\n"))
 	p := filepath.Join(rm.home, sub)
 	assert.Equal(t, []string{"-R", p, "log", "-r", "@", "--no-graph", "--ignore-working-copy", "--color", "never", "-T", `""`}, ds[0].args)
 	assert.Equal(t, []string{"-R", p, "workspace", "root"}, ds[1].args)
@@ -403,4 +440,122 @@ func TestSSHRunner_NULIsRefused(t *testing.T) {
 	_, err = rm.r.Run(context.Background(), []string{"log", "a\x00b"})
 	require.Error(t, err)
 	assert.Equal(t, 1, rm.calls(t), "only the check ran")
+}
+
+// legacyLocales are multibyte locales in which a byte above 0x80 can take the
+// byte after it, a quote or a backslash, into one character.
+var legacyLocales = []struct{ name, source, charmap string }{
+	{"zh_CN.GB18030", "zh_CN", "GB18030"},
+	{"zh_CN.GBK", "zh_CN", "GBK"},
+	{"zh_TW.BIG5", "zh_TW", "BIG5"},
+	{"ja_JP.SJIS", "ja_JP", "SHIFT_JIS"},
+}
+
+// findLocale returns the LOCPATH under which locale name works: "" if it is
+// installed, else dir, after building it there with localedef (no root
+// needed). ok is false where neither works.
+func findLocale(t *testing.T, dir, name, source, charmap string) (locpath string, ok bool) {
+	t.Helper()
+	tool, err := exec.LookPath("locale")
+	if err != nil {
+		return "", false
+	}
+	works := func(locpath string) bool {
+		var env []string
+		for _, kv := range os.Environ() {
+			if !strings.HasPrefix(kv, "LOCPATH=") && !strings.HasPrefix(kv, "LC_ALL=") {
+				env = append(env, kv)
+			}
+		}
+		env = append(env, "LC_ALL="+name)
+		if locpath != "" {
+			env = append(env, "LOCPATH="+locpath)
+		}
+		cmd := exec.Command(tool, "charmap")
+		cmd.Env = env
+		out, err := cmd.Output()
+		return err == nil && strings.TrimSpace(string(out)) == charmap
+	}
+	if works("") {
+		return "", true
+	}
+	if def, err := exec.LookPath("localedef"); err == nil {
+		// Exit status 1 is only warnings (Shift_JIS's yen sign); check the result instead.
+		_ = exec.Command(def, "-i", source, "-f", charmap, filepath.Join(dir, name)).Run()
+		if works(dir) {
+			return dir, true
+		}
+	}
+	return "", false
+}
+
+// TestSSHRunner_LegacyLocales runs the exercise with the remote's shells in
+// those locales. bash merges words there in GB18030 and ksh93 in all four
+// when they read the script in the locale; sh reads it in the C locale, so
+// every sh must deliver every argument exactly, and the command must still
+// get the caller's locale.
+func TestSSHRunner_LegacyLocales(t *testing.T) {
+	login, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("needs bash")
+	}
+	dir := t.TempDir()
+	shs := shellsToTest([]string{"bash", "ksh", "dash", "zsh", "mksh", "posh", "busybox"}, "")
+	tested := 0
+	for _, loc := range legacyLocales {
+		locpath, ok := findLocale(t, dir, loc.name, loc.source, loc.charmap)
+		if !ok {
+			t.Logf("%s: not installed, and localedef couldn't build it", loc.name)
+			continue
+		}
+		setLocale := func(t *testing.T, lcAll bool) {
+			if locpath != "" {
+				t.Setenv("LOCPATH", locpath)
+			}
+			if lcAll {
+				t.Setenv("LC_ALL", loc.name)
+				return
+			}
+			t.Setenv("LC_ALL", "")
+			require.NoError(t, os.Unsetenv("LC_ALL"))
+			t.Setenv("LANG", loc.name)
+			t.Setenv("LC_CTYPE", loc.name)
+		}
+		for name, sh := range shs {
+			// The others don't lex this way at all; GB18030 is enough for them.
+			if loc.charmap != "GB18030" && name != "bash" && name != "ksh" {
+				continue
+			}
+			t.Run(loc.name+"/LC_ALL/"+name, func(t *testing.T) {
+				setLocale(t, true)
+				exercise(t, newRemote(t, login, sh))
+			})
+			tested++
+			if name == "bash" || name == "ksh" {
+				t.Run(loc.name+"/LANG/"+name, func(t *testing.T) {
+					setLocale(t, false)
+					exercise(t, newRemote(t, login, sh))
+				})
+			}
+		}
+		// An sh that ignored the trampoline's LC_ALL=C would read the script
+		// in the locale. The check must refuse it rather than let a command
+		// through altered: a login shell that drops the assignment stands in
+		// for one, in front of the two that alter words without it (glibc's
+		// locales; other platforms' may differ).
+		for _, name := range []string{"bash", "ksh"} {
+			sh, ok := shs[name]
+			if !ok || runtime.GOOS != "linux" || name == "bash" && loc.charmap != "GB18030" {
+				continue
+			}
+			t.Run(loc.name+"/without the C locale/"+name, func(t *testing.T) {
+				setLocale(t, true)
+				drop := mangle(t, `exec /bin/sh -c "$(printf '%s' "$2" | sed 's/LC_ALL=C; //')"`)
+				assert.ErrorIs(t, refused(t, newRemote(t, drop, sh)), ErrLoginShell)
+			})
+		}
+	}
+	if tested == 0 {
+		t.Skip("no legacy locale available")
+	}
 }

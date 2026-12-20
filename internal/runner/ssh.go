@@ -17,10 +17,11 @@ import (
 // remote user's login shell may be sh, bash or zsh, or just as well fish,
 // nushell or tcsh — which quote differently enough that no one spelling of an
 // argument reads the same in all of them. So the login shell never sees an
-// argument: every command is a POSIX sh script, and the login shell gets only
-// a fixed trampoline that hands it to sh (remoteCommand). Before its first
-// command a runner checks that the login shell really passes the trampoline
-// through unchanged (checkShell), and runs nothing if it doesn't.
+// argument: every command is a POSIX sh script that leaves the command's argv
+// in "$@", and the login shell gets only a fixed trampoline that hands the
+// script to sh and runs that argv (remoteCommand). Before its first command a
+// runner checks that the trampoline really delivers argv unchanged
+// (checkShell), and runs nothing if it doesn't.
 type SSHRunner struct {
 	Host     string
 	RepoPath string
@@ -49,11 +50,12 @@ func (r *SSHRunner) sshArgv(script string) []string {
 	return append(append([]string(nil), sshBaseOpts...), r.Host, remoteCommand(script))
 }
 
-// jjScript runs jj on RepoPath. See local.go:jjNoWrap — injected once at the
-// runner boundary so every jj builder gets wrap-safe output. SSHRunner's inner
-// local uses Binary="ssh", so local.go's prependJJFlags doesn't fire here.
+// jjScript sets the argv of jj on RepoPath. See local.go:jjNoWrap — injected
+// once at the runner boundary so every jj builder gets wrap-safe output.
+// SSHRunner's inner local uses Binary="ssh", so local.go's prependJJFlags
+// doesn't fire here.
 func (r *SSHRunner) jjScript(jjArgs []string) string {
-	return "exec jj -R " + posixQuote(r.RepoPath) + " " + quoteAll(append([]string{jjNoWrap}, jjArgs...))
+	return "set -- jj -R " + posixQuote(r.RepoPath) + " " + quoteAll(append([]string{jjNoWrap}, jjArgs...))
 }
 
 func (r *SSHRunner) wrapArgs(jjArgs []string) []string {
@@ -97,11 +99,11 @@ func (r *SSHRunner) StreamCombined(ctx context.Context, args []string) (io.ReadC
 	return r.local.StreamCombined(ctx, r.wrapArgs(args))
 }
 
-// rawScript runs argv in the remote repo directory. gh has no -R equivalent;
-// it infers the repo from cwd, so we cd into RepoPath first. `cd --` stops
-// flag parsing in case RepoPath starts with `-`.
+// rawScript sets argv, to run in the remote repo directory. gh has no -R
+// equivalent; it infers the repo from cwd, so we cd into RepoPath first.
+// `cd --` stops flag parsing in case RepoPath starts with `-`.
 func (r *SSHRunner) rawScript(argv []string) string {
-	return "cd -- " + posixQuote(r.RepoPath) + " && exec " + quoteAll(argv)
+	return "cd -- " + posixQuote(r.RepoPath) + " && set -- " + quoteAll(argv)
 }
 
 func (r *SSHRunner) RunRaw(ctx context.Context, argv []string) ([]byte, error) {
@@ -111,9 +113,10 @@ func (r *SSHRunner) RunRaw(ctx context.Context, argv []string) ([]byte, error) {
 	return r.local.Run(ctx, r.sshArgv(r.rawScript(argv)))
 }
 
-// writeFileScript is the remote half of WriteFile: `cat >` is the canonical
-// stdin-to-file. relPath is single-quoted: no ~/$VAR expansion, so a file
-// literally named `$HOME` writes as-is under RepoPath.
+// writeFileScript is the remote half of WriteFile: sh points its own stdout
+// at the file, then runs cat, which copies stdin there. relPath is
+// single-quoted: no ~/$VAR expansion, so a file literally named `$HOME`
+// writes as-is under RepoPath.
 //
 // filepath.ToSlash: the handler passes validateRepoRelativePath output,
 // which goes through filepath.Clean → OS-native separators. On a Windows
@@ -121,11 +124,11 @@ func (r *SSHRunner) RunRaw(ctx context.Context, argv []string) ([]byte, error) {
 // POSIX remote writes a literal backslash-in-name file at repo root. Same
 // pattern as open.go:127 for the remote-editor substitution path.
 func (r *SSHRunner) writeFileScript(relPath string) string {
-	return "cd -- " + posixQuote(r.RepoPath) + " && exec cat > " + posixQuote(filepath.ToSlash(relPath))
+	return "cd -- " + posixQuote(r.RepoPath) + " && exec > " + posixQuote(filepath.ToSlash(relPath)) + " && set -- cat"
 }
 
-// WriteFile pipes content to `cat > <relPath>` on the remote host, cwd set to
-// RepoPath. relPath MUST be pre-validated (lexical: no `..`/`.jj`/abs/null) —
+// WriteFile pipes content through `cat` into <relPath> on the remote host, cwd
+// set to RepoPath. relPath MUST be pre-validated (lexical: no `..`/`.jj`/abs/null) —
 // quoting prevents injection but doesn't reject traversal. Symlink-escape
 // is omitted: SSH mode already grants remote shell; a tracked symlink has the
 // same threat model as any other remote filesystem op the user could run.
@@ -154,10 +157,12 @@ func (r *SSHRunner) ResolveWorkspaceRoot(ctx context.Context, path string) (stri
 
 // resolveRootScript prints the workspace root, after the same probe as local's
 // probeWorkspace: `workspace root` succeeds in a forgotten workspace, resolving @
-// doesn't.
+// doesn't. The probe runs inside the script, so it gets the C locale if the
+// user's LC_ALL is set (see remoteCommand); it prints nothing, and only its
+// exit status is used.
 func resolveRootScript(path string) string {
 	p := quoteRemotePath(path)
-	return "jj -R " + p + ` log -r @ --no-graph --ignore-working-copy --color never -T '""' && exec jj -R ` + p + " workspace root"
+	return "jj -R " + p + ` log -r @ --no-graph --ignore-working-copy --color never -T '""' && set -- jj -R ` + p + " workspace root"
 }
 
 // quoteRemotePath quotes a user-supplied remote path for sh, but lets a
@@ -190,27 +195,40 @@ func quoteAll(args []string) string {
 }
 
 // remoteCommand is the command sshd hands the login shell: a fixed trampoline
-// that has sh run script.
+// that has sh read script, which leaves a command's argv in "$@", and then
+// run that argv.
 //
-//	sh -c 'eval "$(printf "<script>")"'
+//	sh -c 'lightjj_lc=${LC_ALL-} lightjj_lc_set=${LC_ALL+1}; LC_ALL=C;
+//	  eval "$(printf "<script>")" || exit;
+//	  [ -z "$lightjj_lc_set" ] || LC_ALL=$lightjj_lc exec "$@"; exec "$@"'
 //
-// Every byte of script outside [A-Za-z0-9 ,./:=@_+-] is written as a
-// three-digit octal escape, which printf turns back into that byte. So the
-// login shell sees only printable ASCII: letters, digits, those few marks,
-// the trampoline's own ' " $ ( ), and backslashes each followed by an octal
-// digit — no quote, newline, `!`, `%` or doubled backslash inside the single
-// quotes. Each shell family reads that literally: POSIX shells; fish, whose
-// only escapes inside '…' are \\ and \'; nushell, whose '…' is a raw string;
-// and csh/tcsh, which a `!` or a newline would break. sh then reads the
-// decoded script in its own quoting, the one the script is written in, and
-// stdin passes through untouched to the command, which reads it.
+// (one line, in fact). Every byte of script outside [A-Za-z0-9 ,./:=@_+-] is
+// written as a three-digit octal escape, which printf turns back into that
+// byte. So the login shell sees only printable ASCII: letters, digits, those
+// few marks, the trampoline's own ' " $ ( ) { } [ ] | ; and backslashes each
+// followed by an octal digit — no quote, newline, `!`, `%` or doubled
+// backslash inside the single quotes. Each shell family reads that literally:
+// POSIX shells; fish, whose only escapes inside '…' are \\ and \'; nushell,
+// whose '…' is a raw string; and csh/tcsh, which a `!` or a newline would
+// break. sh then reads the decoded script in its own quoting, the one the
+// script is written in, and stdin passes through untouched to the command,
+// which reads it.
+//
+// sh reads the script in the C locale, byte by byte. In a multibyte locale
+// bash and ksh93 lex characters, not bytes, and in GB18030, GBK, Big5 or
+// Shift_JIS a byte above 0x80 can take the quote or other special character
+// after it into one character, which changes or merges arguments. The command still gets the user's own locale: if
+// LC_ALL was set, the assignment on exec, which applies after "$@" is
+// expanded, puts its value back; if it wasn't, the C value was never exported.
+// `|| exit` keeps a failed script (a cd that fails) from exec'ing an empty
+// "$@", which would succeed.
 //
 // A digit right after an escape is escaped too, so no printf can take it as a
 // fourth digit. NUL is left as is: exec refuses such an argument, as it does
 // for LocalRunner, rather than sending something else.
 func remoteCommand(script string) string {
 	var b strings.Builder
-	b.WriteString(`sh -c 'eval "$(printf "`)
+	b.WriteString(trampolineStart)
 	afterEscape := false
 	for i := 0; i < len(script); i++ {
 		c := script[i]
@@ -223,9 +241,14 @@ func remoteCommand(script string) string {
 		fmt.Fprintf(&b, `\%03o`, c)
 		afterEscape = true
 	}
-	b.WriteString(`")"'`)
+	b.WriteString(trampolineEnd)
 	return b.String()
 }
+
+const (
+	trampolineStart = `sh -c 'lightjj_lc=${LC_ALL-} lightjj_lc_set=${LC_ALL+1}; LC_ALL=C; eval "$(printf "`
+	trampolineEnd   = `")" || exit; [ -z "$lightjj_lc_set" ] || LC_ALL=$lightjj_lc exec "$@"; exec "$@"'`
+)
 
 // plainByte reports whether remoteCommand writes c as itself.
 func plainByte(c byte) bool {
@@ -236,31 +259,46 @@ func plainByte(c byte) bool {
 	return strings.IndexByte(" ,./:=@_+-", c) >= 0
 }
 
-// ErrLoginShell means the remote login shell did not pass lightjj's test
-// command through to sh unchanged, so lightjj runs nothing there.
-var ErrLoginShell = errors.New("the remote login shell changed lightjj's test command")
+// ErrLoginShell means the remote's shells did not deliver lightjj's test
+// command unchanged, so lightjj runs nothing there.
+var ErrLoginShell = errors.New("the remote shell changed lightjj's test command")
 
-// probeBytes is every byte but NUL, the backquote first: a shell that decoded
-// the escapes itself would hand sh an unclosed backquote, which sh refuses to
-// parse, so not even the probe runs anything there.
-var probeBytes = func() string {
-	b := []byte{'`'}
+// probeWords are the test command's arguments. The first is every byte but
+// NUL, the backquote first: a shell that decoded the escapes itself would hand
+// sh an unclosed backquote, which sh refuses to parse, so not even the probe
+// runs anything there. The rest, on a line of their own, put what real
+// arguments hold next to each other: an escaped digit after an escape, valid
+// UTF-8 before a digit, and a byte above 0x80 before a digit, a quote, a
+// backslash or another character sh treats specially. An sh that read the
+// script in a legacy CJK locale despite the trampoline's LC_ALL=C, as bash and
+// ksh93 do without it, would change some of those.
+var probeWords = func() []string {
+	all := []byte{'`'}
 	for c := 1; c < 256; c++ {
 		if c != '`' {
-			b = append(b, byte(c))
+			all = append(all, byte(c))
 		}
 	}
-	return string(b)
+	words := []string{string(all), "'1", "1'", "日2", "ü'2"}
+	for _, lead := range []string{"\x81", "\xa5", "\xe6\x97", "\xfe"} {
+		for _, c := range "09'\\\"$`*?&()|;<>[]{}~#!^= \t\n" {
+			words = append(words, lead+string(c))
+		}
+	}
+	return words
 }()
 
-// probeScript prints probeBytes from one single-quoted word, the way
-// commands carry their arguments.
-var probeScript = "printf '%s' " + posixQuote(probeBytes)
+// probeScript prints each probe word in brackets, through "$@" and exec the
+// way commands get their arguments; probeWant is the output it must produce.
+var (
+	probeScript = "set -- printf '[%s]' " + posixQuote(probeWords[0]) + " \\\n" + quoteAll(probeWords[1:])
+	probeWant   = "[" + strings.Join(probeWords, "][") + "]"
+)
 
 // checkShell runs probeScript through the trampoline once per runner and
-// requires probeBytes back. Contains, not equality: an rc file that prints
-// a banner on every ssh command doesn't change what the command receives.
-// Only success is remembered — a failed connection is retried next call.
+// requires probeWant back. Contains, not equality: an rc file that prints a
+// banner on every ssh command doesn't change what the command receives. Only
+// success is remembered — a failed connection is retried next call.
 // Concurrent first calls may each probe; that is harmless.
 func (r *SSHRunner) checkShell(ctx context.Context) error {
 	if r.shellOK.Load() {
@@ -268,10 +306,10 @@ func (r *SSHRunner) checkShell(ctx context.Context) error {
 	}
 	out, err := r.local.Run(ctx, r.sshArgv(probeScript))
 	if err != nil {
-		return fmt.Errorf("ssh %s: lightjj runs nothing until it has checked that the login shell passes its commands to sh unchanged, and that check failed: %w", r.Host, err)
+		return fmt.Errorf("ssh %s: lightjj runs nothing until it has checked that the remote shell passes its commands on unchanged, and that check failed: %w", r.Host, err)
 	}
-	if !bytes.Contains(out, []byte(probeBytes)) {
-		return fmt.Errorf("ssh %s: %w, so lightjj won't run commands there. It needs a login shell that passes a single-quoted word to sh as written; sh, bash, zsh, ksh, fish, nushell, tcsh and csh all do. Change the account's login shell (chsh) to one of those", r.Host, ErrLoginShell)
+	if !bytes.Contains(out, []byte(probeWant)) {
+		return fmt.Errorf("ssh %s: %w, so lightjj won't run commands there. It needs a login shell that passes a single-quoted word to sh as written (sh, bash, zsh, ksh, fish, nushell, tcsh and csh do; change it with chsh), and an sh on the PATH that reads its script byte for byte (dash, bash, zsh, ksh, mksh, posh and busybox do)", r.Host, ErrLoginShell)
 	}
 	r.shellOK.Store(true)
 	return nil
