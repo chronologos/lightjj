@@ -263,6 +263,12 @@ describe('isChord', () => {
     ['@', false], ['[', false], ['}', false], ['|', false], ['€', false], ['ł', false],
     // Physical AltGr + a key that types nothing arrives as the bare key.
     ['p', true], ['P', true], ['4', true], [' ', true], ['Enter', true], ['Dead', true],
+    // The accepted cost (see isChord's comment): an ASCII digit or letter that
+    // a layout types ONLY through AltGr stays a chord — Linux Lithuanian
+    // AltGr+1 types `1`, Hausa AltGr+D types `d` — because German AltGr+1 /
+    // AltGr+P on Windows type nothing and arrive as the same `1` / `p`.
+    // No digit exception: GitModal's 1–9 push a bookmark at once.
+    ['1', true], ['9', true], ['d', true], ['w', true],
   ] as const)('AltGraph + %s → %s', (key, want) => {
     expect(ag(key)).toBe(want)
   })
