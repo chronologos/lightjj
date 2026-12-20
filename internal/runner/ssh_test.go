@@ -47,11 +47,18 @@ func TestSSHRunner_rawScript(t *testing.T) {
 }
 
 func TestSSHRunner_writeFileScript(t *testing.T) {
+	// The paths come first, single-quoted: ;|&$`* are literals for sh, and a
+	// ' is closed, escaped, reopened. Then the check, then the write, from
+	// the file's own directory.
 	r := NewSSHRunner("user@host", "/repo")
-	assert.Equal(t, "cd -- '/repo' && exec > 'src/main.go' && set -- cat", r.writeFileScript("src/main.go"))
-	// Single quotes make ;|&$`* literals for sh; a ' is closed, escaped, reopened.
-	assert.Equal(t, "cd -- '/repo' && exec > 'foo; rm -rf /' && set -- cat", r.writeFileScript("foo; rm -rf /"))
-	assert.Equal(t, `cd -- '/repo' && exec > 'it'\''s.txt' && set -- cat`, r.writeFileScript("it's.txt"))
+	for rel, vars := range map[string]string{
+		"src/main.go":   `lightjj_repo='/repo' lightjj_dir='./src/' lightjj_file='./main.go'`,
+		"README":        `lightjj_repo='/repo' lightjj_dir='./' lightjj_file='./README'`,
+		"foo; rm -rf ~": `lightjj_repo='/repo' lightjj_dir='./' lightjj_file='./foo; rm -rf ~'`,
+		"a b/it's.txt":  `lightjj_repo='/repo' lightjj_dir='./a b/' lightjj_file='./it'\''s.txt'`,
+	} {
+		assert.Equal(t, vars+"\n"+writeFileCheck+`exec >"$lightjj_file" && set -- cat`, r.writeFileScript(rel))
+	}
 }
 
 func TestSSHRunner_writeFileScript_ToSlash(t *testing.T) {
@@ -64,7 +71,7 @@ func TestSSHRunner_writeFileScript_ToSlash(t *testing.T) {
 		t.Skip("filepath.ToSlash is a no-op on this platform; conversion only applies on Windows")
 	}
 	r := NewSSHRunner("user@host", "/repo")
-	assert.Equal(t, "cd -- '/repo' && exec > 'src/main.go' && set -- cat", r.writeFileScript(`src\main.go`))
+	assert.True(t, strings.HasPrefix(r.writeFileScript(`src\main.go`), `lightjj_repo='/repo' lightjj_dir='./src/' lightjj_file='./main.go'`+"\n"))
 }
 
 func TestQuoteRemotePath(t *testing.T) {
@@ -126,7 +133,7 @@ func TestRemoteCommand_Shape(t *testing.T) {
 	for _, bad := range []string{"'", `\`, "!", "\n", "%", "`"} {
 		assert.NotContains(t, fixed, bad)
 	}
-	scripts := append([]string{probeScript}, hostileWords...)
+	scripts := append([]string{probeScript, NewSSHRunner("h", "/r").writeFileScript("a/b")}, hostileWords...)
 	scripts = append(scripts, localeWords...)
 	rng := rand.New(rand.NewPCG(1, 2))
 	for range 500 {
