@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { api, isCached, getCached, onStale, onStaleWC, onPollFail, onTabsChanged, wireAutoRefresh, multiRevset, computeConnectedCommitIds, prefetchRevision, setActiveTab, listTabs, MAX_CACHE_SIZE, _testInternals, effectiveId, idRevset, pinRevision, imageBaseRevision, prLabel, guardEffectiveIdCollisions, type LogEntry, type DiffTarget } from './api'
+import { api, isCached, getCached, onStale, onStaleWC, onPollFail, onTabsChanged, wireAutoRefresh, multiRevset, computeConnectedCommitIds, prefetchRevision, setActiveTab, listTabs, MAX_CACHE_SIZE, _testInternals, effectiveId, idRevset, pinRevision, imageBaseRevision, prLabel, guardEffectiveIdCollisions, commitIdOperandsExpect, type LogEntry, type DiffTarget } from './api'
 
 // Mock fetch globally
 const mockFetch = vi.fn()
@@ -1085,5 +1085,20 @@ describe('prLabel', () => {
     expect(prLabel({ ...pr, forge: 'github' })).toBe('PR #12')
     expect(prLabel({ ...pr, forge: 'gitlab' })).toBe('MR !12')
     expect(prLabel({ ...pr, forge: 'gitlab', is_draft: true, mine: false, author: 'bob' })).toBe('Draft MR !12 by bob')
+  })
+})
+
+describe('commitIdOperandsExpect', () => {
+  const commit = (over: Partial<LogEntry['commit']>): LogEntry['commit'] => ({
+    change_id: 'cx', commit_id: 'kx', change_prefix: 1, commit_prefix: 1, is_working_copy: false,
+    hidden: false, immutable: false, conflicted: false, divergent: false, empty: false, mine: true, ...over,
+  })
+  it('binds visible divergent rows, which go by commit_id, and nothing else', () => {
+    expect(commitIdOperandsExpect([
+      commit({ change_id: 'ca', commit_id: 'ka' }), // by change_id: resolves to its current version
+      commit({ change_id: 'cb', commit_id: 'kb1', divergent: true }),
+      commit({ change_id: 'cb', commit_id: 'kb2', divergent: true, hidden: true }), // can't change; server refuses hidden
+      commit({ change_id: 'cc', commit_id: 'kc', hidden: true }),
+    ])).toEqual({ kb1: 'kb1' })
   })
 })

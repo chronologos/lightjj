@@ -70,6 +70,10 @@ func validateFlags(flags []string, allowed map[string]bool) error {
 
 // --- Read handlers ---
 
+// maxLogLimit is the most rows one log request returns. It also bounds
+// X-JJ-Expect (maxExpect): the client can only have seen what the log served.
+const maxLogLimit = 1000
+
 func (s *Server) handleLog(w http.ResponseWriter, r *http.Request) {
 	revset := r.URL.Query().Get("revset")
 	limitStr := r.URL.Query().Get("limit")
@@ -86,8 +90,8 @@ func (s *Server) handleLog(w http.ResponseWriter, r *http.Request) {
 	// Default: 500 commits (typically covers months of history).
 	if limit <= 0 {
 		limit = 500
-	} else if limit > 1000 {
-		limit = 1000
+	} else if limit > maxLogLimit {
+		limit = maxLogLimit
 	}
 
 	args := jj.LogGraph(revset, limit)
@@ -313,9 +317,9 @@ func (s *Server) handleGetDescription(w http.ResponseWriter, r *http.Request) {
 // ParseRemoteListOutput) accept either format.
 //
 // Two git fallback attempts: -C for colocated repos (.git at root), then
-// --git-dir for non-colocated (jj-native storage, .git inside .jj/repo/store).
-// Secondary workspaces where .jj/repo is a pointer file fail both — that's
-// rare and the combined error surfaces it.
+// --git-dir for the repo's git store (gitStoreDir). In SSH mode the store is
+// assumed to be the primary's non-colocated one, so a secondary workspace
+// there fails both — that's rare and the combined error surfaces it.
 func (s *Server) remoteListOutput(ctx context.Context) ([]byte, error) {
 	out, err := s.Runner.Run(ctx, jj.GitRemoteList())
 	if err == nil || s.RepoPath == "" {
@@ -325,12 +329,32 @@ func (s *Server) remoteListOutput(ctx context.Context) ([]byte, error) {
 	if out, err = s.Runner.RunRaw(ctx, []string{"git", "-C", s.RepoPath, "remote", "-v"}); err == nil {
 		return out, nil
 	}
-	// RepoPath is canonical (jj workspace root), no trailing slash; remote is POSIX.
-	gitDir := s.RepoPath + "/.jj/repo/store/git"
-	if out, err = s.Runner.RunRaw(ctx, []string{"git", "--git-dir", gitDir, "remote", "-v"}); err == nil {
+	if out, err = s.Runner.RunRaw(ctx, []string{"git", "--git-dir", s.gitStoreDir(), "remote", "-v"}); err == nil {
 		return out, nil
 	}
 	return nil, fmt.Errorf("jj failed (%w); git fallback also failed: %v", jjErr, err)
+}
+
+// gitStoreDir is the git directory jj keeps the repo's commits in. Locally it
+// is read the way jj reads it: <store>/git_target holds the path, relative to
+// the store ("git", or "../../../.git" when colocated), and the store is
+// found through a secondary workspace's .jj/repo pointer (repoStorePath).
+// Without a local filesystem neither file can be read, so it is the primary's
+// non-colocated default under RepoPath (canonical, no trailing slash; the
+// remote is POSIX).
+func (s *Server) gitStoreDir() string {
+	if !s.hasLocalFS() {
+		return s.RepoPath + "/.jj/repo/store/git"
+	}
+	store := filepath.Join(s.repoStorePath(), "store")
+	target := "git"
+	if b, err := os.ReadFile(filepath.Join(store, "git_target")); err == nil {
+		target = strings.TrimSpace(string(b))
+	}
+	if filepath.IsAbs(target) {
+		return filepath.Clean(target)
+	}
+	return filepath.Join(store, target)
 }
 
 type remotesResponse struct {

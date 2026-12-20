@@ -20,9 +20,16 @@ import (
 //
 // X-JJ-Expect — "rev=commit_id,…": each rev must still resolve to that visible
 // commit. Any endpoint that goes through runMutation honours it.
+//
+// maxExpect is the most rows the log serves (handleLog): a client can only
+// expect what it was shown, so a squash of every row is guarded whole. Entries
+// are checked a command line's worth at a time (jj.BatchExpectations): one jj
+// call below ~210 entries with the log's 12-character ids, five at the cap.
+// maxExpectBytes bounds the header itself.
 const (
-	expectHeader = "X-JJ-Expect"
-	maxExpect    = 32 // api.ts EXPECT_MAX
+	expectHeader   = "X-JJ-Expect"
+	maxExpect      = maxLogLimit
+	maxExpectBytes = 32 << 10
 
 	codeRevisionChanged = "revision_changed"
 	codeWCMoved         = "wc_moved"
@@ -32,23 +39,21 @@ const (
 // expectIdRe admits change/commit ids only — never revset syntax.
 var expectIdRe = regexp.MustCompile(`^[a-z0-9]{1,64}$`)
 
-type expectation struct{ rev, commitId string }
-
-func parseExpect(header string) ([]expectation, error) {
+func parseExpect(header string) ([]jj.Expectation, error) {
 	if header == "" {
 		return nil, nil
 	}
 	pairs := strings.Split(header, ",")
-	if len(pairs) > maxExpect {
+	if len(pairs) > maxExpect || len(header) > maxExpectBytes {
 		return nil, fmt.Errorf("%s: too many entries", expectHeader)
 	}
-	out := make([]expectation, 0, len(pairs))
+	out := make([]jj.Expectation, 0, len(pairs))
 	for _, p := range pairs {
 		rev, commitId, ok := strings.Cut(strings.TrimSpace(p), "=")
 		if !ok || !expectIdRe.MatchString(rev) || !expectIdRe.MatchString(commitId) {
 			return nil, fmt.Errorf("%s: invalid entry %q", expectHeader, p)
 		}
-		out = append(out, expectation{rev, commitId})
+		out = append(out, jj.Expectation{Rev: rev, CommitId: commitId})
 	}
 	return out, nil
 }
@@ -69,12 +74,43 @@ func (s *Server) checkExpect(ctx context.Context, w http.ResponseWriter, r *http
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return false
 	}
+	// One jj call per batch that fits a command line (one, below ~210 entries);
+	// the first that doesn't hold decides.
+	held := true
+	for _, batch := range jj.BatchExpectations(expected, jj.ExpectRevsetBudget) {
+		if held = s.expectationsHold(ctx, batch); !held {
+			break
+		}
+	}
+	if !held {
+		s.refreshOpId() // the snapshot may have advanced it; the header tells the client to reload
+		what := shortID(expected[0].Rev)
+		if len(expected) > 1 {
+			what = fmt.Sprintf("one of %d revisions", len(expected))
+		}
+		s.writeConflict(w, codeRevisionChanged, what+" changed since you opened it")
+		return false
+	}
+	return true
+}
+
+// expectationsHold runs one ExpectedIdentities call: every rev still resolves
+// to its commit, visible, and each expected commit id came back whole (the log
+// showed it so; commit_id() matches a prefix).
+func (s *Server) expectationsHold(ctx context.Context, expected []jj.Expectation) bool {
+	out, err := s.Runner.Run(ctx, jj.ExpectedIdentities(expected))
+	if err != nil {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, id := range jj.ParseIdentities(string(out)) {
+		if id.Hidden {
+			return false
+		}
+		seen[id.CommitId] = true
+	}
 	for _, e := range expected {
-		out, err := s.Runner.Run(ctx, jj.Identity(e.rev))
-		id, ok := jj.ParseIdentity(string(out))
-		if err != nil || !ok || id.Hidden || id.CommitId != e.commitId {
-			s.refreshOpId() // the snapshot may have advanced it; the header tells the client to reload
-			s.writeConflict(w, codeRevisionChanged, fmt.Sprintf("%s changed since you opened it", shortID(e.rev)))
+		if !seen[e.CommitId] {
 			return false
 		}
 	}

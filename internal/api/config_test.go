@@ -652,6 +652,25 @@ func TestHandleConfigSet_ReadOnlyDirReturns409(t *testing.T) {
 	assert.Equal(t, codeConfigReadOnly, decodeErrorBody(t, w)["code"])
 }
 
+// A 409 tells the frontend the file parsed (it clears the syntax-error
+// warning), so a broken file in a read-only directory is still a 422: the lock
+// file failing first mustn't hide the syntax error behind the read-only notice.
+func TestHandleConfigSet_ReadOnlyDirUnparseableReturns422(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes anywhere; a read-only directory can't be tested as root")
+	}
+	path := withConfigDir(t)
+	seedConfig(t, path, `{"theme":`)
+	require.NoError(t, os.Chmod(filepath.Dir(path), 0o555))
+	t.Cleanup(func() { os.Chmod(filepath.Dir(path), 0o755) })
+	srv := NewServer(testutil.NewMockRunner(t), t.TempDir())
+
+	w := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(w, jsonPost("/api/config", []byte(`{"theme":"light"}`)))
+
+	assert.Equal(t, http.StatusUnprocessableEntity, w.Code)
+}
+
 // A read-only home-manager config (plain JSON, so the JSONC migration wants it)
 // is left alone at startup without a warning or a fresh backup each launch.
 func TestMigrateConfigIfNeeded_ReadOnlyLinkIsQuiet(t *testing.T) {

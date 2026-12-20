@@ -98,7 +98,7 @@ func TestTabList_StableOrder(t *testing.T) {
 // spec's mismatch (primary = Path, secondary = pointer content) that would
 // have made grouping never happen.
 func TestTabList_Enrichment(t *testing.T) {
-	tmp := t.TempDir()
+	tmp := physicalTempDir(t)
 	primary := filepath.Join(tmp, "proj")
 	secondary := filepath.Join(tmp, "proj-ws")
 	require.NoError(t, os.MkdirAll(filepath.Join(primary, ".jj", "repo"), 0o755))
