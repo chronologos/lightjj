@@ -554,16 +554,14 @@ func TestLocalRunner_WriteFile_RefusesStoresByAnyName(t *testing.T) {
 }
 
 // literalName, where set (Windows), spells path so the file system takes its
-// last name as written; Windows otherwise drops a trailing space from it.
+// last name exactly as written.
 var literalName = func(path string) string { return path }
 
 func TestLocalRunner_WriteFile_LandsInTheDirectoryItChecked(t *testing.T) {
 	// The checks resolve the parent's path and compare names, but the write
-	// opens the path as given, and a file system may read a name differently
-	// from both: Windows compares letters that NTFS keeps apart as equal (the
-	// Kelvin sign and k), and keeps a trailing space inside a path that it
-	// drops at the end of one. The write must land in the directory the
-	// checks looked at.
+	// opens the path as given, and a file system can read a name differently
+	// from both. Whatever the names, the write lands in the directory the
+	// checks looked at, or nowhere.
 	base := t.TempDir()
 	dir := filepath.Join(base, "work")
 	mkdirs(t, dir, ".git/hooks", "src", "x/hooks")
