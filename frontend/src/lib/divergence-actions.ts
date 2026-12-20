@@ -6,7 +6,7 @@
 // These are the inner bodies that App.svelte's runDivergenceResolution wraps.
 // Zero App-state reads — just api calls and the plan they operate on. The
 // wrapper stays in App (it owns withMutation/setMessage/loadLog closures).
-import { api as sharedApi, commitsExpect, type MutationResult } from './api'
+import { api as sharedApi, commitsExpect, type Expect, type MutationResult } from './api'
 import { bindTab } from './tab-scope'
 import type { KeepPlan } from './divergence'
 
@@ -31,14 +31,14 @@ export interface DivergenceActionResult {
 // Accumulate warnings from each step — divergence rebase is MORE likely
 // than average to conflict (moving commits between stacks).
 //
-// Bound to what the panel showed (plan.seenCommitIds, full commit ids): every
-// step carries the expectation for the commits it hasn't yet rewritten or
-// abandoned, so the FIRST step checks the whole group and a group rewritten
-// outside since the panel loaded is refused (409 revision_changed) before
-// anything runs. Acting on a hidden commit by id would otherwise bring it back
-// (rebase, bookmark set) or do nothing (abandon). A later step refused — the
-// group moved in the moment between two steps — leaves the earlier steps done,
-// which the error says, without the code that would read as "nothing ran".
+// Bound to what the panel showed: the FIRST step carries the expectation for
+// every commit the plan was built from (plan.seenCommitIds, full commit ids),
+// so a group rewritten outside lightjj since the panel loaded is refused (409
+// revision_changed) before anything runs. Acting on a hidden commit by id
+// would otherwise bring it back (rebase, bookmark set) or do nothing
+// (abandon). Later steps carry none: the steps before them rewrite commits of
+// the group themselves (rebase -s also moves a collateral merge whose other
+// parent is a loser), which a check could not tell from a rewrite outside.
 export async function executeKeepPlan(plan: KeepPlan): Promise<DivergenceActionResult> {
   const api = bindTab(sharedApi) // rebase → abandon → repoint must all hit one repo
   const results: MutationResult[] = []
@@ -50,25 +50,14 @@ export async function executeKeepPlan(plan: KeepPlan): Promise<DivergenceActionR
     if (sources) sources.push(source)
     else byDest.set(dest, [source])
   }
-  const steps = byDest.size + 1 + plan.bookmarkRepoints.length
-  const standing = new Set(plan.seenCommitIds)
-  const expect = () => commitsExpect([...standing])
-  const step = async (run: () => Promise<MutationResult>, rewrites: string[]) => {
-    try {
-      results.push(await run())
-    } catch (e) {
-      if (results.length === 0) throw e
-      const why = e instanceof Error ? e.message : String(e)
-      throw new Error(`Stopped after ${results.length} of ${steps} steps, the rest not run: ${why}`)
-    }
-    for (const id of rewrites) standing.delete(id)
-  }
+  let first: Expect | undefined = commitsExpect(plan.seenCommitIds)
+  const expect = () => { const e = first; first = undefined; return e }
   for (const [dest, sources] of byDest) {
-    await step(() => api.rebase(sources, dest, '-s', '-d', { expect: expect() }), sources)
+    results.push(await api.rebase(sources, dest, '-s', '-d', { expect: expect() }))
   }
-  await step(() => api.abandon(plan.abandonCommitIds, false, expect()), plan.abandonCommitIds)
+  results.push(await api.abandon(plan.abandonCommitIds, false, expect()))
   for (const { name, targetCommitId } of plan.bookmarkRepoints) {
-    await step(() => api.bookmarkSet(targetCommitId, name, expect()), [])
+    results.push(await api.bookmarkSet(targetCommitId, name))
   }
   const parts = [`kept ${plan.keeperCommitId.slice(0, 8)}`]
   if (plan.rebaseSources.length > 0) parts.push(`rebased ${plan.rebaseSources.length}`)

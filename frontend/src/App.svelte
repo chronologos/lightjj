@@ -1270,7 +1270,7 @@
       await workspacesSync.refresh()
       openWorkspaceTab(name)
     } catch (e) {
-      setMessage(errorMessage(e))
+      showChangedUnderneathError(e, { modeOpen: false })
     }
   }
 

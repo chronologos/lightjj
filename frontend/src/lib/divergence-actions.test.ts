@@ -89,7 +89,7 @@ describe('executeKeepPlan', () => {
     }))
     expect(mockRebase).toHaveBeenCalledTimes(2)
     expect(mockRebase).toHaveBeenCalledWith(['d_root', 'd_mid'], 'keeper_level0', '-s', '-d', { expect: {} })
-    expect(mockRebase).toHaveBeenCalledWith(['d_tip'], 'keeper_level2', '-s', '-d', { expect: {} })
+    expect(mockRebase).toHaveBeenCalledWith(['d_tip'], 'keeper_level2', '-s', '-d', { expect: undefined })
   })
 
   it('skips rebase when rebaseSources is empty', async () => {
@@ -115,8 +115,8 @@ describe('executeKeepPlan', () => {
       ],
     }))
     expect(mockBookmarkSet).toHaveBeenCalledTimes(2)
-    expect(mockBookmarkSet).toHaveBeenNthCalledWith(1, 'ta000000', 'a', {})
-    expect(mockBookmarkSet).toHaveBeenNthCalledWith(2, 'tb000000', 'b', {})
+    expect(mockBookmarkSet).toHaveBeenNthCalledWith(1, 'ta000000', 'a')
+    expect(mockBookmarkSet).toHaveBeenNthCalledWith(2, 'tb000000', 'b')
   })
 
   // Divergence rebase is MORE likely than average to conflict (moving commits
@@ -176,11 +176,13 @@ describe('executeKeepPlan', () => {
       expect(mockRebase.mock.calls[0][4]).toEqual({ expect: bound(...seen) })
     })
 
-    it('each later step checks what the earlier steps left standing', async () => {
+    // The steps before a later one rewrite commits of the group themselves
+    // (rebase -s also moves a collateral merge whose other parent is a loser):
+    // a check there would refuse lightjj's own step.
+    it('later steps carry no expectation', async () => {
       await executeKeepPlan(full())
-      // The rebase rewrote desc; the abandon hid the losers and the empty descendant.
-      expect(mockAbandon).toHaveBeenCalledWith([loser0, loser1, empty], false, bound(keeper0, loser0, keeper1, loser1, empty))
-      expect(mockBookmarkSet).toHaveBeenCalledWith(keeper1, 'feat', bound(keeper0, keeper1))
+      expect(mockAbandon).toHaveBeenCalledWith([loser0, loser1, empty], false, undefined)
+      expect(mockBookmarkSet).toHaveBeenCalledWith(keeper1, 'feat')
     })
 
     it('with no rebase, the abandon is the first step and checks the whole group', async () => {
@@ -196,13 +198,6 @@ describe('executeKeepPlan', () => {
       expect(mockBookmarkSet).not.toHaveBeenCalled()
     })
 
-    it('a refused later step says the earlier ones ran, without the code that reads as "nothing ran"', async () => {
-      mockAbandon.mockRejectedValue(new ApiError('one of 5 revisions changed since you opened it', 409, 'revision_changed'))
-      const err = await executeKeepPlan(full()).catch(e => e)
-      expect(err).not.toBeInstanceOf(ApiError)
-      expect(err.message).toBe('Stopped after 1 of 3 steps, the rest not run: one of 5 revisions changed since you opened it')
-      expect(mockBookmarkSet).not.toHaveBeenCalled()
-    })
   })
 })
 

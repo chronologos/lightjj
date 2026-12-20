@@ -1360,13 +1360,34 @@ describe('App write targets', () => {
     expect(expectArg('bookmarkSet')).toEqual({ kmid2: 'kmid2' })
   })
 
-  it('adding a workspace on a divergent row sends its commit', async () => {
+  it.each([
+    ['move', 'bookmarkMove', 'Enter'],
+    ['advance', 'bookmarkAdvance', 'a'],
+  ] as const)('%s of a bookmark onto a divergent row sends its commit', async (_, method, key) => {
+    const f = defaultFixtures()
+    setFixtures({ bookmarks: [{ name: 'feat', conflict: false, synced: false, commit_id: 'ktrunk' }], revisions: [f.revisions[0],
+      mkRevision({ change_id: 'cmid', commit_id: 'kmid2', divergent: true }),
+      mkRevision({ change_id: 'cmid', commit_id: 'kmid3', divergent: true }), f.revisions[2]] })
+    render(App)
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 4)
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await sleep(120)
+    await press('b')
+    await waitFor(() => document.querySelector('.modal [data-idx]') !== null)
+    await fireEvent.keyDown(qs('.modal')!, { key })
+    await waitFor(() => calls.some(c => c.method === method))
+    expect(calls.find(c => c.method === method)!.args).toEqual(['feat', 'kmid2', { kmid2: 'kmid2' }])
+  })
+
+  it('adding a workspace on a divergent row sends its commit; revision_changed says so', async () => {
     const prompt = vi.spyOn(window, 'prompt').mockReturnValue('ws2')
     onTestFinished(() => prompt.mockRestore())
+    setMutationError('workspaceAdd', new ApiError('kmid2 changed since you opened it', 409, 'revision_changed'))
     await mountDivergent()
     await fireEvent.contextMenu(row(1))
     await fireEvent.click(await menuItem('Add workspace here'))
-    await waitFor(() => calls.some(c => c.method === 'workspaceAdd'))
+    await waitFor(() => qs('.message-text')?.textContent?.includes('revision changed underneath') === true)
     expect(calls.find(c => c.method === 'workspaceAdd')!.args.slice(0, 2)).toEqual(['ws2', 'kmid2'])
     expect(expectArg('workspaceAdd')).toEqual({ kmid2: 'kmid2' })
   })

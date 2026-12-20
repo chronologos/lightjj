@@ -2284,10 +2284,6 @@ func TestIntegration_ExpectHeaderManyRevisions(t *testing.T) {
 	assert.Len(t, strings.Fields(files(jj.PinRevision(sources[0]))), n, "every source's file moved")
 }
 
-// A divergent revision is sent by commit id, which names that commit even after
-// a rewrite hides it — and rebasing a hidden commit, or onto one, brings it
-// back: one more copy of the change, which the user never saw. The rebase mode
-// sends those operands as expectations; the server refuses once one is hidden.
 // divergentX sets up a repo where x is divergent ("x one", "x two") and "other"
 // sits on root, out of its way.
 func divergentX(t *testing.T) (srv *Server, jjExec func(...string) string, copies []parser.GraphRow, other string) {
@@ -2311,6 +2307,10 @@ func copiesOfX(jjExec func(...string) string) int {
 	return strings.Count(out, "\n")
 }
 
+// A divergent revision is sent by commit id, which names that commit even after
+// a rewrite hides it — and rebasing a hidden commit, or onto one, brings it
+// back: one more copy of the change, which the user never saw. The rebase mode
+// sends those operands as expectations; the server refuses once one is hidden.
 func TestIntegration_RebaseDivergentOperandRewrittenOutside(t *testing.T) {
 	setup := divergentX
 	rebase := func(srv *Server, rev, dest, expect string) *httptest.ResponseRecorder {
@@ -2365,11 +2365,12 @@ func TestIntegration_RebaseDivergentOperandRewrittenOutside(t *testing.T) {
 }
 
 // The UI's one-shot actions name a divergent row by commit id too (New, Edit,
-// Abandon, Describe, a bookmark, the divergence panel's Split identity). Once a
-// rewrite outside lightjj has hidden that commit, each of them but abandon
-// brings it back as one more copy of the change, and abandon does nothing while
-// reporting success. The UI sends the commit it showed (idOperandsExpect) and
-// the server refuses.
+// Abandon, Describe, a bookmark, Add workspace here, and the divergence panel's
+// Split identity and Squash). Once a rewrite outside lightjj has hidden that
+// commit, each of them but abandon brings it back, or a rewrite of it, as one
+// more copy of the change, and abandon does nothing while reporting success.
+// The UI sends the commit it showed (idOperandsExpect, commitsExpect) and the
+// server refuses.
 func TestIntegration_DivergentOneShotRewrittenOutside(t *testing.T) {
 	post := func(srv *Server, path string, body map[string]any, expect string) *httptest.ResponseRecorder {
 		data, _ := json.Marshal(body)
@@ -2384,42 +2385,60 @@ func TestIntegration_DivergentOneShotRewrittenOutside(t *testing.T) {
 	}
 	actions := []struct {
 		name, path string
-		body       func(seen string) map[string]any
-		unguarded  int // copies of x after the unguarded action: 3 = the hidden one came back
+		body       func(seen, other string) map[string]any
+		revives    bool // unguarded, the hidden commit (or a rewrite of it) is a copy of x again; abandon instead does nothing
+		localFS    bool
 	}{
-		{"new", "/api/new", func(seen string) map[string]any { return map[string]any{"revisions": []string{seen}} }, 3},
-		{"edit", "/api/edit", func(seen string) map[string]any { return map[string]any{"revision": seen} }, 3},
-		{"describe", "/api/describe", func(seen string) map[string]any {
+		{"new", "/api/new", func(seen, _ string) map[string]any { return map[string]any{"revisions": []string{seen}} }, true, false},
+		{"edit", "/api/edit", func(seen, _ string) map[string]any { return map[string]any{"revision": seen} }, true, false},
+		{"describe", "/api/describe", func(seen, _ string) map[string]any {
 			return map[string]any{"revision": seen, "description": "x one, described in the UI"}
-		}, 3},
-		{"bookmark set", "/api/bookmark/set", func(seen string) map[string]any { return map[string]any{"revision": seen, "name": "bm"} }, 3},
-		{"split identity", "/api/metaedit-change-id", func(seen string) map[string]any { return map[string]any{"revision": seen} }, 3},
-		{"abandon", "/api/abandon", func(seen string) map[string]any { return map[string]any{"revisions": []string{seen}} }, 2},
+		}, true, false},
+		{"bookmark set", "/api/bookmark/set", func(seen, _ string) map[string]any { return map[string]any{"revision": seen, "name": "bm"} }, true, false},
+		{"split identity", "/api/metaedit-change-id", func(seen, _ string) map[string]any { return map[string]any{"revision": seen} }, true, false},
+		{"squash into", "/api/squash", func(seen, other string) map[string]any {
+			return map[string]any{"revisions": []string{other}, "destination": seen}
+		}, true, false},
+		{"workspace add", "/api/workspace/add", func(seen, _ string) map[string]any { return map[string]any{"name": "ws", "revision": seen} }, true, true},
+		{"abandon", "/api/abandon", func(seen, _ string) map[string]any { return map[string]any{"revisions": []string{seen}} }, false, false},
+	}
+	hidden := func(jjExec func(...string) string, id string) string {
+		return strings.TrimSpace(jjExec("log", "--no-graph", "--ignore-working-copy", "-r", jj.PinRevision(id), "-T", "self.hidden()"))
+	}
+	setup := func(t *testing.T, localFS bool) (srv *Server, jjExec func(...string) string, seen, other string) {
+		srv, jjExec, copies, other := divergentX(t)
+		if localFS {
+			srv = NewServer(srv.Runner, strings.TrimSpace(jjExec("root")))
+		}
+		seen = copies[0].Commit.CommitId
+		return srv, jjExec, seen, other
 	}
 	for _, a := range actions {
 		t.Run(a.name, func(t *testing.T) {
 			t.Run("premise: unguarded, it acts on the hidden commit", func(t *testing.T) {
-				srv, jjExec, copies, _ := divergentX(t)
-				seen := copies[0].Commit.CommitId
+				srv, jjExec, seen, other := setup(t, a.localFS)
 				jjExec("describe", "-r", jj.PinRevision(seen), "-m", "x one, rewritten outside")
-				w := post(srv, a.path, a.body(seen), "")
+				require.Equal(t, "true", hidden(jjExec, seen))
+				w := post(srv, a.path, a.body(seen, other), "")
 				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-				assert.Equal(t, a.unguarded, copiesOfX(jjExec), "jj changed what it does with a hidden commit named by id — revisit idOperandsExpect")
+				if a.revives { // the commit itself, or a rewrite of it: one more copy of x
+					assert.Equal(t, 3, copiesOfX(jjExec), "jj no longer acts on a hidden commit named by id — revisit idOperandsExpect")
+				} else {
+					assert.Equal(t, 2, copiesOfX(jjExec), "jj abandon of a hidden commit did something")
+				}
 			})
 			t.Run("rewritten outside: refused", func(t *testing.T) {
-				srv, jjExec, copies, _ := divergentX(t)
-				seen := copies[0].Commit.CommitId
+				srv, jjExec, seen, other := setup(t, a.localFS)
 				jjExec("describe", "-r", jj.PinRevision(seen), "-m", "x one, rewritten outside")
-				w := post(srv, a.path, a.body(seen), seen+"="+seen)
+				w := post(srv, a.path, a.body(seen, other), seen+"="+seen)
 				assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
 				assert.Contains(t, w.Body.String(), codeRevisionChanged)
+				assert.Equal(t, "true", hidden(jjExec, seen))
 				assert.Equal(t, 2, copiesOfX(jjExec))
-				assert.NotContains(t, jjExec("bookmark", "list"), "bm")
 			})
 			t.Run("unchanged: goes through", func(t *testing.T) {
-				srv, _, copies, _ := divergentX(t)
-				seen := copies[0].Commit.CommitId
-				w := post(srv, a.path, a.body(seen), seen+"="+seen)
+				srv, _, seen, other := setup(t, a.localFS)
+				w := post(srv, a.path, a.body(seen, other), seen+"="+seen)
 				assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
 			})
 		})
@@ -2447,9 +2466,8 @@ func TestIntegration_DivergentOneShotRewrittenOutside(t *testing.T) {
 		assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
 		assert.Equal(t, 2, copiesOfX(jjExec), "nothing abandoned")
 	})
-	// executeKeepPlan's steps, each bound to what the earlier ones left
-	// standing, with the working copy on a descendant of the losing copy: none
-	// of them is refused by the one before.
+	// executeKeepPlan's steps, the first bound to the whole group, with the
+	// working copy on a descendant of the losing copy.
 	t.Run("panel: a whole keep plan goes through step by step", func(t *testing.T) {
 		srv, jjExec, copies, _ := divergentX(t)
 		keeper, loser := full(jjExec, copies[0].Commit.CommitId), full(jjExec, copies[1].Commit.CommitId)
@@ -2466,9 +2484,9 @@ func TestIntegration_DivergentOneShotRewrittenOutside(t *testing.T) {
 		}
 		w := post(srv, "/api/rebase", map[string]any{"revisions": []string{desc}, "destination": keeper, "source_mode": "-s", "target_mode": "-d"}, bound(keeper, loser, desc))
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-		w = post(srv, "/api/abandon", map[string]any{"revisions": []string{loser}}, bound(keeper, loser))
+		w = post(srv, "/api/abandon", map[string]any{"revisions": []string{loser}}, "")
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-		w = post(srv, "/api/bookmark/set", map[string]any{"revision": keeper, "name": "feat"}, bound(keeper))
+		w = post(srv, "/api/bookmark/set", map[string]any{"revision": keeper, "name": "feat"}, "")
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 		assert.Equal(t, 1, copiesOfX(jjExec))
 		assert.Equal(t, keeper, strings.TrimSpace(jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "@-", "-T", "commit_id")))
