@@ -528,15 +528,31 @@ export function buildKeepPlan(g: DivergenceGroup, keeperIdx: number, nonEmpty: N
 // parent replaced by its nearest ancestors the plan doesn't abandon, trunk
 // for a stack's root; the other parents kept), with what sits on them. Their
 // content stays, but they leave the stack, so the confirm names them.
-export function carriedOff(plan: KeepPlan): { entry: DivergenceEntry; onto: string[] }[] {
+//
+// The root commit is a destination only alone: a merge whose abandoned parent
+// sat on root keeps its other parents only (jj 0.48 drops root from a merge's
+// new parents; jj 0.40 refuses the abandon, "merge commits with the root
+// commit", and the plan's first step stops there). Each destination carries
+// its first description line, read off the entry it is a parent of — trunk
+// and a merge's side branch are outside the divergence revset.
+export interface CarriedOnto { commitId: string; description: string; root: boolean }
+
+export function carriedOff(plan: KeepPlan): { entry: DivergenceEntry; onto: CarriedOnto[] }[] {
   const byId = new Map(plan.entries.map(e => [e.commit_id, e]))
+  const descriptions = new Map<string, string>()
+  for (const e of plan.entries) e.parent_commit_ids.forEach((p, i) => descriptions.set(p, e.parent_descriptions?.[i] ?? ''))
   const abandoned = new Set(plan.abandonCommitIds)
   const stays = new Set([...plan.keptCommitIds, ...plan.rebaseSources.map(r => r.source)])
   const survivors = (id: string): string[] =>
     abandoned.has(id) ? (byId.get(id)?.parent_commit_ids ?? []).flatMap(survivors) : [id]
+  const isRoot = (id: string) => /^0+$/.test(id)
   return plan.entries
     .filter(e => !abandoned.has(e.commit_id) && !stays.has(e.commit_id) && e.parent_commit_ids.some(p => abandoned.has(p)))
-    .map(entry => ({ entry, onto: [...new Set(entry.parent_commit_ids.flatMap(survivors))] }))
+    .map(entry => {
+      const ids = [...new Set(entry.parent_commit_ids.flatMap(survivors))]
+      const onto = ids.some(id => !isRoot(id)) ? ids.filter(id => !isRoot(id)) : ids
+      return { entry, onto: onto.map(commitId => ({ commitId, description: descriptions.get(commitId) ?? '', root: isRoot(commitId) })) }
+    })
 }
 
 // One jj command of a Keep. Every id is as sent: a commit id, or a change id

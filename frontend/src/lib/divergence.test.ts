@@ -883,13 +883,43 @@ describe('carriedOff — what an abandon moves without the plan naming it', () =
     return buildKeepPlan({ ...grp, entries: [...grp.entries, ...more] }, 1, choice)
   }
   const w = (o: Partial<DivergenceEntry>) => e({ change_id: 'W', commit_id: 'w', parent_commit_ids: ['d'], divergent: false, description: 'on top', ...o })
+  const ontoIds = (p: ReturnType<typeof plan>) => carriedOff(p).map(c => c.onto.map(d => d.commitId))
 
   it('a commit on an abandoned descendant goes where the abandon leaves it', () => {
-    expect(carriedOff(plan([w({})])).map(c => [c.entry.commit_id, c.onto])).toEqual([['w', ['trunk']]])
+    expect(carriedOff(plan([w({})])).map(c => [c.entry.commit_id, c.onto.map(d => d.commitId)])).toEqual([['w', ['trunk']]])
   })
 
   it('a merge keeps its other parents', () => {
-    expect(carriedOff(plan([w({ parent_commit_ids: ['d', 'z'] })])).map(c => c.onto)).toEqual([['trunk', 'z']])
+    expect(ontoIds(plan([w({ parent_commit_ids: ['d', 'z'] })]))).toEqual([['trunk', 'z']])
+  })
+
+  // Each destination is named as the panel shows commits: its id and first
+  // line, read off the entries it is a parent of (trunk and a side branch are
+  // outside the divergence revset). The review of #154, finding 4.
+  it('names each destination with its description', () => {
+    const p = plan([w({ parent_commit_ids: ['d', 'z'], parent_descriptions: ['listed', 'side branch'] })])
+    const withTrunk = { ...p, entries: p.entries.map(en => en.change_id === 'X' ? { ...en, parent_descriptions: ['trunk work'] } : en) }
+    expect(carriedOff(withTrunk)[0].onto).toEqual([
+      { commitId: 'trunk', description: 'trunk work', root: false },
+      { commitId: 'z', description: 'side branch', root: false },
+    ])
+  })
+
+  // The review of #154, finding 3: on a stack based at the root commit, a
+  // merge with a side branch Z ends up on Z alone (jj 0.48 drops root from its
+  // parents; jj 0.40 refuses the abandon outright). A chain still goes on root.
+  it('the root commit is a destination only alone', () => {
+    const root = '0'.repeat(40)
+    const onRoot = (more: DivergenceEntry[]) => {
+      const grp = mkGroup({
+        changeIds: ['X'],
+        versions: [[x({ commit_id: 'x0', parent_commit_ids: [root] }), x({ commit_id: 'x1', parent_commit_ids: [root] })]],
+        descendants: [e({ change_id: 'D', commit_id: 'd', parent_commit_ids: ['x0'], divergent: false, description: 'listed' })],
+      })
+      return buildKeepPlan({ ...grp, entries: [...grp.entries, ...more] }, 1, 'abandon')
+    }
+    expect(carriedOff(onRoot([w({ parent_commit_ids: ['d', 'z'] })])).map(c => c.onto.map(d => d.commitId))).toEqual([['z']])
+    expect(carriedOff(onRoot([w({})]))[0].onto).toEqual([{ commitId: root, description: '', root: true }])
   })
 
   it('only the first commit on top is named; what sits on it goes with it', () => {

@@ -109,6 +109,7 @@ export interface DivergenceEntry {
   divergent: boolean
   parent_commit_ids: string[]
   parent_change_ids: string[]
+  parent_descriptions: string[] // each parent's first line, aligned with parent_commit_ids
   wc_reachable: boolean     // contained_in("::working_copies()") — needs tautology guard, see divergence.ts
   any_working_copy: boolean // SOME workspace's @ IS this commit (is_working_copy is this one's) — Keep holds an empty descendant up on it (buildKeepPlan)
   bookmarks: string[]
@@ -618,7 +619,7 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   }
 }
 
-export interface FileWriteGuard { expectChangeId?: string; baseCommitId?: string }
+export interface FileWriteGuard { expectChangeId?: string; expectCommitId?: string; baseCommitId?: string }
 
 /** "These revisions must still be these commits": rev → commit_id. The server
  *  snapshots, checks, and 409s (code revision_changed) before mutating. */
@@ -1272,11 +1273,14 @@ export const api = {
   /** Write a working-copy file. Without a guard it overwrites whatever is there —
    *  pass one whenever `content` was derived from something read earlier.
    *  expectChangeId: @ must still be this change (409 wc_moved).
+   *  expectCommitId: @ must still be this commit, or a later version of it (a
+   *  snapshot of it) — one copy of a divergent change, which its change_id
+   *  can't name: every copy has it (409 wc_moved).
    *  baseCommitId: the file must still equal its content there (409
    *  content_changed). Returns the resulting @ commit_id — the next write's base. */
   fileWrite: (path: string, content: string, guard?: FileWriteGuard) =>
     post<MutationResult & { commit_id?: string }>('/api/file-write', {
-      path, content, expect_change_id: guard?.expectChangeId, base_commit_id: guard?.baseCommitId,
+      path, content, expect_change_id: guard?.expectChangeId, expect_commit_id: guard?.expectCommitId, base_commit_id: guard?.baseCommitId,
     }),
 
   /** Commit MergePanel's resolved content at any mutable revision via

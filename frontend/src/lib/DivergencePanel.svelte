@@ -385,10 +385,22 @@
             {#if carried.length > 0}
               <div class="confirm-hint">Abandon anyway keeps the {carried.length === 1 ? 'commit' : `${carried.length} commits`} on top of them, moved onto what they sat on:</div>
               {#each carried as c}
-                <div class="confirm-item confirm-carried">
-                  <span class="confirm-id">{c.entry.commit_id.slice(0, 8)}</span>
-                  <span class="confirm-desc">{c.entry.description || '(no description)'}</span>
-                  <span class="confirm-onto">→ {c.onto.map(id => /^0+$/.test(id) ? 'root' : id.slice(0, 8)).join(', ')}</span>
+                <div class="confirm-carried">
+                  <div class="confirm-item">
+                    <span class="confirm-id">{c.entry.commit_id.slice(0, 8)}</span>
+                    <span class="confirm-desc">{c.entry.description || '(no description)'}</span>
+                  </div>
+                  {#each c.onto as d}
+                    <div class="confirm-item confirm-dest">
+                      <span class="confirm-onto">→</span>
+                      {#if d.root}
+                        <span class="confirm-id">root</span>
+                      {:else}
+                        <span class="confirm-id">{d.commitId.slice(0, 8)}</span>
+                        <span class="confirm-desc">{d.description || '(no description)'}</span>
+                      {/if}
+                    </div>
+                  {/each}
                 </div>
               {/each}
             {/if}
@@ -791,6 +803,7 @@
   .confirm-id { color: var(--subtext0); }
   .confirm-desc { color: var(--text); }
   .confirm-onto { color: var(--text-faint); }
+  .confirm-dest { padding-left: 2ch; }
   .confirm-hint { margin-top: 10px; font-size: var(--fs-sm); color: var(--overlay0); }
   .confirm-actions { display: flex; gap: 8px; margin-top: 14px; }
   .dp-btn-confirm {

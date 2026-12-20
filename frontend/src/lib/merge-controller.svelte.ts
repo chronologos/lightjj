@@ -53,7 +53,10 @@ export interface MergeController {
    * NOT commit_id (bug_040: fileWrite snapshots @ → new commit_id) — except
    * for a divergent item, whose change_id `@` may share as another copy: it
    * is `@` only as the working copy's own commit, and goes by commit_id,
-   * bound, as decided when its panel opened (selectFile).
+   * bound, as decided when its panel opened (selectFile) — to the commit it
+   * was read from, then to the one each Save of its panel produced. Its write
+   * to `@` is bound too (expectCommitId), so a `jj edit` onto the other copy
+   * outside, before the log caught up, is refused rather than written there.
    * Returns false on error/skip so caller can leave the panel open.
    * `written` is called as soon as the content has landed, BEFORE the
    * post-save refresh: the panel marks its buffer clean there, so the refresh
@@ -137,6 +140,7 @@ export function createMergeController(deps: MergeControllerDeps): MergeControlle
     // A fresh read: its panel's first Save is based on what it reads, whatever an
     // earlier panel on this item saved or was told it may overwrite.
     writeBases.delete(`${item.commitId}:${item.path}`)
+    copies.delete(`${item.commitId}:${item.path}`)
     const g = ++gen
     // bug_047: clear before await so {#key} remounts to "Loading…" not stale.
     sides = null
@@ -167,13 +171,20 @@ export function createMergeController(deps: MergeControllerDeps): MergeControlle
   // first; undefined after a content_changed refusal, so the next Save
   // overwrites (FileEditor's rule).
   const writeBases = new Map<string, string | undefined>()
+  // A divergent item's commit once a Save of its panel has rewritten it: where
+  // the next Save goes, bound (`currentByCommitId`). Unlike its base, kept
+  // after a content_changed refusal: the copy is still that commit.
+  const copies = new Map<string, string>()
 
   async function save(content: string, written?: () => void): Promise<boolean> {
     const cur = current
     if (!cur) return false
     const key = `${cur.commitId}:${cur.path}`
     const base = writeBases.has(key) ? writeBases.get(key) : cur.commitId
-    const byCommitId = currentByCommitId
+    // A divergent item goes by the commit of its copy: the one it was read
+    // from, or the one its panel's last Save produced (a write to `@` gives
+    // the copy a new commit, and the old one is hidden).
+    const copy = currentByCommitId ? (copies.get(key) ?? cur.commitId) : undefined
     // bug_048/051: shared gen + withMutation mutex.
     const g = ++gen
     const result = await deps.withMutation(async () => {
@@ -189,8 +200,8 @@ export function createMergeController(deps: MergeControllerDeps): MergeControlle
             // of which may be `@`: it is `@` only as the working copy's own
             // commit. One a snapshot has rewritten since the list loaded goes
             // the non-@ way, bound, and is refused rather than written to @.
-            getWorkingCopyChangeId: byCommitId
-              ? () => deps.getWorkingCopyCommitId() === cur.commitId ? cur.changeId : undefined
+            getWorkingCopyChangeId: copy
+              ? () => deps.getWorkingCopyCommitId() === copy ? cur.changeId : undefined
               : deps.getWorkingCopyChangeId,
             // Shared-gen staleness: a selectFile/enter during this save's
             // await means the SSH fallback must NOT move @ for a stale target.
@@ -201,17 +212,22 @@ export function createMergeController(deps: MergeControllerDeps): MergeControlle
           // hidden commit. Divergent change_ids are ambiguous → commit_id,
           // bound to it: a copy rewritten outside since the queue loaded is
           // refused (revision_changed), not brought back by `jj resolve -r` or
-          // the SSH fallback's `jj edit`.
+          // the SSH fallback's `jj edit`. Its write to `@` lands on that copy
+          // or is refused (wc_moved): the change_id names every copy.
           {
             changeId: cur.changeId,
-            revision: byCommitId ? cur.commitId : cur.changeId,
+            revision: copy ?? cur.changeId,
             expectChangeId: cur.changeId,
+            expectCommitId: copy,
             baseCommitId: base,
-            expect: byCommitId ? { [cur.commitId]: cur.commitId } : undefined,
+            expect: copy ? { [copy]: copy } : undefined,
           },
           cur.path, content,
         )
-        if (outcome.ok && outcome.commitId) writeBases.set(key, outcome.commitId)
+        if (outcome.ok && outcome.commitId) {
+          writeBases.set(key, outcome.commitId)
+          if (copy) copies.set(key, outcome.commitId)
+        }
         // A relocated working copy MUST be reported BEFORE any early return —
         // including the gen-supersede one below. By the time the SSH
         // fallback's `jj edit` has run, @ has moved on the remote; navigating
@@ -244,6 +260,14 @@ export function createMergeController(deps: MergeControllerDeps): MergeControlle
             // would be refused again. The panel (and its buffer) stays; the
             // reloaded list holds the conflicts as they are now.
             deps.onError(new Error(`Not saved — ${msg}. The list now shows its conflicts as they are; saving this panel again would be refused.`))
+          } else if (code === 'wc_moved') {
+            // Decided `@` from a log that hadn't caught up: something outside
+            // moved the working copy (onto the other copy of a divergent
+            // change, say). Nothing was written; reload the log so the next
+            // Save sees where `@` is and resolves the item in place.
+            deps.onError(new Error(`Not saved — ${msg}. Save again to resolve it in its own revision.`))
+            await deps.reload().catch(() => {})
+            return false
           } else {
             deps.onError(outcome.error)
             return false

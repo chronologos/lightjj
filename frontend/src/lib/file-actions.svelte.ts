@@ -42,6 +42,10 @@ interface ReadFile {
   readAt: string
   /** The target's real change_id (undefined when divergent). */
   changeId?: string
+  /** The commit a write must land on, or a later version of it: `readAt` when
+   *  the target is a copy of a divergent change, which its change_id can't
+   *  name (fileWrite's expectCommitId). */
+  copy?: string
 }
 
 export interface FileActionsDeps {
@@ -139,7 +143,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
   let editFileContents = $state(new Map<string, string>())
   // What each open editor's buffer was derived from — the write precondition for
   // its Save. `overwrite` is armed after the user has been told the file changed.
-  const editBases = new Map<string, { changeId?: string; commitId: string; overwrite?: boolean }>()
+  const editBases = new Map<string, { changeId?: string; commitId: string; copy?: string; overwrite?: boolean }>()
   const editBusy = new SvelteSet<string>() // concurrency guard + loading indicator
   let editError = $state('') // last error message (shown in the edit-error banner)
 
@@ -329,7 +333,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
       }
       // Post-await identity guard — j/k navigation is possible during await.
       if (!stillOn(revId)) return undefined
-      return { content: resp.content, readAt: commitId, changeId: realChangeId(target) }
+      return { content: resp.content, readAt: commitId, changeId: realChangeId(target), copy: target.divergent ? commitId : undefined }
     } catch (e) {
       failed(errorPrefix, e)
       return undefined
@@ -384,6 +388,9 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
         // — then bound to it, so a copy rewritten outside isn't brought back.
         {
           changeId: target.changeId, revision: target.changeId, expectChangeId: realChangeId(target), baseCommitId,
+          // A divergent row's write to `@` lands on its copy, not on another
+          // copy something outside moved `@` to (same change, same bytes).
+          expectCommitId: target.divergent ? target.commitId : undefined,
           expect: targetExpect(target),
         },
         path, content,
@@ -448,7 +455,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
     if (previewContents.has(path)) closePreview(path)
     deps.revealFile(path)
     editFileContents = new Map(editFileContents).set(path, read.content)
-    editBases.set(path, { changeId: read.changeId, commitId: read.readAt })
+    editBases.set(path, { changeId: read.changeId, commitId: read.readAt, copy: read.copy })
     editingFiles.add(path)
   }
 
@@ -578,6 +585,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
     try {
       const write = () => api.fileWrite(path, content, {
         expectChangeId: base?.changeId,
+        expectCommitId: base?.copy,
         baseCommitId: base?.overwrite ? undefined : base?.commitId,
       })
       const lock = deps.getMutationLock()

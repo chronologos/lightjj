@@ -22,6 +22,12 @@ type DivergenceEntry struct {
 	Description     string   `json:"description"`
 	Empty           bool     `json:"empty"`           // for descendant confirm: non-empty prompt; empty ones abandon silently, or rebase if something hangs on them
 	IsWorkingCopy   bool     `json:"is_working_copy"` // @ IS this commit — tautology guard: if true anywhere in group, strip liveVersion hint
+
+	// ParentDescriptions: each parent's first description line, aligned with
+	// ParentCommitIds like ParentChangeIds. The Keep confirm names where
+	// "Abandon anyway" moves the work on top (DivergencePanel); those commits
+	// are parents of these entries, mostly outside the revset.
+	ParentDescriptions []string `json:"parent_descriptions"`
 }
 
 // divergenceTemplate emits one JSON object per commit (the json() template
@@ -49,6 +55,7 @@ const divergenceTemplate = `'{"change_id":' ++ json(change_id.short()) ++ ` +
 	`',"divergent":' ++ json(divergent) ++ ` +
 	`',"parent_commit_ids":[' ++ parents.map(|p| json(stringify(p.commit_id()))).join(",") ++ ` +
 	`'],"parent_change_ids":[' ++ parents.map(|p| json(p.change_id().short())).join(",") ++ ` +
+	`'],"parent_descriptions":[' ++ parents.map(|p| json(p.description().first_line())).join(",") ++ ` +
 	`'],"wc_reachable":' ++ json(self.contained_in("::working_copies()")) ++ ` +
 	`',"any_working_copy":' ++ json(self.contained_in("working_copies()")) ++ ` +
 	`',"bookmarks":[' ++ local_bookmarks.map(|b| json(b.name())).join(",") ++ ` +
@@ -90,6 +97,7 @@ func ParseDivergence(output string) []DivergenceEntry {
 		}
 		e.ParentCommitIds = nonNil(e.ParentCommitIds)
 		e.ParentChangeIds = nonNil(e.ParentChangeIds)
+		e.ParentDescriptions = nonNil(e.ParentDescriptions)
 		e.Bookmarks = nonNil(e.Bookmarks)
 		entries = append(entries, e)
 	}

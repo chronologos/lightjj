@@ -498,7 +498,66 @@ describe('save()', () => {
     mc.selectFile({ commitId: 'D1', changeId: 'ddd', path: 'a.go', sides: 2 })
     await flush()
     await mc.save('y')
-    expect(mockApi.fileWrite).toHaveBeenCalledWith('a.go', 'y', { expectChangeId: 'ddd', baseCommitId: 'D1' })
+    expect(mockApi.fileWrite).toHaveBeenCalledWith('a.go', 'y', { expectChangeId: 'ddd', expectCommitId: 'D1', baseCommitId: 'D1' })
+  })
+
+  // The log still shows `@` = D2 when something outside moves it onto D1: the
+  // change id and the conflict's bytes match there too, so only the commit
+  // keeps the write off D1. Refused, the log is reloaded, and Save again
+  // resolves D2 in place.
+  it('a divergent `@` item whose `@` moved outside onto the other copy is refused, not written there', async () => {
+    const mc = createMergeController(deps)
+    const files = [{ path: 'a.go', sides: 2 }]
+    mockApi.conflicts.mockResolvedValue([
+      { commit_id: 'D1', change_id: 'ddd', description: '', files },
+      { commit_id: 'D2', change_id: 'ddd', description: '', files },
+    ])
+    wcChangeId = 'ddd'
+    wcCommitId = 'D2'
+    await mc.enter()
+    mc.selectFile({ commitId: 'D2', changeId: 'ddd', path: 'a.go', sides: 2 })
+    await flush()
+    mockApi.fileWrite.mockRejectedValueOnce(new ApiError('the working copy is no longer at D2', 409, 'wc_moved'))
+    reload.mockImplementationOnce(async () => { wcCommitId = 'D1' })
+    expect(await mc.save('x')).toBe(false)
+    expect(mockApi.fileWrite).toHaveBeenCalledWith('a.go', 'x', { expectChangeId: 'ddd', expectCommitId: 'D2', baseCommitId: 'D2' })
+    expect(onError).toHaveBeenLastCalledWith(expect.objectContaining({
+      message: 'Not saved — the working copy is no longer at D2. Save again to resolve it in its own revision.',
+    }))
+    expect(reload).toHaveBeenCalledOnce()
+    expect(mc.resolved.has('D2:a.go')).toBe(false)
+
+    expect(await mc.save('x')).toBe(true)
+    expect(mockApi.mergeResolve).toHaveBeenLastCalledWith('D2', 'a.go', 'x', { baseCommitId: 'D2' }, { D2: 'D2' })
+  })
+
+  // A Save to `@` gives the copy a new commit and hides the one the panel
+  // opened: the next Save goes to the new one, at `@`, not to the hidden one
+  // (refused as rewritten).
+  it('a second Save of a divergent `@` item goes to the commit the first produced', async () => {
+    const mc = createMergeController(deps)
+    const files = [{ path: 'a.go', sides: 2 }]
+    mockApi.conflicts.mockResolvedValue([
+      { commit_id: 'D1', change_id: 'ddd', description: '', files },
+      { commit_id: 'D2', change_id: 'ddd', description: '', files },
+    ])
+    wcChangeId = 'ddd'
+    wcCommitId = 'D2'
+    await mc.enter()
+    mc.selectFile({ commitId: 'D2', changeId: 'ddd', path: 'a.go', sides: 2 })
+    await flush()
+    mockApi.fileWrite.mockResolvedValueOnce({ output: '', commit_id: 'D2s' } as MutationResult)
+    reload.mockImplementationOnce(async () => { wcCommitId = 'D2s' })
+    expect(await mc.save('one')).toBe(true)
+    expect(await mc.save('two')).toBe(true)
+    expect(mockApi.mergeResolve).not.toHaveBeenCalled()
+    expect(mockApi.fileWrite).toHaveBeenLastCalledWith('a.go', 'two', { expectChangeId: 'ddd', expectCommitId: 'D2s', baseCommitId: 'D2s' })
+
+    // Opened afresh, the item is read again and bound to what it was read from.
+    mc.selectFile({ commitId: 'D2', changeId: 'ddd', path: 'a.go', sides: 2 })
+    await flush()
+    await mc.save('three')
+    expect(mockApi.mergeResolve).toHaveBeenLastCalledWith('D2', 'a.go', 'three', { baseCommitId: 'D2' }, { D2: 'D2' })
   })
 
   it('a refused save reloads the conflict list', async () => {

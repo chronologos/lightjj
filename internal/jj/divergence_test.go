@@ -147,6 +147,7 @@ func TestParseDivergence_MergeCommit(t *testing.T) {
 	got := ParseDivergence(output)
 	assert.Equal(t, []string{"p1", "p2"}, got[0].ParentCommitIds)
 	assert.Equal(t, []string{"pc1", "pc2"}, got[0].ParentChangeIds)
+	assert.Equal(t, []string{}, got[0].ParentDescriptions, "absent → [], not null")
 }
 
 func TestParseDivergence_Empty(t *testing.T) {

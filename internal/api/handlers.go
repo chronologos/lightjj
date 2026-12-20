@@ -1823,9 +1823,12 @@ func (s *Server) handleRunAlias(w http.ResponseWriter, r *http.Request) {
 type fileWriteRequest struct {
 	Path    string `json:"path"`
 	Content string `json:"content"`
-	// Preconditions (expect.go), both optional. ExpectChangeId: @ must still be
-	// this change. BaseCommitId: the file must still equal its content there.
+	// Preconditions (expect.go), all optional. ExpectChangeId: @ must still be
+	// this change. ExpectCommitId: @ must still be this commit or a later
+	// version of it — one copy of a divergent change, which the change id
+	// can't name. BaseCommitId: the file must still equal its content there.
 	ExpectChangeId string `json:"expect_change_id,omitempty"`
+	ExpectCommitId string `json:"expect_commit_id,omitempty"`
 	BaseCommitId   string `json:"base_commit_id,omitempty"`
 }
 
@@ -1880,7 +1883,7 @@ func (s *Server) handleFileWrite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	for _, id := range []string{req.ExpectChangeId, req.BaseCommitId} {
+	for _, id := range []string{req.ExpectChangeId, req.ExpectCommitId, req.BaseCommitId} {
 		if id != "" && !expectIdRe.MatchString(id) {
 			s.writeError(w, http.StatusBadRequest, "invalid precondition id")
 			return

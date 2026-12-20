@@ -89,6 +89,7 @@ func TestBuilders_PinRevisionIds(t *testing.T) {
 		"ResolveCommitId":        {ResolveCommitId(chg), []string{pc}},
 		"SnapshotIdentity":       {SnapshotIdentity(cmt), []string{pm}},
 		"Identity":               {Identity(cmt), []string{pm}},
+		"Lineage":                {Lineage(cmt), []string{pm}},
 		"ExpectedIdentities":     {ExpectedIdentities([]Expectation{{chg, "fedcba987654"}, {cmt, "fedcba987654"}}), []string{pc, pm}},
 	}
 	for _, name := range builderNames(t) {

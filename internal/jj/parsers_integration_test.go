@@ -222,6 +222,10 @@ func TestParsers_HostileDivergence(t *testing.T) {
 			descs = append(descs, e.Description)
 			assert.Equal(t, []string{"a b"}, e.Bookmarks)
 			assert.Equal(t, []string{"zzzzzzzzzzzz"}, e.ParentChangeIds)
+			assert.Equal(t, []string{""}, e.ParentDescriptions, "the root commit's")
+		} else {
+			// @, on one version: its parent's first line, whole.
+			assert.Contains(t, []string{hostileLine + " A", hostileLine + " B"}, e.ParentDescriptions[0])
 		}
 	}
 	assert.Equal(t, want, got)

@@ -33,6 +33,15 @@ func TestParseIdentities(t *testing.T) {
 	assert.Equal(t, []RevIdentity{}, ParseIdentities(""))
 }
 
+func TestLineage(t *testing.T) {
+	args := Lineage("0123456789ab")
+	assert.Equal(t, []string{"evolog", "-r", "exactly(commit_id(0123456789ab), 1)"}, args[:3])
+	assert.Contains(t, args, "--ignore-working-copy")
+	// Its rows are identity rows with a commit id only.
+	out := `{"commit_id":"0123456789ab"}` + "\n" + `{"commit_id":"fedcba987654"}` + "\n"
+	assert.Equal(t, []RevIdentity{{CommitId: "0123456789ab"}, {CommitId: "fedcba987654"}}, ParseIdentities(out))
+}
+
 func TestBatchExpectations(t *testing.T) {
 	var expected []Expectation
 	for i := range 1000 {

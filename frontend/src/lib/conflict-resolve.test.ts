@@ -45,6 +45,12 @@ describe('resolveConflictFile — strategy table', () => {
     expect(fileWrite).toHaveBeenCalledWith('a.go', 'fixed', { expectChangeId: 'qqqqqqqq' })
   })
 
+  it('passes expectCommitId so the write lands on that copy of a divergent change', async () => {
+    wcChangeId = 'qqqqqqqq'
+    await resolveConflictFile(deps(), { ...target, expectChangeId: 'qqqqqqqq', expectCommitId: 'copy2' }, 'a.go', 'fixed')
+    expect(fileWrite).toHaveBeenCalledWith('a.go', 'fixed', { expectChangeId: 'qqqqqqqq', expectCommitId: 'copy2' })
+  })
+
   it('passes baseCommitId for the working-copy write and returns the new @ commit', async () => {
     wcChangeId = 'qqqqqqqq'
     fileWrite.mockResolvedValueOnce({ output: '', commit_id: 'newcommit' })

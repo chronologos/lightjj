@@ -11,7 +11,7 @@ import type { DivergenceGroup } from './divergence'
 export function entry(over: Partial<DivergenceEntry>): DivergenceEntry {
   return {
     change_id: '', commit_id: '', divergent: true,
-    parent_commit_ids: [], parent_change_ids: [],
+    parent_commit_ids: [], parent_change_ids: [], parent_descriptions: [],
     wc_reachable: false, any_working_copy: false, bookmarks: [], description: '', empty: false,
     is_working_copy: false,
     ...over,
