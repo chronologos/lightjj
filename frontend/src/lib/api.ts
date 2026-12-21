@@ -833,10 +833,12 @@ async function streamPost(
     }
   } finally {
     // cancel() propagates through TextDecoderStream to abort the fetch body
-    // source → server's r.Context() cancels → jj subprocess killed. On the
+    // source → server's r.Context() cancels → the handler stops writing, and jj,
+    // detached from the request (streamContext), runs on to its end. On the
     // happy path (return/throw after msg.done) the stream is drained and
     // cancel is a no-op. releaseLock() alone would leak: WriteTimeout is
-    // disabled server-side, so a throw mid-stream would strand the handler.
+    // disabled server-side, so after a throw mid-stream the handler would block
+    // writing to a body nobody reads, and jj behind it on a full pipe.
     reader.cancel().catch(() => {})
   }
   throw new Error('stream ended without completion marker')
