@@ -2275,6 +2275,67 @@ describe('App unsaved edits', () => {
       expect(modeBadge()).not.toBeNull()
     })
 
+    // The header above the diff named the CURSOR's row (change id, bookmarks,
+    // buttons) over the source's diff and description, so in squash its
+    // Describe opened the destination's description and saved it there.
+    it.each(frozen)('%s: the diff header names the source, not the cursor, and starts nothing', async (_, key) => {
+      await enterModeOnMid(key)
+      await jumpToWorkingCopy()
+      await waitFor(() => selectedEntry() === '0')
+      await sleep(100)
+      expect(qs('.detail-change-id')?.textContent).toBe('cmid')
+      expect(qs('.detail-description-inline')?.textContent).toBe('feature work')
+      expect((qs('.describe-btn') as HTMLButtonElement).disabled).toBe(true)
+      expect((qs('.edit-parents-btn') as HTMLButtonElement).disabled).toBe(true)
+    })
+
+    /** A dirty description draft typed on @, then left there. */
+    async function draftOnWorkingCopy(text: string) {
+      const f = defaultFixtures()
+      setFixtures({
+        diffs: { ...f.diffs, kwc: WC, kmid: SRC, ktrunk: TRUNK },
+        files: { ...f.files, kwc: [mkFileChange({ path: 'w.ts' })], kmid: [mkFileChange({ path: 'x.ts' }), mkFileChange({ path: 'y.ts' })] },
+      })
+      await mountApp()
+      await waitFor(() => line('wcline') !== undefined)
+      await press('e')
+      await waitFor(() => qs('.desc-editor textarea') !== null)
+      const ed = qs('.desc-editor textarea') as HTMLTextAreaElement
+      ed.value = text
+      await fireEvent.input(ed)
+      ed.blur()
+    }
+
+    // A dirty draft is kept, hidden, when the cursor leaves its revision, and
+    // showed again when the cursor came back to it. In a frozen mode the
+    // cursor comes back while the header names the source, so the draft for
+    // the destination showed under the source's change id, and saving it
+    // described the destination.
+    it.each(frozen)('%s: a draft left on the destination does not show over the source', async (_, key) => {
+      await draftOnWorkingCopy('DRAFT FOR WC')
+      await fireEvent.click(qs('.graph-row.node-row[data-entry="1"]')!)
+      await waitFor(() => line('bee') !== undefined)
+      expect(qs('.desc-editor')).toBeNull()
+      await press(key)
+      await waitFor(() => modeBadge() !== null)
+      await jumpToWorkingCopy()
+      await waitFor(() => selectedEntry() === '0')
+      await sleep(100)
+      expect(qs('.detail-change-id')?.textContent).toBe('cmid')
+      expect(qs('.desc-editor')).toBeNull()
+    })
+
+    it('rebase: the header follows the cursor with the diff, and starts nothing either', async () => {
+      await enterModeOnMid('R')
+      await jumpToWorkingCopy()
+      await waitFor(() => line('wcline') !== undefined)
+      expect(qs('.detail-change-id')?.textContent).toBe('cwc')
+      expect((qs('.describe-btn') as HTMLButtonElement).disabled).toBe(true)
+      await press('Escape')
+      await waitFor(() => modeBadge() === null)
+      expect((qs('.describe-btn') as HTMLButtonElement).disabled).toBe(false)
+    })
+
     // Control: in rebase the diff follows the cursor (it previews the
     // destination), and so does the jump.
     it('rebase: the palette jump to @ moves the diff with the cursor', async () => {
