@@ -27,6 +27,22 @@ jobs:
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
 
+      # On macOS the installer starts nix-daemon through launchd and returns;
+      # three times in ~400 runs (19-21 Dec 2026) the first nix command came
+      # before the daemon answered and failed with 'opening lock file
+      # "/nix/var/nix/db/big-lock": Permission denied'. Wait up to a minute
+      # for it. A daemon that never answers still fails here, with nix's error.
+      - name: Wait for the Nix daemon
+        run: |
+          for i in $(seq 60); do
+            if nix store info --store daemon >/dev/null 2>&1; then
+              if [ "$i" -gt 1 ]; then echo "::notice title=Nix daemon::answered after $((i - 1)) s"; fi
+              exit 0
+            fi
+            sleep 1
+          done
+          nix store info --store daemon
+
       # On a pull request, stale FOD hashes in flake.nix are not a failure:
       # dependency PRs can't carry them (see update-nix-hashes.yml, which
       # regenerates them on main after the merge). Regenerate them here, so

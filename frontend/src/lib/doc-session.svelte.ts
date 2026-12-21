@@ -20,7 +20,7 @@ import { createLoader } from './loader.svelte'
 import { createReviewMutations } from './review-mutations.svelte'
 import { fromDocComment, type PlacedReview } from './review'
 import { apiErrorCode } from './api-error'
-import { api as sharedApi, type DocComment, type FileWriteGuard } from './api'
+import { api as sharedApi, type DocComment, type FileWriteGuard, type LogEntry } from './api'
 import { bindTab } from './tab-scope'
 import { detectEol, notUtf8Message, withEol } from './eol'
 
@@ -83,9 +83,17 @@ function anchorEq(a: DocComment['anchor'], b: DocComment['anchor']): boolean {
 
 export type DocSession = ReturnType<typeof createDocSession>
 
+/** The working copy as the log shows it: what the document is read from. */
+export type WorkingCopy = Pick<LogEntry['commit'], 'commit_id' | 'change_id' | 'divergent'>
+
+/** What a save must land on: the change the document was read from. A copy of a
+ *  divergent change is named by its commit, since the change id names every
+ *  copy (fileWrite's expectCommitId takes a later version of that copy too). */
+type WriteTarget = Pick<FileWriteGuard, 'expectChangeId' | 'expectCommitId'>
+
 export function createDocSession(
   filePath: string,
-  getWorkingCopyCommitId: () => string | undefined,
+  getWorkingCopy: () => WorkingCopy | undefined,
 ) {
   const api = bindTab(sharedApi) // multi-request writes stay in the tab they started in
   // The PM Node, not EditorState — DocView owns EditorState (plugins, history)
@@ -101,6 +109,15 @@ export function createDocSession(
   let placement = $state<Map<string, Placement>>(new Map())
   // Commit the buffer was last equal to — the write precondition.
   let baseCommitId = $state('')
+  // The change the document was read from. Every write, Overwrite included, is
+  // bound to it: the server refuses (409 wc_moved) once @ is another change,
+  // rather than writing the text into whatever @ has become (`jj edit`, `jj new`
+  // outside), where the file can even hold the same bytes.
+  let writeTarget: WriteTarget = {}
+  // That change's id, for the header and the "Not saved" message, and whether
+  // it was divergent (then one copy of it is bound, by commit).
+  let boundChangeId = $state('')
+  let boundDivergent = $state(false)
   let eol: '\n' | '\r\n' = '\n'
   let version = $state(0)
   let committedVersion = $state(0)
@@ -132,8 +149,10 @@ export function createDocSession(
   const mutations = createReviewMutations()
 
   const importLoader = createLoader(async () => {
-    const commitId = getWorkingCopyCommitId()
-    if (!commitId) throw new Error('working copy unavailable')
+    const wc = getWorkingCopy()
+    if (!wc) throw new Error('working copy unavailable')
+    const commitId = wc.commit_id
+    const target: WriteTarget = wc.divergent ? { expectCommitId: commitId } : { expectChangeId: wc.change_id }
     const { content, lossy } = await api.fileShow(commitId, filePath)
     if (lossy) throw new Error(notUtf8Message(filePath))
     const doc = parseMarkdown(content)
@@ -143,18 +162,21 @@ export function createDocSession(
       const hit = refind(c.anchor, tm.text)
       return [c.id, hit ? { ...tm.place(hit), orphaned: false } : { orphaned: true }]
     }))
-    return { commitId, content, doc, wire, placed }
+    return { commitId, changeId: wc.change_id, target, content, doc, wire, placed }
   }, null)
 
   async function import_(): Promise<void> {
     const g = mutations.bump()
     const ok = await importLoader.load()
     if (!ok || !mutations.current(g) || !importLoader.value) return
-    const { commitId, content, doc: parsed, wire, placed } = importLoader.value
+    const { commitId, changeId, target, content, doc: parsed, wire, placed } = importLoader.value
     doc = parsed
     stored = wire
     placement = placed
     baseCommitId = commitId
+    writeTarget = target
+    boundChangeId = changeId
+    boundDivergent = !!target.expectCommitId
     version = 0
     committedVersion = 0
     commentRange = null
@@ -226,40 +248,56 @@ export function createDocSession(
     return doc ? withEol(serializeMarkdown(doc), eol) : ''
   }
 
-  async function writeAndAdvance(md: string, atVersion: number, guard?: FileWriteGuard): Promise<void> {
+  async function writeAndAdvance(md: string, atVersion: number, guard: FileWriteGuard): Promise<void> {
     const { commit_id } = await api.fileWrite(filePath, md, guard)
     // atVersion was captured alongside md at serialize() time — reading live
     // `version` here would mark a keystroke that landed during the await as
     // committed, silently dropping it on close.
     committedVersion = atVersion
+    // The binding stays on the commit the document was read from. The server
+    // takes any later version of it (the evolog lists it), so later saves pass;
+    // an undo of this save brings @ back to it; and commit_id is whatever @ was
+    // just after the write, which an outside `jj edit` can have changed. Where
+    // another copy of the change lists that commit too (a copy made from it,
+    // which a `jj edit` of it revived), the server can't tell which copy it
+    // became once it is rewritten, and refuses: 'moved'.
     if (commit_id) baseCommitId = commit_id
     normalizationDiff = null
   }
 
-  // The server compares the file on disk with baseCommitId (after snapshotting)
-  // and refuses the write if they differ. Caller wraps in withMutation; on
-  // 'stale' shows [Reload | Overwrite].
-  async function commitBack(): Promise<'ok' | 'stale' | 'noop'> {
+  // The server refuses the write when @ is no longer the change the document
+  // was read from (409 wc_moved → 'moved'), and, unless overwriting, when the
+  // file on disk differs from its content at baseCommitId (after snapshotting;
+  // 409 content_changed → 'stale'). Caller wraps in withMutation; on 'stale'
+  // shows [Reload | Overwrite].
+  async function commitBack(): Promise<'ok' | 'stale' | 'moved' | 'noop'> {
     if (!doc || version === committedVersion) return 'noop'
     saving = true
     try {
       const atVersion = version
-      await writeAndAdvance(serialize(), atVersion, { baseCommitId })
+      await writeAndAdvance(serialize(), atVersion, { ...writeTarget, baseCommitId })
       return 'ok'
     } catch (e) {
       if (apiErrorCode(e) === 'content_changed') return 'stale'
+      if (apiErrorCode(e) === 'wc_moved') return 'moved'
       throw e
     } finally {
       saving = false
     }
   }
 
-  async function overwrite(): Promise<void> {
-    if (!doc) return
+  // Overwrite drops only the content check (the user chose to replace what is
+  // on disk), never the change: @ moved since is still 'moved'.
+  async function overwrite(): Promise<'ok' | 'moved' | 'noop'> {
+    if (!doc) return 'noop'
     saving = true
     try {
       const atVersion = version
-      await writeAndAdvance(serialize(), atVersion) // no guard: the user chose to overwrite
+      await writeAndAdvance(serialize(), atVersion, { ...writeTarget })
+      return 'ok'
+    } catch (e) {
+      if (apiErrorCode(e) === 'wc_moved') return 'moved'
+      throw e
     } finally {
       saving = false
     }
@@ -349,6 +387,9 @@ export function createDocSession(
     get error() { return importLoader.error || mutations.error },
     get busy() { return importLoader.loading },
     get baseCommitId() { return baseCommitId },
+    /** The change the document was read from, and the only one it saves into. */
+    get boundChangeId() { return boundChangeId },
+    get boundDivergent() { return boundDivergent },
     get normalizationDiff() { return normalizationDiff },
     get commentRange() { return commentRange },
     setCommentRange(from: number, to: number) { commentRange = { from, to } },

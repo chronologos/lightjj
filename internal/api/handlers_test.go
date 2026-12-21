@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
@@ -2364,6 +2365,75 @@ func TestHandleGitPush_RunnerErrorNoOutput(t *testing.T) {
 	assert.Equal(t, "exit status 128", done["error"])
 }
 
+// A streamed command outlives its client: the client leaving doesn't cancel
+// it, and only streamGrace after that does. While the client is there it has
+// no bound; its own cancel ends it at once.
+func TestStreamContext_OutlivesTheClient(t *testing.T) {
+	old := streamGrace
+	streamGrace = 50 * time.Millisecond
+	t.Cleanup(func() { streamGrace = old })
+
+	reqCtx, leave := context.WithCancel(context.Background())
+	ctx, cancel := streamContext(httptest.NewRequest("POST", "/api/git/push", nil).WithContext(reqCtx))
+	defer cancel()
+	leave()
+	assert.NoError(t, ctx.Err(), "the client leaving doesn't stop the command")
+	select {
+	case <-ctx.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("not cancelled streamGrace after the client left")
+	}
+
+	staying, stay := context.WithCancel(context.Background())
+	defer stay()
+	ctx, cancel = streamContext(httptest.NewRequest("POST", "/api/git/push", nil).WithContext(staying))
+	time.Sleep(4 * streamGrace)
+	assert.NoError(t, ctx.Err(), "no bound while the client is there")
+	cancel()
+	assert.Error(t, ctx.Err())
+}
+
+// overlongRunner streams out, and notes whether the reader reached its end.
+type overlongRunner struct {
+	*testutil.MockRunner
+	out     []byte
+	reached bool
+}
+
+func (r *overlongRunner) StreamCombined(context.Context, []string) (io.ReadCloser, error) {
+	return io.NopCloser(readerFunc(func(p []byte) (int, error) {
+		n := copy(p, r.out)
+		r.out = r.out[n:]
+		if len(r.out) == 0 {
+			r.reached = true
+			if n == 0 {
+				return 0, io.EOF
+			}
+		}
+		return n, nil
+	})), nil
+}
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+// A line longer than the scanner takes stops the scan, but the rest of jj's
+// output is still read: closing the pipe early would kill jj partway, as a
+// client leaving used to.
+func TestStreamMutation_ReadsPastAnOverlongLine(t *testing.T) {
+	mock := testutil.NewMockRunner(t)
+	mock.Allow(jj.CurrentOpId()).SetOutput([]byte("abc123"))
+	r := &overlongRunner{MockRunner: mock, out: []byte("start\n" + strings.Repeat("x", 1<<20+10) + "\nlast\n")}
+	srv := NewServer(r, "")
+	body, _ := json.Marshal(gitFlagsRequest{Flags: []string{"--all"}})
+	w := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(w, jsonPost("/api/git/push", body))
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.True(t, r.reached, "jj's output was read to its end")
+	assert.Contains(t, w.Body.String(), `"done":true`)
+}
+
 // --- Commit tests ---
 
 func TestHandleCommit(t *testing.T) {
@@ -4259,6 +4329,14 @@ func TestHandleFileWrite_ExpectCommitId(t *testing.T) {
 		}
 		return runReply{out: out}
 	}
+	// The change's visible commits: @, and any other copy.
+	copies := func(commits ...string) runReply {
+		out := ""
+		for _, c := range commits {
+			out += fmt.Sprintf(`{"commit_id":%q,"change_id":"z1","hidden":false}`, c) + "\n"
+		}
+		return runReply{out: out}
+	}
 	post := func(t *testing.T, r *replyRunner) *httptest.ResponseRecorder {
 		r.WriteDir = t.TempDir()
 		body, _ := json.Marshal(fileWriteRequest{Path: "f.txt", Content: "mine", ExpectChangeId: "z1", ExpectCommitId: "c2", BaseCommitId: "c2"})
@@ -4274,12 +4352,39 @@ func TestHandleFileWrite_ExpectCommitId(t *testing.T) {
 		assert.Equal(t, [][]string{jj.SnapshotIdentity("@"), jj.SnapshotIdentity("@"), jj.CurrentOpId()}, r.ran)
 	})
 	t.Run("@ was made from it (a snapshot): writes", func(t *testing.T) {
-		r := &replyRunner{MockRunner: testutil.NewMockRunner(t), replies: []runReply{ident("c2s"), lineage("c2s", "c2", "c0"), ident("c3"), op}}
+		r := &replyRunner{MockRunner: testutil.NewMockRunner(t), replies: []runReply{ident("c2s"), lineage("c2s", "c2", "c0"), copies("c2s"), ident("c3"), op}}
 		r.Expect(jj.FileShow("@", "f.txt", false)).SetOutput([]byte("same"))
 		r.Expect(jj.FileShow("c2", "f.txt", false)).SetOutput([]byte("same"))
 		defer r.Verify()
 		require.Equal(t, http.StatusOK, post(t, r).Code)
 		assert.Equal(t, jj.Lineage("c2s"), r.ran[1])
+		assert.Equal(t, jj.Identity(jj.ChangeCopiesRevset("z1")), r.ran[2])
+	})
+	t.Run("@ was made from it, and so was another copy still visible: refused", func(t *testing.T) {
+		r := &replyRunner{MockRunner: testutil.NewMockRunner(t), replies: []runReply{ident("c2s"), lineage("c2s", "c2", "c0"), copies("b1", "c2s"), lineage("b1", "c2", "c0"), op}}
+		w := post(t, r)
+		assert.Equal(t, http.StatusConflict, w.Code)
+		assert.Contains(t, w.Body.String(), codeWCMoved)
+		assert.Equal(t, jj.Lineage("b1"), r.ran[3])
+		assert.NoFileExists(t, filepath.Join(r.WriteDir, "f.txt"))
+	})
+	t.Run("another copy made from an earlier version only: writes", func(t *testing.T) {
+		r := &replyRunner{MockRunner: testutil.NewMockRunner(t), replies: []runReply{ident("c2s"), lineage("c2s", "c2", "c0"), copies("b1", "c2s"), lineage("b1", "c0"), ident("c3"), op}}
+		r.Expect(jj.FileShow("@", "f.txt", false)).SetOutput([]byte("same"))
+		r.Expect(jj.FileShow("c2", "f.txt", false)).SetOutput([]byte("same"))
+		defer r.Verify()
+		require.Equal(t, http.StatusOK, post(t, r).Code)
+	})
+	t.Run("another copy's evolog can't be read: refused", func(t *testing.T) {
+		r := &replyRunner{MockRunner: testutil.NewMockRunner(t), replies: []runReply{ident("c2s"), lineage("c2s", "c2", "c0"), copies("b1", "c2s"), {err: errors.New("boom")}, op}}
+		w := post(t, r)
+		assert.Equal(t, http.StatusConflict, w.Code)
+		assert.Contains(t, w.Body.String(), codeWCMoved)
+		assert.NoFileExists(t, filepath.Join(r.WriteDir, "f.txt"))
+	})
+	t.Run("the change's copies can't be listed: refused", func(t *testing.T) {
+		r := &replyRunner{MockRunner: testutil.NewMockRunner(t), replies: []runReply{ident("c2s"), lineage("c2s", "c2", "c0"), {err: errors.New("boom")}, op}}
+		assert.Equal(t, http.StatusConflict, post(t, r).Code)
 	})
 	t.Run("@ is the other copy, its file the same bytes: refused", func(t *testing.T) {
 		r := &replyRunner{MockRunner: testutil.NewMockRunner(t), replies: []runReply{ident("c1"), lineage("c1", "c0"), op}}

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"maps"
 	"net/http"
@@ -507,10 +508,51 @@ const mutationTimeout = 10 * time.Minute
 // exec.CommandContext SIGKILLs on cancel, and r.Context() is cancelled by a page
 // reload, a tab close, or the frontend's own 60s abort — killing jj mid-checkout
 // leaves a half-updated working copy on an already-committed operation. Reads
-// keep r.Context() (abandoned reads should die); streamMutation does too, where
-// disconnect-cancels is the documented behaviour.
+// keep r.Context() (abandoned reads should die); streamMutation uses
+// streamContext.
 func mutationContext(r *http.Request) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(r.Context()), mutationTimeout)
+}
+
+// streamGrace is how long a streamed command runs on after its client has gone
+// (streamContext): mutationTimeout, the bound every detached mutation gets. A
+// var so tests can shorten it.
+var streamGrace = mutationTimeout
+
+// streamContext is mutationContext for a streamed command (git push and fetch,
+// an alias, the path index: streamMutation). A client that goes away — a tab
+// closed or reloaded, `lightjj api` interrupted — no longer kills jj: killed on
+// disconnect, jj's git push left its git child, which could finish the push or
+// die with jj, and jj itself recorded nothing either way: when the push got
+// through, the remote had the commit and jj still showed the bookmark ahead of
+// it; a fetch, which can rebase and check out @, stopped
+// partway the same way (jj 0.40, 0.48, local and SSH). While the client is
+// there the command has no bound, as a push over a slow link needs; once it has
+// gone, the command gets streamGrace to finish, so a wedged one can't hold the
+// snapshot pause for good.
+func streamContext(r *http.Request) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
+	grace := streamGrace
+	finished := make(chan struct{})
+	go func() {
+		select {
+		case <-finished:
+			return
+		case <-r.Context().Done():
+		}
+		t := time.NewTimer(grace)
+		defer t.Stop()
+		select {
+		case <-finished:
+		case <-t.C:
+			cancel()
+		}
+	}()
+	var once sync.Once
+	return ctx, func() {
+		once.Do(func() { close(finished) })
+		cancel()
+	}
 }
 
 // runMutation executes a jj command, synchronously refreshes the op-id, and
@@ -742,6 +784,10 @@ func hasLine(stderr, line string) bool {
 // combined stdout+stderr line-by-line as NDJSON: `{"line":"..."}` per progress
 // line, terminated by `{"done":true,"output"|"error":...,"op_id":...}`.
 //
+// The command runs detached from the request (streamContext): when the client
+// goes away it runs on to its end, with nobody to write to, and its output is
+// still read to the end, since jj blocks on a full pipe and dies on a closed one.
+//
 // jj git push writes everything to stderr (stdout is 0 bytes) — that's why
 // StreamCombined not Stream. The exit code surfaces via rc.Close() = cmd.Wait(),
 // but by then the stream already carried jj's error text as lines, so closeErr
@@ -771,7 +817,9 @@ func (s *Server) streamMutationOn(w http.ResponseWriter, r *http.Request, args [
 			return
 		}
 	}
-	rc, err := s.Runner.StreamCombined(r.Context(), args)
+	ctx, cancel := streamContext(r)
+	defer cancel()
+	rc, err := s.Runner.StreamCombined(ctx, args)
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -802,17 +850,22 @@ func (s *Server) streamMutationOn(w http.ResponseWriter, r *http.Request, args [
 	for sc.Scan() {
 		line := sc.Text()
 		output.add(line)
-		if line == "" {
-			continue // don't ship empty frames; frontend would just filter them
+		if line == "" || r.Context().Err() != nil {
+			continue // no empty frames (the frontend would filter them), and none once the client has gone
 		}
 		_ = enc.Encode(map[string]string{"line": line})
 		flush()
 	}
 	scanErr := sc.Err()
+	// A line past the buffer stops the scanner: read the rest anyway, so jj
+	// runs to its end instead of dying on the pipe Close shuts.
+	_, _ = io.Copy(io.Discard, rc)
 
 	closeErr := rc.Close()
 	if r.Context().Err() != nil {
-		return // client gone — skip refreshOpId (~440ms in SSH mode) + dead write
+		// Client gone: jj ran to its end all the same. Skip refreshOpId (~440ms
+		// in SSH mode) and the dead write; the watcher reports the new op.
+		return
 	}
 	opId := s.refreshOpId()
 

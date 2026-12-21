@@ -3,6 +3,7 @@
 package api
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/chronologos/lightjj/internal/jj"
 	"github.com/chronologos/lightjj/internal/parser"
@@ -1265,6 +1267,70 @@ func TestIntegrationGitPush_HiddenChange(t *testing.T) {
 	assert.NotContains(t, w.Body.String(), `"error"`)
 	assert.Contains(t, bookmarks(), "push-"+cur.ChangeId+"@origin")
 	assert.Empty(t, strings.TrimSpace(jjExec("log", "--no-graph", "-r", "divergent()", "-T", "commit_id")))
+}
+
+// A push whose client goes away (a tab closed or reloaded, `lightjj api`
+// interrupted) runs to its end, and jj records it: the remote bookmark is
+// where the push put it. Killed on the disconnect, jj left its git child to
+// finish the push and recorded nothing, so the bookmark showed as not pushed
+// (jj 0.40, 0.48). The remote's pre-receive hook holds the push until the
+// server has seen the client go.
+func TestIntegrationGitPush_ClientGone(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	remote := t.TempDir()
+	out, err := exec.Command("git", "init", "-q", "--bare", remote).CombinedOutput()
+	require.NoError(t, err, string(out))
+	gone := filepath.Join(t.TempDir(), "gone")
+	hook := "#!/bin/sh\ni=0\nwhile [ ! -e '" + gone + "' ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done\n"
+	require.NoError(t, os.WriteFile(filepath.Join(remote, "hooks", "pre-receive"), []byte(hook), 0o755))
+	jjExec("git", "remote", "add", "origin", remote)
+	writeFile(t, r.RepoDir, "a.txt", "a\n")
+	jjExec("describe", "-m", "c")
+	srv := NewServer(r, r.RepoDir)
+	c := findRow(t, getLogRows(t, srv, ""), "c").Commit
+
+	disconnected, served := make(chan struct{}), make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		defer close(served)
+		stop := context.AfterFunc(req.Context(), func() { close(disconnected) })
+		defer stop()
+		srv.Mux.ServeHTTP(w, req)
+	}))
+	defer ts.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	body, err := json.Marshal(gitFlagsRequest{Flags: []string{"--change", c.ChangeId, "--remote", "origin"}})
+	require.NoError(t, err)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/git/push", bytes.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	// jj's first line comes before git's push, which the hook holds.
+	first, err := bufio.NewReader(resp.Body).ReadString('\n')
+	require.NoError(t, err, first)
+	require.Contains(t, first, `"line"`)
+	cancel()
+	resp.Body.Close()
+	select {
+	case <-disconnected:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the server never saw the client go")
+	}
+	require.NoError(t, os.WriteFile(gone, nil, 0o644)) // let the push through
+	select {
+	case <-served:
+	case <-time.After(60 * time.Second):
+		t.Fatal("the push never finished")
+	}
+
+	pushed := strings.TrimSpace(jjExec("log", "--no-graph", "--ignore-working-copy",
+		"-r", `remote_bookmarks(exact:"push-`+c.ChangeId+`", exact:"origin")`, "-T", "commit_id"))
+	assert.True(t, pushed != "" && strings.HasPrefix(pushed, c.CommitId), "jj recorded the push: %q, want %s", pushed, c.CommitId)
+	assert.Contains(t, jjExec("op", "log", "--no-graph", "--ignore-working-copy", "-n", "1", "-T", "description"), "push")
 }
 
 // The app's own way to the hidden-commit refusal: it pushes a divergent row
@@ -3126,6 +3192,29 @@ func TestIntegration_FileWriteRevivedCopy(t *testing.T) {
 		assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
 		assert.Contains(t, show(jjExec, "X"), "<<<<<<<")
 		assert.Contains(t, show(jjExec, "X1"), "<<<<<<<")
+	})
+	// Once a snapshot (or a save) rewrites the revived X, X is hidden, and X1's
+	// evolog lists it as the new version's does: neither is told from the
+	// other as what X became, so the write is refused on both. Before, X1
+	// passed, and the write landed in it.
+	t.Run("opened the earlier version, rewritten since, @ moved outside to the later one: refused", func(t *testing.T) {
+		srv, jjExec, x, x1 := setup(t)
+		writeFile(t, srv.RepoDir, "other.txt", "x\n")
+		jjExec("util", "snapshot")
+		require.NotEqual(t, x.CommitId, copyOf(t, jjExec, "X").CommitId, "the snapshot hid X")
+		jjExec("edit", jj.PinRevision(x1.CommitId))
+		w := write(t, srv, x)
+		assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+		assert.Contains(t, w.Body.String(), codeWCMoved)
+		assert.Contains(t, show(jjExec, "X1"), "<<<<<<<", "X1 is untouched")
+	})
+	t.Run("opened the earlier version, rewritten since, @ still on it: refused too", func(t *testing.T) {
+		srv, jjExec, x, _ := setup(t)
+		writeFile(t, srv.RepoDir, "other.txt", "x\n")
+		jjExec("util", "snapshot")
+		w := write(t, srv, x)
+		assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+		assert.Contains(t, show(jjExec, "X"), "<<<<<<<")
 	})
 }
 
