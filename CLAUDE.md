@@ -174,7 +174,7 @@ Performance and async-correctness rules, mostly distilled from profiling j/k key
 - **Opportunistic prefetch only once the current revision has settled** (loaded or cached); a navigation onto a revision being prefetched joins the request (`inFlight`, api.ts).
 - **Scope expensive `$derived` to minimal dependencies.**
 - **Session-cache stable data, op-id-bounded** (`api.remotes()`/`api.aliases()` promise-memoized; `notifyOpId` drops both memos on op-id change so external CLI changes propagate; `_info` deliberately exempt — it can't change for a running server; error path clears the memo).
-- **Use `createLoader()`** for per-revision async fetches, not hand-rolled loading/error/generation state. (Not a fit for barrier-gens guarding per-key Map writes.)
+- **Use `createLoader()`** for per-revision async fetches, not hand-rolled loading/error/generation state. (Not a fit for barrier-gens guarding per-key Map writes.) Its value is `$state.raw`: replace it with `set()`, never mutate it in place.
 - **Generation counters must cover writes, not just competing loads** — mutators bump gen before await AND check after.
 - **Post-await identity guard is mandatory in inline-editor openers**; it can't catch synchronous staleness — don't trust loader state read in the same tick as `selectRevision`, fetch by commit_id instead.
 - **`diffFrozen` (from `ModeBase.diffFollows`) is the per-mode nav gate** (a keyboard/UI gate — which keys do what) — never re-spell `squash.active || split.active`. Per-mode dispatch in App goes through `activeInlineMode.kind`-keyed lookups and the ModeBase fields (`sources`/`hasDestination`), never fresh `split.active ? … : squash.active ? …` chains.
