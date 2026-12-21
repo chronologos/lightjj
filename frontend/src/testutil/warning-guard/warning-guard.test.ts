@@ -37,13 +37,16 @@ test('a warning is blamed on the test whose work raised it', () => {
   const status = Object.fromEntries(file.assertionResults.map(t => [t.title, t.status]))
   expect(status).toEqual({
     'warns': 'failed',
+    'first in group': 'failed', // its describe's beforeAll warned
     'leaves a timer': 'passed', // it had ended when its timer warned
     'innocent': 'passed', // running when that timer fired, but not its own
     'last, leaves a timer': 'passed',
   })
   expect(file.assertionResults[0].failureMessages[0]).toContain('[svelte] in_test')
+  expect(file.assertionResults[1].failureMessages[0]).toContain('[svelte] in_beforeAll')
   // The file fails instead, naming the tests the late warnings came from.
   expect(file.status).toBe('failed')
   expect(file.message).toContain('[svelte] from_timer (from "leaves a timer")')
   expect(file.message).toContain('[svelte] after_last (from "last, leaves a timer")')
+  expect(file.message).not.toContain('in_beforeAll')
 }, 60_000)

@@ -1,6 +1,6 @@
 import '@testing-library/jest-dom/vitest'
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { afterAll, afterEach, beforeEach } from 'vitest'
+import { afterAll, afterEach, aroundEach } from 'vitest'
 
 // jsdom doesn't implement scrollIntoView
 Element.prototype.scrollIntoView = () => {}
@@ -30,8 +30,8 @@ globalThis.ResizeObserver = class {
 // The test that raised one fails, naming it.
 //
 // "Raised" follows async context, not the clock. Each test runs in its own
-// AsyncLocalStorage context, which every timer, promise and microtask it starts
-// carries along, so a warning fired by work a test left running after it ended
+// AsyncLocalStorage context (aroundEach: the test and its each-hooks, nothing of
+// the runner's), which every timer, promise and microtask it starts carries along, so a warning fired by work a test left running after it ended
 // isn't charged to whichever test runs then: it fails the file at its end,
 // naming the test that started that work. A warning raised outside any test's
 // context goes to the test that ends next, or else to the file.
@@ -47,7 +47,7 @@ console.warn = (...args: unknown[]) => {
   }
   warn(...args)
 }
-beforeEach(({ task }) => { origin.enterWith({ id: task.id, name: task.name }) })
+aroundEach((runTest, { task }) => origin.run({ id: task.id, name: task.name }, runTest))
 afterEach(({ task }) => {
   const raised = svelteWarnings.filter(w => !w.from || w.from.id === task.id)
   if (raised.length === 0) return

@@ -22,7 +22,7 @@ declare module 'node:child_process' {
 declare module 'node:async_hooks' {
   export class AsyncLocalStorage<T> {
     getStore(): T | undefined
-    enterWith(store: T): void
+    run<R>(store: T, fn: () => R): R
   }
 }
 declare module 'node:path' {
