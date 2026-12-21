@@ -424,6 +424,64 @@ rename to dir with space/rënamed "fïle".txt
   it('extracts git-style path with spaces', () => {
     expect(filePathFromHeader('diff --git a/path with spaces/file.ts b/path with spaces/file.ts')).toBe('path with spaces/file.ts')
   })
+
+  // jj writes paths raw, so a path holding " b/" (a directory named "a b")
+  // makes the `diff --git` line ambiguous. Taking the first " b/" read
+  // `a b/c` as `c b/a b/c`: hunk review then failed ("No such path"), and
+  // every per-file action (Discard, Edit, review comments) named a file that
+  // doesn't exist. Output of `jj diff --git`, jj 0.40.0 and 0.48.0.
+  describe('a path holding " b/"', () => {
+    const diff = [
+      'diff --git a/a b/bin b/a b/bin',
+      'Binary files a/a b/bin and b/a b/bin differ',
+      'diff --git a/a b/c b/a b/c',
+      'index 8a1218a102..b414108e81 100644',
+      '--- a/a b/c',
+      '+++ b/a b/c',
+      '@@ -3,3 +3,4 @@',
+      ' 3',
+      ' 4',
+      ' 5',
+      '+6',
+      'diff --git a/a b/mode b/a b/mode',
+      'old mode 100644',
+      'new mode 100755',
+      'diff --git a/n b/added b/n b/added',
+      'new file mode 100644',
+      'index 0000000000..cc1ab308c5',
+      '--- /dev/null',
+      '+++ b/n b/added',
+      '@@ -0,0 +1,2 @@ totally',
+      '+totally',
+      '+different',
+      'diff --git a/x b/del b/x b/del',
+      'deleted file mode 100644',
+      'index ae31c3a616..0000000000',
+      '--- a/x b/del',
+      '+++ /dev/null',
+      '@@ -1,1 +0,0 @@ unique deleted text',
+      '-unique deleted text',
+      'diff --git a/r b/old b/r b/new b/z',
+      'rename from r b/old',
+      'rename to r b/new b/z',
+      '',
+    ].join('\n')
+
+    it('names each file by its own path', () => {
+      const files = parseDiffContent(diff)
+      expect(files.map(f => f.filePath)).toEqual(['a b/bin', 'a b/c', 'a b/mode', 'n b/added', 'x b/del', 'r b/new b/z'])
+      expect(files[5].sourcePath).toBe('r b/old')
+    })
+
+    it('reads a rename\'s or copy\'s destination from its own line', () => {
+      expect(filePathFromHeader('diff --git a/r b/old b/r b/new\nrename from r b/old\nrename to r b/new')).toBe('r b/new')
+      expect(filePathFromHeader('diff --git a/s b/x b/s b/y\ncopy from s b/x\ncopy to s b/y')).toBe('s b/y')
+    })
+
+    it('a path that is " b/" twice over', () => {
+      expect(filePathFromHeader('diff --git a/q b/q b/q b/q b/q b/q')).toBe('q b/q b/q')
+    })
+  })
 })
 
 // Real `jj diff --tool :git` output captured from a scratch repo. Covers the
