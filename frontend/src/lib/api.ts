@@ -233,6 +233,12 @@ function notifyPollFail(err: string | null) {
 // same number, so switching tabs is not a change.
 const tabsChangedCallbacks = new Set<() => void>()
 let lastTabsRev: number | undefined
+/** A tab id this page used is refused (404): closed elsewhere, or renumbered by
+ *  a restart — nothing on that tab's stream will say so. */
+function tabsMayHaveChanged() {
+  for (const cb of tabsChangedCallbacks) cb()
+}
+
 function notifyTabsRev(rev: number | undefined) {
   if (rev === undefined || rev === lastTabsRev) return
   lastTabsRev = rev
@@ -526,7 +532,7 @@ export function wireAutoRefresh(): () => void {
       // Refused after it had served events: the tab is gone — closed elsewhere, or
       // lightjj restarted and numbered its tabs afresh. Its id has no state event
       // to carry the news, so prompt the tab list check here.
-      if (everSawEvent && !sawEventThisConn) for (const cb of tabsChangedCallbacks) cb()
+      if (everSawEvent && !sawEventThisConn) tabsMayHaveChanged()
       // handleEvents sends the state immediately on connect. Never seeing it means
       // the watcher isn't wired. `everSawEvent` covers first-connect; the counter
       // covers backend-restarted-with-watcher-disabled (3 consecutive 204s).
@@ -596,6 +602,7 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     if (timeoutId !== undefined) clearTimeout(timeoutId) // disarm after headers arrive
     if (fromActiveTab(full)) trackOpId(res)
     if (!res.ok) {
+      if (res.status === 404 && full.startsWith('/tab/')) tabsMayHaveChanged()
       // Parse error body defensively — non-JSON bodies (Go panic, proxy error)
       // should surface the HTTP status, not a JSON parse error.
       const data = await res.json().catch(() => null) as { error?: string; code?: string } | null

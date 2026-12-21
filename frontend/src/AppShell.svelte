@@ -70,8 +70,14 @@
   }
   refetchTabs()
 
-  // Remounts the App without a change of tab (followActiveTab, when the active
-  // tab's own id now names another workspace).
+  // The path of the workspace the page is acting on (null: none — see
+  // followActiveTab). Set where the page picks a tab — never re-derived from a
+  // list that may be numbered by an earlier server run.
+  let activePath: string | null | undefined = undefined
+  // The App is keyed on the tab it was MOUNTED for plus a counter, not on
+  // activeTabId: when the user keeps unsaved work through a follow, requests
+  // move to the right tab while the App (and the work) stays mounted.
+  let mountedId = $state(LAUNCH_TAB_ID)
   let mountGen = $state(0)
 
   // A server list can number the open tabs differently from the last one: a
@@ -80,33 +86,45 @@
   // workspace to its new id, and so does the page, which would otherwise keep
   // sending the active tab's requests to whatever workspace has its number now.
   function applyTabs(next: TabInfo[]) {
-    const before = tabs
-    const moved = renumberedTabs(before, next)
+    const moved = renumberedTabs(tabs, next)
     tabs = next
-    if (moved.size === 0) return
     // All moves at once: two tabs can trade ids.
     const views = [...moved].map(([from, to]) => [to, tabState.get(from)] as const)
     for (const from of moved.keys()) tabState.delete(from)
     for (const [to, view] of views) if (to !== null && view) tabState.set(to, view)
-    const to = moved.get(activeTabId)
-    if (to !== undefined) followActiveTab(before.find(t => t.id === activeTabId)!.path, to)
+    if (activePath === undefined) { activePath = next.find(t => t.id === activeTabId)?.path; return }
+    if (activePath === null || next.find(t => t.id === activeTabId)?.path === activePath) return
+    followActiveTab(activePath, next.find(t => t.path === activePath)?.id ?? null)
   }
 
+  // Nowhere: a base no server has, so a page whose workspace is gone sends
+  // nothing anywhere until the user picks a tab.
+  const NO_TAB = 'none'
+
   function followActiveTab(path: string, to: string | null) {
-    const lost = `lightjj no longer has ${path} open`
     // The remount destroys every buffer in the App: as for a switch, the user
-    // may keep them, but must hear where the page is pointing now.
+    // may keep them. Requests move anyway, so a save lands where it belongs.
     if (appRef && !appRef.confirmLeaveTab()) {
-      const now = tabs.find(t => t.id === activeTabId)?.path
-      setShellMessage({ kind: 'warning', text: `${to === null ? lost : `${path} moved to another tab`}; this tab now shows ${now ?? 'nothing'}. Copy your unsaved work, then switch tabs.` })
+      if (to === null) { setActiveTab(NO_TAB); activeTabId = NO_TAB; activePath = null }
+      else { setActiveTab(to); activeTabId = to }
+      setShellMessage({ kind: 'warning', text: to === null
+        ? `lightjj no longer has ${path} open: copy your unsaved work, then pick a tab.`
+        : `${path} is tab ${to} now; your unsaved work is kept. Switch tabs or reload once it is saved, for live updates.` })
       return
     }
     const id = to ?? LAUNCH_TAB_ID
     if (to !== null && appRef) tabState.set(id, appRef.getState())
+    mount(id)
+    if (to === null) setShellMessage({ kind: 'warning', text: `lightjj no longer has ${path} open; open it again with +` })
+  }
+
+  function mount(id: string, path = tabs.find(t => t.id === id)?.path) {
+    // Order matters: basePath must be set BEFORE the {#key} remount fires
+    // App's mount-time refreshes (logSync/workspacesSync/... .refresh()).
     setActiveTab(id)
-    activeTabId = id
+    activeTabId = mountedId = id
+    activePath = path
     mountGen++
-    if (to === null) setShellMessage({ kind: 'warning', text: `${lost}; open it again with +` })
   }
 
   // Per-tab stale/wsName come from GET /tabs. The active tab's stream says when the
@@ -252,16 +270,14 @@
   }
 
   /** False = the user kept their unsaved work and stayed. */
-  function switchTab(id: string): boolean {
+  function switchTab(id: string, path?: string): boolean {
+    if (id === mountedId && id === activeTabId) return true // already there: no remount
     // The remount destroys every buffer in the outgoing App.
-    if (id !== activeTabId && appRef && !appRef.confirmLeaveTab()) return false
+    if (id !== mountedId && appRef && !appRef.confirmLeaveTab()) return false
     // Snapshot the outgoing App's state before remount destroys it. appRef is
     // undefined on first paint (no App mounted yet) — that's the only skip.
-    if (appRef) tabState.set(activeTabId, appRef.getState())
-    // Order matters: basePath must be set BEFORE the {#key} remount fires
-    // App's mount-time refreshes (logSync/workspacesSync/... .refresh()).
-    setActiveTab(id)
-    activeTabId = id
+    if (appRef && activeTabId !== NO_TAB) tabState.set(activeTabId, appRef.getState())
+    mount(id, path)
     return true
   }
 
@@ -275,8 +291,10 @@
       // Bump gen BEFORE the local append so any refetch already in flight
       // (started before this tab existed backend-side) can't clobber it.
       tabsGen++
-      if (!tabs.find(t => t.id === tab.id)) tabs = [...tabs, tab]
-      switchTab(tab.id)
+      // An entry with this id and another path is from an earlier server run
+      // (a restart not yet noticed): the server's answer wins.
+      if (!tabs.some(t => t.id === tab.id && t.path === tab.path)) tabs = [...tabs.filter(t => t.id !== tab.id), tab]
+      switchTab(tab.id, tab.path)
       // Refetch for enrichment: POST /tabs returns the bare Tab (no wsName —
       // that's resolved off-path); a follow-up GET fills it so grouping/labels
       // settle without waiting for the next stale-edge.
@@ -325,7 +343,7 @@
   />
 {/snippet}
 
-{#key `${activeTabId}#${mountGen}`}
+{#key `${mountedId}#${mountGen}`}
   <App
     bind:this={appRef}
     {tabBar}

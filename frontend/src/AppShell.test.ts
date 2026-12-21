@@ -12,7 +12,20 @@ const shell = vi.hoisted(() => ({
   tabs: null as TabInfo[] | null,
   tabsChanged: null as (() => void) | null,
   activeBase: [] as string[],
+  keepUnsaved: false, // the user answers "keep my unsaved work" to every leave prompt
+  opened: null as TabInfo | null, // POST /tabs's answer
 }))
+
+vi.mock('./lib/unsaved', async (orig) => {
+  const real = await orig<typeof import('./lib/unsaved')>()
+  return {
+    ...real,
+    createUnsaved: (opts?: Parameters<typeof real.createUnsaved>[0]) => {
+      const u = real.createUnsaved(opts)
+      return { ...u, confirmDiscard: (l: Parameters<typeof u.confirmDiscard>[0]) => !shell.keepUnsaved && u.confirmDiscard(l) }
+    },
+  }
+})
 
 vi.mock('./lib/api', async (orig) => {
   const real = await orig<typeof import('./lib/api')>()
@@ -31,6 +44,7 @@ vi.mock('./lib/api', async (orig) => {
     listTabs: async () => shell.tabs ?? tabs,
     onTabsChanged: (cb: () => void) => { shell.tabsChanged = cb; return () => { shell.tabsChanged = null } },
     setActiveTab: (id: string) => { shell.activeBase.push(id) },
+    openTab: async () => shell.opened!,
     workspacesForTab: async () => ws,
     workspaceUpdateStaleForTab: async () => ok,
     updateStaleWorkspaceForTab: async () => {
@@ -70,6 +84,8 @@ beforeEach(() => {
   shell.updateStaleFails = false
   shell.tabs = null
   shell.activeBase = []
+  shell.keepUnsaved = false
+  shell.opened = null
   // Fake timers that still follow the wall clock, so waitFor's polling runs.
   vi.useFakeTimers({ shouldAdvanceTime: true })
 })
@@ -124,6 +140,50 @@ describe('AppShell after the server renumbers its tabs', () => {
     await waitFor(() => shell.activeBase.at(-1) === '1')
     await waitFor(() => active() === '/r-b')
     expect(qs('.message-bar')).toBeNull()
+  })
+
+  // Chrome answers a confirm() in a background tab without showing it, and the
+  // page is usually in the background while lightjj restarts.
+  it('moves the requests even when the user keeps unsaved work', async () => {
+    await onB()
+    shell.keepUnsaved = true
+    shell.tabs = [tab('0', '/r'), tab('1', '/r-b'), tab('2', '/r-c')]
+    shell.tabsChanged!()
+    await waitFor(() => shell.activeBase.at(-1) === '1')
+    await waitFor(() => active() === '/r-b')
+    expect(qs('.message-bar.kind-warning')?.textContent).toContain('/r-b is tab 1 now')
+    // The views stay keyed by workspace: leaving saves b's view under b's id.
+    shell.keepUnsaved = false
+    await fireEvent.click(qs('.tab[title="/r-c"]')!)
+    await waitFor(() => active() === '/r-c')
+    expect(shell.activeBase.at(-1)).toBe('2')
+  })
+
+  it('sends nothing anywhere when the kept work\'s workspace is gone', async () => {
+    await onB()
+    shell.keepUnsaved = true
+    shell.tabs = [tab('0', '/r'), tab('2', '/r-c')]
+    shell.tabsChanged!()
+    await waitFor(() => shell.activeBase.at(-1) === 'none')
+    expect(active()).toBeUndefined()
+    expect(qs('.message-bar.kind-warning')?.textContent).toContain('no longer has /r-b open')
+  })
+
+  // A tab opened before the page noticed the restart: the server's id 3 is d,
+  // and the page's stale list still has c as 3.
+  it('opening a tab mid-restart stays on the opened tab', async () => {
+    await onB()
+    shell.opened = tab('3', '/r-d')
+    shell.tabs = [tab('0', '/r'), tab('1', '/r-b'), tab('2', '/r-c'), tab('3', '/r-d')]
+    await fireEvent.click(qs('.tab-new')!)
+    await waitFor(() => qs('.tab-path-input') !== null)
+    const input = qs('.tab-path-input') as HTMLInputElement
+    await fireEvent.input(input, { target: { value: '/r-d' } })
+    await fireEvent.keyDown(input, { key: 'Enter' })
+    await waitFor(() => active() === '/r-d')
+    await new Promise(r => setTimeout(r, 100)) // the follow-up GET /tabs
+    expect(active()).toBe('/r-d')
+    expect(shell.activeBase.at(-1)).toBe('3')
   })
 
   it('goes to the launch tab, and says so, when its workspace is no longer open', async () => {

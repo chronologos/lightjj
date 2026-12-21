@@ -1080,6 +1080,14 @@ describe('event stream', () => {
     } finally { vi.useRealTimers() }
   })
 
+  it('a request refused with 404 for its tab reports that the tab list may have changed', async () => {
+    const changed = vi.fn()
+    unsub.push(onTabsChanged(changed))
+    mockFetch.mockResolvedValueOnce(new Response('404 page not found', { status: 404 }))
+    await expect(api.oplog(5)).rejects.toThrow()
+    expect(changed).toHaveBeenCalledTimes(1)
+  })
+
   it('a reconnect reports everything again, so nothing missed while away sticks', async () => {
     vi.useFakeTimers()
     try {
