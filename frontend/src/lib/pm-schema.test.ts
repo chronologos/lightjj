@@ -436,6 +436,105 @@ describe('pm-schema: a save keeps what the document says', () => {
       expect(json(out), `${text} → ${out}`).toBe(JSON.stringify(doc.toJSON()))
     }
   })
+  // Written bare, `\[^1]` is a footnote reference, or at a line start a
+  // footnote definition: the backslash is the difference.
+  it.each([
+    ['an escaped footnote definition', '\\[^1]: not a note, but text\n'],
+    ['an escaped footnote definition on a wrapped line', 'Text\n\\[^1]: not a note\n'],
+    ['an escaped footnote reference', 'See \\[^1] here.\n\n[^1]: A note.\n'],
+    ['an escaped footnote reference in a table cell', '| a |\n| --- |\n| \\[^1] |\n\n[^1]: A note.\n'],
+  ])('%s keeps its backslash', (_, md) => {
+    expect(rt(md)).toBe(md)
+    expect(rt(md + 'edit\n')).toBe(md + 'edit\n')
+  })
+
+  it('a footnote definition and reference still save bare', () => {
+    const md = 'See [^1] here.\n\n[^1]: A note, two words.\n'
+    expect(rt(md)).toBe(md)
+  })
+
+  // A line holding only `>`: the quote has no blocks, which the schema refused,
+  // so the whole file failed to open in doc mode.
+  it.each([
+    ['an empty quote', '>\n'],
+    ['an empty quote between paragraphs', 'a\n\n>\n\nb\n'],
+    ['an empty quote in a list item', '- >\n'],
+    ['a quote holding only blank lines', '>\n>\n'],
+  ])('%s opens, and saves as an empty quote', (_, md) => {
+    const doc = parseMarkdown(md)
+    let quotes = 0
+    doc.descendants((n) => { if (n.type.name === 'blockquote') quotes++ })
+    expect(quotes).toBe(1)
+    const once = serializeMarkdown(doc)
+    expect(json(once)).toBe(JSON.stringify(doc.toJSON()))
+    expect(rt(once)).toBe(once)
+  })
+
+  // Two runs of the same formatting on either side of a hard break are two
+  // runs: written as one (`*a\` + `b*`), they read back as one.
+  it.each([
+    ['emphasis on both sides of a hard break', '*a*\\\n*b*\n'],
+    ['bold on both sides of a hard break', '**a**\\\n**b**\n'],
+    ['the same link on both sides of a hard break', '[a](u)\\\n[b](u)\n'],
+    ['emphasis across a hard break', '*a\\\nb*\n'],
+    ['a link across a hard break', '[a\\\nb](u)\n'],
+    ['bold across a hard break, emphasis after it', '**a\\\n*b***\n'],
+  ])('%s saves as it was', (_, md) => {
+    expect(rt(md)).toBe(md)
+  })
+
+  // Shift+Enter in bold text (ProseMirror gives the break the marks there)
+  // keeps the line after it bold.
+  it('a typed hard break in bold text stays in the bold', () => {
+    const b = [docSchema.mark('strong')]
+    const doc = docSchema.node('doc', null, [docSchema.node('paragraph', null, [
+      docSchema.text('a', b), docSchema.node('hard_break', null, [], b), docSchema.text('b', b),
+    ])])
+    expect(serializeMarkdown(doc)).toBe('**a\\\nb**\n')
+  })
+
+  // A space typed at the edge of bold, italic or struck text: a delimiter with
+  // whitespace on its inner side opens or closes nothing, so `**bold **` was
+  // literal asterisks and `* lead*` a list item. The space goes outside.
+  it.each<[string, [string, string[]][], string]>([
+    ['a space ending bold text', [['a ', []], ['bold ', ['strong']], ['c', []]], 'a **bold** c\n'],
+    ['a space ending bold text that ends the paragraph', [['a ', []], ['bold ', ['strong']]], 'a **bold** \n'],
+    ['a space starting emphasis', [['x', []], [' lead', ['em']]], 'x *lead*\n'],
+    ['a space starting emphasis that starts the paragraph', [[' lead', ['em']], ['x', []]], '*lead*x\n'],
+    ['spaces on both sides of struck text', [['a', []], [' gone ', ['del']], ['b', []]], 'a ~~gone~~ b\n'],
+    ['bold that is only a space', [['a', []], [' ', ['strong']], ['b', []]], 'a b\n'],
+    ['a space ending bold inside emphasis', [['x ', ['em']], ['y ', ['em', 'strong']], ['z', ['em']]], '*x **y** z*\n'],
+    ['a space ending emphasis in a link', [['a ', ['link', 'em']], ['b', ['link']]], '[*a* b](u)\n'],
+    ['a line break ending bold text', [['a\n', ['strong']], ['b', []]], '**a**\nb\n'],
+    ['a space ending emphasis in emphasis', [['x ', ['em']], ['y ', ['em', 'em']], ['z', ['em']]], '*x _y_ z*\n'],
+  ])('%s', (_, runs, want) => {
+    const mark = (name: string) => name === 'link' ? docSchema.mark('link', { href: 'u' }) : docSchema.mark(name)
+    const doc = docSchema.node('doc', null, [docSchema.node('paragraph', null,
+      runs.map(([text, marks]) => docSchema.text(text, marks.map(mark))))])
+    const out = serializeMarkdown(doc)
+    expect(out).toBe(want)
+    // Every character that isn't whitespace keeps its formatting.
+    const back = parseMarkdown(out).firstChild!
+    const shape = (p: Node) => {
+      const chars: string[] = []
+      p.forEach((n) => { for (const c of n.text ?? '') if (/\S/.test(c)) chars.push(c + n.marks.map((m) => m.type.name).join('+')) })
+      return chars
+    }
+    expect(shape(back)).toEqual(shape(doc.firstChild!))
+    expect(rt(out)).toBe(out)
+  })
+
+  // Serializing read the end of the string it was building once per inline
+  // node, copying all of it each time: one 200 KB paragraph took seconds.
+  it('a paragraph of 50,000 inline nodes saves in linear time', () => {
+    const em = [docSchema.mark('em')]
+    const runs: Node[] = []
+    for (let i = 0; i < 50_000; i++) runs.push(docSchema.text(`w${i} `, i % 2 ? em : []))
+    const doc = docSchema.node('doc', null, [docSchema.node('paragraph', null, runs)])
+    const start = performance.now()
+    serializeMarkdown(doc)
+    expect(performance.now() - start).toBeLessThan(2000)
+  })
 })
 
 describe('pm-schema round-trip on real docs', () => {
