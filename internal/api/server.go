@@ -286,9 +286,9 @@ func (s *Server) routes() {
 	}))
 	reg("POST /api/bookmark/advance", s.bookmarkRevMutation(jj.BookmarkAdvance))
 	reg("POST /api/bookmark/forget", s.bookmarkMutation(jj.BookmarkForget))
-	reg("POST /api/bookmark/track", s.bookmarkRemoteMutation(jj.BookmarkTrack))
+	reg("POST /api/bookmark/track", s.bookmarkRemoteTargetMutation(jj.BookmarkTrack))
 	reg("POST /api/bookmark/untrack", s.bookmarkRemoteMutation(jj.BookmarkUntrack))
-	reg("POST /api/bookmark/set-to-remote", s.bookmarkRemoteMutation(jj.BookmarkSetToRemote))
+	reg("POST /api/bookmark/set-to-remote", s.bookmarkRemoteTargetMutation(jj.BookmarkSetToRemote))
 
 	reg("GET /api/aliases", s.handleAliases)
 	reg("GET /api/revset-symbols", s.handleRevsetSymbols)

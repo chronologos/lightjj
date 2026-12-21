@@ -316,7 +316,13 @@ func BookmarkSet(revision string, name string) CommandArgs {
 // Name and remote are quoted separately: the @ between them must stay an operator,
 // and an unquoted name like `x|y` is a union of two other revisions.
 func BookmarkSetToRemote(name string, remote string) CommandArgs {
-	return []string{"bookmark", "set", "-r", QuoteSymbol(name) + "@" + QuoteSymbol(remote), QuoteSymbol(name), "--allow-backwards"}
+	return []string{"bookmark", "set", "-r", RemoteBookmark(name, remote), QuoteSymbol(name), "--allow-backwards"}
+}
+
+// RemoteBookmark is the revision `name@remote` names: the remote bookmark's
+// target. Name and remote are quoted separately (BookmarkSetToRemote).
+func RemoteBookmark(name, remote string) string {
+	return QuoteSymbol(name) + "@" + QuoteSymbol(remote)
 }
 
 func BookmarkMove(revision string, bookmark string, extraFlags ...string) CommandArgs {

@@ -792,6 +792,67 @@ func TestIntegrationMutation_HiddenOperand(t *testing.T) {
 	assert.Empty(t, strings.TrimSpace(jjExec("log", "--no-graph", "-r", "change_id("+l.ChangeId+")", "-T", "commit_id")))
 }
 
+// A bookmark pushed and then rewritten here: `b@origin` still names the old
+// version, which is hidden. Putting the local bookmark back on it
+// (set-to-remote), or tracking it again once the local bookmark is gone,
+// brings that version back as a divergent copy of its change (jj 0.40, 0.48).
+// checkHidden refuses both; a remote target that is visible still goes.
+func TestIntegrationMutation_HiddenRemoteTarget(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+	remote := t.TempDir()
+	out, err := exec.Command("git", "init", "--bare", remote).CombinedOutput()
+	require.NoError(t, err, string(out))
+	jjExec("git", "remote", "add", "origin", remote)
+
+	writeFile(t, r.RepoDir, "a.txt", "a\n")
+	jjExec("describe", "-m", "one")
+	jjExec("bookmark", "create", "b", "-r", "@")
+	jjExec("new", "root()", "-m", "kept")
+	jjExec("bookmark", "create", "k", "-r", "@")
+	jjExec("git", "push", "--bookmark", "b", "--bookmark", "k")
+	jjExec("new", "root()", "-m", "w")
+	jjExec("describe", "-r", "b", "-m", "two", "--ignore-immutable")
+	old := strings.TrimSpace(jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "b@origin", "-T", "commit_id.short()"))
+	require.Len(t, old, 12)
+	srv := NewServer(r, "")
+	visible := func() string {
+		return jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "all()", "-T", `commit_id ++ "\n"`)
+	}
+	before := visible()
+
+	refused := func(path string) {
+		t.Helper()
+		w := apiPost(t, srv, path, bookmarkRemoteRequest{Name: "b", Remote: "origin"})
+		require.Equal(t, http.StatusConflict, w.Code, "%s: %s", path, w.Body.String())
+		var resp map[string]string
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		assert.Equal(t, codeHiddenRevision, resp["code"], path)
+		assert.Contains(t, resp["error"], old, path)
+	}
+	refused("/api/bookmark/set-to-remote")
+	// Track, once the local bookmark is gone.
+	w := apiPost(t, srv, "/api/bookmark/untrack", bookmarkRemoteRequest{Name: "b", Remote: "origin"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	jjExec("bookmark", "delete", "b")
+	refused("/api/bookmark/track")
+	// Nothing came back.
+	assert.Equal(t, before, visible())
+	assert.Empty(t, strings.TrimSpace(jjExec("log", "--no-graph", "-r", "divergent()", "-T", "commit_id")))
+
+	// k's remote target is visible: tracking it again and setting to it still go.
+	w = apiPost(t, srv, "/api/bookmark/untrack", bookmarkRemoteRequest{Name: "k", Remote: "origin"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	jjExec("bookmark", "delete", "k")
+	w = apiPost(t, srv, "/api/bookmark/track", bookmarkRemoteRequest{Name: "k", Remote: "origin"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	w = apiPost(t, srv, "/api/bookmark/set-to-remote", bookmarkRemoteRequest{Name: "k", Remote: "origin"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t,
+		jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "k@origin", "-T", "commit_id"),
+		jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "k", "-T", "commit_id"))
+}
+
 // git push --change creates a push bookmark on the revision it names, and on a
 // hidden commit that brings it back as one more copy of its change (jj 0.40,
 // 0.48). The server refuses it before the push starts, for a commit id, a

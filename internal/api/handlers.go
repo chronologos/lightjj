@@ -1121,14 +1121,19 @@ func (s *Server) bookmarkRevMutation(build func(revision, name string) jj.Comman
 }
 
 func (s *Server) bookmarkRemoteMutation(build func(name, remote string) jj.CommandArgs) http.HandlerFunc {
-	return mutation(s,
-		func(req bookmarkRemoteRequest) error {
-			if req.Name == "" || req.Remote == "" {
-				return fmt.Errorf("name and remote are required")
-			}
-			return nil
-		},
+	return mutation(s, bookmarkRemoteRequest.validate,
 		func(req bookmarkRemoteRequest) (jj.CommandArgs, error) { return build(req.Name, req.Remote), nil })
+}
+
+// bookmarkRemoteTargetMutation is bookmarkRemoteMutation for a command that
+// puts the local bookmark on the remote bookmark's target (track,
+// set-to-remote): that target is its operand, so checkHidden refuses it when
+// hidden — after a pushed commit is rewritten here, `name@remote` still names
+// the old version, and landing the bookmark on it brings it back as a
+// divergent copy of its change (jj 0.40, 0.48). Untrack moves nothing.
+func (s *Server) bookmarkRemoteTargetMutation(build func(name, remote string) jj.CommandArgs) http.HandlerFunc {
+	return mutation(s, bookmarkRemoteTargetRequest.validate,
+		func(req bookmarkRemoteTargetRequest) (jj.CommandArgs, error) { return build(req.Name, req.Remote), nil })
 }
 
 type restoreFromRequest struct {
@@ -1547,6 +1552,21 @@ type bookmarkNameRequest struct {
 type bookmarkRemoteRequest struct {
 	Name   string `json:"name"`
 	Remote string `json:"remote"`
+}
+
+func (q bookmarkRemoteRequest) validate() error {
+	if q.Name == "" || q.Remote == "" {
+		return fmt.Errorf("name and remote are required")
+	}
+	return nil
+}
+
+// bookmarkRemoteTargetRequest is a bookmarkRemoteRequest whose command lands
+// the local bookmark on the remote's target (bookmarkRemoteTargetMutation).
+type bookmarkRemoteTargetRequest struct{ bookmarkRemoteRequest }
+
+func (q bookmarkRemoteTargetRequest) operands() []string {
+	return []string{jj.RemoteBookmark(q.Name, q.Remote)}
 }
 
 type gitFlagsRequest struct {
