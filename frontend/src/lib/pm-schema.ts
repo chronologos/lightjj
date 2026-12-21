@@ -410,7 +410,7 @@ function frontMatter(src: string): string | null {
   for (const l of lines) {
     const indent = /^[ \t]*/.exec(l)![0].length
     if (scalar >= 0 && (indent > scalar || indent === l.length)) continue
-    scalar = BLOCK_SCALAR.test(l) ? indent : -1
+    scalar = BLOCK_SCALAR.test(l) && l[indent] !== '#' ? indent : -1
     if (!YAML_LINE.test(l) || FENCE_LINE.test(l)) return null
   }
   return m[0]
@@ -517,6 +517,8 @@ function escapeLineStart(line: string): string {
 
 // Inline HTML that opens an HTML block at the start of a line, even one inside
 // a paragraph: CommonMark's kinds 1 to 6 (marked's list of block tags adds meta).
+// Indented four spaces, such a line goes on with the paragraph instead (an
+// indented code block can't interrupt one), and the indent is dropped on read.
 const HTML_BLOCK_START = new RegExp(
   '^<(?:(?:script|pre|style|textarea)(?:[\\s>]|$)|!--|\\?|![A-Za-z]|!\\[CDATA\\[|/?(?:' +
     'address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|' +
@@ -526,10 +528,12 @@ const HTML_BLOCK_START = new RegExp(
   'i',
 )
 
-// The alt's `<` sees the `>` its own destination or title can hold.
-function imageMarkdown(a: Node['attrs']): string {
+// gtAfter: a `>` is written after the image (see serializeInline); the alt's
+// `<` also sees its own destination's and title's. lineStarts: the alt can
+// span lines of a paragraph, whose starts it then escapes as text's.
+function imageMarkdown(a: Node['attrs'], gtAfter = false, lineStarts = false): string {
   const dest = `(${fmtHref(a.src)}${fmtTitle(a.title)})`
-  return `![${escapeInline(a.alt ?? '', false, true, false, dest.includes('>'))}]${dest}`
+  return `![${escapeInline(a.alt ?? '', false, true, lineStarts, gtAfter || dest.includes('>'))}]${dest}`
 }
 
 function serializeInline(parent: Node, lineStarts = true): string {
@@ -548,11 +552,13 @@ function serializeInline(parent: Node, lineStarts = true): string {
   const guardBang = () => {
     if (out.endsWith('!') && !out.endsWith('\\!')) out = out.slice(0, -1) + '\\!'
   }
-  // How many siblings after index i also carry m: the further a mark runs,
-  // the further out it opens, so `[**a** b](u)` stays one link.
-  const reach = (m: Mark, i: number) => {
+  // How many siblings after index i also carry m (its copy-th copy: a mark can
+  // be there twice): the further a mark runs, the further out it opens, so
+  // `[**a** b](u)` stays one link and `[*_a_ b*](u)`'s inner em opens inside it.
+  const copies = (marks: readonly Mark[], m: Mark) => marks.filter((x) => x.eq(m)).length
+  const reach = (m: Mark, i: number, copy: number) => {
     let j = i + 1
-    while (j < parent.childCount && m.isInSet(parent.child(j).marks)) j++
+    while (j < parent.childCount && copies(parent.child(j).marks, m) > copy) j++
     return j - i
   }
   // Whether what is written after the child at index i's text holds a `>`
@@ -597,35 +603,49 @@ function serializeInline(parent: Node, lineStarts = true): string {
   }
   parent.forEach((child, _offset, index) => {
     if (child.type.name === 'hard_break') {
-      const after = parent.maybeChild(index + 1)
-      const next = after?.marks ?? []
-      // Inline HTML next is written as it is: with a mark kept open across the
-      // break, the line could start with it, and `<!--` or `<div` there opens an
-      // HTML block. Reopened, the line starts with the mark's delimiter.
-      const opensBlock = next.some((m) => m.type.name === 'raw_html') && HTML_BLOCK_START.test(after?.text ?? '')
-      close(opensBlock ? 0 : kept(next, true))
+      const next = index + 1 < parent.childCount ? parent.child(index + 1).marks : []
+      close(kept(next, true))
       out += '\\\n'
       return
     }
     const marks = child.marks
     close(kept(marks, false))
     const opening = besides(marks, active.length)!
-      .map((m, order) => ({ m, order, r: isVerbatim(m) ? -1 : reach(m, index) }))
+      .map((m, order, all) => {
+        const copy = copies(active, m) + copies(all.slice(0, order), m)
+        return { m, order, copy, r: isVerbatim(m) ? -1 : reach(m, index, copy) }
+      })
       .sort((a, b) => b.r - a.r || a.order - b.order)
-    for (const { m } of opening) {
+    for (const { m, copy, r } of opening) {
       if (m.type.name === 'link') guardBang()
-      out += MARK_DELIM[m.type.name](m, true, child.text ?? '')
-      closeDelim.push(MARK_DELIM[m.type.name](m, false, child.text ?? ''))
+      let open = MARK_DELIM[m.type.name](m, true, child.text ?? '')
+      let shut = MARK_DELIM[m.type.name](m, false, child.text ?? '')
+      // Emphasis inside emphasis of its own kind (`*_a_*`) takes the other
+      // delimiter: two `*` side by side read as one run, bold. `_` can't open
+      // after a letter or digit, nor close before one (the outer mark going on
+      // into the text after it), where the `*` stays.
+      const outer = active.findLastIndex((a) => a.type === m.type)
+      const after = parent.maybeChild(index + r)
+      const glued = !!after?.isText && copies(after.marks, m) >= copy && WORD.test(after.text![0])
+      if ((m.type.name === 'em' || m.type.name === 'strong') && outer >= 0 && closeDelim[outer][0] === '*' && !WORD.test(out.slice(-1)) && !glued) {
+        open = shut = open.replace(/\*/g, '_')
+      }
+      out += open
+      closeDelim.push(shut)
       active = [...active, m]
     }
     if (child.type.name === 'image') {
       guardBang()
-      out += imageMarkdown(child.attrs)
+      out += imageMarkdown(child.attrs, gtAfter[index], lineStarts)
       return
     }
-    const verbatim = marks.some((m) => m.type.name === 'code' || m.type.name === 'raw_html')
+    const raw = marks.some((m) => m.type.name === 'raw_html')
+    const verbatim = raw || marks.some((m) => m.type.name === 'code')
     const inLink = marks.some((m) => m.type.name === 'link')
     const text = child.text ?? ''
+    // Inline HTML starting a line after a break, where it would open an HTML
+    // block: indented, it goes on with the paragraph (HTML_BLOCK_START).
+    if (raw && lineStarts && out.endsWith('\n') && HTML_BLOCK_START.test(text)) out += '    '
     // At the start of the block, or of a line after a hard break.
     out += verbatim ? text : escapeInline(text, out === '' || out.endsWith('\n'), inLink, lineStarts, gtAfter[index])
   })

@@ -261,8 +261,18 @@ describe('pm-schema: a save keeps what the document says', () => {
     ['a link opening with an img tag after a <br>', 'Get it:<br>[<img src="i.png"> Download](u)\n'],
     ['a link holding a b tag, in a sup tag', '<sup>[<b>1</b>](#fn)</sup>\n'],
     ['strikethrough opening with an s tag', '<br>~~<s>x</s> y~~\n'],
-    ['bold opening with a comment after a hard break', '**Note**\\\n**<!-- todo --> fix**\n'],
-    ['bold opening with a div tag after a hard break', '**a**\\\n**<div> b**\n'],
+    ['bold kept across a hard break, emphasis opening before a comment', '**a \\\n*<!-- c -->* b**\n'],
+    ['a link kept across a hard break, emphasis opening before a div tag', '[a\\\n*<div>* b](u)\n'],
+    ['bold kept across a hard break, emphasis opening before a div tag', '**a\\\n*<div>* b**\n'],
+    ['a comment indented after a hard break', 'a\\\n    <!-- x -->\n'],
+    ['a comment indented on a wrapped line', 'a\n    <!-- x -->\n'],
+    ['emphasis in emphasis', '*_a_*\n'],
+    ['two emphases in emphasis', '*_Dune_ and _Emma_*\n'],
+    ['an image whose alt holds an escaped <?php, ?> after it', '![\\<?php](p.png) ?> x\n'],
+    ['an image whose alt holds an escaped <!DOCTYPE, > after it', '![\\<!DOCTYPE html](d.png) -> see\n'],
+    ['an image in a link titled -->, its alt holding an escaped <!--', '[![a \\<!-- b](i.png)](u "-->")\n'],
+    ['an image alt whose second line starts with an escaped <!--', '![a\n\\<!-- b](i.png)\n'],
+    ['an image alt whose second line starts with an escaped #', '![a\n\\# b](i.png)\n'],
     ['a link holding a hard break, then a kbd tag', '[a\\\n<kbd>b</kbd>](u)\n'],
     ['an escaped <!-- before a link whose title holds -->', 'a \\<!-- [y](u "-->")\n'],
     ['an escaped tag before an image whose alt is >', 'a \\<b x=![>](u.png)\n'],
@@ -306,6 +316,10 @@ describe('pm-schema: a save keeps what the document says', () => {
     expect(once.split('```').length).toBe(md.split('```').length)
   })
 
+  it('a comment line ending in | opens no block scalar', () => {
+    expect(parseMarkdown('---\ntitle: x\n# eg: |\n  ```\n---\n\n_a_\n').firstChild!.type.name).toBe('horizontal_rule')
+  })
+
   it('a rule followed by a blank line is still a rule', () => {
     const md = '---\n\nIntro.\n\n---\n\nMore.\n'
     expect(parseMarkdown(md).firstChild!.type.name).toBe('horizontal_rule')
@@ -337,6 +351,11 @@ describe('pm-schema: a save keeps what the document says', () => {
     ['an ATX heading ending in a backslash', '### a\\\nb\n'],
     ['a setext heading ending in a backslash', 'a\\\n===\n'],
     ['emphasis in emphasis, two delimiters', '*_Dune_ by Herbert*\n'],
+    ['bold opening with a comment after a hard break', '**Note**\\\n**<!-- todo --> fix**\n'],
+    ['bold opening with a div tag after a hard break', '**a**\\\n**<div> b**\n'],
+    ['a link holding emphasis in emphasis', '[*_a_ b*](u)\n'],
+    ['emphasis in emphasis ending inside a word', '*the *Dune*s*\n'],
+    ['emphasis in emphasis ending before the outer one', '*_a_*b\n'],
     ['emphasis in emphasis, underscores', '__a_ b_\n'],
     ['emphasis in emphasis, one delimiter', '*a *b* c*\n'],
   ])('%s: reads back as the same document, and saving again changes nothing', (_, md) => {
