@@ -102,6 +102,18 @@ describe('completeRevset', () => {
     expect(labels('k|')).not.toContain('kspqrstv')
   })
 
+  // jj resolves a symbol tag first: a bookmark sharing a tag's name (a fetch
+  // brings tags) goes in by function, so the completion names the bookmark.
+  it('a bookmark that shares its name with a tag is inserted by function', () => {
+    const src: RevsetSources = { ...SRC, bookmarks: [{ name: 'rel', local: true, remotes: ['origin'] }], tags: ['rel'] }
+    const r = completeRevset('re', 2, src, false)!
+    expect(r.items.filter(i => i.label.startsWith('rel')).map(i => [i.label, i.insert])).toEqual([
+      ['rel', 'bookmarks(exact:"rel")'],
+      ['rel@origin', 'remote_bookmarks(exact:"rel", exact:"origin")'],
+      ['rel', 'rel'], // the tag itself stays a symbol
+    ])
+  })
+
   it('string patterns open with the parenthesis', () => {
     expect(labels('description(|)').slice(0, 2)).toEqual(['substring:', 'exact:'])
     expect(accept('description(sub|)', 'substring:')).toBe('description(substring:|)')

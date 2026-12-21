@@ -65,15 +65,19 @@ describe('DestinationInput', () => {
     expect(onsubmit).toHaveBeenCalledWith('wlykovwr')
   })
 
-  it('a bookmark name is quoted even when typed in full; anything else is a revset', async () => {
+  // A picked bookmark goes as bookmarks(exact:…) — never its name, which jj
+  // would read as revset syntax (`x|y`) or, quoted, resolve to a tag of that
+  // name first — wrapped in exactly(…, 1) so a conflicted one stays one
+  // destination; its name comes along for the message.
+  it('a bookmark name is the bookmark even when typed in full; anything else is a revset', async () => {
     mockBookmarks.mockResolvedValue([makeBookmark('x|y')])
-    for (const [typed, want] of [['x|y', '"x|y"'], ['x | y', 'x | y'], ['x|', 'x|']]) {
+    for (const [typed, ...want] of [['x|y', 'exactly(bookmarks(exact:"x|y"), 1)', 'x|y'], ['x | y', 'x | y'], ['x|', 'x|']]) {
       const onsubmit = vi.fn()
       const { container, unmount } = render(DestinationInput, { props: defaultProps({ onsubmit }) })
       await waitFor(() => expect(suggestions(container).length).toBe(1))
       await fireEvent.input(input(container), { target: { value: typed } })
       await fireEvent.keyDown(input(container), { key: 'Enter' })
-      expect(onsubmit).toHaveBeenCalledWith(want)
+      expect(onsubmit).toHaveBeenCalledWith(...want)
       unmount()
     }
   })
@@ -116,7 +120,7 @@ describe('DestinationInput', () => {
     expect(suggestions(container)[0].classList.contains('active')).toBe(true)
 
     await fireEvent.keyDown(input(container), { key: 'Enter' })
-    expect(onsubmit).toHaveBeenCalledWith('"feature"') // quoted: a name is never revset syntax
+    expect(onsubmit).toHaveBeenCalledWith('exactly(bookmarks(exact:"feature"), 1)', 'feature')
   })
 
   it('mouse hover is a separate dim highlight and never changes what Enter submits', async () => {
