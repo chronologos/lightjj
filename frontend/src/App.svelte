@@ -271,7 +271,11 @@
   // reads {} (no-remotes-visible) which is the feature's default anyway.
   let repoPath = $state('')
   let repoVisibility = $derived(config.remoteVisibility[repoPath] ?? {})
-  let visibilityRevset = $derived(buildVisibilityRevset(repoVisibility, bookmarksPanel.value))
+  // The eyes add remote bookmarks to the default log (revsets.log; jj's own
+  // default, the Default chip, until /api/info lands), never replace it.
+  // $derived.by thunk: configuredLogRevset and STATIC_PRESETS are declared below.
+  let visibilityRevset = $derived.by(() => buildVisibilityRevset(repoVisibility, bookmarksPanel.value,
+    configuredLogRevset || STATIC_PRESETS.find(p => p.key === 'default')!.revset))
 
   // Smart views — preset chips below the revset input. Click → applyRevsetExample.
   // Module-const: zero reactive deps, viewLabel loop adds no tracking.
