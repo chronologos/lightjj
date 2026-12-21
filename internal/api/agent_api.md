@@ -283,7 +283,7 @@ POST body — upserted by `id` (re-POST same `id` to edit; new `id` to add):
 ```jsonc
 {
   "id": "a1b2c3",                    // your UUID — pick once, reuse to update
-  "changeId": "wqnwkozp",
+  "changeId": "wqnwkozpkmlt",        // the change — see below for the forms accepted
   "filePath": "src/handlers.go",
   "lineNum": 42,                     // 1-based, in createdAtCommitId's file; 0 = whole-file
   "side": "new",                     // "new" (default) | "old" — comment on a deleted line
@@ -295,6 +295,14 @@ POST body — upserted by `id` (re-POST same `id` to edit; new `id` to add):
   "createdAt": 1746543600000         // ms epoch; server-stamped if omitted
 }
 ```
+
+`changeId` names the change; any id of it works, here and in the query
+parameter: the full id (`jj log -T change_id`), the 12-character one
+`/api/log` and `/api/focus` report, a prefix unique in the repository (jj's
+default log shows 8 characters), or a commit id of the change. Comments are
+stored under, and read back with, the 12-character id, the one the UI uses,
+so the user sees them on that change — on every copy of it, if it is
+divergent. An id that names no change, or more than one, is a `400`.
 
 `severity` is a closed vocabulary — values outside the list above store fine
 but render with no color and are filtered out of the per-severity chip bar.

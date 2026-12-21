@@ -1,17 +1,22 @@
 package api
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"regexp"
 	"time"
+
+	"github.com/chronologos/lightjj/internal/jj"
 )
 
 // Annotations are per-change_id review comments for agent-iteration workflows.
 // Stored at $XDG_CONFIG_HOME/lightjj/annotations/{changeId}.json so spawned
 // workspace instances on different ports share one store — localStorage would
-// isolate by origin.
+// isolate by origin. Every handler keys the file by the change's 12-character
+// id, whatever form of id the request names it by (annotationKey).
 //
 // The backend is a dumb CRUD store. Re-anchoring (line number drift across
 // agent iterations) is computed client-side via /api/diff-range — the server
@@ -109,11 +114,52 @@ func annotationsPath(changeId string) (string, error) {
 	return filepath.Join(dir, "lightjj", "annotations", changeId+".json"), nil
 }
 
+// annotationKey is the store key for the change a request names: the change's
+// id as the log shows it (jj's .short(), 12 characters). The UI names a change
+// by that id, or by its commit id when the change is divergent or the row is
+// hidden (effectiveId); agents name it by what jj, /api/log or the docs gave
+// them: the full id, or a prefix. Each form used to be a file of its own, so an
+// agent's comments never showed beside the user's, and a change's comments
+// disappeared while it was divergent, with the ones written meanwhile lost once
+// it was resolved.
+//
+// A change id of 12 or more characters is cut to 12 without asking jj: every
+// request the UI makes for a change that isn't divergent. A shorter change id
+// prefix, or a commit id or prefix of one (hidden commits too), must name
+// exactly one change. 0 status on success.
+func (s *Server) annotationKey(ctx context.Context, id string) (string, int, error) {
+	if id == "" {
+		return "", http.StatusBadRequest, errors.New("changeId required")
+	}
+	if jj.IsChangeId(id) && len(id) <= 64 {
+		return id[:12], 0, nil
+	}
+	args, ok := jj.IdIdentities(id)
+	if !ok || len(id) > 64 {
+		return "", http.StatusBadRequest, errors.New("invalid changeId: give a change id or a commit id")
+	}
+	out, err := s.Runner.Run(ctx, args)
+	if err != nil {
+		return "", http.StatusInternalServerError, err
+	}
+	change := ""
+	for _, row := range jj.ParseIdentities(string(out)) {
+		if change != "" && row.ChangeId != change {
+			return "", http.StatusBadRequest, fmt.Errorf("changeId %s names more than one change: give more of it", id)
+		}
+		change = row.ChangeId
+	}
+	if change == "" {
+		return "", http.StatusBadRequest, fmt.Errorf("changeId %s names no change or commit in this repository", id)
+	}
+	return change, 0, nil
+}
+
 // GET /api/annotations?changeId=X
 func (s *Server) handleAnnotationsGet(w http.ResponseWriter, r *http.Request) {
-	changeId := r.URL.Query().Get("changeId")
-	if changeId == "" {
-		s.writeError(w, http.StatusBadRequest, "changeId required")
+	changeId, status, err := s.annotationKey(r.Context(), r.URL.Query().Get("changeId"))
+	if err != nil {
+		s.writeError(w, status, err.Error())
 		return
 	}
 	anns, err := annotationStore.List(changeId)
@@ -136,7 +182,13 @@ func (s *Server) handleAnnotationsPost(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "changeId and id required")
 		return
 	}
-	stored, err := annotationStore.Upsert(ann.ChangeId, ann)
+	changeId, status, err := s.annotationKey(r.Context(), ann.ChangeId)
+	if err != nil {
+		s.writeError(w, status, err.Error())
+		return
+	}
+	ann.ChangeId = changeId
+	stored, err := annotationStore.Upsert(changeId, ann)
 	if err != nil {
 		s.writeError(w, storeErrStatus(err), err.Error())
 		return
@@ -147,13 +199,12 @@ func (s *Server) handleAnnotationsPost(w http.ResponseWriter, r *http.Request) {
 // DELETE /api/annotations?changeId=X&id=Y — remove by ID. If id is omitted,
 // the entire file is deleted (clear all for this change).
 func (s *Server) handleAnnotationsDelete(w http.ResponseWriter, r *http.Request) {
-	changeId := r.URL.Query().Get("changeId")
-	id := r.URL.Query().Get("id")
-	if changeId == "" {
-		s.writeError(w, http.StatusBadRequest, "changeId required")
+	changeId, status, err := s.annotationKey(r.Context(), r.URL.Query().Get("changeId"))
+	if err != nil {
+		s.writeError(w, status, err.Error())
 		return
 	}
-	var err error
+	id := r.URL.Query().Get("id")
 	if id == "" {
 		err = annotationStore.DeleteAll(changeId)
 	} else {

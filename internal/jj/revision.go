@@ -8,6 +8,9 @@ import "regexp"
 var (
 	changeIdShape = regexp.MustCompile(`^[k-z]{12,}$`)
 	commitIdShape = regexp.MustCompile(`^[0-9a-f]{12,}$`)
+	// Any length: an id or a prefix of one, as someone typed it.
+	changeIdChars = regexp.MustCompile(`^[k-z]+$`)
+	commitIdChars = regexp.MustCompile(`^[0-9a-f]+$`)
 )
 
 // PinRevision is the argument for one revision a caller named: every builder
@@ -38,6 +41,10 @@ func PinRevision(rev string) string {
 // IsCommitId reports whether rev has the shape of a commit id as lightjj
 // sends it (12+ hex), which PinRevision pins to commit-id resolution.
 func IsCommitId(rev string) bool { return commitIdShape.MatchString(rev) }
+
+// IsChangeId reports whether rev has the shape of a change id as lightjj
+// sends it (12+ characters of k–z): jj's .short() or more of the same id.
+func IsChangeId(rev string) bool { return changeIdShape.MatchString(rev) }
 
 // ChangeIdRevset names exactly the visible revision with this change id.
 func ChangeIdRevset(id string) string { return "exactly(change_id(" + id + "), 1)" }

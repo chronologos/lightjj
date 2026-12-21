@@ -205,13 +205,13 @@ func TestStores_DiskLayout(t *testing.T) {
 	configDir, err := userConfigDir()
 	require.NoError(t, err)
 
-	// Annotation store path: changeId is the filename.
-	annBody, _ := json.Marshal(Annotation{ID: "a1", ChangeId: "abc", Comment: "x"})
+	// Annotation store path: the change's 12-character id is the filename.
+	annBody, _ := json.Marshal(Annotation{ID: "a1", ChangeId: "kmzvwtqpslnyxwvu", Comment: "x"})
 	w := httptest.NewRecorder()
 	srv.Mux.ServeHTTP(w, jsonPost("/api/annotations", annBody))
 	require.Equal(t, http.StatusOK, w.Code)
 
-	annFile := filepath.Join(configDir, "lightjj", "annotations", "abc.json")
+	annFile := filepath.Join(configDir, "lightjj", "annotations", "kmzvwtqpslny.json")
 	annData, err := os.ReadFile(annFile)
 	require.NoError(t, err, "annotation store must live at annotations/{changeId}.json")
 	var anns []Annotation

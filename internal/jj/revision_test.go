@@ -56,12 +56,13 @@ func TestNotOneRevision(t *testing.T) {
 
 // Builders that take no revision: revsets (the log filter, ConflictList,
 // BookmarkList — jj's meaning is the point), operation ids, names, paths, or
-// nothing.
+// nothing. IdIdentities takes an id prefix, which it always wraps in
+// change_id()/commit_id() itself (TestIdIdentities).
 var builderTakesNoRevision = []string{
 	"BookmarkDelete", "BookmarkForget", "BookmarkList", "BookmarkListAll", "BookmarkSetToRemote",
 	"BookmarkTrack", "BookmarkUntrack", "CommitWorkingCopy", "ConfigGet", "ConfigListAliases",
 	"ConfigRevsetAliases", "ConflictList", "CurrentOpId", "DebugSnapshot", "Divergence", "FileLog",
-	"GitFetch", "GitRemoteList", "IndexChangedPaths", "LogGraph", "OpAt", "OpLog", "OpRestore",
+	"GitFetch", "GitRemoteList", "IdIdentities", "IndexChangedPaths", "LogGraph", "OpAt", "OpLog", "OpRestore",
 	"OpRevert", "OpShow", "PollOpId", "RemoteBookmarkTargets", "StaleImmutable", "TagList", "Undo", "Version",
 	"WorkspaceForget", "WorkspaceList", "WorkspaceRename", "WorkspaceUpdateStale", "WorkspaceUpdateStaleAt",
 }
