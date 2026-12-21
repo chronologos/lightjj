@@ -21,7 +21,7 @@ import { describe, test, expect, afterAll } from 'vitest'
 // @ts-ignore — @types/node not installed (see bundle.test.ts); vitest runs in Node
 import { execFileSync, spawn } from 'node:child_process'
 // @ts-ignore
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 // @ts-ignore
 import { tmpdir } from 'node:os'
 // @ts-ignore
@@ -37,6 +37,10 @@ const JJ_ENV = { ...process.env, JJ_CONFIG: '', NO_COLOR: '1', JJ_USER: 'Test Us
 const JJ_VERSION = BIN ? execFileSync('jj', ['--version'], { env: JJ_ENV }).toString().trim() : ''
 const tmpRoot = BIN ? mkdtempSync(join(realpathSync(tmpdir()), 'lightjj-hunks-')) : ''
 afterAll(() => { if (tmpRoot) rmSync(tmpRoot, { recursive: true, force: true }) })
+// A file outside every repo, that the symlink shapes point at: no split may
+// write through a link to it.
+const outside = tmpRoot && join(tmpRoot, 'outside.txt')
+if (outside) writeFileSync(outside, 'outside the repo\n')
 
 const jj = (dir: string, ...args: string[]): string =>
   execFileSync('jj', args, { cwd: dir, env: JJ_ENV, maxBuffer: 64 << 20, stdio: ['ignore', 'pipe', 'pipe'] }).toString()
@@ -49,9 +53,12 @@ function tree(dir: string, rev: string): Record<string, string> {
     out[p] = content
   }
   // Executable bits and symlinks, which file show doesn't tell: the git diff
-  // from the root names every file's mode.
-  for (const m of jj(dir, 'diff', '--git', '--from', 'root()', '--to', rev).matchAll(/^diff --git a\/.* b\/(.*)\nnew file mode (\d+)/gm)) {
-    if (m[2] !== '100644') out[m[1]] = `[${m[2]}] ${out[m[1]]}`
+  // from the root names every file's mode, and gives a link's target as its
+  // one added line (file show prints nothing for a link).
+  for (const section of jj(dir, 'diff', '--git', '--from', 'root()', '--to', rev).split(/^(?=diff --git )/m)) {
+    const m = /^diff --git a\/.* b\/(.*)\nnew file mode (\d+)/.exec(section)
+    if (!m || m[2] === '100644') continue
+    out[m[1]] = m[2] === '120000' ? `[120000] → ${/^@@.*\n\+(.*)$/m.exec(section)?.[1]}` : `[${m[2]}] ${out[m[1]]}`
   }
   return out
 }
@@ -96,6 +103,9 @@ interface Shape {
   before: Files
   /** Renames done before `after` is written, so jj sees them as renames. */
   renames?: [string, string][]
+  /** Copies made before `after` is written. jj reports one as a copy when its
+   *  source is edited in the same commit (else as an added file). */
+  copies?: [string, string][]
   after: Files
   /** Whether hunk idx of the file at path (the destination of a rename) is selected. */
   pick: (path: string, idx: number) => boolean
@@ -112,6 +122,7 @@ async function review(s: Shape) {
   put(dir, s.before)
   jj(dir, 'commit', '-m', 'base')
   for (const [a, b] of s.renames ?? []) renameSync(join(dir, a), join(dir, b))
+  for (const [a, b] of s.copies ?? []) copyFileSync(join(dir, a), join(dir, b))
   put(dir, s.after)
   jj(dir, 'describe', '-m', 'target')
   const whole = tree(dir, '@')
@@ -124,6 +135,11 @@ async function review(s: Shape) {
     const c = bindTab(api, server.url + '/tab/0')
     // As executeHunkReview: types from the file list, lefts at the parent.
     const parsed = parseDiffContent((await c.diff(commitId)).diff)
+    // A shape names the jj report it tests; a shape jj no longer reports so
+    // would pass without testing it.
+    for (const [from, to] of s.copies ?? []) {
+      expect(parsed.find(f => f.filePath === to)?.copySource, `jj reports ${to} as a copy`).toBe(from)
+    }
     const files = await c.files(commitId)
     const selected = new Set<string>()
     for (const f of parsed) f.hunks.forEach((_, i) => { if (s.pick(f.filePath, i)) selected.add(hunkKey(f.filePath, i)) })
@@ -141,6 +157,7 @@ async function review(s: Shape) {
   expect(jj(dir, 'log', '--no-graph', '-r', changeId, '-T', 'description').trim(), 'the selected half').toBe('target')
   expect(tree(dir, changeId), 'the selected half').toEqual(s.first)
   expect(tree(dir, rest), 'the whole change, after the split').toEqual(whole)
+  expect(readFileSync(outside, 'utf8'), 'the file a link points at').toBe('outside the repo\n')
 }
 
 const lines = (k: number, f = (i: number) => `line ${i}`) => Array.from({ length: k }, (_, i) => f(i)).join('\n') + '\n'
@@ -176,7 +193,7 @@ const shapes: Shape[] = [
   { name: 'a deletion left out', before: { 'f.txt': base, 'gone.txt': 'bye\n' }, after: { 'f.txt': both, 'gone.txt': null },
     pick: (p, i) => p === 'f.txt' && i === 0, first: { 'f.txt': firstEdit, 'gone.txt': 'bye\n' } },
   { name: 'a symlink turned into a file, left out', before: { l: { link: 'target' }, 'f.txt': base }, after: { l: 'now a file\n', 'f.txt': both },
-    pick: (p, i) => p === 'f.txt' && i === 0, first: { 'f.txt': firstEdit, l: '[120000] ' } }, // file show prints nothing for a symlink
+    pick: (p, i) => p === 'f.txt' && i === 0, first: { 'f.txt': firstEdit, l: '[120000] → target' } },
   // The executable bit goes with the file's content: a file left out whole
   // keeps its old mode (it went into the selected half), one partly selected
   // takes the new one.
@@ -192,6 +209,23 @@ const shapes: Shape[] = [
     pick: first, first: { 'new.txt': firstEdit } },
   { name: 'a renamed file, left out', before: { 'old.txt': base, 'f.txt': base }, renames: [['old.txt', 'new.txt']],
     after: { 'new.txt': both, 'f.txt': both }, pick: (p, i) => p === 'f.txt' && i === 0, first: { 'f.txt': firstEdit, 'old.txt': base } },
+  // A copy with edits: a new file that jj reports as a copy of a file the
+  // commit also edits. $left lacks the copy; its hunks are numbered against
+  // the source, which keeps its own entry and selection.
+  { name: 'a copied file, left out', before: { 'src.txt': base }, copies: [['src.txt', 'cp.txt']],
+    after: { 'src.txt': both, 'cp.txt': edit(base, { 10: 'COPY 10' }) }, pick: (p, i) => p === 'src.txt' && i === 0,
+    first: { 'src.txt': firstEdit } },
+  { name: 'a copied file, partly selected', before: { 'src.txt': base }, copies: [['src.txt', 'cp.txt']],
+    after: { 'src.txt': edit(base, { 10: 'SRC 10' }), 'cp.txt': both }, pick: (p, i) => p === 'src.txt' || i === 0,
+    first: { 'src.txt': edit(base, { 10: 'SRC 10' }), 'cp.txt': firstEdit } },
+  // A symlink in $right, left out: removed or put back as $left had it.
+  // Its target outside the repo is never written through.
+  { name: 'a symlink retargeted, left out', before: { l: { link: 't1' }, 'f.txt': base }, after: { l: { link: outside }, 'f.txt': both },
+    pick: (p, i) => p === 'f.txt' && i === 0, first: { 'f.txt': firstEdit, l: '[120000] → t1' } },
+  { name: 'a symlink added, left out', before: { 'f.txt': base }, after: { l: { link: outside }, 'f.txt': both },
+    pick: (p, i) => p === 'f.txt' && i === 0, first: { 'f.txt': firstEdit } },
+  { name: 'a file turned into a symlink, left out', before: { l: 'a file\n', 'f.txt': base }, after: { l: { link: outside }, 'f.txt': both },
+    pick: (p, i) => p === 'f.txt' && i === 0, first: { 'f.txt': firstEdit, l: 'a file\n' } },
 ]
 
 describe.skipIf(!BIN)(`Hunk review on real jj (${JJ_VERSION})`, () => {

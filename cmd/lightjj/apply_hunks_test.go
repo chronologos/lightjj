@@ -282,7 +282,7 @@ func umaskedPerm(t *testing.T) os.FileMode {
 func TestApplyHunkSpec_SymlinkEscape(t *testing.T) {
 	// jj materializes tracked symlinks into $right as real symlinks. A
 	// tracked `link → /tmp/escape` becomes a real link; WriteFile follows.
-	// checkContained rejects before the write.
+	// The containment checks reject before the write.
 	dir := t.TempDir()
 	rightDir := filepath.Join(dir, "right")
 	os.MkdirAll(rightDir, 0755)
@@ -399,6 +399,66 @@ func TestApplyHunkSpec_RevertSymlink(t *testing.T) {
 		if got, _ := os.Readlink(filepath.Join(rightDir, "cfg")); got != outside {
 			t.Errorf("right %q: link target %q, want %q", rightHas, got, outside)
 		}
+	}
+}
+
+// A symlink in $right that the review leaves out: the commit added it,
+// retargeted it, or turned a file into it. delete and revert replace the link
+// itself, and never touch what it points at — the protection the write path's
+// refusal gives, without refusing the split.
+func TestApplyHunkSpec_SymlinkInRightLeftOut(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		left   func(leftDir string) // $left's entry at "l"; nil = absent
+		action string
+		check  func(t *testing.T, right string)
+	}{
+		{"added link, delete", nil, "delete", func(t *testing.T, right string) {
+			if _, err := os.Lstat(right); !os.IsNotExist(err) {
+				t.Fatalf("link still there: %v", err)
+			}
+		}},
+		{"file turned into a link, revert", func(l string) {
+			os.WriteFile(filepath.Join(l, "l"), []byte("a file\n"), 0644)
+		}, "revert", func(t *testing.T, right string) {
+			if fi, err := os.Lstat(right); err != nil || !fi.Mode().IsRegular() {
+				t.Fatalf("l is not a regular file: %v", err)
+			}
+			if got := readFile(t, right); got != "a file\n" {
+				t.Errorf("l = %q", got)
+			}
+		}},
+		{"retargeted link, revert", func(l string) {
+			os.Symlink("old-target", filepath.Join(l, "l"))
+		}, "revert", func(t *testing.T, right string) {
+			if got, err := os.Readlink(right); err != nil || got != "old-target" {
+				t.Errorf("l → %q (%v), want old-target", got, err)
+			}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			leftDir, rightDir := filepath.Join(dir, "left"), filepath.Join(dir, "right")
+			mkTree(t, leftDir, tree{})
+			mkTree(t, rightDir, tree{})
+			if c.left != nil {
+				c.left(leftDir)
+			}
+			// $right's link points outside $right, at a file that must survive.
+			victim := filepath.Join(t.TempDir(), "victim")
+			os.WriteFile(victim, []byte("original"), 0644)
+			if err := os.Symlink(victim, filepath.Join(rightDir, "l")); err != nil {
+				t.Skip("symlinks unavailable:", err)
+			}
+			spec := writeSpec(t, []hunkSpecFile{{Path: "l", Action: c.action}})
+			if err := applyHunkSpec(spec, leftDir, rightDir); err != nil {
+				t.Fatal(err)
+			}
+			c.check(t, filepath.Join(rightDir, "l"))
+			if got := readFile(t, victim); got != "original" {
+				t.Errorf("link target modified: %q", got)
+			}
+		})
 	}
 }
 
