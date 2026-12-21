@@ -44,6 +44,9 @@ export interface DiffFile {
   // `old mode`/`new mode` of the git header: an executable bit set or cleared,
   // or a file turned into a symlink (120000). A mode-only change has no hunks.
   modeChange?: { from: string; to: string }
+  // The new side is a symlink (mode 120000): its "content" is the link's
+  // target, which `jj file show` doesn't print, and no editor can write.
+  symlink?: boolean
   // True when the file has 0 hunks and the header carries a binary marker
   // (jj-style "Binary file differs" or git-style "Binary files a/x and b/x
   // differ"). Detected once at parse time so DiffFileView can render a
@@ -71,6 +74,7 @@ export function expandTabs(s: string, width = 4): string {
 // Multiline so the marker matches as its own header line, not mid-string. Its
 // paths may hold newlines (jj writes them raw), so the marker may span lines.
 const MODE_CHANGE_RE = /\nold mode ([0-7]+)\nnew mode ([0-7]+)(?:\n|$)/
+const SYMLINK_RE = /\n(?:new mode|new file mode|index [0-9a-f]+\.\.[0-9a-f]+) 120000(?:\n|$)/
 const BINARY_MARKER_RE = /^(?:Binary files (?:a\/|\/dev\/null)[\s\S]*? and (?:b\/|\/dev\/null)[\s\S]*? differ|Binary file differs)$/m
 
 export function parseDiffContent(raw: string): DiffFile[] {
@@ -183,6 +187,7 @@ export function parseDiffContent(raw: string): DiffFile[] {
     }
     const mode = MODE_CHANGE_RE.exec(file.header)
     if (mode) file.modeChange = { from: mode[1], to: mode[2] }
+    if (SYMLINK_RE.test(file.header)) file.symlink = true
     // Reconcile newCount with actual parsed lines. context-expand.ts uses
     // newStart+newCount for gap boundaries; a header/content mismatch
     // (truncated diff, malformed input) would duplicate lines on expand.

@@ -1066,4 +1066,21 @@ describe('DiffFileView — CRLF lines and mode changes', () => {
     expect(note(toLink)).toBe('file 100644 → symlink 120000')
     expect(note(crlf)).toBeUndefined()
   })
+
+  it('offers no Edit on a symlink: jj file show prints nothing for one, and no write can replace it', () => {
+    const [link, toLink, added] = parseDiffContent([
+      'diff --git a/link1 b/link1', 'index 12a8d8a87a..3b7781e115 120000', '--- a/link1', '+++ b/link1',
+      '@@ -1,1 +1,1 @@ target2', '-target1', '\\ No newline at end of file', '+target2', '\\ No newline at end of file',
+      'diff --git a/tofile b/tofile', 'old mode 100644', 'new mode 120000', 'index 6a69f92020..f98eb10ae8',
+      '--- a/tofile', '+++ b/tofile', '@@ -1,1 +1,1 @@ elsewhere', '-f', '+elsewhere', '\\ No newline at end of file',
+      'diff --git a/l2 b/l2', 'new file mode 120000', 'index 0000000000..3b7781e115', '--- /dev/null', '+++ b/l2',
+      '@@ -0,0 +1,1 @@', '+target2', '\\ No newline at end of file', '',
+    ].join('\n'))
+    const hasEdit = (file: DiffFile) =>
+      [...render(DiffFileView, { props: defaultProps({ file, fileStats: makeStats(file.filePath), onedit: vi.fn() }) })
+        .container.querySelectorAll('button')].some(b => b.textContent === 'Edit')
+    expect([link, toLink, added].map(f => f.symlink)).toEqual([true, true, true])
+    expect([link, toLink, added].map(hasEdit)).toEqual([false, false, false])
+    expect(hasEdit(crlf)).toBe(true)
+  })
 })
