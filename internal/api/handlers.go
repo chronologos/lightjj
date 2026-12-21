@@ -1765,23 +1765,30 @@ type mergeResolveRequest struct {
 	// BaseCommitId (optional): the commit the conflict was read from. The file
 	// at Revision must still equal its content there (checkResolveBase).
 	BaseCommitId string `json:"base_commit_id,omitempty"`
+	// Side ("ours"/"theirs", optional, with no Content): resolve to that whole
+	// side with jj's own `:ours`/`:theirs` instead of writing Content. jj
+	// materializes a side that deleted the file like one that emptied it (no
+	// lines), so an empty result can't say which; jj's tool deletes the file
+	// where that side deleted it. Needs no tempfile, so it works in SSH mode.
+	Side string `json:"side,omitempty"`
 }
 
 // handleMergeResolve commits MergePanel's resolved content at any mutable
 // revision via `jj resolve --tool ljjcp` (cp). Local-only — the result
 // tempfile must be readable by the jj subprocess; SSH 501 matches
-// handleSplitHunks. Frontend keeps api.fileWrite for @ (SSH-compatible,
+// handleSplitHunks. A `side` request (`jj resolve --tool :ours|:theirs`) has
+// no tempfile and works in either mode. Frontend keeps api.fileWrite for @ (SSH-compatible,
 // handles empty content natively); this is the non-@ branch only.
 // The response carries the revision's commit after the resolve as
 // `commit_id`, the base for writing the same file again (as file-write's does).
 func (s *Server) handleMergeResolve(w http.ResponseWriter, r *http.Request) {
-	if !s.hasLocalFS() || s.SelfBinary == "" {
-		s.writeError(w, http.StatusNotImplemented, "merge-resolve requires local mode")
-		return
-	}
 	var req mergeResolveRequest
 	if err := decodeBodyLimit(w, r, &req, fileContentBodyLimit); err != nil {
 		s.writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.Side == "" && (!s.hasLocalFS() || s.SelfBinary == "") {
+		s.writeError(w, http.StatusNotImplemented, "merge-resolve requires local mode")
 		return
 	}
 	if req.Revision == "" || req.Path == "" {
@@ -1792,9 +1799,17 @@ func (s *Server) handleMergeResolve(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "base_commit_id must be a commit id")
 		return
 	}
+	if req.Side != "" && (req.Side != "ours" && req.Side != "theirs" || req.Content != "") {
+		s.writeError(w, http.StatusBadRequest, `side must be "ours" or "theirs", with no content`)
+		return
+	}
 	ctx, cancel := mutationContext(r)
 	defer cancel()
 	if !s.checkResolveBase(ctx, w, req.Revision, req.BaseCommitId, req.Path) {
+		return
+	}
+	if req.Side != "" {
+		s.runResolve(w, r, req, jj.Resolve(req.Revision, req.Path, ":"+req.Side))
 		return
 	}
 	// jj rejects an empty-or-unchanged $output ("output file is either
@@ -1818,11 +1833,17 @@ func (s *Server) handleMergeResolve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.Close()
+	s.runResolve(w, r, req, jj.ResolveApply(req.Revision, s.SelfBinary, resultPath, req.Path))
+}
+
+// runResolve runs a merge-resolve's `jj resolve` and reports the revision's
+// commit after it as `commit_id`.
+func (s *Server) runResolve(w http.ResponseWriter, r *http.Request, req mergeResolveRequest, args jj.CommandArgs) {
 	var revs []string // with a base, checkResolveBase has refused a hidden revision
 	if req.BaseCommitId == "" {
 		revs = []string{req.Revision}
 	}
-	s.runMutationReporting(w, r, jj.ResolveApply(req.Revision, s.SelfBinary, resultPath, req.Path), "", s.hiddenOperands(revs), func(ctx context.Context) map[string]string {
+	s.runMutationReporting(w, r, args, "", s.hiddenOperands(revs), func(ctx context.Context) map[string]string {
 		// A hidden commit (the divergent commit id the resolve just rewrote) is
 		// no base: the client keeps the one it has.
 		out, err := s.Runner.Run(ctx, jj.SnapshotIdentity(req.Revision))

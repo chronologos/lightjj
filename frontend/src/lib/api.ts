@@ -1447,6 +1447,14 @@ export const api = {
       revision, path, content, base_commit_id: guard?.baseCommitId,
     }, expect),
 
+  /** Resolves `path` at `revision` to one whole side with jj's own `:ours` /
+   *  `:theirs` (deletes the file when that side deleted it). Same guard and
+   *  response as mergeResolve; works in SSH mode too. */
+  resolveSide: (revision: string, path: string, side: 'ours' | 'theirs', guard?: { baseCommitId?: string }, expect?: Expect) =>
+    post<MutationResult & { commit_id?: string }>('/api/merge-resolve', {
+      revision, path, side, base_commit_id: guard?.baseCommitId,
+    }, expect),
+
   remotes: () => _remotes ??= request<RemotesResponse>('/api/remotes').catch(e => { _remotes = undefined; throw e }),
 
   info: () => _info ??= request<InfoResponse>('/api/info')

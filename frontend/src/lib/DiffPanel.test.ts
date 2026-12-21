@@ -14,6 +14,7 @@ vi.mock('./api', async (importOriginal) => {
       fileShow: vi.fn(),
       fileWrite: vi.fn(),
       mergeResolve: vi.fn(),
+      resolveSide: vi.fn(),
       restore: vi.fn(),
       diff: vi.fn(),
       // Namespaced annotation client — mirrors the real api.annotations shape.
@@ -1444,12 +1445,12 @@ describe('DiffPanel', () => {
       expect(fileEl.querySelector('.split-editor')).toBeTruthy()
     })
 
-    it('modify/delete conflict: taking the deleted (empty) side refuses — no zero-byte fileWrite', async () => {
+    it('modify/delete conflict: taking the deleted (empty) side is jj\'s own :theirs — no zero-byte fileWrite', async () => {
       // jj's default "diff" marker style materializes the deleted side as a
       // %%%%%%% section whose lines are all '-'-prefixed → reconstructSides
-      // yields '' for that side. Writing '' would "resolve" to an empty file
-      // (M with the empty blob, not D) — wrong tree content. quickResolve must
-      // refuse with an explanation instead.
+      // yields '' for that side, as it does for a side that emptied the file.
+      // Writing '' would "resolve" to an empty file (M with the empty blob, not
+      // D); jj's :theirs deletes or empties it as that side has it.
       const deleteConflictContent = [
         '<<<<<<< Conflict 1 of 1',
         '+++++++ Contents of side #1',
@@ -1460,6 +1461,8 @@ describe('DiffPanel', () => {
       ].join('\n')
       mockFileShow.mockResolvedValue({ content: deleteConflictContent })
       mockFileWrite.mockResolvedValue({ ok: true })
+      const mockResolveSide = api.resolveSide as Mock
+      mockResolveSide.mockReset().mockResolvedValue({ output: '', commit_id: 'co-B' })
       const { container } = render(DiffPanel, {
         props: conflictProps({ diffTarget: target('co-A', 'ch-A', { isWorkingCopy: true }) }),
       })
@@ -1469,12 +1472,8 @@ describe('DiffPanel', () => {
       await settle()
 
       expect(mockFileWrite).not.toHaveBeenCalled()
-      expect(container.querySelector('.edit-error-banner')?.textContent).toContain('empty')
-
-      // The surviving (non-deleted) side still resolves one-click on the same conflict.
-      await fireEvent.click(quickBtn(container, '◀ Ours')!)
-      await settle()
-      expect(mockFileWrite).toHaveBeenCalledWith('a.go', 'OURS', { expectChangeId: 'ch-A', baseCommitId: 'co-A' })
+      expect(mockResolveSide).toHaveBeenCalledWith('ch-A', 'a.go', 'theirs', { baseCommitId: 'co-A' }, {})
+      expect(container.querySelector('.edit-error-banner')).toBeNull()
     })
 
     it.each([true, false])('an open editor survives every view change, unasked (split=%s)', async (start) => {
