@@ -891,11 +891,14 @@
     return t?.kind === 'single' ? revisions.find(r => r.commit.commit_id === t.commitId) ?? null : null
   })
 
-  // The editor as rendered: only over its own target, only where its header slot
-  // exists (log view, single-revision diff).
+  // The editor as rendered: only over its own target's header, only where that
+  // header exists (log view, single-revision diff). A dirty draft elsewhere
+  // stays in descEdit, hidden. Keyed to the cursor's row instead, a draft kept
+  // for the destination showed under the source's change id in squash, split
+  // or Edit parents, and saving it described the destination.
   let descEditVisible = $derived(
     descEdit && activeView === 'log' && checkedRevisions.size === 0
-      && selectedRevision && effectiveId(selectedRevision.commit) === descEdit.targetId
+      && headerRevision && effectiveId(headerRevision.commit) === descEdit.targetId
       ? descEdit : null
   )
 
@@ -4431,7 +4434,7 @@
                 oncanceldescribe={cancelDescEdit}
                 ondraftchange={(v) => { if (descEdit) descEdit.draft = v }}
                 onbookmarkclick={openBookmarkModal}
-                onresolveDivergence={() => { if (selectedRevision) openDivergence(selectedRevision.commit.change_id) }}
+                onresolveDivergence={() => { if (headerRevision) openDivergence(headerRevision.commit.change_id) }}
                 oneditparents={() => enterMegamergeMode()}
                 onbrowsefiles={openFileTree}
               />
