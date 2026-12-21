@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -79,14 +80,15 @@ type lightjjProc struct {
 }
 
 // startLightjj runs lightjj on repo with its own home, config, state and
-// session dirs, and waits for it to listen.
-func startLightjj(t *testing.T, repo string, args ...string) *lightjjProc {
+// session dirs, and waits for it to listen. env is added to the environment.
+func startLightjj(t *testing.T, repo string, env []string, args ...string) *lightjjProc {
 	t.Helper()
 	home := t.TempDir()
 	p := &lightjjProc{out: &lockedBuffer{}, exited: make(chan struct{})}
 	p.cmd = exec.Command(lightjjBinary(t), append([]string{"-R", repo, "--addr", "127.0.0.1:0", "--no-browser", "--snapshot-interval", "0"}, args...)...)
 	p.cmd.Env = append(os.Environ(), "HOME="+home, "XDG_CONFIG_HOME="+filepath.Join(home, "config"),
 		"XDG_STATE_HOME="+filepath.Join(home, "state"), "XDG_RUNTIME_DIR="+filepath.Join(home, "run"))
+	p.cmd.Env = append(p.cmd.Env, env...)
 	p.cmd.Stdout, p.cmd.Stderr = p.out, p.out
 	require.NoError(t, p.cmd.Start())
 	go func() { p.err = p.cmd.Wait(); close(p.exited) }()
@@ -172,7 +174,8 @@ func startPush(t *testing.T, p *lightjjProc, change string) *bufio.Reader {
 	return stream
 }
 
-// lastFrame reads the stream to its end and returns its last frame.
+// lastFrame reads the stream to its clean end (a cut connection fails, as it
+// makes `lightjj api` report the outcome unknown) and returns its last frame.
 func lastFrame(t *testing.T, stream *bufio.Reader) map[string]any {
 	t.Helper()
 	var last string
@@ -182,6 +185,7 @@ func lastFrame(t *testing.T, stream *bufio.Reader) map[string]any {
 			last = line
 		}
 		if err != nil {
+			require.ErrorIs(t, err, io.EOF, "the stream ended cleanly")
 			break
 		}
 	}
@@ -204,7 +208,7 @@ func pushedTo(jjExec func(args ...string) string) string {
 func TestIntegrationShutdown_SignalWaitsForPush(t *testing.T) {
 	t.Parallel()
 	repo, change, commit, jjExec, release := heldPushRepo(t)
-	p := startLightjj(t, repo)
+	p := startLightjj(t, repo, nil)
 	stream := startPush(t, p, change)
 
 	require.NoError(t, p.cmd.Process.Signal(syscall.SIGTERM))
@@ -237,7 +241,7 @@ func TestIntegrationShutdown_SignalWaitsForPush(t *testing.T) {
 func TestIntegrationShutdown_SecondSignalExitsNow(t *testing.T) {
 	t.Parallel()
 	repo, change, commit, jjExec, release := heldPushRepo(t)
-	p := startLightjj(t, repo)
+	p := startLightjj(t, repo, nil)
 	startPush(t, p, change)
 
 	require.NoError(t, p.cmd.Process.Signal(syscall.SIGTERM))
@@ -259,7 +263,7 @@ func TestIntegrationShutdown_SecondSignalExitsNow(t *testing.T) {
 func TestIntegrationShutdown_IdleWaitsForPush(t *testing.T) {
 	t.Parallel()
 	repo, change, commit, jjExec, release := heldPushRepo(t)
-	p := startLightjj(t, repo, "--auto-shutdown", "200ms")
+	p := startLightjj(t, repo, nil, "--auto-shutdown", "200ms")
 
 	// A browser tab: its event stream holds off the idle shutdown.
 	ctx, closeTab := context.WithCancel(context.Background())
@@ -285,4 +289,73 @@ func TestIntegrationShutdown_IdleWaitsForPush(t *testing.T) {
 	assert.Nil(t, frame["error"], "%v", frame)
 	assert.Equal(t, 0, p.waitExit(t, 60*time.Second), p.out.String())
 	assert.Equal(t, commit, pushedTo(jjExec), "jj recorded the push")
+}
+
+// heldJJ puts a jj first on PATH that holds `jj new` until the returned release
+// is called (started is created once it holds), then runs the real jj.
+func heldJJ(t *testing.T) (env []string, started string, release func()) {
+	t.Helper()
+	real, err := exec.LookPath("jj")
+	require.NoError(t, err)
+	dir := t.TempDir()
+	started, gate := filepath.Join(dir, "started"), filepath.Join(dir, "release")
+	shim := "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = new ]; then\n    : > '" + started + "'\n" +
+		"    i=0; while [ ! -e '" + gate + "' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done\n    break\n  fi\ndone\n" +
+		"exec '" + real + "' \"$@\"\n"
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "bin"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "bin", "jj"), []byte(shim), 0o755))
+	var once sync.Once
+	release = func() { once.Do(func() { require.NoError(t, os.WriteFile(gate, nil, 0o644)) }) }
+	t.Cleanup(release)
+	return []string{"PATH=" + filepath.Join(dir, "bin") + string(os.PathListSeparator) + os.Getenv("PATH")}, started, release
+}
+
+// An ordinary (not streamed) write running at SIGTERM: its answer reaches the
+// client whole, gzipped as browsers and `lightjj api` ask for it. Counting the
+// write done when its handler returned let lightjj exit before the gzip writer
+// and net/http had sent the answer, so about one in six arrived as a closed
+// connection; so the shutdown also waits for every response to leave. A race,
+// so it runs several times.
+func TestIntegrationShutdown_SignalDeliversWriteAnswer(t *testing.T) {
+	t.Parallel()
+	r, jjExec := jjTestRepo(t)
+	for i := range 12 {
+		env, started, release := heldJJ(t)
+		p := startLightjj(t, r.RepoDir, env)
+		type result struct {
+			resp *http.Response
+			body []byte
+			err  error
+		}
+		answered := make(chan result, 1)
+		go func() {
+			// The default transport asks for gzip and inflates the answer.
+			resp, err := http.Post(p.url+"/tab/0/api/new", "application/json", strings.NewReader(`{"revisions":["@"]}`))
+			if err != nil {
+				answered <- result{err: err}
+				return
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			answered <- result{resp, body, err}
+		}()
+		require.Eventually(t, func() bool { _, err := os.Stat(started); return err == nil }, 30*time.Second, 5*time.Millisecond)
+
+		require.NoError(t, p.cmd.Process.Signal(syscall.SIGTERM))
+		require.Eventually(t, func() bool { return strings.Contains(p.out.String(), "waiting up to") || !p.running() },
+			30*time.Second, 5*time.Millisecond)
+		require.True(t, p.running(), "lightjj exited under a running write: %s", p.out.String())
+		release()
+
+		res := <-answered
+		require.NoError(t, res.err, "run %d: the answer arrived whole", i)
+		assert.Equal(t, http.StatusOK, res.resp.StatusCode, "run %d: %s", i, res.body)
+		assert.True(t, res.resp.Uncompressed, "run %d: the answer came gzipped", i)
+		var out map[string]string
+		require.NoError(t, json.Unmarshal(res.body, &out), "run %d: %q", i, res.body)
+		assert.Contains(t, out, "output", "run %d", i)
+		assert.Equal(t, 0, p.waitExit(t, 30*time.Second), p.out.String())
+	}
+	// Each run made one new commit on top of the last.
+	assert.Len(t, strings.Fields(jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "::@ & ~root()", "-T", `commit_id ++ "\n"`)), 13)
 }
