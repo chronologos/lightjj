@@ -1471,6 +1471,10 @@
     const filter = revsetFilter
     const landed = { focus: null as Element | null }
     const ok = await log.load(filter || undefined, landed)
+    // A tab switch remounted App while the log was out: this instance's deriveds
+    // are dead, its diff and evolog are gone, and the focus now belongs to the
+    // new instance. Nothing below is ours to do.
+    if (destroyed) return false
     if (ok) appliedRevset = filter
     // Only focus the reload's own re-render moved onto an empty input: from the
     // response to here only microtasks run (among them the apply and its

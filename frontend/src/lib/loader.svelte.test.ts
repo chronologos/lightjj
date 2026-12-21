@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest'
+import { flushSync } from 'svelte'
 import { createLoader } from './loader.svelte'
 
 // Yield to the macrotask queue — lets setTimeout(0) timers fire.
@@ -53,6 +54,26 @@ describe('createLoader', () => {
     await loader.load('foo', 42)
     expect(fetch).toHaveBeenCalledWith('foo', 42)
     expect(loader.value).toBe('foo-42')
+  })
+
+  it('holds the fetched object itself, and a cache hit returning it re-runs nothing', async () => {
+    // api.ts serves cache hits as the same object. The loader must hand that object
+    // out as is (no $state proxy around it), so its same-value guard can see the hit.
+    const cached = [{ id: 'a' }]
+    const loader = createLoader(async () => cached, [] as { id: string }[])
+    let runs = 0
+    const destroy = $effect.root(() => {
+      $effect(() => { void loader.value; runs++ })
+    })
+    flushSync()
+    await loader.load()
+    flushSync()
+    expect(loader.value).toBe(cached)
+    expect(runs).toBe(2)
+    await loader.load()
+    flushSync()
+    expect(runs).toBe(2)
+    destroy()
   })
 
   // --- Race conditions ---

@@ -13,7 +13,7 @@ cd frontend && pnpm check                            # svelte-check type-check (
 cd frontend && LIGHTJJ_BIN=<go build ./cmd/lightjj> pnpm exec vitest run src/lib/divergence-keep.jj.test.ts  # Keep planner on real jj (jj on PATH); run after changing divergence*.ts (CI: floor + newest jj)
 cd frontend && LIGHTJJ_BIN=<go build ./cmd/lightjj> pnpm exec vitest run src/lib/hunk-review.jj.test.ts  # hunk review (split by hunks) on real jj; run after changing hunk-apply.ts, diff-parser.ts or apply_hunks.go (CI: floor + newest jj)
 cd frontend && pnpm run bench                        # diff perf benchmarks (see docs/design-notes/diff-perf-benchmarks.md)
-cd frontend && pnpm exec vitest run --silent=false   # in an agent session (AI_AGENT, CLAUDECODE… set) vitest hides passing tests' console output, Svelte's dev warnings included; CI shows them
+cd frontend && pnpm exec vitest run --silent=false   # in an agent session (AI_AGENT, CLAUDECODE… set) vitest hides passing tests' console output; CI shows it. A Svelte dev warning fails its test anyway (vitest-setup.ts) — this shows its text
 go build -tags embed ./cmd/lightjj                   # build binary (needs frontend build first; no tag = stub)
 
 # Dev mode: two terminals
@@ -175,7 +175,7 @@ Performance and async-correctness rules, mostly distilled from profiling j/k key
 - **Opportunistic prefetch only once the current revision has settled** (loaded or cached); a navigation onto a revision being prefetched joins the request (`inFlight`, api.ts).
 - **Scope expensive `$derived` to minimal dependencies.**
 - **Session-cache stable data, op-id-bounded** (`api.remotes()`/`api.aliases()` promise-memoized; `notifyOpId` drops both memos on op-id change so external CLI changes propagate; `_info` deliberately exempt — it can't change for a running server; error path clears the memo).
-- **Use `createLoader()`** for per-revision async fetches, not hand-rolled loading/error/generation state. (Not a fit for barrier-gens guarding per-key Map writes.)
+- **Use `createLoader()`** for per-revision async fetches, not hand-rolled loading/error/generation state. (Not a fit for barrier-gens guarding per-key Map writes.) Its value is `$state.raw`: replace it with `set()`, never mutate it in place.
 - **Generation counters must cover writes, not just competing loads** — mutators bump gen before await AND check after.
 - **Post-await identity guard is mandatory in inline-editor openers**; it can't catch synchronous staleness — don't trust loader state read in the same tick as `selectRevision`, fetch by commit_id instead.
 - **`diffFrozen` (from `ModeBase.diffFollows`) is the per-mode nav gate** (a keyboard/UI gate — which keys do what) — never re-spell `squash.active || split.active`. Per-mode dispatch in App goes through `activeInlineMode.kind`-keyed lookups and the ModeBase fields (`sources`/`hasDestination`), never fresh `split.active ? … : squash.active ? …` chains.
