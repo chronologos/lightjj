@@ -419,6 +419,13 @@
   // lines yield null (they don't exist in the current file, so copy-ref
   // and open-in-editor correctly skip them). Split has one span; the LEFT
   // column's span is the OLD-side number (caller passes `isOldSide`).
+  const MODE_NAMES: Record<string, string> = { '100644': 'file', '100755': 'executable file', '120000': 'symlink', '160000': 'submodule' }
+  const modeText = (mode: string) => `${MODE_NAMES[mode] ?? 'mode'} ${mode}`
+
+  // A CRLF file's lines end in "\r" (jj passes it through), which the browser
+  // makes "\n" in rendered HTML. Either would double the newlines of a copy.
+  const withoutLineEnd = (s: string) => s.replace(/[\r\n]+$/, '')
+
   function extractLineFromDom(el: Element, isOldSide: boolean): { lineNum: number | null, content: string, side: DiffSide } {
     const spans = el.querySelectorAll('.line-num')
     // Unified [old, new] → spans[1] (new); split-left [old] → spans[0] (old);
@@ -435,7 +442,7 @@
       if (child instanceof Element && (child.classList.contains('line-num') || child.classList.contains('diff-prefix') || child.classList.contains('review-bubble'))) continue
       content += child.textContent ?? ''
     }
-    return { lineNum, content, side: isOldSide ? 'old' : 'new' }
+    return { lineNum, content: withoutLineEnd(content), side: isOldSide ? 'old' : 'new' }
   }
 
   /** Side-resolution shared by every per-line interaction (Alt+click,
@@ -496,7 +503,7 @@
     // uniform across both per-line gestures.
     if (lines.length === 0) {
       const [lineNum, side] = pickAnnotationSide(annOld, annNew)
-      lines = [{ lineNum, content: line.content.replace(/^[-+ ]/, ''), side }]
+      lines = [{ lineNum, content: withoutLineEnd(line.content.replace(/^[-+ ]/, '')), side }]
     }
 
     onlinecontext(e, { filePath, lines })
@@ -858,6 +865,9 @@
   {#if composer && draftLine?.lineNum === FILE_LEVEL}
     <div class="inline-review-row">{@render composer()}</div>
   {/if}
+  {#if file.modeChange && !isCollapsed}
+    <div class="mode-change placeholder-text">{modeText(file.modeChange.from)} → {modeText(file.modeChange.to)}</div>
+  {/if}
   {#if imageDiffState === 'pending' && !isCollapsed}
     <!-- Image context known but fileStats not yet loaded: render nothing
          (not the binary placeholder — it would flash before the images). -->
@@ -1105,9 +1115,10 @@
     contain: strict;
   }
 
-  /* One-line stand-in for binary files (no hunks). 18px line-height matches
-     the diff row height; left padding aligns with the gutter column. */
-  .binary-placeholder {
+  /* One-line stand-in for binary files (no hunks), and a mode change's note.
+     18px line-height matches the diff row height; left padding aligns with
+     the gutter column. */
+  .binary-placeholder, .mode-change {
     font-family: var(--font-mono);
     font-size: var(--fs-sm);
     line-height: 18px;

@@ -936,3 +936,20 @@ describe('withRenameSources', () => {
     expect(withRenameSources(['new.ts'], both)).toEqual(['new.ts'])
   })
 })
+
+describe('parseDiffContent — mode changes', () => {
+  it('reads old and new mode from the git header (jj 0.40/0.48)', () => {
+    const files = parseDiffContent([
+      'diff --git a/mode.sh b/mode.sh', 'old mode 100644', 'new mode 100755',
+      'diff --git a/tofile b/tofile', 'old mode 100644', 'new mode 120000', 'index 6a69f92020..f98eb10ae8',
+      '--- a/tofile', '+++ b/tofile', '@@ -1,1 +1,1 @@ elsewhere', '-f', '+elsewhere', '\\ No newline at end of file',
+      'diff --git a/new.sh b/new.sh', 'new file mode 100755', 'index 0000000000..3e757656cf', '--- /dev/null', '+++ b/new.sh', '@@ -0,0 +1,1 @@', '+x', '',
+    ].join('\n'))
+    expect(files.map(f => [f.filePath, f.modeChange])).toEqual([
+      ['mode.sh', { from: '100644', to: '100755' }],
+      ['tofile', { from: '100644', to: '120000' }],
+      ['new.sh', undefined],
+    ])
+    expect(files[0].hunks).toEqual([])
+  })
+})
