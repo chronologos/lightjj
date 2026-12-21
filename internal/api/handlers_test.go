@@ -4067,6 +4067,14 @@ func TestHandleFileWrite_ExpectCommitId(t *testing.T) {
 		}
 		return runReply{out: out}
 	}
+	// The change's visible commits: @, and any other copy.
+	copies := func(commits ...string) runReply {
+		out := ""
+		for _, c := range commits {
+			out += fmt.Sprintf(`{"commit_id":%q,"change_id":"z1","hidden":false}`, c) + "\n"
+		}
+		return runReply{out: out}
+	}
 	post := func(t *testing.T, r *replyRunner) *httptest.ResponseRecorder {
 		r.WriteDir = t.TempDir()
 		body, _ := json.Marshal(fileWriteRequest{Path: "f.txt", Content: "mine", ExpectChangeId: "z1", ExpectCommitId: "c2", BaseCommitId: "c2"})
@@ -4082,12 +4090,32 @@ func TestHandleFileWrite_ExpectCommitId(t *testing.T) {
 		assert.Equal(t, [][]string{jj.SnapshotIdentity("@"), jj.SnapshotIdentity("@"), jj.CurrentOpId()}, r.ran)
 	})
 	t.Run("@ was made from it (a snapshot): writes", func(t *testing.T) {
-		r := &replyRunner{MockRunner: testutil.NewMockRunner(t), replies: []runReply{ident("c2s"), lineage("c2s", "c2", "c0"), ident("c3"), op}}
+		r := &replyRunner{MockRunner: testutil.NewMockRunner(t), replies: []runReply{ident("c2s"), lineage("c2s", "c2", "c0"), copies("c2s"), ident("c3"), op}}
 		r.Expect(jj.FileShow("@", "f.txt", false)).SetOutput([]byte("same"))
 		r.Expect(jj.FileShow("c2", "f.txt", false)).SetOutput([]byte("same"))
 		defer r.Verify()
 		require.Equal(t, http.StatusOK, post(t, r).Code)
 		assert.Equal(t, jj.Lineage("c2s"), r.ran[1])
+		assert.Equal(t, jj.Identity(jj.ChangeCopiesRevset("z1")), r.ran[2])
+	})
+	t.Run("@ was made from it, and so was another copy still visible: refused", func(t *testing.T) {
+		r := &replyRunner{MockRunner: testutil.NewMockRunner(t), replies: []runReply{ident("c2s"), lineage("c2s", "c2", "c0"), copies("b1", "c2s"), lineage("b1", "c2", "c0"), op}}
+		w := post(t, r)
+		assert.Equal(t, http.StatusConflict, w.Code)
+		assert.Contains(t, w.Body.String(), codeWCMoved)
+		assert.Equal(t, jj.Lineage("b1"), r.ran[3])
+		assert.NoFileExists(t, filepath.Join(r.WriteDir, "f.txt"))
+	})
+	t.Run("another copy made from an earlier version only: writes", func(t *testing.T) {
+		r := &replyRunner{MockRunner: testutil.NewMockRunner(t), replies: []runReply{ident("c2s"), lineage("c2s", "c2", "c0"), copies("b1", "c2s"), lineage("b1", "c0"), ident("c3"), op}}
+		r.Expect(jj.FileShow("@", "f.txt", false)).SetOutput([]byte("same"))
+		r.Expect(jj.FileShow("c2", "f.txt", false)).SetOutput([]byte("same"))
+		defer r.Verify()
+		require.Equal(t, http.StatusOK, post(t, r).Code)
+	})
+	t.Run("the change's copies can't be listed: refused", func(t *testing.T) {
+		r := &replyRunner{MockRunner: testutil.NewMockRunner(t), replies: []runReply{ident("c2s"), lineage("c2s", "c2", "c0"), {err: errors.New("boom")}, op}}
+		assert.Equal(t, http.StatusConflict, post(t, r).Code)
 	})
 	t.Run("@ is the other copy, its file the same bytes: refused", func(t *testing.T) {
 		r := &replyRunner{MockRunner: testutil.NewMockRunner(t), replies: []runReply{ident("c1"), lineage("c1", "c0"), op}}

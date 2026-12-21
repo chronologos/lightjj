@@ -42,6 +42,10 @@ func IsCommitId(rev string) bool { return commitIdShape.MatchString(rev) }
 // ChangeIdRevset names exactly the visible revision with this change id.
 func ChangeIdRevset(id string) string { return "exactly(change_id(" + id + "), 1)" }
 
+// ChangeCopiesRevset names every visible revision with this change id: each
+// copy of a divergent change, or the one revision of any other.
+func ChangeCopiesRevset(id string) string { return "change_id(" + id + ")" }
+
 // CommitIdRevset names exactly the commit with this id (hidden ones included).
 func CommitIdRevset(hex string) string { return "exactly(commit_id(" + hex + "), 1)" }
 

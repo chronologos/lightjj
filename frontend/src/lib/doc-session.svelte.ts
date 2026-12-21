@@ -114,9 +114,6 @@ export function createDocSession(
   // rather than writing the text into whatever @ has become (`jj edit`, `jj new`
   // outside), where the file can even hold the same bytes.
   let writeTarget: WriteTarget = {}
-  // The commits this session read the document from or saved it as, oldest
-  // first: versions of the bound copy, when it is a divergent change's.
-  let ownCommits: string[] = []
   // That change's id, for the header and the "Not saved" message, and whether
   // it was divergent (then one copy of it is bound, by commit).
   let boundChangeId = $state('')
@@ -178,7 +175,6 @@ export function createDocSession(
     placement = placed
     baseCommitId = commitId
     writeTarget = target
-    ownCommits = [commitId]
     boundChangeId = changeId
     boundDivergent = !!target.expectCommitId
     version = 0
@@ -258,45 +254,15 @@ export function createDocSession(
     // `version` here would mark a keystroke that landed during the await as
     // committed, silently dropping it on close.
     committedVersion = atVersion
-    if (commit_id) {
-      baseCommitId = commit_id
-      // A copy of a divergent change is bound to its newest version, this
-      // save's commit. Not the commit read: the first save hides it, and a copy
-      // made from it before it was revived lists it in its evolog, so the
-      // server would take that other copy as a later version of this one. (A
-      // change that isn't divergent is bound by change id, which a save keeps.)
-      if (writeTarget.expectCommitId) {
-        writeTarget = { expectCommitId: commit_id }
-        ownCommits.push(commit_id)
-      }
-    }
+    // The binding stays on the commit the document was read from. The server
+    // takes any later version of it (the evolog lists it), so later saves pass;
+    // an undo of this save brings @ back to it; and commit_id is whatever @ was
+    // just after the write, which an outside `jj edit` can have changed. Where
+    // another copy of the change lists that commit too (a copy made from it,
+    // which a `jj edit` of it revived), the server can't tell which copy it
+    // became once it is rewritten, and refuses: 'moved'.
+    if (commit_id) baseCommitId = commit_id
     normalizationDiff = null
-  }
-
-  // Refused because @ is no longer the bound copy's newest version, a save may
-  // find @ back on a version this session read or wrote: an undo of a save
-  // (`jj undo`, an op restore) puts it there. The binding goes back with it
-  // and the write is tried once more, so the content check decides (the file
-  // holds what that version held: 'stale', with Overwrite). Any other commit
-  // stays refused.
-  async function backOnOwnCommit(): Promise<boolean> {
-    const bound = writeTarget.expectCommitId
-    if (!bound) return false
-    const [at] = await api.log('@', 1).catch(() => [])
-    const id = at?.commit.commit_id
-    if (!id || id === bound || !ownCommits.includes(id)) return false
-    writeTarget = { expectCommitId: id }
-    return true
-  }
-
-  async function write(atVersion: number, guard: () => FileWriteGuard): Promise<void> {
-    const md = serialize()
-    try {
-      await writeAndAdvance(md, atVersion, guard())
-    } catch (e) {
-      if (apiErrorCode(e) !== 'wc_moved' || !(await backOnOwnCommit())) throw e
-      await writeAndAdvance(md, atVersion, guard())
-    }
   }
 
   // The server refuses the write when @ is no longer the change the document
@@ -309,7 +275,7 @@ export function createDocSession(
     saving = true
     try {
       const atVersion = version
-      await write(atVersion, () => ({ ...writeTarget, baseCommitId }))
+      await writeAndAdvance(serialize(), atVersion, { ...writeTarget, baseCommitId })
       return 'ok'
     } catch (e) {
       if (apiErrorCode(e) === 'content_changed') return 'stale'
@@ -327,7 +293,7 @@ export function createDocSession(
     saving = true
     try {
       const atVersion = version
-      await write(atVersion, () => ({ ...writeTarget }))
+      await writeAndAdvance(serialize(), atVersion, { ...writeTarget })
       return 'ok'
     } catch (e) {
       if (apiErrorCode(e) === 'wc_moved') return 'moved'
@@ -424,9 +390,6 @@ export function createDocSession(
     /** The change the document was read from, and the only one it saves into. */
     get boundChangeId() { return boundChangeId },
     get boundDivergent() { return boundDivergent },
-    /** A divergent copy's newest version this session knows: what to `jj edit`
-     *  to save into it again. Empty for a change bound by change id. */
-    get boundCommitId() { return writeTarget.expectCommitId ?? '' },
     get normalizationDiff() { return normalizationDiff },
     get commentRange() { return commentRange },
     setCommentRange(from: number, to: number) { commentRange = { from, to } },

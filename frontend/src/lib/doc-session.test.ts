@@ -11,7 +11,6 @@ vi.mock('./api', () => {
     api: {
       fileShow: vi.fn(async () => ({ content })),
       fileWrite: vi.fn(async () => ({ output: '', commit_id: 'cid2' })),
-      log: vi.fn(async () => []),
       docComments: {
         list: vi.fn(async () => [...stored]),
         upsert: vi.fn(async (c: DocComment) => {
@@ -364,55 +363,18 @@ describe('createDocSession', () => {
     applyEdit(s, tr => tr.insertText('X', 1, 1))
     expect(await s.commitBack()).toBe('ok')
     expect(vi.mocked(api.fileWrite).mock.lastCall![2]).toEqual({ expectCommitId: 'copy1', baseCommitId: 'copy1' })
-    // The save hid copy1 and made cid2, the copy's newest version, which the
-    // binding moves to: another copy made from copy1 before it was revived
-    // lists copy1 in its evolog, so the server would take it too.
-    expect(s.boundCommitId).toBe('cid2')
+    // The save made a later version of the copy (cid2), which the server takes
+    // as this copy (copy1 is in its evolog). The binding stays on copy1: an
+    // undo of the save brings @ back to it, and cid2 is only what @ was just
+    // after the write, which an outside `jj edit` can have changed.
     applyEdit(s, tr => tr.insertText('Y', 1, 1))
     expect(await s.commitBack()).toBe('ok')
-    expect(vi.mocked(api.fileWrite).mock.lastCall![2]).toEqual({ expectCommitId: 'cid2', baseCommitId: 'cid2' })
+    expect(vi.mocked(api.fileWrite).mock.lastCall![2]).toEqual({ expectCommitId: 'copy1', baseCommitId: 'cid2' })
     applyEdit(s, tr => tr.insertText('Z', 1, 1))
-    expect(await s.overwrite()).toBe('ok')
-    expect(vi.mocked(api.fileWrite).mock.lastCall![2]).toEqual({ expectCommitId: 'cid2' })
-    expect(s.boundChangeId).toBe('wcchange')
-    expect(s.boundDivergent).toBe(true)
-  })
-
-  // An undo of a save puts @ back on a version this session read or wrote: the
-  // binding follows, and the content check decides. Any other copy is refused,
-  // Overwrite included.
-  it('a divergent copy undone to an earlier version of its own is followed; another copy is not', async () => {
-    mockApi.__setContent('# H\n')
-    const s = createDocSession('a.md', wc('copy1', true))
-    await s.import_()
-    applyEdit(s, tr => tr.insertText('X', 1, 1))
-    expect(await s.commitBack()).toBe('ok') // copy1 → cid2
-    const moved = () => new ApiError('the working copy is no longer at cid2', 409, 'wc_moved')
-    const at = (commit_id: string) => [{ commit: { commit_id, change_id: 'wcchange' } }] as never
-    vi.mocked(api.log).mockResolvedValueOnce(at('copy1')) // `jj undo` of the save
-    vi.mocked(api.fileWrite)
-      .mockRejectedValueOnce(moved())
-      .mockRejectedValueOnce(new ApiError('a.md changed since you opened it', 409, 'content_changed'))
-    applyEdit(s, tr => tr.insertText('Y', 1, 1))
-    expect(await s.commitBack()).toBe('stale')
-    expect(vi.mocked(api.fileWrite).mock.calls.slice(-2).map((c) => c[2])).toEqual([
-      { expectCommitId: 'cid2', baseCommitId: 'cid2' },
-      { expectCommitId: 'copy1', baseCommitId: 'cid2' },
-    ])
     expect(await s.overwrite()).toBe('ok')
     expect(vi.mocked(api.fileWrite).mock.lastCall![2]).toEqual({ expectCommitId: 'copy1' })
-    expect(s.boundCommitId).toBe('cid2') // what that write made
-
-    // `jj edit` of the other copy: refused, without a second try.
-    vi.mocked(api.log).mockResolvedValueOnce(at('copy2'))
-    vi.mocked(api.fileWrite).mockRejectedValueOnce(moved()).mockRejectedValueOnce(moved())
-    const writes = vi.mocked(api.fileWrite).mock.calls.length
-    applyEdit(s, tr => tr.insertText('Z', 1, 1))
-    expect(await s.commitBack()).toBe('moved')
-    vi.mocked(api.log).mockResolvedValueOnce(at('copy2'))
-    expect(await s.overwrite()).toBe('moved')
-    expect(vi.mocked(api.fileWrite).mock.calls.length).toBe(writes + 2)
-    expect(s.dirty).toBe(true)
+    expect(s.boundChangeId).toBe('wcchange')
+    expect(s.boundDivergent).toBe(true)
   })
 
   it('reload re-imports and resets dirty', async () => {

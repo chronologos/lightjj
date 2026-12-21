@@ -264,12 +264,34 @@ func (s *Server) checkFileWrite(ctx context.Context, w http.ResponseWriter, req 
 // earlier version still visible is another copy (`jj edit` of a rewritten
 // commit revives it, divergent with what it became, whose evolog lists it),
 // and one of another change was split off (`jj split` of @ leaves @ on a new
-// change whose evolog lists the commit it split). The evolog is read only
-// when at isn't commit itself.
+// change whose evolog lists the commit it split). Nor is at a version of
+// commit when another visible copy of the change lists commit too: a copy made
+// from commit before commit was revived goes on listing it once a snapshot or
+// a save rewrites the revived one, and which of the two commit became can't be
+// told. The evolog is read only when at isn't commit itself, and the other
+// copies' only when it lists commit.
 func (s *Server) inLineage(ctx context.Context, at jj.RevIdentity, commit string) bool {
 	if at.CommitId == commit {
 		return true
 	}
+	if !s.lists(ctx, at, commit) {
+		return false
+	}
+	out, err := s.Runner.Run(ctx, jj.Identity(jj.ChangeCopiesRevset(at.ChangeId)))
+	if err != nil {
+		return false
+	}
+	for _, copy := range jj.ParseIdentities(string(out)) {
+		if copy.CommitId != at.CommitId && s.lists(ctx, copy, commit) {
+			return false
+		}
+	}
+	return true
+}
+
+// lists reports whether at's evolog holds commit as a version of at's change
+// that at replaced: hidden, and of at's change.
+func (s *Server) lists(ctx context.Context, at jj.RevIdentity, commit string) bool {
 	out, err := s.Runner.Run(ctx, jj.Lineage(at.CommitId))
 	if err != nil {
 		return false
