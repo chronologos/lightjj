@@ -828,7 +828,7 @@ func TestIntegrationMutation_HiddenRemoteTarget(t *testing.T) {
 		var resp map[string]string
 		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 		assert.Equal(t, codeHiddenRevision, resp["code"], path)
-		assert.Contains(t, resp["error"], old, path)
+		assert.Equal(t, "b@origin is at "+old+", a hidden commit (rewritten or abandoned), and jj would bring it back", resp["error"], path)
 	}
 	refused("/api/bookmark/set-to-remote")
 	// Track, once the local bookmark is gone.
@@ -851,6 +851,17 @@ func TestIntegrationMutation_HiddenRemoteTarget(t *testing.T) {
 	assert.Equal(t,
 		jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "k@origin", "-T", "commit_id"),
 		jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "k", "-T", "commit_id"))
+
+	// No such remote bookmark: set-to-remote has nothing to set to (404, where
+	// jj's own refusal was a 500), while track of a local bookmark the remote
+	// doesn't have yet is jj's "not created yet" tracking, and still goes.
+	jjExec("bookmark", "create", "n", "-r", "@")
+	w = apiPost(t, srv, "/api/bookmark/set-to-remote", bookmarkRemoteRequest{Name: "n", Remote: "origin"})
+	require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "there is no remote bookmark n@origin")
+	w = apiPost(t, srv, "/api/bookmark/track", bookmarkRemoteRequest{Name: "n", Remote: "origin"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Contains(t, jjExec("bookmark", "list", "--all-remotes", "--ignore-working-copy", "-T", `if(tracked, name ++ "@" ++ remote ++ "\n")`), "n@origin")
 }
 
 // git push --change creates a push bookmark on the revision it names, and on a
@@ -899,6 +910,72 @@ func TestIntegrationGitPush_HiddenChange(t *testing.T) {
 	assert.NotContains(t, w.Body.String(), `"error"`)
 	assert.Contains(t, bookmarks(), "push-"+cur.ChangeId+"@origin")
 	assert.Empty(t, strings.TrimSpace(jjExec("log", "--no-graph", "-r", "divergent()", "-T", "commit_id")))
+}
+
+// The app's own way to the hidden-commit refusal: it pushes a divergent row
+// by commit id (effectiveId), and @ is on that copy with an edit not yet
+// snapshotted. The commit id the log showed is @'s before the snapshot, which
+// the check's own snapshot hides, so the push is refused rather than putting
+// a push bookmark on that commit and bringing it back as a third copy
+// (jj 0.40, 0.48). With the log reloaded, the new commit id goes.
+func TestIntegrationGitPush_DivergentWorkingCopyEdited(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	remote := t.TempDir()
+	out, err := exec.Command("git", "init", "-q", "--bare", remote).CombinedOutput()
+	require.NoError(t, err, string(out))
+	jjExec("git", "remote", "add", "origin", remote)
+	writeFile(t, r.RepoDir, "a.txt", "a\n")
+	jjExec("describe", "-m", "c")
+	old := strings.TrimSpace(jjExec("log", "--no-graph", "-r", "@", "-T", "commit_id"))
+	jjExec("describe", "-m", "c2")
+	jjExec("edit", old) // revives it: two visible copies of one change, @ on the first
+	divergent := func() []string {
+		return strings.Fields(jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "divergent()", "-T", `commit_id ++ "\n"`))
+	}
+	require.Len(t, divergent(), 2)
+
+	srv := NewServer(r, r.RepoDir)
+	writeFile(t, r.RepoDir, "a.txt", "edited\n") // not snapshotted: the log reads with --ignore-working-copy
+	var wc jj.Commit
+	for _, row := range getLogRows(t, srv, "") {
+		if row.Commit.IsWorkingCopy {
+			wc = row.Commit
+		}
+	}
+	require.True(t, wc.Divergent, "@ is a divergent copy")
+	require.True(t, strings.HasPrefix(old, wc.CommitId), "the log shows @ before the snapshot")
+	bookmarks := func() string {
+		return jjExec("bookmark", "list", "--all-remotes", "--ignore-working-copy", "-T", `name ++ "@" ++ remote ++ "\n"`)
+	}
+	before := bookmarks()
+
+	w := apiPost(t, srv, "/api/git/push", gitFlagsRequest{Flags: []string{"--change", wc.CommitId, "--remote", "origin"}})
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	var resp map[string]string
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, codeHiddenRevision, resp["code"])
+	assert.Contains(t, resp["error"], wc.CommitId)
+	// Nothing pushed, and still two copies: the snapshot replaced @'s commit.
+	assert.Equal(t, before, bookmarks())
+	copies := divergent()
+	assert.Len(t, copies, 2)
+	assert.NotContains(t, copies, old)
+
+	// The log, reloaded, shows @'s new commit id, and that one goes.
+	var cur jj.Commit
+	for _, row := range getLogRows(t, srv, "") {
+		if row.Commit.IsWorkingCopy {
+			cur = row.Commit
+		}
+	}
+	require.NotEqual(t, wc.CommitId, cur.CommitId)
+	w = apiPost(t, srv, "/api/git/push", gitFlagsRequest{Flags: []string{"--change", cur.CommitId, "--remote", "origin"}})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.NotContains(t, w.Body.String(), `"error"`)
+	assert.Contains(t, bookmarks(), "push-"+cur.ChangeId+"@origin")
+	assert.Len(t, divergent(), 2)
 }
 
 func TestIntegrationRebase(t *testing.T) {
