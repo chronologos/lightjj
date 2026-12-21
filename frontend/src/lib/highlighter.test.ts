@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { highlightLines, markChanged, escapeHtml } from './highlighter'
 import { computeWordDiffs } from './word-diff'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { detectLanguage, ensureLegacyParsers } from './languages'
 
 describe('detectLanguage', () => {
@@ -234,10 +234,10 @@ describe('markChanged', () => {
       .toBe('a&lt;<span class="word-change">b&amp;</span>c')
   })
 
-  it('real lines: text unchanged, exactly the changed words marked, symbols intact', () => {
+  it('real lines: text unchanged, exactly the changed words marked, symbols intact', async () => {
     const word = fc.constantFrom('const', 'x', '=', '<div>', '"a&b"', 'foo()', '// c', '  ', '日本', '😀')
     const line = fc.array(word, { maxLength: 8 }).map(w => w.join(' '))
-    fc.assert(fc.property(line, line, (a, b) => {
+    await fc.assert(fc.property(line, line, (a, b) => {
       const lines = [{ type: 'remove' as const, content: '-' + a }, { type: 'add' as const, content: '+' + b }]
       const spans = computeWordDiffs({ header: '', oldStart: 1, newStart: 1, newCount: 1, lines })
       const hl = highlightLines([a, b], 'typescript')

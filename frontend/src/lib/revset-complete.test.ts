@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { applyCompletion, argKindAt, completeRevset, REVSET_FUNCTIONS, type RevsetSources } from './revset-complete'
 
 const SRC: RevsetSources = {
@@ -148,9 +148,9 @@ describe('completeRevset', () => {
     for (const f of REVSET_FUNCTIONS) expect(labels(`${f.name}|`), f.name).toContain(`${f.name}(${f.sig})`)
   })
 
-  it('never throws, and only ever replaces text around the caret', () => {
+  it('never throws, and only ever replaces text around the caret', async () => {
     const piece = fc.constantFrom('(', ')', '"', "'", '\\', ',', ':', '=', '..', '::', '@', '-', ' ', '[', '*', 'main', 'description', 'remote', 'é')
-    fc.assert(fc.property(fc.array(piece, { maxLength: 12 }), fc.nat(), fc.boolean(), (parts, n, explicit) => {
+    await fc.assert(fc.property(fc.array(piece, { maxLength: 12 }), fc.nat(), fc.boolean(), (parts, n, explicit) => {
       const text = parts.join('')
       const caret = text.length ? n % (text.length + 1) : 0
       const r = completeRevset(text, caret, SRC, explicit)

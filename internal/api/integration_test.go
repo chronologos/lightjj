@@ -253,6 +253,16 @@ func TestIntegrationMutation_UnmatchedPath(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.Equal(t, "M a.txt\n", tree("@"))
 
+	// One that matches nothing is named whole, escaped: jj prints it raw,
+	// across two lines.
+	w = apiPost(t, srv, "/api/restore", restoreRequest{Revision: "@", Files: []string{"a.txt", "x\nnone"}})
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	var resp map[string]string
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, `no file matches "x\nnone"; jj ran the command without it (undo reverts that)`, resp["error"])
+	jjExec("undo")
+	assert.Equal(t, "M a.txt\n", tree("@"))
+
 	// Squash warns about a deletion it moves (it looks only in what it takes
 	// from the source): that stays a success.
 	require.NoError(t, os.Remove(filepath.Join(r.RepoDir, "a.txt")))
@@ -261,6 +271,40 @@ func TestIntegrationMutation_UnmatchedPath(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.Contains(t, w.Body.String(), "No matching entries for paths: a.txt")
 	assert.NotContains(t, jjExec("file", "list", "-r", "@-"), "a.txt", "the deletion moved into the parent")
+}
+
+// A restore into a revision with no descendants prints jj's warning as its
+// last line, so a path that ends the list ends stderr too. A trailing space
+// is part of the path, and a path that is a space is still one that matches
+// nothing.
+func TestIntegrationMutation_UnmatchedPathEndsStderr(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct{ path, want string }{
+		{"z ", `no file matches "z "; jj ran the command without it (undo reverts that)`},
+		{" ", `no file matches " "; jj ran the command without it (undo reverts that)`},
+	} {
+		t.Run(fmt.Sprintf("%q", c.path), func(t *testing.T) {
+			r, jjExec := jjTestRepo(t)
+			t.Parallel()
+
+			writeFile(t, r.RepoDir, "a.txt", "a\n")
+			jjExec("commit", "-m", "base")
+			writeFile(t, r.RepoDir, "a.txt", "A\n")
+			jjExec("describe", "-m", "side")
+			side := jjExec("log", "--no-graph", "-r", "@", "-T", "change_id")
+			jjExec("new", "@-") // side is now a leaf beside @
+			srv := NewServer(r, "")
+			tree := func() string { return jjExec("diff", "--summary", "-r", side) }
+
+			w := apiPost(t, srv, "/api/restore", restoreRequest{Revision: side, Files: []string{"a.txt", c.path}})
+			require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+			var resp map[string]string
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+			assert.Equal(t, codePathsUnmatched, resp["code"])
+			assert.Equal(t, c.want, resp["error"])
+			assert.Empty(t, tree(), "jj restored a.txt")
+		})
+	}
 }
 
 func TestIntegrationLogWithRevset(t *testing.T) {
@@ -915,13 +959,18 @@ func TestIntegrationMutation_HiddenRemoteTarget(t *testing.T) {
 		jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "k@origin", "-T", "commit_id"),
 		jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "k", "-T", "commit_id"))
 
-	// No such remote bookmark: set-to-remote has nothing to set to (404, where
-	// jj's own refusal was a 500), while track of a local bookmark the remote
-	// doesn't have yet is jj's "not created yet" tracking, and still goes.
+	// No such remote bookmark: set-to-remote has nothing to set to (409
+	// no_remote_bookmark, where jj's own refusal was a 500), while track of a
+	// local bookmark the remote doesn't have yet is jj's "not created yet"
+	// tracking, and still goes.
 	jjExec("bookmark", "create", "n", "-r", "@")
 	w = apiPost(t, srv, "/api/bookmark/set-to-remote", bookmarkRemoteRequest{Name: "n", Remote: "origin"})
-	require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
-	assert.Contains(t, w.Body.String(), "there is no remote bookmark n@origin")
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	var refusal map[string]string
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &refusal))
+	assert.Equal(t, codeNoRemoteBookmark, refusal["code"])
+	assert.Equal(t, "there is no remote bookmark n@origin (fetch to see what origin has now)", refusal["error"])
+	assert.NotEmpty(t, w.Header().Get("X-JJ-Op-Id"))
 	w = apiPost(t, srv, "/api/bookmark/track", bookmarkRemoteRequest{Name: "n", Remote: "origin"})
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.Contains(t, jjExec("bookmark", "list", "--all-remotes", "--ignore-working-copy", "-T", `if(tracked, name ++ "@" ++ remote ++ "\n")`), "n@origin")

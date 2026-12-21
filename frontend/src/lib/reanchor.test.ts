@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { captureAnchor, refind, normalizeForMatch, type Anchor } from './reanchor'
 
 describe('captureAnchor', () => {
@@ -94,13 +94,16 @@ describe('refind', () => {
     })
   })
 
-  it('property: round-trip on unchanged text', () => {
-    fc.assert(
+  it('property: round-trip on unchanged text', async () => {
+    await fc.assert(
       fc.property(
         // Restrict to non-degenerate inputs: enough text, non-empty selection.
-        // Unicode-heavy strings exercise slice/indexOf consistency.
-        fc.string({ minLength: 60, maxLength: 400 }),
-        fc.nat(50),
+        // size: 'max' — fast-check's default size caps a string near
+        // minLength + 70 whatever maxLength says, so without it nothing past
+        // ~130 chars is ever generated. The selection can start anywhere in
+        // the text, so a long text puts it far from either end.
+        fc.string({ minLength: 60, maxLength: 400, size: 'max' }),
+        fc.nat(399),
         fc.integer({ min: 3, max: 30 }),
         (text, offset, len) => {
           const from = Math.min(offset, text.length - 1)
@@ -117,13 +120,13 @@ describe('refind', () => {
     )
   })
 
-  it('property: survives unrelated prefix insertion', () => {
-    fc.assert(
+  it('property: survives unrelated prefix insertion', async () => {
+    await fc.assert(
       fc.property(
-        fc.string({ minLength: 80, maxLength: 200 }),
+        fc.string({ minLength: 80, maxLength: 200, size: 'max' }),
         fc.nat(40),
         fc.integer({ min: 5, max: 20 }),
-        fc.string({ minLength: 1, maxLength: 50 }),
+        fc.string({ minLength: 1, maxLength: 50, size: 'max' }),
         (text, offset, len, inserted) => {
           const from = Math.min(offset + 20, text.length - len)
           const to = from + len

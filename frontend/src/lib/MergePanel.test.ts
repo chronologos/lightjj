@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest'
 import { render, fireEvent } from '@testing-library/svelte'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { EditorState, type Transaction, type TransactionSpec, type StateField } from '@codemirror/state'
 import { EditorView } from '@codemirror/view'
 import { undo, redo, undoDepth, redoDepth, isolateHistory } from '@codemirror/commands'
@@ -355,8 +355,8 @@ describe('center tracker (headless) — stateful fast-check: edits ⨉ takes ⨉
     fc.constant({ k: 'undo' as const }), fc.constant({ k: 'redo' as const }), fc.constant({ k: 'barrier' as const }),
   )
 
-  it('holds the tracker invariant, exact undo/redo, and take-all ownership across random interleavings', () => {
-    fc.assert(fc.property(lines, lines, fc.array(op, { maxLength: 14 }), (ours, theirs, ops) => {
+  it('holds the tracker invariant, exact undo/redo, and take-all ownership across random interleavings', async () => {
+    await fc.assert(fc.property(lines, lines, fc.array(op, { maxLength: 14 }), (ours, theirs, ops) => {
       const h = headless(ours, theirs)
       const n = h.blocks.length
       type Snap = { text: string; track: readonly CenterBlock[] }

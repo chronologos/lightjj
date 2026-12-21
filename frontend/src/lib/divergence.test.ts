@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { classify, refineRebaseKind, buildKeepPlan, bookmarksOffAbandoned, keepSteps, carriedOff, computeRefinedKind, findCrossColumnMerge, type DivergenceGroup, type RefinedKind } from './divergence'
 import type { DivergenceEntry } from './api'
 import { entry as e, group as g, groupEntries } from './divergence.fixtures'
@@ -1459,8 +1459,8 @@ describe('buildKeepPlan — property sweep (fast-check)', () => {
     bookmarksAtLevel: s.bookmarksAtLevel.map((lv, i) => ({ name: `bm${i}`, levelIdx: lv % s.levels })),
   }))
 
-  it('invariants 1-8 hold for all generated shapes × all keeperIdx', () => {
-    fc.assert(fc.property(shapeArb, fc.nat({ max: 3 }), (shape, kRaw) =>
+  it('invariants 1-8 hold for all generated shapes × all keeperIdx', async () => {
+    await fc.assert(fc.property(shapeArb, fc.nat({ max: 3 }), (shape, kRaw) =>
       checkKeepPlanInvariants(shape, kRaw % shape.cols)
     ), { numRuns: 200 })
   })

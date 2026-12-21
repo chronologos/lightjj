@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { detectEol, withEol } from './eol'
 import { applyHunks } from './hunk-apply'
 import { parseDiffContent } from './diff-parser'
@@ -12,8 +12,8 @@ describe('eol', () => {
     ['a\rb', 'mixed'], ['a\r\r\n', 'mixed'], ['a\r\nb\r', 'mixed'],
   ])('detectEol(%j) = %j', (text, eol) => expect(detectEol(text)).toBe(eol))
 
-  it('uniform text survives normalise → restore byte for byte', () => {
-    fc.assert(fc.property(fc.string({ unit: fc.constantFrom('a', '\r', '\n') }), (s) => {
+  it('uniform text survives normalise → restore byte for byte', async () => {
+    await fc.assert(fc.property(fc.string({ unit: fc.constantFrom('a', '\r', '\n') }), (s) => {
       const eol = detectEol(s)
       if (eol !== 'mixed') expect(withEol(s.replace(/\r\n/g, '\n'), eol)).toBe(s)
     }))
