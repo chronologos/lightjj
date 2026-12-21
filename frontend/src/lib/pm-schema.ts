@@ -8,7 +8,9 @@
 // Round-trip is normalized, not byte-identical: list markers become `-`,
 // emphasis becomes `*`, indented code becomes fenced, trailing whitespace
 // is stripped. The doc-mode import flow shows the normalization diff up
-// front so the rewrite is never a surprise.
+// front so the rewrite is never a surprise. What the document says must not
+// change: the notice promises it, and pm-schema.test.ts checks that a save
+// reads back as the same document.
 
 import { Schema, type Node, type NodeSpec, type MarkSpec, type Mark } from 'prosemirror-model'
 import { Lexer, type Token, type Tokens } from 'marked'
@@ -199,6 +201,17 @@ const marks: Record<string, MarkSpec> = {
       return ['a', { href: safe, title: m.attrs.title, rel: 'noopener noreferrer nofollow' }, 0]
     },
   },
+  // Inline HTML (`<span title="…">`, `<kbd>`, `<!-- … -->`), kept as the text
+  // it is so a save writes it back byte for byte: escaped like prose, a `_` or
+  // `*` in it grew a backslash on every save. Not inclusive, so text typed
+  // after a tag isn't raw too. Parsed back from its own span, so a copy and
+  // paste inside the editor keeps it (rendered as text, never as HTML: the
+  // span holds the source).
+  raw_html: {
+    inclusive: false,
+    parseDOM: [{ tag: 'span.pm-raw-html' }],
+    toDOM: () => ['span', { class: 'pm-raw-html' }, 0],
+  },
 }
 
 const SAFE_LINK_SCHEME = /^(?:https?:|mailto:|#|\.{0,2}\/)/i
@@ -208,6 +221,10 @@ export const docSchema = new Schema({ nodes, marks })
 // ─── Parse: marked tokens → PM doc ────────────────────────────────────────
 
 const s = docSchema
+
+// One footnote reference, or two side by side (`[^1][^2]` reads as a full
+// reference link when `[^2]: …` is a link definition to marked).
+const FOOTNOTE_REF = /^(?:\[\^[^\]\s]+\]){1,2}$/
 
 function inlineNodes(tokens: Token[] | undefined, activeMarks: readonly Mark[] = []): Node[] {
   const out: Node[] = []
@@ -241,6 +258,14 @@ function inlineNodes(tokens: Token[] | undefined, activeMarks: readonly Mark[] =
       }
       case 'link': {
         const t = tok as Tokens.Link
+        // `[^1]: Note.` is a valid link reference definition to marked (one
+        // word is a destination), so `[^1]` resolves as a reference link —
+        // which the serializer wrote inline, `[^1](Note.)`. It is a footnote
+        // reference (markdown-render's, GitHub's): keep it as text.
+        if (FOOTNOTE_REF.test(t.raw)) {
+          out.push(s.text(t.raw, activeMarks))
+          break
+        }
         const link = s.mark('link', { href: t.href, title: t.title ?? null })
         out.push(...inlineNodes(t.tokens, [...activeMarks, link]))
         break
@@ -250,15 +275,21 @@ function inlineNodes(tokens: Token[] | undefined, activeMarks: readonly Mark[] =
         break
       case 'image': {
         const t = tok as Tokens.Image
-        out.push(s.node('image', { src: t.href, alt: t.text ?? '', title: t.title ?? null }, [], activeMarks))
+        // marked's alt keeps backslash escapes other than \[ and \]; the
+        // serializer escapes the alt again, so `\*` grew a backslash per save.
+        const alt = (t.text ?? '').replace(/\\([!-/:-@[-`{-~])/g, '$1')
+        out.push(s.node('image', { src: t.href, alt, title: t.title ?? null }, [], activeMarks))
         break
       }
       case 'checkbox':
         // GFM task checkbox — captured as list_item attrs at the block level;
         // marked nests it inside the paragraph's inline tokens for loose lists.
         break
+      case 'html':
+        if (tok.raw) out.push(s.text(tok.raw, [...activeMarks, s.mark('raw_html')]))
+        break
       default:
-        // html, unknown inline: keep raw source so it round-trips
+        // unknown inline: keep raw source so it round-trips
         if (tok.raw) out.push(s.text(tok.raw, activeMarks))
     }
   }
@@ -284,7 +315,14 @@ function blockNodes(tokens: Token[]): Node[] {
         break
       case 'code': {
         const t = tok as Tokens.Code
-        const content = t.text ? [s.text(t.text)] : []
+        // marked keeps the last line's newline in an indented block that ends
+        // the file ("    a\n" → "a\n"); the serializer adds its own before
+        // the fence, so the block grew a blank line on every save.
+        // A fenced block whose last line is blank comes back with one newline
+        // more than its lines ("```\na\n\n```" → "a\n\n"), and an empty
+        // block wrote back with a blank line: both grew a line per save.
+        const text = t.codeBlockStyle === 'indented' ? t.text.replace(/\n+$/, '') : t.text.replace(/\n$/, '')
+        const content = text ? [s.text(text)] : []
         out.push(s.node('code_block', { lang: t.lang ?? '' }, content))
         break
       }
@@ -336,11 +374,57 @@ function blockNodes(tokens: Token[]): Node[] {
   return out
 }
 
+// YAML (`---`) or TOML (`+++`) front matter: the metadata block at the top of
+// a page that site generators (Jekyll, Hugo, Docusaurus, MkDocs) read and
+// markdown doesn't know. Lexed as markdown, `---` is a rule and the lines up to
+// the closing `---` a setext heading, which the serializer wrote back as
+// `## title: …`. Kept verbatim instead. A first line that is blank means a rule
+// followed by a paragraph, not front matter. The closing line is the opening
+// one's kind (a `---` inside a TOML string closes nothing). `+++` opens nothing
+// in markdown, so TOML needs no more. `---` is a rule, and taking a page that
+// opens with one for front matter hides what follows from the rest of the page
+// (a link definition, a fence): so every line must be shaped like YAML (a key,
+// which may hold colons, a comment, a list item, an indented or blank line, a
+// flow collection's closing bracket), the first that isn't blank or a comment a
+// key (front matter is a mapping), and no fence may open before the closing
+// `---`, where the match would end inside a code block. A block scalar's lines
+// (`key: |`, then lines indented further) are its text, fences included. Valid
+// YAML of another shape (a quoted string's continuation at the start of a
+// line) reads as markdown.
+const TOML_FRONT_MATTER = /^\uFEFF?\+\+\+[ \t]*\n(?![ \t]*\n)(?:[\s\S]*?\n)?\+\+\+[ \t]*(?:\n|$)/
+const YAML_FRONT_MATTER = /^\uFEFF?---[ \t]*\n(?![ \t]*\n)([\s\S]*?\n)?(?:---|\.\.\.)[ \t]*(?:\n|$)/
+const YAML_LINE = /^(?:[ \t]*$|[ \t]|#|-(?:[ \t]|$)|[\]}]|[^\s#].*?:(?:[ \t]|$))/
+const YAML_KEY = /^[ \t]*[^\s#-].*?:(?:[ \t]|$)/
+const FENCE_LINE = /^ {0,3}(?:`{3,}|~{3,})/
+const BLOCK_SCALAR = /(?::|^[ \t]*-)[ \t]+[|>][-+0-9]*[ \t]*(?:#.*)?$/
+
+function frontMatter(src: string): string | null {
+  const toml = TOML_FRONT_MATTER.exec(src)
+  if (toml) return toml[0]
+  const m = YAML_FRONT_MATTER.exec(src)
+  if (!m) return null
+  const lines = (m[1] ?? '').split('\n').slice(0, -1)
+  const first = lines.find((l) => !/^[ \t]*(?:#|$)/.test(l))
+  if (lines.length > 0 && !(first !== undefined && YAML_KEY.test(first))) return null
+  let scalar = -1 // the indent of the key whose block scalar the lines are in
+  for (const l of lines) {
+    const indent = /^[ \t]*/.exec(l)![0].length
+    if (scalar >= 0 && (indent > scalar || indent === l.length)) continue
+    scalar = BLOCK_SCALAR.test(l) && l[indent] !== '#' ? indent : -1
+    if (!YAML_LINE.test(l) || FENCE_LINE.test(l)) return null
+  }
+  return m[0]
+}
+
 export function parseMarkdown(md: string): Node {
+  // marked normalizes line endings itself; the front matter match needs them too.
+  const src = md.replace(/\r\n?/g, '\n')
+  const fm = frontMatter(src)
   // Use a fresh Lexer instance — markdown-render.ts configures the module-level
   // `marked` singleton with footnote/stamp extensions we don't want here.
-  const tokens = new Lexer({ gfm: true }).lex(md)
+  const tokens = new Lexer({ gfm: true }).lex(fm ? src.slice(fm.length) : src)
   const blocks = blockNodes(tokens)
+  if (fm) blocks.unshift(s.node('passthrough', { raw: fm }))
   if (blocks.length === 0) blocks.push(s.node('paragraph'))
   return s.node('doc', null, blocks)
 }
@@ -364,6 +448,7 @@ const MARK_DELIM: Record<string, (m: Mark, open: boolean, text: string) => strin
     return open ? ticks + pad : pad + ticks
   },
   link: (m, open) => (open ? '[' : `](${fmtHref(m.attrs.href)}${fmtTitle(m.attrs.title)})`),
+  raw_html: () => '',
 }
 
 // Wrap href in <...> if it contains chars that would terminate a bare
@@ -380,28 +465,78 @@ function fmtTitle(title: unknown): string {
 // Escape only what would actually change parse meaning. CommonMark: `*` can
 // flank anywhere; `_` only flanks at word boundaries (intraword `change_id` is
 // safe, `_word_` and `__dunder__` are not). `[` starts a link, `]` alone is
-// inert. `~~` (GFM strike) only when doubled.
+// inert — but ends a link's text early, so inside one it is escaped too. A
+// footnote reference `[^1]` (markdown-render's, and GitHub's) is left as it is
+// outside a link: escaped, it is no longer one. Not before `(` or a `[` other
+// than another footnote's, which would make it a link. `~~` (GFM strike) only
+// when doubled. `<` only before what would make it a tag, a comment or an
+// autolink, all of which a `>` must follow (gtAfter: one does, in the block's
+// later text). lineStarts false: the text is in a table cell, an ATX heading or an
+// image's alt, where no line can open a block.
 const WORD = /[A-Za-z0-9]/
-function escapeInline(text: string, atLineStart: boolean): string {
+const FOOTNOTE = /^\[\^[^\]\s]+\](?!\(|\[(?!\^))/
+function escapeInline(text: string, atLineStart: boolean, inLink = false, lineStarts = true, gtAfter = false): string {
   let t = ''
   for (let i = 0; i < text.length; i++) {
     const c = text[i]
-    if (c === '\\' || c === '`' || c === '*' || c === '[') {
+    if (c === '[' && !inLink && FOOTNOTE.test(text.slice(i))) {
+      t += c
+    } else if (c === '\\' || c === '`' || c === '*' || c === '[' || (c === ']' && inLink)) {
       t += '\\' + c
     } else if (c === '_') {
       const intraword = WORD.test(text[i - 1] ?? '') && WORD.test(text[i + 1] ?? '')
       t += intraword ? '_' : '\\_'
     } else if (c === '~' && text[i + 1] === '~') {
       t += '\\~'
+    } else if (c === '<' && /[A-Za-z/!?]/.test(text[i + 1] ?? '') && (gtAfter || text.includes('>', i + 1))) {
+      // Text, not a tag: `\<rev>` (or a typed `<rev>`) written bare is an
+      // HTML tag to the next reader, which GitHub drops with its word.
+      t += '\\<'
     } else {
       t += c
     }
   }
-  if (atLineStart) t = t.replace(/^([#>+-]|\d+[.)])(\s)/, '\\$1$2')
-  return t
+  // Every line of the text, not just the paragraph's first: a soft line break
+  // (or a hard break, see serializeInline) puts the next line at the start too.
+  if (!lineStarts) return t
+  return t.split('\n').map((ln, i) => (i > 0 || atLineStart ? escapeLineStart(ln) : ln)).join('\n')
 }
 
-function serializeInline(parent: Node): string {
+// A line that would open a block when the paragraph is read again: an ATX
+// heading, a block quote, a list item, a setext underline or thematic break, or
+// an HTML block, which `<!--` or `<div` opens with no `>` to follow (`*`, `_`,
+// `` ` `` and `~~` are escaped wherever they are). The escape goes on
+// punctuation — `\1.` is not an escape, it is a literal backslash.
+function escapeLineStart(line: string): string {
+  const [, indent, rest] = /^( {0,3})([\s\S]*)$/.exec(line)!
+  if (/^(?:#{1,6}(?:[ \t]|$)|>|[-+](?:[ \t]|$)|(?:=+|-+)[ \t]*$|<[A-Za-z/!?])/.test(rest)) return indent + '\\' + rest
+  const ordered = /^\d{1,9}(?=[.)](?:[ \t]|$))/.exec(rest)
+  if (ordered) return indent + ordered[0] + '\\' + rest.slice(ordered[0].length)
+  return line
+}
+
+// Inline HTML that opens an HTML block at the start of a line, even one inside
+// a paragraph: CommonMark's kinds 1 to 6 (marked's list of block tags adds meta).
+// Indented four spaces, such a line goes on with the paragraph instead (an
+// indented code block can't interrupt one), and the indent is dropped on read.
+const HTML_BLOCK_START = new RegExp(
+  '^<(?:(?:script|pre|style|textarea)(?:[\\s>]|$)|!--|\\?|![A-Za-z]|!\\[CDATA\\[|/?(?:' +
+    'address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|' +
+    'fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|' +
+    'menuitem|meta|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|' +
+    'tr|track|ul)(?:[\\s>]|/>|$))',
+  'i',
+)
+
+// gtAfter: a `>` is written after the image (see serializeInline); the alt's
+// `<` also sees its own destination's and title's. lineStarts: the alt can
+// span lines of a paragraph, whose starts it then escapes as text's.
+function imageMarkdown(a: Node['attrs'], gtAfter = false, lineStarts = false): string {
+  const dest = `(${fmtHref(a.src)}${fmtTitle(a.title)})`
+  return `![${escapeInline(a.alt ?? '', false, true, lineStarts, gtAfter || dest.includes('>'))}]${dest}`
+}
+
+function serializeInline(parent: Node, lineStarts = true): string {
   let out = ''
   let active: readonly Mark[] = []
   // close-side delimiter per active mark — computed at open time so the code
@@ -417,36 +552,108 @@ function serializeInline(parent: Node): string {
   const guardBang = () => {
     if (out.endsWith('!') && !out.endsWith('\\!')) out = out.slice(0, -1) + '\\!'
   }
+  // How many siblings after index i also carry m (its copy-th copy: a mark can
+  // be there twice): the further a mark runs, the further out it opens, so
+  // `[**a** b](u)` stays one link and `[*_a_ b*](u)`'s inner em opens inside it.
+  const copies = (marks: readonly Mark[], m: Mark) => marks.filter((x) => x.eq(m)).length
+  const reach = (m: Mark, i: number, copy: number) => {
+    let j = i + 1
+    while (j < parent.childCount && copies(parent.child(j).marks, m) > copy) j++
+    return j - i
+  }
+  // Whether what is written after the child at index i's text holds a `>`
+  // (later text, an image, a link's destination or title, its own link's
+  // included): without one, no `<` before it can open a tag, a comment or an
+  // autolink.
+  const linkCloses = (c: Node) => c.marks.map((m) => (m.type.name === 'link' ? MARK_DELIM.link(m, false, '') : '')).join('')
+  const gtAfter: boolean[] = []
+  for (let i = parent.childCount - 1, seen = false; i >= 0; i--) {
+    const c = parent.child(i)
+    const closes = linkCloses(c).includes('>')
+    gtAfter[i] = seen || closes
+    seen ||= closes || (c.type.name === 'image' ? imageMarkdown(c.attrs) : c.text ?? '').includes('>')
+  }
+  // next's marks besides the first n active ones, each of which must match one
+  // of them: a mark can be there twice (`*_a_*` is an em in an em), and each
+  // copy is a delimiter of its own. null when one doesn't match.
+  const besides = (next: readonly Mark[], n: number): Mark[] | null => {
+    const left = [...next]
+    for (let i = 0; i < n; i++) {
+      const j = left.findIndex((m) => m.eq(active[i]))
+      if (j < 0) return null
+      left.splice(j, 1)
+    }
+    return left
+  }
+  // Code and inline HTML are written as they are: a mark opened inside them
+  // would be read as their text, or (HTML has no delimiter) nest inside it and
+  // be closed and reopened where it ends. So they open innermost.
+  const isVerbatim = (m: Mark) => m.type.name === 'code' || m.type.name === 'raw_html'
+  // The active marks the next content keeps, outermost first, whatever their
+  // order in the schema: a link stays open around an em or a code span in its
+  // text (closed and reopened, `[a *b*](u)` was three links). Code and inline
+  // HTML hold no markup and a code span no line break, so they close before
+  // either.
+  const kept = (next: readonly Mark[], lineBreak: boolean) => {
+    let keep = 0
+    while (keep < active.length && besides(next, keep + 1)) keep++
+    const v = active.findIndex(isVerbatim)
+    if (v < 0 || v >= keep) return keep
+    return besides(next, keep)!.length > 0 || lineBreak ? v : keep
+  }
   parent.forEach((child, _offset, index) => {
     if (child.type.name === 'hard_break') {
-      close(0)
+      const next = index + 1 < parent.childCount ? parent.child(index + 1).marks : []
+      close(kept(next, true))
       out += '\\\n'
       return
     }
     const marks = child.marks
-    // Find common prefix with active marks
-    let keep = 0
-    while (keep < active.length && keep < marks.length && active[keep].eq(marks[keep])) keep++
-    close(keep)
-    for (let i = keep; i < marks.length; i++) {
-      const m = marks[i]
+    close(kept(marks, false))
+    const opening = besides(marks, active.length)!
+      .map((m, order, all) => {
+        const copy = copies(active, m) + copies(all.slice(0, order), m)
+        return { m, order, copy, r: isVerbatim(m) ? -1 : reach(m, index, copy) }
+      })
+      .sort((a, b) => b.r - a.r || a.order - b.order)
+    for (const { m, copy, r } of opening) {
       if (m.type.name === 'link') guardBang()
-      out += MARK_DELIM[m.type.name](m, true, child.text ?? '')
-      closeDelim.push(MARK_DELIM[m.type.name](m, false, child.text ?? ''))
+      let open = MARK_DELIM[m.type.name](m, true, child.text ?? '')
+      let shut = MARK_DELIM[m.type.name](m, false, child.text ?? '')
+      // Emphasis inside emphasis of its own kind (`*_a_*`) takes the other
+      // delimiter: two `*` side by side read as one run, bold. `_` can't open
+      // after a letter or digit, nor close before one (the outer mark going on
+      // into the text after it), where the `*` stays.
+      const outer = active.findLastIndex((a) => a.type === m.type)
+      const after = parent.maybeChild(index + r)
+      const glued = !!after?.isText && copies(after.marks, m) >= copy && WORD.test(after.text![0])
+      if ((m.type.name === 'em' || m.type.name === 'strong') && outer >= 0 && closeDelim[outer][0] === '*' && !WORD.test(out.slice(-1)) && !glued) {
+        open = shut = open.replace(/\*/g, '_')
+      }
+      out += open
+      closeDelim.push(shut)
       active = [...active, m]
     }
     if (child.type.name === 'image') {
-      const a = child.attrs
       guardBang()
-      out += `![${escapeInline(a.alt ?? '', false)}](${fmtHref(a.src)}${fmtTitle(a.title)})`
+      out += imageMarkdown(child.attrs, gtAfter[index], lineStarts)
       return
     }
-    const isCode = marks.some((m) => m.type.name === 'code')
+    const raw = marks.some((m) => m.type.name === 'raw_html')
+    const verbatim = raw || marks.some((m) => m.type.name === 'code')
+    const inLink = marks.some((m) => m.type.name === 'link')
     const text = child.text ?? ''
-    out += isCode ? text : escapeInline(text, index === 0 && out === '')
+    // Inline HTML starting a line after a break, where it would open an HTML
+    // block: indented, it goes on with the paragraph (HTML_BLOCK_START).
+    if (raw && lineStarts && out.endsWith('\n') && HTML_BLOCK_START.test(text)) out += '    '
+    // At the start of the block, or of a line after a hard break.
+    out += verbatim ? text : escapeInline(text, out === '' || out.endsWith('\n'), inLink, lineStarts, gtAfter[index])
   })
   close(0)
-  return out
+  // Hard breaks ending a block (Shift+Enter last, with or without spaces after)
+  // break nothing: written, they leave a literal backslash, which the next save
+  // doubles, or a blank line that ends a setext heading early.
+  return out.replace(/(?:\\\n[ \t]*)+$/, '')
 }
 
 function prefixLines(text: string, first: string, rest: string): string {
@@ -454,12 +661,28 @@ function prefixLines(text: string, first: string, rest: string): string {
   return lines.map((ln, i) => (i === 0 ? first : rest) + ln).join('\n')
 }
 
-function serializeBlock(node: Node): string {
+// alt: the block directly follows a list of its own kind. Two such lists are
+// two lists only while their markers differ (`-` then `*`, `.` then `)`);
+// written the same, they read back as one.
+function serializeBlock(node: Node, alt = false): string {
   switch (node.type.name) {
     case 'paragraph':
       return serializeInline(node)
-    case 'heading':
-      return '#'.repeat(node.attrs.level) + ' ' + serializeInline(node)
+    case 'heading': {
+      const level = node.attrs.level as number
+      const flat = serializeInline(node, false)
+      // A setext heading can span lines; an ATX one ends at its line, so the
+      // rest would become a paragraph. Levels 1–2 keep setext form, whose
+      // lines are read as a paragraph's, unless a line is blank (it would end
+      // the heading); deeper ones (only an edit puts a newline there) join the
+      // lines.
+      if (flat.includes('\n') && level <= 2 && !/^[ \t]*$/m.test(flat)) {
+        return serializeInline(node) + '\n' + (level === 1 ? '===' : '---')
+      }
+      // A trailing run of `#` after a space is the optional closing sequence
+      // that a re-read strips from the text: escape it.
+      return '#'.repeat(level) + ' ' + flat.replace(/\\?\n/g, ' ').replace(/^[ \t]+|[ \t]+$/g, '').replace(/(^|[ \t])(#+)$/, '$1\\$2')
+    }
     case 'blockquote': {
       const inner = serializeBlocks(node)
       return prefixLines(inner, '> ', '> ')
@@ -470,7 +693,7 @@ function serializeBlock(node: Node): string {
       const re = /^`{3,}/gm
       let mt: RegExpExecArray | null
       while ((mt = re.exec(text))) if (mt[0].length >= fence.length) fence = '`'.repeat(mt[0].length + 1)
-      return `${fence}${node.attrs.lang ?? ''}\n${text}\n${fence}`
+      return text ? `${fence}${node.attrs.lang ?? ''}\n${text}\n${fence}` : `${fence}${node.attrs.lang ?? ''}\n${fence}`
     }
     case 'horizontal_rule':
       return '---'
@@ -481,8 +704,9 @@ function serializeBlock(node: Node): string {
         const cells: string[] = []
         row.forEach((cell, _co, ci) => {
           // GFM cells can't contain `|` unescaped; serializeInline doesn't
-          // know it's in a table, so post-escape.
-          cells.push(serializeInline(cell).replace(/\|/g, '\\|'))
+          // know it's in a table, so post-escape. A row is one line: a hard
+          // break is written as `<br>` (it split the row in two).
+          cells.push(serializeInline(cell, false).replace(/\\\n/g, '<br>').replace(/\n/g, ' ').replace(/\|/g, '\\|'))
           if (ri === 0) align.push(cell.attrs.align)
         })
         rows.push(cells)
@@ -500,10 +724,9 @@ function serializeBlock(node: Node): string {
       const tight = node.attrs.tight !== false
       const parts: string[] = []
       node.forEach((item, _off, i) => {
-        const marker =
-          (ordered ? `${start + i}. ` : '- ') +
-          (item.attrs.task ? (item.attrs.checked ? '[x] ' : '[ ] ') : '')
-        const indent = ' '.repeat(ordered ? `${start + i}. `.length : 2)
+        const bullet = ordered ? `${start + i}${alt ? ')' : '.'} ` : alt ? '* ' : '- '
+        const marker = bullet + (item.attrs.task ? (item.attrs.checked ? '[x] ' : '[ ] ') : '')
+        const indent = ' '.repeat(bullet.length)
         const inner = serializeBlocks(item, tight ? '\n' : '\n\n')
         parts.push(prefixLines(inner, marker, indent))
       })
@@ -518,7 +741,14 @@ function serializeBlock(node: Node): string {
 
 function serializeBlocks(parent: Node, sep = '\n\n'): string {
   const parts: string[] = []
-  parent.forEach((child) => parts.push(serializeBlock(child)))
+  let prev: Node | null = null
+  let alt = false
+  parent.forEach((child) => {
+    const list = child.type.name === 'bullet_list' || child.type.name === 'ordered_list'
+    alt = list && prev?.type === child.type ? !alt : false
+    parts.push(serializeBlock(child, alt))
+    prev = child
+  })
   return parts.join(sep)
 }
 
