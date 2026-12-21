@@ -253,6 +253,16 @@ func TestIntegrationMutation_UnmatchedPath(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.Equal(t, "M a.txt\n", tree("@"))
 
+	// One that matches nothing is named whole, escaped: jj prints it raw,
+	// across two lines.
+	w = apiPost(t, srv, "/api/restore", restoreRequest{Revision: "@", Files: []string{"a.txt", "x\nnone"}})
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	var resp map[string]string
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, `no file matches "x\nnone"; jj ran the command without it (undo reverts that)`, resp["error"])
+	jjExec("undo")
+	assert.Equal(t, "M a.txt\n", tree("@"))
+
 	// Squash warns about a deletion it moves (it looks only in what it takes
 	// from the source): that stays a success.
 	require.NoError(t, os.Remove(filepath.Join(r.RepoDir, "a.txt")))

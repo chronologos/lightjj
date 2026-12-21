@@ -272,6 +272,17 @@ const shapes: Shape[] = [
     after: { d: null, 'd/g.txt': 'new\n', 'f.txt': both }, pick: f0, first: { 'f.txt': firstEdit, d: `[120000] → ${outsideDir}` } },
   { name: 'a file turned into a directory, left out', before: { d: 'a file\n', 'f.txt': base },
     after: { d: null, 'd/g.txt': 'new\n', 'f.txt': both }, pick: f0, first: { 'f.txt': firstEdit, d: 'a file\n' } },
+  // The new directory holds a subdirectory, which the deletes must remove too.
+  { name: 'a symlink turned into a directory with a subdirectory, left out', before: { d: { link: outsideDir }, 'f.txt': base },
+    after: { d: null, 'd/a/b.txt': 'new\n', 'd/c.txt': 'new\n', 'f.txt': both }, pick: f0,
+    first: { 'f.txt': firstEdit, d: `[120000] → ${outsideDir}` } },
+  { name: 'a file turned into a directory with a subdirectory, left out', before: { d: 'a file\n', 'f.txt': base },
+    after: { d: null, 'd/a/b.txt': 'new\n', 'f.txt': both }, pick: f0, first: { 'f.txt': firstEdit, d: 'a file\n' } },
+  // Leaving the file out but keeping a file of the subdirectory is a selection
+  // no tree can hold (d a file, and d/a/b.txt beneath it): refused.
+  { name: 'a file turned into a directory with a subdirectory, a file beneath kept', before: { d: 'a file\n', 'f.txt': base },
+    after: { d: null, 'd/a/b.txt': 'new\n', 'd/a/c.txt': 'new\n', 'f.txt': both }, pick: (p, i) => f0(p, i) || p === 'd/a/b.txt',
+    refused: /directory not empty/ },
   { name: 'a directory turned into a symlink, left out', before: { 'd/g.txt': 'old\n', 'f.txt': base },
     after: { 'd/g.txt': null, d: { link: outsideDir }, 'f.txt': both }, pick: f0, first: { 'f.txt': firstEdit, 'd/g.txt': 'old\n' } },
   // Keeping the link but leaving out a deletion beneath it is a selection no
