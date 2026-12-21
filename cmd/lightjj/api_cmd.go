@@ -437,7 +437,9 @@ exit codes:
   4  HTTP 4xx: the request was wrong, don't retry; except 409 server_restarted:
      lightjj restarted since the session file was read and nothing ran, so
      run the command again
-  5  HTTP 5xx, or a streamed command whose last line reports an error
+  5  HTTP 5xx, or a streamed command whose last line reports an error;
+     a 503 shutting_down means lightjj is exiting once the commands
+     already running finish, and this one didn't run
 `
 
 // runAPISubcommand implements `lightjj api`. Returns an exit code per the
@@ -607,8 +609,10 @@ func runAPISubcommand(args []string) int {
 }
 
 // lastLine keeps the last non-empty line written to it, whole: a stream's
-// final frame carries the command's entire output when it fails, so no size
-// short of that is safe to cut it at.
+// final frame repeats the end of the command's output (up to 1 MiB of it, and
+// its last line whole: doneOutputMax in internal/api), escaped, so it can be
+// longer than any {"line":…} frame and no size short of that is safe to cut
+// it at.
 type lastLine struct{ cur, last []byte }
 
 func (l *lastLine) Write(p []byte) (int, error) {

@@ -5,10 +5,12 @@ import { ApiError } from './api-error'
 
 vi.mock('./api', async (orig) => {
   const actual = await orig<typeof import('./api')>()
-  return { ...actual, api: { ...actual.api, conflicts: vi.fn(), fileShow: vi.fn(), fileWrite: vi.fn(), mergeResolve: vi.fn(), edit: vi.fn() } }
+  return { ...actual, api: { ...actual.api, conflicts: vi.fn(), fileShow: vi.fn(), fileWrite: vi.fn(), mergeResolve: vi.fn(), resolveSide: vi.fn(), edit: vi.fn() } }
 })
 vi.mock('./conflict-extract', () => ({
-  reconstructSides: vi.fn((c: string) => c.startsWith('UNSUPPORTED') ? null : { base: 'b', ours: 'o', theirs: 't', oursRef: null, theirsRef: null }),
+  reconstructSides: vi.fn((c: string) => c.startsWith('UNSUPPORTED') ? null
+    : c === 'THEIRS_DELETED' ? { base: 'b', ours: 'o', theirs: '', oursRef: null, theirsRef: null }
+    : { base: 'b', ours: 'o', theirs: 't', oursRef: null, theirsRef: null }),
 }))
 
 const mockApi = vi.mocked(api)
@@ -50,6 +52,7 @@ beforeEach(() => {
   mockApi.fileShow.mockReset().mockResolvedValue({ content: 'ok' })
   mockApi.fileWrite.mockReset().mockResolvedValue({ output: '' })
   mockApi.mergeResolve.mockReset().mockResolvedValue({ output: '', warnings: '' })
+  mockApi.resolveSide.mockReset().mockResolvedValue({ output: '', warnings: '' })
   mockApi.edit.mockReset().mockResolvedValue({ output: '', warnings: '' })
 })
 
@@ -157,6 +160,32 @@ describe('selectFile()', () => {
 })
 
 describe('save()', () => {
+  it('an empty result taking the side that deleted the file: jj resolve :theirs, not a zero-byte write', async () => {
+    // The panel can't tell deleted from emptied (jj materializes both as no
+    // lines); jj's :theirs keeps the file as that side has it.
+    mockApi.fileShow.mockResolvedValueOnce({ content: 'THEIRS_DELETED' })
+    mockApi.resolveSide.mockResolvedValueOnce({ output: '', commit_id: 'c2' })
+    const mc = createMergeController(deps)
+    mc.selectFile(item('a.go'))  // @ (wcChangeId 'zzz')
+    await flush()
+    expect(await mc.save('')).toBe(true)
+    expect(mockApi.resolveSide).toHaveBeenCalledWith('zzz', 'a.go', 'theirs', { baseCommitId: 'c_a.go' }, undefined)
+    expect(mockApi.fileWrite).not.toHaveBeenCalled()
+    expect(mc.resolved.has('c_a.go:a.go')).toBe(true)
+    // The next Save is based on the commit the resolve produced.
+    await mc.save('o')
+    expect(mockApi.fileWrite).toHaveBeenCalledWith('a.go', 'o', { expectChangeId: 'zzz', baseCommitId: 'c2' })
+  })
+
+  it('an empty result where neither side is empty is written as typed', async () => {
+    const mc = createMergeController(deps)
+    mc.selectFile(item('a.go'))
+    await flush()
+    await mc.save('')
+    expect(mockApi.fileWrite).toHaveBeenCalledWith('a.go', '', { expectChangeId: 'zzz', baseCommitId: 'c_a.go' })
+    expect(mockApi.resolveSide).not.toHaveBeenCalled()
+  })
+
   it('@ branch (change_id matches wc) → fileWrite', async () => {
     // bug_040: gates on change_id, not commit_id (fileWrite snapshots @).
     const mc = createMergeController(deps)

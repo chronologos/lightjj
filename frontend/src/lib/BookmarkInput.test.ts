@@ -253,6 +253,24 @@ describe('BookmarkInput', () => {
       const calledWith = onsave.mock.calls[0][0]
       expect(calledWith).toBe('feature')
     })
+    it('clicking a row picks that row, even while another is arrow-highlighted', async () => {
+      // A click writes `value`, which re-ranks the list: `domain` fuzzy-matches
+      // `main` and sorts first in jj's alphabetical order. Going through the
+      // highlight (index 0) used to set `domain` instead of the clicked `main`.
+      const onsave = vi.fn()
+      mockBookmarks.mockResolvedValue([makeBookmark('domain'), makeBookmark('feat'), makeBookmark('main')])
+      const { container } = render(BookmarkInput, { props: defaultProps({ onsave }) })
+      const input = container.querySelector('.bm-set-input') as HTMLInputElement
+      await waitFor(() => expect(container.querySelectorAll('.bm-set-suggestion').length).toBe(3))
+      const rows = () => [...container.querySelectorAll('.bm-set-suggestion')] as HTMLElement[]
+      expect(rows()[0].textContent).toContain('main') // trunk name first
+      await fireEvent.keyDown(input, { key: 'ArrowDown' })
+      expect(rows()[0].classList.contains('active')).toBe(true)
+
+      await fireEvent.mouseDown(rows()[0])
+      expect(onsave).toHaveBeenCalledTimes(1)
+      expect(onsave).toHaveBeenCalledWith('main')
+    })
   })
 
   describe('empty-input defaults', () => {

@@ -37,6 +37,11 @@ export function remoteBookmarkRevset(name: string, remote: string): string {
 // remote name, not bookmark name pattern; exact: because the pattern is a glob
 // by default. Returns '' if no remotes are visible.
 //
+// `base` is the log the eyes ADD to — the user's revsets.log (App passes
+// /api/info's log_revset). Without it the remote bookmarks would replace the
+// log: the working copy and every local stack dropped out of the graph the
+// moment an eye was turned on.
+//
 // Returns null if a hidden-list is set but bookmarks is empty — per-bookmark
 // enumeration needs the bookmark list to know what's NOT hidden. Without it,
 // the output is indeterminate (not the same as '' = genuinely nothing visible).
@@ -44,7 +49,7 @@ export function remoteBookmarkRevset(name: string, remote: string): string {
 // user toggle.
 //
 // Per-bookmark enumeration uses remoteBookmarkRevset, not a symbol (see there).
-export function buildVisibilityRevset(vis: RemoteVisibility, bookmarks: Bookmark[]): string | null {
+export function buildVisibilityRevset(vis: RemoteVisibility, bookmarks: Bookmark[], base = ''): string | null {
   const parts: string[] = []
   for (const [remote, entry] of Object.entries(vis)) {
     if (!entry.visible) continue
@@ -62,7 +67,8 @@ export function buildVisibilityRevset(vis: RemoteVisibility, bookmarks: Bookmark
     }
   }
   if (parts.length === 0) return ''
-  return `ancestors(${parts.join(' | ')}, 2)`
+  const remote = `ancestors(${parts.join(' | ')}, 2)`
+  return base ? `(${base}) | ${remote}` : remote
 }
 
 /** Sync-effect decision logic, extracted for table-driven testing.

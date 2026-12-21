@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1383,17 +1384,19 @@ func TestHandleBookmarkAdvance_Validation(t *testing.T) {
 }
 
 func TestHandleBookmarkForget(t *testing.T) {
-	runner := testutil.NewMockRunner(t)
-	runner.Expect(jj.BookmarkForget("feature")).SetOutput([]byte(""))
-	defer runner.Verify()
+	for _, include := range []bool{false, true} {
+		runner := testutil.NewMockRunner(t)
+		runner.Expect(jj.BookmarkForget("feature", include)).SetOutput([]byte(""))
 
-	srv := newTestServer(runner)
-	body, _ := json.Marshal(bookmarkNameRequest{Name: "feature"})
-	req := jsonPost("/api/bookmark/forget", body)
-	w := httptest.NewRecorder()
-	srv.Mux.ServeHTTP(w, req)
+		srv := newTestServer(runner)
+		body, _ := json.Marshal(bookmarkForgetRequest{Name: "feature", IncludeRemotes: include})
+		req := jsonPost("/api/bookmark/forget", body)
+		w := httptest.NewRecorder()
+		srv.Mux.ServeHTTP(w, req)
 
-	assert.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, http.StatusOK, w.Code)
+		runner.Verify()
+	}
 }
 
 // --- Error path tests ---
@@ -2723,7 +2726,7 @@ func TestHandleWorkspaces_RunnerError(t *testing.T) {
 func TestHandleSplit(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
 	expectVisible(runner, "abc")
-	runner.Expect(jj.Split("abc", []string{"src/main.go", "README.md"}, false)).SetOutput([]byte(""))
+	runner.Expect(jj.Split("abc", []string{"src/main.go", "README.md"}, false, "")).SetOutput([]byte(""))
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -2738,11 +2741,11 @@ func TestHandleSplit(t *testing.T) {
 func TestHandleSplit_Parallel(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
 	expectVisible(runner, "abc")
-	runner.Expect(jj.Split("abc", []string{"src/main.go"}, true)).SetOutput([]byte(""))
+	runner.Expect(jj.Split("abc", []string{"src/main.go"}, true, "feat: x")).SetOutput([]byte(""))
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
-	body, _ := json.Marshal(splitRequest{Revision: "abc", Files: []string{"src/main.go"}, Parallel: true})
+	body, _ := json.Marshal(splitRequest{Revision: "abc", Files: []string{"src/main.go"}, Parallel: true, Description: "feat: x"})
 	req := jsonPost("/api/split", body)
 	w := httptest.NewRecorder()
 	srv.Mux.ServeHTTP(w, req)
@@ -2753,7 +2756,7 @@ func TestHandleSplit_Parallel(t *testing.T) {
 func TestHandleSplit_RunnerError(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
 	expectVisible(runner, "abc")
-	runner.Expect(jj.Split("abc", []string{"file.go"}, false)).SetError(errors.New("split failed"))
+	runner.Expect(jj.Split("abc", []string{"file.go"}, false, "")).SetError(errors.New("split failed"))
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -2904,8 +2907,51 @@ func TestHandleMergeResolve_SSHMode501(t *testing.T) {
 	defer runner.Verify()
 	srv := newTestServer(runner)
 	w := httptest.NewRecorder()
-	srv.Mux.ServeHTTP(w, jsonPost("/api/merge-resolve", []byte(`garbage`)))
+	srv.Mux.ServeHTTP(w, jsonPost("/api/merge-resolve", []byte(`{"revision":"abc","path":"f.go","content":"x"}`)))
 	assert.Equal(t, http.StatusNotImplemented, w.Code)
+}
+
+// side: jj's own :ours/:theirs, which deletes the file where that side deleted
+// it (an empty result can't say whether the side deleted or emptied it). No
+// tempfile, so SSH mode runs it too.
+func TestHandleMergeResolve_Side(t *testing.T) {
+	for _, local := range []bool{true, false} {
+		t.Run(fmt.Sprintf("local=%v", local), func(t *testing.T) {
+			runner := testutil.NewMockRunner(t)
+			runner.Allow(jj.CurrentOpId()).SetOutput([]byte("op2"))
+			runner.Expect(jj.DebugSnapshot()).SetOutput(nil)
+			runner.Expect(jj.Identity("abc")).SetOutput([]byte(`{"commit_id":"c1","change_id":"abc","hidden":false}`))
+			runner.Expect([]string{"resolve", "--tool", ":theirs", "-r", "abc", `root-file:"d.txt"`}).SetOutput(nil)
+			runner.Expect(jj.SnapshotIdentity("abc")).SetOutput([]byte(`{"commit_id":"c2","change_id":"abc","hidden":false}`))
+			defer runner.Verify()
+			srv := newTestServer(runner)
+			if local {
+				srv.RepoDir = "/some/repo"
+				srv.SelfBinary = "/opt/lightjj"
+			}
+			body, _ := json.Marshal(mergeResolveRequest{Revision: "abc", Path: "d.txt", Side: "theirs", BaseCommitId: "c1"})
+			w := httptest.NewRecorder()
+			srv.Mux.ServeHTTP(w, jsonPost("/api/merge-resolve", body))
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			var resp map[string]string
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+			assert.Equal(t, "c2", resp["commit_id"])
+		})
+	}
+	for name, body := range map[string]string{
+		"unknown side":      `{"revision":"abc","path":"f.go","side":"base"}`,
+		"side with content": `{"revision":"abc","path":"f.go","side":"ours","content":"x"}`,
+		"side, no revision": `{"path":"f.go","side":"ours"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			runner := testutil.NewMockRunner(t)
+			defer runner.Verify() // nothing runs
+			srv := newTestServer(runner)
+			w := httptest.NewRecorder()
+			srv.Mux.ServeHTTP(w, jsonPost("/api/merge-resolve", []byte(body)))
+			assert.Equal(t, http.StatusBadRequest, w.Code)
+		})
+	}
 }
 
 func TestHandleMergeResolve_Validation(t *testing.T) {
@@ -3590,6 +3636,116 @@ func TestHandleRunAlias_RunnerError(t *testing.T) {
 	assert.Equal(t, "Error: no remote configured", done["error"])
 }
 
+// A long stream's done frame repeats only the end of its output (every line
+// already went out in a frame of its own), so neither the server nor a client
+// holds the whole output to read it: jj's error, at the end, is kept, and so
+// is an early warning, which the frame must still report.
+func TestStreamMutation_DoneFrameBounded(t *testing.T) {
+	var big strings.Builder
+	big.WriteString("Warning: early\n")
+	for i := 0; big.Len() < 3*doneOutputMax; i++ {
+		fmt.Fprintf(&big, "line %d %s\n", i, strings.Repeat("x", 100))
+	}
+	for _, tc := range []struct {
+		name, last string
+		err        error
+		field      string
+	}{
+		{"failed", "Error: boom", errors.New("exit status 1"), "error"},
+		{"succeeded with a warning", "Done.", nil, "warnings"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := testutil.NewMockRunner(t)
+			runner.Expect(jj.ConfigListAliases()).SetOutput([]byte(`{"key":"aliases.noisy","value":["util","exec"]}` + "\n"))
+			runner.Expect([]string{"noisy"}).SetOutput([]byte(big.String() + tc.last + "\n")).SetError(tc.err)
+			defer runner.Verify()
+			srv := newTestServer(runner)
+			body, _ := json.Marshal(runAliasRequest{Name: "noisy"})
+			w := httptest.NewRecorder()
+			srv.Mux.ServeHTTP(w, jsonPost("/api/alias", body))
+			require.Equal(t, http.StatusOK, w.Code)
+
+			out := strings.TrimRight(w.Body.String(), "\n")
+			frame := out[strings.LastIndexByte(out, '\n')+1:]
+			assert.Less(t, len(frame), doneOutputMax+doneOutputMax/50, "of a %d-byte output", big.Len())
+			var done map[string]any
+			require.NoError(t, json.Unmarshal([]byte(frame), &done))
+			assert.Equal(t, true, done["done"])
+			text, _ := done[tc.field].(string)
+			assert.True(t, strings.HasSuffix(text, "\n"+tc.last), "ends with the last line")
+			assert.True(t, strings.HasPrefix(text, "Warning: early\n["), "the first warning, then what was left out: %.80q", text)
+			assert.Regexp(t, `^Warning: early\n\[\d+ bytes of earlier output not repeated here\]\nline \d+ x`, text)
+			assert.True(t, hasWarningLine(text))
+		})
+	}
+}
+
+// outputTail against the whole output it was given, over random lines: the
+// done frame's text is that output, trailing newlines trimmed, while it fits;
+// past that, whole lines from its end (the last line alone when it is longer
+// than the bound) after a line counting the bytes before them.
+func TestOutputTail(t *testing.T) {
+	rng := rand.New(rand.NewPCG(1, 2))
+	var wholeN, trimmed, lastAlone, warnKept int
+	defer func() {
+		// Each shape came up, so none of the checks below passes vacuously.
+		assert.Positive(t, wholeN)
+		assert.Positive(t, trimmed)
+		assert.Positive(t, lastAlone)
+		assert.Positive(t, warnKept)
+	}()
+	for range 60 {
+		var o outputTail
+		var all strings.Builder
+		var lines []string
+		for n := rng.IntN(40); len(lines) < n; {
+			var line string
+			switch rng.IntN(8) {
+			case 0:
+				line = ""
+			case 1:
+				line = "Warning: " + strings.Repeat("w", rng.IntN(10))
+			case 2:
+				line = strings.Repeat("L", rng.IntN(doneOutputMax+doneOutputMax/2))
+			default:
+				line = strings.Repeat("s", rng.IntN(doneOutputMax/4))
+			}
+			lines = append(lines, line)
+			o.add(line)
+			all.WriteString(line + "\n")
+		}
+		whole := all.String()
+		got := o.String()
+		if o.dropped == 0 {
+			require.LessOrEqual(t, len(whole), 2*doneOutputMax)
+			require.Equal(t, strings.TrimRight(whole, "\n"), got)
+			wholeN++
+			continue
+		}
+		trimmed++
+		require.Equal(t, byte('\n'), whole[o.dropped-1], "kept whole lines")
+		last := len(lines[len(lines)-1]) + 1
+		require.True(t, len(whole)-o.dropped <= doneOutputMax || len(whole)-o.dropped == last, "within the bound, or the last line alone")
+		if len(whole)-o.dropped > doneOutputMax {
+			lastAlone++
+		}
+		kept := strings.TrimRight(whole[o.dropped:], "\n")
+		head := fmt.Sprintf("[%d bytes of earlier output not repeated here]", o.dropped)
+		at := 0
+		for _, line := range lines {
+			if strings.HasPrefix(line, "Warning:") {
+				if at < o.dropped {
+					head = line + "\n" + head
+					warnKept++
+				}
+				break
+			}
+			at += len(line) + 1
+		}
+		require.Equal(t, head+"\n"+kept, got)
+	}
+}
+
 func TestHandleRunAlias_InvalidName(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
 	aliasOutput := `{"key":"aliases.sync","value":["git","fetch"]}` + "\n"
@@ -4031,7 +4187,7 @@ func TestHandleBookmarkAdvance_RunnerError(t *testing.T) {
 
 func TestHandleBookmarkForget_RunnerError(t *testing.T) {
 	body, _ := json.Marshal(bookmarkNameRequest{Name: "main"})
-	runnerErrorTest(t, "POST", "/api/bookmark/forget", jj.BookmarkForget("main"), "forget failed", body)
+	runnerErrorTest(t, "POST", "/api/bookmark/forget", jj.BookmarkForget("main", false), "forget failed", body)
 }
 
 func TestHandleBookmarkTrack_RunnerError(t *testing.T) {
@@ -4579,6 +4735,73 @@ func TestHandleRestoreFrom(t *testing.T) {
 	w := httptest.NewRecorder()
 	srv.Mux.ServeHTTP(w, jsonPost("/api/restore-from", []byte(`{"from":"abc","to":"def"}`)))
 	assert.Equal(t, http.StatusOK, w.Code)
+}
+
+// same_parents (the evolog's restore): `jj restore` copies the version's whole
+// tree, which is its change only on parents holding what the target's hold now.
+func TestHandleRestoreFrom_SameParents(t *testing.T) {
+	const old, cur = "0123456789ab", "abcdefabcdef"
+	parents := func(commit string, ps ...string) []byte {
+		b, _ := json.Marshal(jj.ParentsRow{CommitId: commit, Parents: ps})
+		return append(b, '\n')
+	}
+	post := func(srv *Server) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		srv.Mux.ServeHTTP(w, jsonPost("/api/restore-from", []byte(`{"from":"`+old+`","to":"zzz","same_parents":true}`)))
+		return w
+	}
+	code := func(w *httptest.ResponseRecorder) string {
+		var m map[string]string
+		_ = json.Unmarshal(w.Body.Bytes(), &m)
+		return m["code"]
+	}
+	setup := func(t *testing.T, fromParents, toParents []string) *testutil.MockRunner {
+		runner := testutil.NewMockRunner(t)
+		runner.Expect(jj.Parents(old)).SetOutput(parents(old, fromParents...))
+		runner.Expect(jj.Parents("zzz")).SetOutput(parents(cur, toParents...))
+		return runner
+	}
+
+	t.Run("same parents: restores", func(t *testing.T) {
+		runner := setup(t, []string{"p1"}, []string{"p1"})
+		expectVisible(runner, "zzz")
+		runner.Expect(jj.RestoreFromTo(old, "zzz")).SetOutput(nil)
+		defer runner.Verify()
+		assert.Equal(t, http.StatusOK, post(newTestServer(runner)).Code)
+	})
+	t.Run("parent rewritten, same tree (reworded): restores", func(t *testing.T) {
+		runner := setup(t, []string{"p1"}, []string{"p2"})
+		runner.Expect(jj.DiffNames("p1", "p2")).SetOutput(nil)
+		expectVisible(runner, "zzz")
+		runner.Expect(jj.RestoreFromTo(old, "zzz")).SetOutput(nil)
+		defer runner.Verify()
+		assert.Equal(t, http.StatusOK, post(newTestServer(runner)).Code)
+	})
+	t.Run("rebased onto other content: refused, nothing restored", func(t *testing.T) {
+		runner := setup(t, []string{"p1"}, []string{"p2"})
+		runner.Expect(jj.DiffNames("p1", "p2")).SetOutput([]byte("a\n"))
+		defer runner.Verify() // an unexpected `jj restore` fails the test
+		w := post(newTestServer(runner))
+		assert.Equal(t, http.StatusConflict, w.Code)
+		assert.Equal(t, codeParentsChanged, code(w))
+		assert.Contains(t, w.Body.String(), "jj restore --from "+old+" --to zzz")
+	})
+	t.Run("other merge parents: refused without a diff", func(t *testing.T) {
+		runner := setup(t, []string{"p1", "p2"}, []string{"p1", "p3"})
+		defer runner.Verify()
+		w := post(newTestServer(runner))
+		assert.Equal(t, http.StatusConflict, w.Code)
+		assert.Equal(t, codeParentsChanged, code(w))
+	})
+	t.Run("a revision that doesn't resolve: jj's error", func(t *testing.T) {
+		runner := testutil.NewMockRunner(t)
+		runner.Expect(jj.Parents(old)).SetOutput(parents(old, "p1"))
+		runner.Expect(jj.Parents("zzz")).SetError(errors.New("Revision `zzz` doesn't exist"))
+		defer runner.Verify()
+		w := post(newTestServer(runner))
+		assert.Equal(t, http.StatusInternalServerError, w.Code)
+		assert.Contains(t, w.Body.String(), "doesn't exist")
+	})
 }
 
 func TestHandleRestoreFrom_Empty(t *testing.T) {

@@ -74,7 +74,7 @@
   import RevsetInput from './lib/RevsetInput.svelte'
   import { REVSET_FUNCTIONS, aliasDoc, type RevsetSources } from './lib/revset-complete'
   import { changeLink, findRevisionIndexByRef, isRevisionIdLike, locatorRevset } from './lib/url-intent'
-  import { canCreatePR, bookmarkCreatePREligibility, prCompareUrl } from './lib/bookmark-sync'
+  import { canCreatePR, bookmarkCreatePREligibility, prCompareUrl, forgetOp } from './lib/bookmark-sync'
   import MessageBar, { errorMessage, SUCCESS_CLEAR_MS, type Message } from './lib/MessageBar.svelte'
   import { clearDiffCaches, parseDiffCached } from './lib/diff-cache'
   import { withRenameSources } from './lib/diff-parser'
@@ -271,7 +271,11 @@
   // reads {} (no-remotes-visible) which is the feature's default anyway.
   let repoPath = $state('')
   let repoVisibility = $derived(config.remoteVisibility[repoPath] ?? {})
-  let visibilityRevset = $derived(buildVisibilityRevset(repoVisibility, bookmarksPanel.value))
+  // The eyes add remote bookmarks to the default log (revsets.log; jj's own
+  // default, the Default chip, until /api/info lands), never replace it.
+  // $derived.by thunk: configuredLogRevset and STATIC_PRESETS are declared below.
+  let visibilityRevset = $derived.by(() => buildVisibilityRevset(repoVisibility, bookmarksPanel.value,
+    configuredLogRevset || STATIC_PRESETS.find(p => p.key === 'default')!.revset))
 
   // Smart views — preset chips below the revset input. Click → applyRevsetExample.
   // Module-const: zero reactive deps, viewLabel loop adds no tracking.
@@ -879,11 +883,26 @@
       : null
   )
 
-  // The editor as rendered: only over its own target, only where its header slot
-  // exists (log view, single-revision diff).
+  // The revision the diff header names: the one whose diff is shown. A frozen
+  // mode (squash, split, Edit parents) keeps the diff on its source while j/k
+  // or a click moves the cursor to a destination, so there it is the source's
+  // row, not the cursor's. Taking the cursor's put the destination's change id,
+  // bookmarks and buttons over the source's diff and description, and Describe
+  // then rewrote the destination. null (no header) rather than another row.
+  let headerRevision: LogEntry | null = $derived.by(() => {
+    if (!diffFrozen) return selectedRevision
+    const t = loadedTarget
+    return t?.kind === 'single' ? revisions.find(r => r.commit.commit_id === t.commitId) ?? null : null
+  })
+
+  // The editor as rendered: only over its own target's header, only where that
+  // header exists (log view, single-revision diff). A dirty draft elsewhere
+  // stays in descEdit, hidden. Keyed to the cursor's row instead, a draft kept
+  // for the destination showed under the source's change id in squash, split
+  // or Edit parents, and saving it described the destination.
   let descEditVisible = $derived(
     descEdit && activeView === 'log' && checkedRevisions.size === 0
-      && selectedRevision && effectiveId(selectedRevision.commit) === descEdit.targetId
+      && headerRevision && effectiveId(headerRevision.commit) === descEdit.targetId
       ? descEdit : null
   )
 
@@ -1471,6 +1490,10 @@
     const filter = revsetFilter
     const landed = { focus: null as Element | null }
     const ok = await log.load(filter || undefined, landed)
+    // A tab switch remounted App while the log was out: this instance's deriveds
+    // are dead, its diff and evolog are gone, and the focus now belongs to the
+    // new instance. Nothing below is ours to do.
+    if (destroyed) return false
     if (ok) appliedRevset = filter
     // Only focus the reload's own re-render moved onto an empty input: from the
     // response to here only microtasks run (among them the apply and its
@@ -1843,7 +1866,7 @@
       { label: delLabel, shortcut: 'd', danger: true, disabled: !actions.del && !pd[0],
         action: () => handleBookmarkOp(delOp) },
       { label: 'Forget', shortcut: 'f', danger: true,
-        action: () => handleBookmarkOp({ action: 'forget', bookmark: bm.name }) },
+        action: () => handleBookmarkOp(forgetOp(bm)) },
     )
     for (const t of actions.track) {
       items.push({
@@ -2216,14 +2239,25 @@
    *  load, so the refusal's reload shows the list as it is now. On the working
    *  copy the refusal is a snapshot of edits the list didn't show yet, and it
    *  repeats while something keeps writing there (a dev server, an agent), so
-   *  its message says that instead of "review it again". */
+   *  its message says that instead of "review it again".
+   *  The list shows each version's own changes, so a version made on parents
+   *  with other content (before a rebase) is refused too (parents_changed):
+   *  `jj restore` copies its whole tree, which would also undo, inside the
+   *  change, what the new parents brought. */
   function handleRestoreVersion(fromCommitId: string) {
     const { id: to, entries } = evolog.value
     if (!to || entries.length === 0) return
     const changedText = evologRevision?.commit.is_working_copy
       ? 'Not restored — the working copy changed since its history was listed. The list now shows it as it is: restore again. If it keeps changing, stop whatever is writing to it first.'
       : undefined
-    runMutation(() => api.restoreFrom(fromCommitId, to, { [to]: entries[0].commit_id }), `Restored version ${fromCommitId.slice(0, 8)}`, { changedText })
+    runMutation(async () => {
+      try {
+        return await api.restoreFrom(fromCommitId, to, { [to]: entries[0].commit_id }, true)
+      } catch (e) {
+        if (apiErrorCode(e) !== 'parents_changed') throw e
+        throw new Error(`Not restored — ${e instanceof Error ? e.message : String(e)}`)
+      }
+    }, `Restored version ${fromCommitId.slice(0, 8)}`, { changedText })
   }
 
   function handleOpenFile(path: string, line?: number) {
@@ -2423,7 +2457,7 @@
       move: () => api.bookmarkMove(op.bookmark, changeId, operandsExpect([changeId])),
       advance: () => api.bookmarkAdvance(op.bookmark, changeId, operandsExpect([changeId])),
       delete: () => api.bookmarkDelete(op.bookmark),
-      forget: () => api.bookmarkForget(op.bookmark),
+      forget: () => api.bookmarkForget(op.bookmark, op.includeRemotes),
       track: () => api.bookmarkTrack(op.bookmark, op.remote!),
       untrack: () => api.bookmarkUntrack(op.bookmark, op.remote!),
       'set-to-remote': () => api.bookmarkSetToRemote(op.bookmark, op.remote!),
@@ -2767,6 +2801,15 @@
   function enterSquashMode() {
     const revs = effectiveRevisions
     if (revs.length === 0) return
+    // Checked revisions with others between them: the diff, and so the file
+    // list the mode offers, fills the gaps (connected()), but squash moves only
+    // the checked ones, so the files of those between were listed "to move"
+    // and stayed where they were.
+    if (impliedCommitIds.size > 0) {
+      const n = impliedCommitIds.size
+      setMessage({ kind: 'warning', text: `The diff also shows ${n} unchecked revision${n === 1 ? '' : 's'} between the checked ones, which squash wouldn't move: check ${n === 1 ? 'it' : 'them'} too, or squash in parts` })
+      return
+    }
     cancelInlineModes()
     if (!filesReady()) return
     fileSel.init(changedFiles)
@@ -2776,11 +2819,15 @@
       if (row) squashExpect[id] = row.commit.commit_id
     }
     squash.enter(revs)
-    // Move cursor to parent of first source (default squash target)
-    const sourceIdx = revisions.findIndex(r => effectiveId(r.commit) === revs[0])
-    if (sourceIdx >= 0 && sourceIdx < revisions.length - 1) {
-      selectRevisionCursorOnly(sourceIdx + 1)
-    }
+    // The cursor starts on the parent of the lowest source, jj squash's own
+    // destination. Not the row under it: that is the parent only in a straight
+    // line, and under a branch it is a sibling, another branch's commit or the
+    // other copy of a divergent change. A parent outside the log leaves the
+    // cursor where it is, for the user to pick.
+    const lowest = revisions.findLastIndex(r => revs.includes(effectiveId(r.commit)))
+    const parent = revisions[lowest]?.commit.parent_ids?.[0]
+    const parentIdx = parent ? revisions.findIndex(r => r.commit.commit_id === parent) : -1
+    if (parentIdx >= 0) selectRevisionCursorOnly(parentIdx)
   }
 
   async function executeSquash(typedDest?: string, destLabel?: string) {
@@ -2978,7 +3025,9 @@
         const kept = fileSel.set.size
         const files = withRenameSources([...fileSel.set], parseDiffCached(diffContent))
         const revision = split.revision
-        const result = await api.split(revision, files, split.parallel || undefined, splitExpect)
+        // The diff is frozen on the source, so this is its description, which
+        // the commit that keeps its change id and the checked files keeps.
+        const result = await api.split(revision, files, split.parallel || undefined, splitExpect, fullDescription)
         cancelInlineModes()
         setMessage(mutationMessage(`Split ${revision.slice(0, 8)} (${kept} files stay)`, result))
         clearChecks()
@@ -3022,7 +3071,7 @@
       if (!mayLeaveFrozenMode()) return
       return withMutation(async () => {
         try {
-          const result = await api.split(revision, withRenameSources(acceptedPaths, reviewParsedDiff), undefined, splitExpect)
+          const result = await api.split(revision, withRenameSources(acceptedPaths, reviewParsedDiff), undefined, splitExpect, sourceDesc)
           cancelInlineModes()
           setMessage(mutationMessage(`Reviewed ${revision.slice(0, 8)} (${accepted}/${total} hunks)`, result))
           clearChecks()
@@ -3261,7 +3310,12 @@
     return handleRevsetSubmit()
   }
 
+  // With no filter applied there is nothing to clear: Escape (or `/` then
+  // Escape, to leave the input) only drops the draft. Submitting '' again
+  // would reload as a new revset does — cursor to @, checks cleared, message
+  // dismissed — for the same log.
   function clearRevsetFilter() {
+    if (revsetFilter === '') { revsetDraft = ''; return }
     userRevsetSubmit('')
   }
 
@@ -4401,14 +4455,16 @@
                    Replaces the manual previous-value reset effect that Svelte
                    5.50+ flags as state_referenced_locally.
                    Guard: loadedTarget.kind==='single' renders this, but
-                   selectedRevision (cursor) can be null when a custom revset
-                   excludes @ → workingCopyIndex=-1. Key on loadedTarget.changeId
+                   headerRevision can be null (the cursor when a custom revset
+                   excludes @ → workingCopyIndex=-1). Key on loadedTarget.changeId
                    (what's actually displayed) so the remount tracks the DIFF,
-                   not the cursor. -->
-              {#if selectedRevision}
+                   not the cursor. `locked`: no operation starts from the header
+                   while an inline mode is open, as from the row menu. -->
+              {#if headerRevision}
               {#key loadedTarget?.kind === 'single' ? loadedTarget.changeId : ''}
               <RevisionHeader
-                revision={selectedRevision}
+                revision={headerRevision}
+                locked={inlineMode}
                 {fullDescription}
                 descEdit={descEditVisible}
                 {prByBookmark}
@@ -4417,7 +4473,7 @@
                 oncanceldescribe={cancelDescEdit}
                 ondraftchange={(v) => { if (descEdit) descEdit.draft = v }}
                 onbookmarkclick={openBookmarkModal}
-                onresolveDivergence={() => { if (selectedRevision) openDivergence(selectedRevision.commit.change_id) }}
+                onresolveDivergence={() => { if (headerRevision) openDivergence(headerRevision.commit.change_id) }}
                 oneditparents={() => enterMegamergeMode()}
                 onbrowsefiles={openFileTree}
               />

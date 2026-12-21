@@ -366,7 +366,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
    *  caller lets a second attempt overwrite, and does what that takes. */
   async function writeResolution(
     path: string, content: string, errorPrefix: string,
-    baseCommitId: string | undefined, onChanged?: () => void,
+    baseCommitId: string | undefined, sides: MergeSides, onChanged?: () => void,
   ): Promise<boolean> {
     const target = deps.getDiffTarget()
     if (target?.kind !== 'single' || editBusy.has(path)) return false
@@ -376,7 +376,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
     try {
       const run = () => resolveConflictFile(
         {
-          api: { fileWrite: api.fileWrite, mergeResolve: api.mergeResolve, edit: api.edit },
+          api: { fileWrite: api.fileWrite, mergeResolve: api.mergeResolve, edit: api.edit, resolveSide: api.resolveSide },
           // DiffPanel's @-knowledge is diffTarget.isWorkingCopy (computed by
           // App at navigate time, change_id-derived) — expressed here as the
           // change_id rule conflict-resolve.ts documents.
@@ -392,6 +392,9 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
           // copy something outside moved `@` to (same change, same bytes).
           expectCommitId: target.divergent ? target.commitId : undefined,
           expect: targetExpect(target),
+          // An empty result taking a whole empty side goes to jj's :ours /
+          // :theirs, which deletes a file that side deleted.
+          sides,
         },
         path, content,
       )
@@ -542,26 +545,20 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
       return
     }
     // Modify/delete conflicts: jj materializes the deleted side as empty, so
-    // reconstructSides yields '' for it. The resolution write has no delete
-    // path — writing '' would "resolve" to a zero-byte file (M with the empty
-    // blob, not D): wrong tree content with no warning. The markers can't
-    // distinguish deleted-on-that-side from emptied-on-that-side, so refuse
-    // both and explain; a genuinely-empty resolve still works via the merge
-    // editor.
+    // reconstructSides yields '' for it — as it does for a side that emptied
+    // the file. writeResolution hands that '' to jj's own :ours/:theirs
+    // (conflict-resolve.ts), which deletes or empties the file as that side has it.
     const chosen = side === 'ours' ? sides.ours : sides.theirs
-    if (chosen === '') {
-      editError = `The ${side} side of ${path} is empty — likely a modify/delete conflict. `
-        + `Quick-resolve can't delete files; delete the file in the working copy to take that side.`
-      return
-    }
-    if (!await writeResolution(path, withEol(chosen, sides.eol), 'Resolve', read.readAt)) return
+    if (!await writeResolution(path, withEol(chosen, sides.eol), 'Resolve', read.readAt, sides)) return
     await deps.getOnFileSaved()?.()
   }
 
   async function saveMerge(content: string): Promise<boolean> {
     const path = mergingPath
     if (!path) return false
-    if (!await writeResolution(path, content, 'Save', mergeBase, () => { mergeBase = undefined })) return false
+    const sides = mergeSides
+    if (!sides) return false
+    if (!await writeResolution(path, content, 'Save', mergeBase, sides, () => { mergeBase = undefined })) return false
     closeMerge()
     await deps.getOnFileSaved()?.()
     return true

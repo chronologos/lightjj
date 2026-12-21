@@ -487,6 +487,22 @@ describe('App.svelte interactions', () => {
 // the cursor is identity-keyed (selectedId → derived selectedIndex), so a
 // refresh that shifts row positions cannot silently re-bind the cursor (and the
 // diff panel) to a different revision.
+// A remote's eye adds its bookmarks to the default log; it used to replace the
+// log, so the working copy and every local stack dropped out of the graph.
+describe('App remote visibility', () => {
+  afterEach(() => { config.remoteVisibility = {} })
+
+  it('a visible remote keeps the configured log and adds its bookmarks', async () => {
+    setFixtures({ info: mkInfo({ log_revset: 'builtin_log()' }) })
+    config.remoteVisibility = { '/test/repo': { origin: { visible: true } } }
+    await mountApp()
+    const want = '(builtin_log()) | ancestors(remote_bookmarks(remote=exact:"origin"), 2)'
+    await waitFor(() => calls.some(c => c.method === 'log' && c.args[0] === want))
+    expect(calls.filter(c => c.method === 'log' && String(c.args[0]).includes('remote_bookmarks')).map(c => c.args[0]))
+      .toEqual([want])
+  })
+})
+
 describe('staleness + identity cursor', () => {
   const logCalls = () => calls.filter(c => c.method === 'log').length
 
@@ -1046,7 +1062,29 @@ describe('App write targets', () => {
     await fireEvent.click(item)
     await waitFor(() => writes().length === 1)
     // Bound to the version the list showed as current, not whatever cmid is by now.
-    expect(writes()[0]).toMatchObject({ method: 'restoreFrom', args: ['kmidold', 'cmid', { cmid: 'kmid' }] })
+    // same_parents: a version from before a rebase is refused, not tree-copied.
+    expect(writes()[0]).toMatchObject({ method: 'restoreFrom', args: ['kmidold', 'cmid', { cmid: 'kmid' }, true] })
+  })
+
+  it('evolog restore of a version made on other parents: refused, says why', async () => {
+    // jj restore would copy its whole tree, undoing inside the change what the
+    // parents it was rebased onto brought.
+    const entry = (id: string) => ({ commit_id: id, time: '2026-01-01T00:00:00', operation: 'snapshot', predecessor_ids: ['p'], diff: '' })
+    setEvologHandler(() => Promise.resolve([entry('kmid'), entry('kmidold')]))
+    setMutationError('restoreFrom', new ApiError('version kmidold was made on other parents than cmid has now (it was rebased since), so restoring its whole tree would also undo what changed in them', 409, 'parents_changed'))
+    await mountApp()
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await press('5')
+    await waitFor(() => document.querySelectorAll('.evolog-entry').length === 2)
+    await fireEvent.contextMenu(document.querySelectorAll('.evolog-entry')[1])
+    const item = await vi.waitFor(() => {
+      const el = [...document.querySelectorAll('.ctx-item')].find(b => b.textContent?.includes('Restore this version'))
+      expect(el).toBeTruthy()
+      return el!
+    })
+    await fireEvent.click(item)
+    await waitFor(() => qs('.message-text')?.textContent?.startsWith('Not restored — version kmidold was made on other parents') === true)
   })
 
   it('evolog restore refused as changed: says so and reloads', async () => {
@@ -1092,7 +1130,7 @@ describe('App write targets', () => {
       return el!
     })
     await fireEvent.click(item)
-    expect(writes()[0]).toMatchObject({ method: 'restoreFrom', args: ['kwcold', 'cwc', { cwc: 'kwc' }] })
+    expect(writes()[0]).toMatchObject({ method: 'restoreFrom', args: ['kwcold', 'cwc', { cwc: 'kwc' }, true] })
     await waitFor(() => qs('.message-text')?.textContent?.includes('working copy changed') === true)
     expect(qs('.message-text')?.textContent).toBe('Not restored — the working copy changed since its history was listed. The list now shows it as it is: restore again. If it keeps changing, stop whatever is writing to it first.')
     await waitFor(() => calls.filter(c => c.method === 'log').length > logsBefore)
@@ -1154,6 +1192,60 @@ describe('App write targets', () => {
     await press('Enter')
     await waitFor(() => writes().length === 1)
     expect(writes()[0].args[2]).toMatchObject({ files: ['old.ts', 'new.ts'] })
+  })
+
+  // jj squash's destination is the parent. The cursor used to start on the row
+  // under the source, which is the parent only in a straight line: here a
+  // sibling branch's commit, so S Enter squashed into the other branch.
+  it('squash starts on the source\'s parent, not on the row under it', async () => {
+    const f = defaultFixtures()
+    const side = mkRevision({ change_id: 'cside', commit_id: 'kside', description: 'side branch', parent_ids: ['ktrunk'] })
+    setFixtures({ revisions: [f.revisions[0], side, f.revisions[1], f.revisions[2]], files: { ...f.files, kside: [mkFileChange({ path: 's.ts' })] } })
+    render(App)
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 4)
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await sleep(120)
+    await press('S')
+    await waitFor(() => qs('.statusbar.squash-active') !== null)
+    await waitFor(() => selectedEntry() === '3')
+    await press('Enter')
+    await waitFor(() => writes().length === 1)
+    expect(writes()[0].args.slice(0, 2)).toEqual([['cside'], 'ctrunk'])
+  })
+
+  // Checks with a revision between them: the diff fills the gap (connected()),
+  // so the file list offered the middle revision's files "to move", but squash
+  // sends only the checked revisions, and those files stayed.
+  it('squash refuses checked revisions with an unchecked one between them', async () => {
+    const trunk = defaultFixtures().revisions[2]
+    const low = mkRevision({ change_id: 'clow', commit_id: 'klow', description: 'low', parent_ids: ['ktrunk'] })
+    const mid = mkRevision({ change_id: 'cmid', commit_id: 'kmid', description: 'mid', parent_ids: ['klow'] })
+    const top = mkRevision({ change_id: 'ctop', commit_id: 'ktop', description: 'top', parent_ids: ['kmid'] })
+    const wc = mkRevision({ change_id: 'cwc', commit_id: 'kwc', is_working_copy: true, parent_ids: ['ktop'] })
+    setFixtures({ revisions: [wc, top, mid, low, trunk] })
+    render(App)
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 5)
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await press(' ')
+    await fireEvent.click(row(3))
+    await waitFor(() => selectedEntry() === '3')
+    await press(' ')
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row.checked').length === 2)
+    await sleep(120)
+    await press('S')
+    await waitFor(() => qs('.message-bar.kind-warning') !== null)
+    expect(qs('.message-text')?.textContent).toContain('1 unchecked revision between the checked ones')
+    expect(qs('.statusbar.squash-active')).toBeNull()
+    // Checking the one between makes it a squash of all three.
+    await fireEvent.click(row(2))
+    await waitFor(() => selectedEntry() === '2')
+    await press(' ')
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row.checked').length === 3)
+    await sleep(120)
+    await press('S')
+    await waitFor(() => qs('.statusbar.squash-active') !== null)
   })
 
   it('squash sends the commits it was opened on; revision_changed cancels the mode and refreshes', async () => {
@@ -1228,6 +1320,26 @@ describe('App write targets', () => {
     await waitFor(() => qs('.message-text')?.textContent?.includes('a hidden commit (rewritten or abandoned)') === true)
     expect(qs('.message-text')?.textContent).not.toContain('changed underneath')
     expect(qs('.statusbar.squash-active')?.textContent).toContain('1/2')
+  })
+
+  // jj split --message sets the first commit's description: the one that keeps
+  // the change id and the checked files. Sent empty, the revision that stayed
+  // lost its description (only the split-off child had it).
+  it('split keeps the source\'s description on the commit that stays, wherever the cursor went', async () => {
+    const f = defaultFixtures()
+    setFixtures({ files: { ...f.files, kmid: [mkFileChange({ path: 'a.ts' }), mkFileChange({ path: 'b.ts' })] } })
+    await mountApp()
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await sleep(120)
+    await press('s')
+    await waitFor(() => qs('.statusbar.split-active') !== null)
+    await fireEvent.click(document.querySelectorAll('.file-select-row')[0])
+    await fireEvent.click(row(0)) // the cursor moves, the split stays on cmid
+    await waitFor(() => selectedEntry() === '0')
+    await press('Enter')
+    await waitFor(() => writes().length === 1)
+    expect(writes()[0].args).toEqual(['cmid', ['b.ts'], undefined, { cmid: 'kmid' }, 'feature work'])
   })
 
   it('split sends the commit it was opened on; revision_changed cancels the mode and refreshes', async () => {
@@ -1321,8 +1433,11 @@ describe('App write targets', () => {
 
   it('squash into a divergent row sends its commit with the sources', async () => {
     await mountDivergent()
-    await press('S') // the working copy, into the row under it: cmid as kmid2
+    await press('S') // the working copy; its parent kmid isn't in the log, so the cursor stays
     await waitFor(() => qs('.statusbar.squash-active') !== null)
+    await sleep(50)
+    expect(selectedEntry()).toBe('0')
+    await press('j') // into the row under it: cmid as kmid2
     await waitFor(() => selectedEntry() === '1')
     await press('Enter')
     await waitFor(() => calls.some(c => c.method === 'squash'))
@@ -2160,6 +2275,67 @@ describe('App unsaved edits', () => {
       expect(modeBadge()).not.toBeNull()
     })
 
+    // The header above the diff named the CURSOR's row (change id, bookmarks,
+    // buttons) over the source's diff and description, so in squash its
+    // Describe opened the destination's description and saved it there.
+    it.each(frozen)('%s: the diff header names the source, not the cursor, and starts nothing', async (_, key) => {
+      await enterModeOnMid(key)
+      await jumpToWorkingCopy()
+      await waitFor(() => selectedEntry() === '0')
+      await sleep(100)
+      expect(qs('.detail-change-id')?.textContent).toBe('cmid')
+      expect(qs('.detail-description-inline')?.textContent).toBe('feature work')
+      expect((qs('.describe-btn') as HTMLButtonElement).disabled).toBe(true)
+      expect((qs('.edit-parents-btn') as HTMLButtonElement).disabled).toBe(true)
+    })
+
+    /** A dirty description draft typed on @, then left there. */
+    async function draftOnWorkingCopy(text: string) {
+      const f = defaultFixtures()
+      setFixtures({
+        diffs: { ...f.diffs, kwc: WC, kmid: SRC, ktrunk: TRUNK },
+        files: { ...f.files, kwc: [mkFileChange({ path: 'w.ts' })], kmid: [mkFileChange({ path: 'x.ts' }), mkFileChange({ path: 'y.ts' })] },
+      })
+      await mountApp()
+      await waitFor(() => line('wcline') !== undefined)
+      await press('e')
+      await waitFor(() => qs('.desc-editor textarea') !== null)
+      const ed = qs('.desc-editor textarea') as HTMLTextAreaElement
+      ed.value = text
+      await fireEvent.input(ed)
+      ed.blur()
+    }
+
+    // A dirty draft is kept, hidden, when the cursor leaves its revision, and
+    // showed again when the cursor came back to it. In a frozen mode the
+    // cursor comes back while the header names the source, so the draft for
+    // the destination showed under the source's change id, and saving it
+    // described the destination.
+    it.each(frozen)('%s: a draft left on the destination does not show over the source', async (_, key) => {
+      await draftOnWorkingCopy('DRAFT FOR WC')
+      await fireEvent.click(qs('.graph-row.node-row[data-entry="1"]')!)
+      await waitFor(() => line('bee') !== undefined)
+      expect(qs('.desc-editor')).toBeNull()
+      await press(key)
+      await waitFor(() => modeBadge() !== null)
+      await jumpToWorkingCopy()
+      await waitFor(() => selectedEntry() === '0')
+      await sleep(100)
+      expect(qs('.detail-change-id')?.textContent).toBe('cmid')
+      expect(qs('.desc-editor')).toBeNull()
+    })
+
+    it('rebase: the header follows the cursor with the diff, and starts nothing either', async () => {
+      await enterModeOnMid('R')
+      await jumpToWorkingCopy()
+      await waitFor(() => line('wcline') !== undefined)
+      expect(qs('.detail-change-id')?.textContent).toBe('cwc')
+      expect((qs('.describe-btn') as HTMLButtonElement).disabled).toBe(true)
+      await press('Escape')
+      await waitFor(() => modeBadge() === null)
+      expect((qs('.describe-btn') as HTMLButtonElement).disabled).toBe(false)
+    })
+
     // Control: in rebase the diff follows the cursor (it previews the
     // destination), and so does the jump.
     it('rebase: the palette jump to @ moves the diff with the cursor', async () => {
@@ -2724,6 +2900,24 @@ describe('App Escape closes one layer', () => {
     await escapeOnFocused()
     await waitFor(() => qs('.oplog-panel') === null)
     expect(qs('.graph-row[data-entry="0"].checked')).not.toBeNull()
+  })
+
+  it('Escape in the revset input with no filter applied keeps the cursor, the checks and the log', async () => {
+    await mountApp()
+    await press('j')
+    await waitFor(() => selectedEntry() === '1')
+    await press(' ')
+    await waitFor(() => qs('.graph-row[data-entry="1"].checked') !== null)
+    const logs = calls.filter(c => c.method === 'log').length
+    const input = qs('.revset-input') as HTMLInputElement
+    input.focus()
+    await fireEvent.input(input, { target: { value: 'mine(' } }) // a draft, never submitted
+    await fireEvent.keyDown(input, { key: 'Escape' })
+    await sleep(20)
+    expect(input.value).toBe('')
+    expect(selectedEntry()).toBe('1')
+    expect(qs('.graph-row[data-entry="1"].checked')).not.toBeNull()
+    expect(calls.filter(c => c.method === 'log').length).toBe(logs)
   })
 
   it('Escape closes the revset help popover and keeps the checked revisions', async () => {

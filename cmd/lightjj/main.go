@@ -330,29 +330,52 @@ func main() {
 		openBrowser(url)
 	}
 
-	// Clean up watchers + child workspace instances across all tabs on shutdown
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		select {
-		case <-sigCh:
-		case <-tm.ShutdownCh:
-		}
-		session.Remove()
-		tm.Shutdown()
-		os.Exit(0)
-	}()
-
 	httpServer := &http.Server{
 		Handler:           hostPolicy.Middleware(api.Gzip(tm.Mux)),
 		ReadHeaderTimeout: 10 * time.Second,
 		WriteTimeout:      120 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
-	if err := httpServer.Serve(listener); err != nil {
+
+	// On a signal or the idle shutdown: let the requests that write (a push, a
+	// rebase, a file save) finish first, refusing new ones, then close watchers
+	// across all tabs (which ends the event streams) and let every response
+	// leave before exiting: a write counts as done when its tab handler returns,
+	// before the gzip writer and net/http have sent its answer. A second signal
+	// exits at once.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	shutDown := make(chan struct{})
+	go func() {
+		defer close(shutDown)
+		select {
+		case <-sigCh:
+		case <-tm.ShutdownCh:
+		}
+		session.Remove()
+		go func() {
+			<-sigCh
+			log.Printf("shutting down: second signal, exiting now")
+			os.Exit(1)
+		}()
+		tm.Drain(api.ShutdownWait)
+		tm.Shutdown()
+		ctx, cancel := context.WithTimeout(context.Background(), responsesWait)
+		defer cancel()
+		if err := httpServer.Shutdown(ctx); err != nil {
+			log.Printf("shutting down: responses still open after %v, exiting without them", responsesWait)
+		}
+	}()
+
+	if err := httpServer.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("server error: %v", err)
 	}
+	<-shutDown // Serve returns as soon as Shutdown begins; the responses haven't left yet
 }
+
+// responsesWait bounds how long shutdown waits, after the writes have ended,
+// for the responses still being sent (and reads still being answered).
+const responsesWait = 5 * time.Second
 
 // remoteRoot canonicalizes the --remote path to the jj workspace root on the
 // remote: two startup round trips, the runner's shell check and then the

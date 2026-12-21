@@ -160,7 +160,7 @@ func TestSquash_Message(t *testing.T) {
 
 func TestBookmarkSet(t *testing.T) {
 	got := BookmarkSet("abc", "main")
-	assert.Equal(t, []string{"bookmark", "set", "-r", "abc", `"main"`}, got)
+	assert.Equal(t, []string{"bookmark", "set", "-r", "abc", `"main"`, "--allow-backwards"}, got)
 }
 
 func TestBookmarkSetToRemote(t *testing.T) {
@@ -293,15 +293,15 @@ func TestSetDescription(t *testing.T) {
 }
 
 func TestSplit(t *testing.T) {
-	got := Split("abc", []string{"main.go"}, true)
-	assert.Contains(t, got, "--parallel")
-	assert.Contains(t, got, "-m")
-	assert.Contains(t, got, `root-file:"main.go"`)
+	got := Split("abc", []string{"main.go"}, true, "fix: the bug")
+	assert.Equal(t, []string{"split", "-r", "abc", "--parallel", "--message=fix: the bug", `root-file:"main.go"`}, got)
+	// Glued to its flag: a description that begins with "-" is no option.
+	assert.Contains(t, Split("abc", []string{"main.go"}, false, "- fix typo"), "--message=- fix typo")
 }
 
 func TestSplit_NoFilesNoMessage(t *testing.T) {
-	got := Split("abc", nil, false)
-	assert.NotContains(t, got, "-m")
+	got := Split("abc", nil, false, "x")
+	assert.Equal(t, []string{"split", "-r", "abc"}, got)
 }
 
 func TestSplitWithTool(t *testing.T) {
@@ -536,8 +536,10 @@ func TestBookmarkAdvance(t *testing.T) {
 }
 
 func TestBookmarkForget(t *testing.T) {
-	got := BookmarkForget("feature")
+	got := BookmarkForget("feature", false)
 	assert.Equal(t, []string{"bookmark", "forget", `exact:"feature"`}, got)
+	got = BookmarkForget("feature", true)
+	assert.Equal(t, []string{"bookmark", "forget", `exact:"feature"`, "--include-remotes"}, got)
 }
 
 func TestBookmarkDelete(t *testing.T) {

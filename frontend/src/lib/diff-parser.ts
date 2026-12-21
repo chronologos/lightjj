@@ -1,5 +1,7 @@
 // Diff parsing utilities — extracts structured data from unified diff output
 
+import type { FileChange } from './api'
+
 export interface DiffLine {
   type: 'add' | 'remove' | 'context' | 'header'
   /** Display-ready: tabs expanded to spaces (issue #9). */
@@ -283,6 +285,41 @@ export function newSideAddedLines(hunks: readonly DiffHunk[]): Set<number> {
     }
   }
   return s
+}
+
+/** The file list of a parsed diff: status from its git header, counts from its
+ *  hunks, as jj's own stats count them (a binary or mode-only change has none).
+ *  For a diff of several revisions at once (`jj diff -r 'connected(…)'`), whose
+ *  per-commit file list (/api/files) sums each revision's own changes: a file
+ *  added in one and deleted in a later one isn't in the combined diff, one
+ *  added and then edited is an addition. Conflict state comes from `known`,
+ *  and its conflicted files the diff doesn't hold are kept, after the rest:
+ *  they render from the tree (DiffPanel's conflict-only files). */
+export function fileChangesOf(files: readonly DiffFile[], known: readonly FileChange[]): FileChange[] {
+  const byPath = new Map(known.map(f => [f.path, f]))
+  const out: FileChange[] = files.map(f => {
+    let additions = 0, deletions = 0
+    for (const h of f.hunks) for (const l of h.lines) {
+      if (l.type === 'add') additions++
+      else if (l.type === 'remove') deletions++
+    }
+    const k = byPath.get(f.filePath)
+    return {
+      type: fileStatus(f), path: f.filePath, additions, deletions,
+      conflict: k?.conflict ?? false, conflict_sides: k?.conflict_sides ?? 0,
+    }
+  })
+  const listed = new Set(out.map(f => f.path))
+  for (const k of known) if (k.conflict && !listed.has(k.path)) out.push(k)
+  return out
+}
+
+function fileStatus(f: DiffFile): string {
+  if (f.sourcePath !== undefined) return 'R'
+  if (f.copySource !== undefined) return 'C'
+  if (/\nnew file mode [0-7]+(?:\n|$)/.test(f.header)) return 'A'
+  if (/\ndeleted file mode [0-7]+(?:\n|$)/.test(f.header)) return 'D'
+  return 'M'
 }
 
 /** Add the source path of every renamed file in `paths`. jj filesets match ONE

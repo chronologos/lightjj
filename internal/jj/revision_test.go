@@ -94,7 +94,7 @@ func TestBuilders_PinRevisionIds(t *testing.T) {
 	}{
 		"New":                    {New(revs), []string{pc, pm}},
 		"Edit":                   {Edit(chg, false), []string{pc}},
-		"Split":                  {Split(chg, nil, false), []string{pc}},
+		"Split":                  {Split(chg, nil, false, ""), []string{pc}},
 		"SplitWithTool":          {SplitWithTool(chg, "cfg", "m"), []string{pc}},
 		"SetDescription":         {describe, []string{pc}},
 		"GetDescription":         {GetDescription(cmt), []string{pm}},
@@ -121,6 +121,8 @@ func TestBuilders_PinRevisionIds(t *testing.T) {
 		"ResolveCommitId":        {ResolveCommitId(chg), []string{pc}},
 		"SnapshotIdentity":       {SnapshotIdentity(cmt), []string{pm}},
 		"Identity":               {Identity(cmt), []string{pm}},
+		"Parents":                {Parents(cmt), []string{pm}},
+		"DiffNames":              {DiffNames(cmt, cmt), []string{pm, pm}},
 		"Lineage":                {Lineage(cmt), []string{pm}},
 		"ExpectedIdentities":     {ExpectedIdentities([]Expectation{{chg, "fedcba987654"}, {cmt, "fedcba987654"}}), []string{pc, pm}},
 		"HiddenAmong":            {HiddenAmong([]string{cmt, chg}, false), []string{pm, pc}},

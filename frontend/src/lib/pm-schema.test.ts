@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { DOMSerializer } from 'prosemirror-model'
+import { DOMParser, DOMSerializer, type Node } from 'prosemirror-model'
 import { parseMarkdown, serializeMarkdown, docSchema } from './pm-schema'
 
 const rt = (md: string) => serializeMarkdown(parseMarkdown(md))
@@ -39,6 +39,12 @@ describe('pm-schema XSS guards', () => {
     const frag = renderToDOM('<script>alert(1)</script>')
     expect(frag.querySelector('script')).toBeNull()
     expect(frag.querySelector('.pm-passthrough')?.textContent).toContain('<script>')
+  })
+
+  it('inline HTML renders as TEXT not HTML', () => {
+    const frag = renderToDOM('Text <img src=x onerror="alert(1)"> end')
+    expect(frag.querySelector('img')).toBeNull()
+    expect(frag.querySelector('.pm-raw-html')?.textContent).toBe('<img src=x onerror="alert(1)">')
   })
 
   it.each([
@@ -170,10 +176,13 @@ describe('pm-schema unit', () => {
   it('paragraph starting N) escapes so it does not become a list', () => {
     // Can't test via rt() — markdown source `1) foo` IS a list. Build the PM
     // doc directly to simulate the user typing `1) foo` in WYSIWYG.
+    // The escape goes on the `)`: `\1)` is no escape, and read back as a
+    // literal backslash in the text.
     const p = docSchema.node('paragraph', null, [docSchema.text('1) not a list')])
     const out = serializeMarkdown(docSchema.node('doc', null, [p]))
-    expect(out).toBe('\\1) not a list\n')
+    expect(out).toBe('1\\) not a list\n')
     expect(parseMarkdown(out).firstChild?.type.name).toBe('paragraph')
+    expect(parseMarkdown(out).textContent).toBe('1) not a list')
   })
 
   it('hr', () => {
@@ -201,6 +210,376 @@ describe('pm-schema unit', () => {
     const doc = parseMarkdown('# H\n\n- a\n  - b\n\n```js\nx\n```\n')
     expect(() => doc.check()).not.toThrow()
     expect(doc.type).toBe(docSchema.nodes.doc)
+  })
+})
+
+// The import notice promises a save only normalizes formatting ("no content
+// change"). Each of these read back as a different document: front matter
+// became a rule and a heading, footnotes stopped being footnotes, an indented
+// code block grew a line per save, an escaped line start turned the line into
+// a heading, a quote or a list, two lists merged into one.
+describe('pm-schema: a save keeps what the document says', () => {
+  const json = (md: string) => JSON.stringify(parseMarkdown(md).toJSON())
+
+  it.each([
+    ['YAML front matter', '---\ntitle: Guide\ntags: [a, b]\n---\n\n# Guide\n\nBody *text*.\n'],
+    ['YAML front matter closed by ...', '---\ntitle: x\n...\n\nBody\n'],
+    ['empty front matter', '---\n---\n\nBody\n'],
+    ['TOML front matter', '+++\ntitle = "x_y *z*"\ntags = ["a"]\n[params]\nk = 1\n+++\n\nBody\n'],
+    ['YAML front matter with a list and a comment', '---\ntitle: x\ntags:\n  - a\n  - b\n# comment\nempty:\n---\n\nBody\n'],
+    ['front matter whose opening line ends in a space', '--- \ntitle: x\n---\n\nBody\n'],
+    ['front matter after a byte order mark', '\uFEFF---\ntitle: x\n---\n\nBody\n'],
+    ['a footnote and its definition', 'Text with a note[^1].\n\n[^1]: The footnote.\n'],
+    ['a named footnote', 'See[^my-note] here.\n\n[^my-note]: Body.\n'],
+    ['a footnote whose text is one word (a link definition to marked)', 'A[^n].\n\n[^n]: Word.\n'],
+    ['a footnote whose text is a URL', 'A[^n].\n\n[^n]: https://example.com\n'],
+    ['two footnotes side by side', 'Claim[^1][^2].\n\n[^1]: Smith, 2020.\n\n[^2]: Jones, 2021.\n'],
+    ['two footnotes side by side, the second a URL', 'Claim[^1][^2].\n\n[^1]: Smith, 2020.\n\n[^2]: https://example.com/paper\n'],
+    ['an ATX heading that starts like a list item', '## 1. Setup\n'],
+    ['table cells that look like block openers', '| # | Cache |\n| --- | --- |\n| - | x |\n'],
+    ['inline HTML with * and _ in it', 'Text <span title="_x*y">z</span> end.\n'],
+    ['inline HTML across a line break', 'Text <abbr title="Section\n2. Overview">S2</abbr> end.\n'],
+    ['an empty fenced code block', '```\n```\n'],
+    ['a fenced code block ending in a blank line', '```\na\n\n```\n'],
+    ['a link whose text is inline HTML', 'See note[<sup>1</sup>](#fn1).\n'],
+    ['a link holding a kbd tag', 'Press [<kbd>Ctrl</kbd>](#k) now.\n'],
+    ['an escaped tag in prose', 'Run jj edit \\<rev> to go back.\n'],
+    ['YAML front matter with a flow list closed at the line start', '---\ntags: [\n  "a",\n  "b"\n]\n---\n\nBody\n'],
+    ['YAML front matter whose first key holds a colon', '---\nog:image: /x.png\ntitle: x\n---\n\nBody\n'],
+    ['TOML front matter with a multi-line string', '+++\ndescription = """\nHow to use *this*\n- with [links](x)\n---\n"""\n"my key" = 1\n+++\n\nBody\n'],
+    ['YAML front matter with an indented first key', '---\n  title: x\n---\n\nBody\n'],
+    ['YAML front matter with a block scalar', '---\ntitle: x\ndescription: |\n  Some *text*\n  - not a list\n---\n\nBody\n'],
+    ['a link around a code span', 'See [`jj rebase`](docs/x.md) now.\n'],
+    ['a link holding emphasis', '[a *b* c](u)\n'],
+    ['a link opening with bold', '[**bold** link](u)\n'],
+    ['a link holding a code span', '[a `b` c](u)\n'],
+    ['a link holding a hard break', 'a [b\\\nc](u) d\n'],
+    ['emphasis holding a hard break', '*a\\\nb*\n'],
+    ['a < that opens nothing', 'a<b and List<T is open\n'],
+    ['bold opening between kbd tags', 'Press <kbd>Ctrl</kbd>**<kbd>C</kbd> now**\n'],
+    ['emphasis opening with a tag after a <br>', 'x<br>*<b>bold</b> text*\n'],
+    ['a link opening with an img tag after a <br>', 'Get it:<br>[<img src="i.png"> Download](u)\n'],
+    ['a link holding a b tag, in a sup tag', '<sup>[<b>1</b>](#fn)</sup>\n'],
+    ['strikethrough opening with an s tag', '<br>~~<s>x</s> y~~\n'],
+    ['bold kept across a hard break, emphasis opening before a comment', '**a \\\n*<!-- c -->* b**\n'],
+    ['a link kept across a hard break, emphasis opening before a div tag', '[a\\\n*<div>* b](u)\n'],
+    ['bold kept across a hard break, emphasis opening before a div tag', '**a\\\n*<div>* b**\n'],
+    ['a comment indented after a hard break', 'a\\\n    <!-- x -->\n'],
+    ['a comment indented on a wrapped line', 'a\n    <!-- x -->\n'],
+    ['emphasis in emphasis', '*_a_*\n'],
+    ['two emphases in emphasis', '*_Dune_ and _Emma_*\n'],
+    ['an image whose alt holds an escaped <?php, ?> after it', '![\\<?php](p.png) ?> x\n'],
+    ['an image whose alt holds an escaped <!DOCTYPE, > after it', '![\\<!DOCTYPE html](d.png) -> see\n'],
+    ['an image in a link titled -->, its alt holding an escaped <!--', '[![a \\<!-- b](i.png)](u "-->")\n'],
+    ['an image alt whose second line starts with an escaped <!--', '![a\n\\<!-- b](i.png)\n'],
+    ['an image alt whose second line starts with an escaped #', '![a\n\\# b](i.png)\n'],
+    ['a link holding a hard break, then a kbd tag', '[a\\\n<kbd>b</kbd>](u)\n'],
+    ['an escaped <!-- before a link whose title holds -->', 'a \\<!-- [y](u "-->")\n'],
+    ['an escaped tag before an image whose alt is >', 'a \\<b x=![>](u.png)\n'],
+    ['an escaped autolink-like < before an image whose alt is >', 'a \\<foo:a![>](u.png)\n'],
+    ['an image whose alt holds an escaped <!-- and whose title holds -->', '![a \\<!-- b](u.png "-->")\n'],
+    ['YAML front matter with a block scalar holding a fence', '---\ntitle: Install\ndescription: |\n  Run this:\n  ```sh\n  npm i\n  ```\n---\n\nBody\n'],
+  ])('%s: byte for byte', (_, md) => {
+    expect(rt(md)).toBe(md)
+  })
+
+  it('front matter survives an edit to the body, whatever the line endings', () => {
+    const doc = parseMarkdown('---\r\ntitle: x\r\n---\r\n\r\nBody\r\n')
+    expect(doc.firstChild!.type.name).toBe('passthrough')
+    const edited = docSchema.node('doc', null, [doc.firstChild!, docSchema.node('paragraph', null, [docSchema.text('Bodies')])])
+    expect(serializeMarkdown(edited)).toBe('---\ntitle: x\n---\n\nBodies\n')
+  })
+
+  it('front matter with no blank line after it only gains one', () => {
+    expect(rt('---\ntitle: x\n---\n# H\n')).toBe('---\ntitle: x\n---\n\n# H\n')
+  })
+
+  // Read as front matter, the first swallowed a heading into a raw block; the
+  // second ended at the `---` inside the code block, which left its closing
+  // fence to open a block that ran to the end of the file and gained a fence;
+  // the ones after it hid a link definition from the rest of the page, or
+  // ended inside an indented fence.
+  it.each([
+    ['a rule, then a setext heading', '---\nIntro text\n---\n\nBody\n', ['horizontal_rule', 'heading', 'paragraph']],
+    ['a rule, then prose and a code block holding ---', '---\nIntro.\n\n```yaml\na: 1\n---\nb: 2\n```\n\nTail *text*.\n', ['horizontal_rule', 'paragraph', 'code_block', 'paragraph']],
+    ['YAML opened with --- and closed with +++', '---\ntitle: x\n+++\n\nBody\n', ['horizontal_rule', 'paragraph', 'paragraph']],
+    ['a rule, a heading and a link definition', '---\n# Release notes\n\nSee [the docs][d] first.\n\n[d]: https://example.com/docs\n\n---\n\nRead [the docs][d].\n', ['horizontal_rule', 'heading', 'paragraph', 'passthrough', 'horizontal_rule', 'paragraph']],
+    ['a rule, a task and a link definition', '---\n- [x] done\n---\n\nBody [l][d]\n\n[d]: u\n', ['horizontal_rule', 'bullet_list', 'horizontal_rule', 'paragraph', 'passthrough']],
+    ['a rule, then a key-like line and an indented fence holding ---', '---\nNote: example\n ```\n---\n ```\n\nMore *text*.\n', ['horizontal_rule', 'paragraph', 'code_block', 'paragraph']],
+    ['a rule, a comment-like heading and a rule', '---\n# Title\n---\n\nBody\n', ['horizontal_rule', 'heading', 'horizontal_rule', 'paragraph']],
+  ])('%s is markdown, not front matter', (_, md, types) => {
+    const doc = parseMarkdown(md)
+    expect(doc.children.map((n) => n.type.name)).toEqual(types)
+    const once = rt(md)
+    expect(json(once)).toBe(json(md))
+    expect(rt(once)).toBe(once)
+    expect(once.split('```').length).toBe(md.split('```').length)
+  })
+
+  it('a comment line ending in | opens no block scalar', () => {
+    expect(parseMarkdown('---\ntitle: x\n# eg: |\n  ```\n---\n\n_a_\n').firstChild!.type.name).toBe('horizontal_rule')
+  })
+
+  it('a rule followed by a blank line is still a rule', () => {
+    const md = '---\n\nIntro.\n\n---\n\nMore.\n'
+    expect(parseMarkdown(md).firstChild!.type.name).toBe('horizontal_rule')
+    expect(rt(md)).toBe(md)
+  })
+
+  it.each([
+    ['an indented code block that ends the file', 'para\n\n    code line\n'],
+    ['two indented blocks joined by a blank line, ending the file', '    a\n\n    b\n'],
+    ['an escaped # starting a wrapped line', 'The value is\n\\# not a heading\n'],
+    ['an escaped > starting a wrapped line', 'A\n\\> not a quote\n'],
+    ['an escaped - after a hard break', 'a\\\n\\- not a list\n'],
+    ['an escaped 1. starting a wrapped line', 'We shipped\n1\\. that day\n'],
+    ['an escaped === under a line', 'Not a title\n\\===\n'],
+    ['an escaped --- paragraph', 'para\n\n\\---\n'],
+    ['an escaped # alone', '\\#\n'],
+    ['a quote marker with no space', '\\>quoted\n'],
+    ['a heading ending in an escaped #', '# Use \\#\n'],
+    ['a heading that is only hashes', '## \\##\n'],
+    ['a two-line setext heading', 'Title\nmore\n=====\n\ntext\n'],
+    ['a ] in link text', '[a\\]b](https://x.com)\n'],
+    ['two lists with different markers', '- a\n- b\n\n* c\n* d\n'],
+    ['two ordered lists', '1. a\n2. b\n\n1) c\n2) d\n'],
+    ['three bullet lists', '- a\n\n* b\n\n- c\n'],
+    ['a footnote-like reference inside link text', '[see [^1]](u)\n\n[^1]: A note here.\n'],
+    ['an image alt with *', '![a*b](x.png)\n'],
+    ['an image alt with an escaped *', '![a\\*b](x.png)\n'],
+    ['an image alt with brackets', '![a [b] c](x.png)\n'],
+    ['an ATX heading ending in a backslash', '### a\\\nb\n'],
+    ['a setext heading ending in a backslash', 'a\\\n===\n'],
+    ['emphasis in emphasis, two delimiters', '*_Dune_ by Herbert*\n'],
+    ['bold opening with a comment after a hard break', '**Note**\\\n**<!-- todo --> fix**\n'],
+    ['bold opening with a div tag after a hard break', '**a**\\\n**<div> b**\n'],
+    ['a link holding emphasis in emphasis', '[*_a_ b*](u)\n'],
+    ['emphasis in emphasis ending inside a word', '*the *Dune*s*\n'],
+    ['emphasis in emphasis ending before the outer one', '*_a_*b\n'],
+    ['emphasis in emphasis, underscores', '__a_ b_\n'],
+    ['emphasis in emphasis, one delimiter', '*a *b* c*\n'],
+  ])('%s: reads back as the same document, and saving again changes nothing', (_, md) => {
+    const once = rt(md)
+    expect(json(once)).toBe(json(md))
+    expect(rt(once)).toBe(once)
+  })
+
+  // A hard break in a heading: Shift+Enter in a paragraph, then `### `, or
+  // pasted. The ATX form wrote a backslash and a line break into the heading,
+  // so the rest became a paragraph; trailing breaks left `\\` behind.
+  it('a heading holding hard breaks reads back as one heading', () => {
+    const h = (level: number, ...content: Node[]) => docSchema.node('doc', null, [docSchema.node('heading', { level }, content)])
+    const br = () => docSchema.node('hard_break')
+    const t = (x: string) => docSchema.text(x)
+    const cases: [Node, Node][] = []
+    for (const level of [1, 2, 3, 6]) {
+      cases.push([h(level, t('a'), br(), t('b')), level <= 2 ? h(level, t('a'), br(), t('b')) : h(level, t('a b'))])
+      cases.push([h(level, t('a'), br(), t('- b')), level <= 2 ? h(level, t('a'), br(), t('- b')) : h(level, t('a - b'))])
+      cases.push([h(level, t('a'), br()), h(level, t('a'))])
+      cases.push([h(level, t('a'), br(), br()), h(level, t('a'))])
+    }
+    cases.push([h(3, br(), t('a')), h(3, t('a'))])
+    for (const [doc, want] of cases) {
+      const out = serializeMarkdown(doc)
+      expect(json(out), out).toBe(JSON.stringify(want.toJSON()))
+      expect(serializeMarkdown(parseMarkdown(out)), out).toBe(out)
+    }
+  })
+
+  // Shift+Enter last in a paragraph or a table cell, or a break and then a
+  // space in a heading: written as a hard break, the first left a backslash
+  // that the next save doubled, the second split the row, the third ended a
+  // setext heading early.
+  it("a hard break where a line can't break reads back without it", () => {
+    const p = (...content: Node[]) => docSchema.node('paragraph', null, content)
+    const br = () => docSchema.node('hard_break')
+    const t = (x: string) => docSchema.text(x)
+    const doc = (...blocks: Node[]) => docSchema.node('doc', null, blocks)
+    const cell = (...content: Node[]) => docSchema.node('table_cell', { header: false, align: null }, content)
+    const head = (...content: Node[]) => docSchema.node('table_cell', { header: true, align: null }, content)
+    const table = docSchema.node('table', null, [
+      docSchema.node('table_row', null, [head(t('h'))]),
+      docSchema.node('table_row', null, [cell(t('a'), br(), t('b'))]),
+    ])
+    for (const d of [doc(p(t('a'), br())), doc(p(t('a'), br(), t('  '))), doc(docSchema.node('heading', { level: 1 }, [t('a'), br(), t(' ')])), doc(table)]) {
+      const out = serializeMarkdown(d)
+      expect(serializeMarkdown(parseMarkdown(out)), out).toBe(out)
+      expect(parseMarkdown(out).firstChild!.type.name, out).toBe(d.firstChild!.type.name)
+    }
+    expect(serializeMarkdown(doc(p(t('a'), br())))).toBe('a\n')
+    expect(serializeMarkdown(doc(table))).toBe('| h |\n| --- |\n| a<br>b |\n')
+  })
+
+  it('typed text that looks like a tag stays text', () => {
+    for (const text of ['use <rev> here', '<!-- not a comment', 'a <b>c</b> d', 'x < y']) {
+      const d = docSchema.node('doc', null, [docSchema.node('paragraph', null, [docSchema.text(text)])])
+      const out = serializeMarkdown(d)
+      expect(json(out), `${text} → ${out}`).toBe(JSON.stringify(d.toJSON()))
+    }
+  })
+
+  // ProseMirror's clipboard goes through the DOM: a copy and paste inside the
+  // editor must keep inline HTML as source, or it is escaped like prose.
+  it('inline HTML survives a copy and paste through the DOM', () => {
+    const md = 'Text <a href="/foo_/[1]" title="_x*y">z</a> end.\n'
+    const frag = DOMSerializer.fromSchema(docSchema).serializeFragment(parseMarkdown(md).content)
+    const host = document.createElement('div')
+    host.appendChild(frag)
+    const pasted = DOMParser.fromSchema(docSchema).parse(host)
+    expect(serializeMarkdown(pasted)).toBe(md)
+  })
+
+  it('a typed line that looks like a block opener stays text', () => {
+    for (const text of ['# heading?', '#', '> quote?', '>x', '- item?', '-', '+ item?', '2024. a year', '---', '===', '- - -']) {
+      const doc = docSchema.node('doc', null, [docSchema.node('paragraph', null, [docSchema.text(text)])])
+      const out = serializeMarkdown(doc)
+      expect(json(out), `${text} → ${out}`).toBe(JSON.stringify(doc.toJSON()))
+    }
+  })
+  // Written bare, `\[^1]` is a footnote reference, or at a line start a
+  // footnote definition: the backslash is the difference.
+  it.each([
+    ['an escaped footnote definition', '\\[^1]: not a note, but text\n'],
+    ['an escaped footnote definition on a wrapped line', 'Text\n\\[^1]: not a note\n'],
+    ['an escaped footnote reference', 'See \\[^1] here.\n\n[^1]: A note.\n'],
+    ['an escaped footnote reference in a table cell', '| a |\n| --- |\n| \\[^1] |\n\n[^1]: A note.\n'],
+    ['a footnote definition with its caret escaped', '[\\^1]: not a note, but text\n'],
+    ['a footnote reference with its caret escaped', 'See [\\^1] here.\n\n[^1]: A note.\n'],
+  ])('%s keeps its backslash', (_, md) => {
+    expect(rt(md)).toBe(md)
+    expect(rt(md + 'edit\n')).toBe(md + 'edit\n')
+  })
+
+  it('a footnote definition with both escaped keeps the first backslash', () => {
+    expect(rt('\\[\\^1]: not a note, but text\n')).toBe('\\[^1]: not a note, but text\n')
+  })
+
+  it('a footnote definition and reference still save bare', () => {
+    const md = 'See [^1] here.\n\n[^1]: A note, two words.\n'
+    expect(rt(md)).toBe(md)
+  })
+
+  // A line holding only `>`: the quote has no blocks, which the schema refused,
+  // so the whole file failed to open in doc mode.
+  it.each([
+    ['an empty quote', '>\n'],
+    ['an empty quote between paragraphs', 'a\n\n>\n\nb\n'],
+    ['an empty quote in a list item', '- >\n'],
+    ['a quote holding only blank lines', '>\n>\n'],
+  ])('%s opens, and saves as an empty quote', (_, md) => {
+    const doc = parseMarkdown(md)
+    let quotes = 0
+    doc.descendants((n) => { if (n.type.name === 'blockquote') quotes++ })
+    expect(quotes).toBe(1)
+    const once = serializeMarkdown(doc)
+    expect(json(once)).toBe(JSON.stringify(doc.toJSON()))
+    expect(rt(once)).toBe(once)
+  })
+
+  // Two runs of the same formatting on either side of a hard break are two
+  // runs: written as one (`*a\` + `b*`), they read back as one.
+  it.each([
+    ['emphasis on both sides of a hard break', '*a*\\\n*b*\n'],
+    ['bold on both sides of a hard break', '**a**\\\n**b**\n'],
+    ['the same link on both sides of a hard break', '[a](u)\\\n[b](u)\n'],
+    ['emphasis across a hard break', '*a\\\nb*\n'],
+    ['a link across a hard break', '[a\\\nb](u)\n'],
+    ['bold across a hard break, emphasis after it', '**a\\\n*b***\n'],
+  ])('%s saves as it was', (_, md) => {
+    expect(rt(md)).toBe(md)
+  })
+
+  // Shift+Enter in bold text (ProseMirror gives the break the marks there)
+  // keeps the line after it bold.
+  it('a typed hard break in bold text stays in the bold', () => {
+    const b = [docSchema.mark('strong')]
+    const doc = docSchema.node('doc', null, [docSchema.node('paragraph', null, [
+      docSchema.text('a', b), docSchema.node('hard_break', null, [], b), docSchema.text('b', b),
+    ])])
+    expect(serializeMarkdown(doc)).toBe('**a\\\nb**\n')
+  })
+
+  // A space typed at the edge of bold, italic or struck text: a delimiter with
+  // whitespace on its inner side opens or closes nothing, so `**bold **` was
+  // literal asterisks and `* lead*` a list item. The space goes outside.
+  it.each<[string, [string, string[]][], string]>([
+    ['a space ending bold text', [['a ', []], ['bold ', ['strong']], ['c', []]], 'a **bold** c\n'],
+    ['a space ending bold text that ends the paragraph', [['a ', []], ['bold ', ['strong']]], 'a **bold** \n'],
+    ['a space starting emphasis', [['x', []], [' lead', ['em']]], 'x *lead*\n'],
+    ['a space starting emphasis that starts the paragraph', [[' lead', ['em']], ['x', []]], '*lead*x\n'],
+    ['spaces on both sides of struck text', [['a', []], [' gone ', ['del']], ['b', []]], 'a ~~gone~~ b\n'],
+    ['bold that is only a space', [['a', []], [' ', ['strong']], ['b', []]], 'a b\n'],
+    ['a space ending bold inside emphasis', [['x ', ['em']], ['y ', ['em', 'strong']], ['z', ['em']]], '*x **y** z*\n'],
+    ['a space ending emphasis in a link', [['a ', ['link', 'em']], ['b', ['link']]], '[*a* b](u)\n'],
+    ['a line break ending bold text', [['a\n', ['strong']], ['b', []]], '**a**\nb\n'],
+    ['a space ending emphasis in emphasis', [['x ', ['em']], ['y ', ['em', 'em']], ['z', ['em']]], '*x _y_ z*\n'],
+  ])('%s', (_, runs, want) => {
+    const mark = (name: string) => name === 'link' ? docSchema.mark('link', { href: 'u' }) : docSchema.mark(name)
+    const doc = docSchema.node('doc', null, [docSchema.node('paragraph', null,
+      runs.map(([text, marks]) => docSchema.text(text, marks.map(mark))))])
+    const out = serializeMarkdown(doc)
+    expect(out).toBe(want)
+    // Every character that isn't whitespace keeps its formatting.
+    const back = parseMarkdown(out).firstChild!
+    const shape = (p: Node) => {
+      const chars: string[] = []
+      p.forEach((n) => { for (const c of n.text ?? '') if (/\S/.test(c)) chars.push(c + n.marks.map((m) => m.type.name).join('+')) })
+      return chars
+    }
+    expect(shape(back)).toEqual(shape(doc.firstChild!))
+    expect(rt(out)).toBe(out)
+  })
+
+  // Whitespace-only runs at the edge of emphasis, and a hard break inside it:
+  // a delimiter written next to the whitespace was literal, or `* b` at the
+  // start of a line a list item.
+  it.each<[string, ([string, string[]] | ['br', string[]])[], string]>([
+    ['emphasis holding a hard break and a space', [['a', ['em']], ['br', ['em']], [' ', ['em']], ['b', []]], '*a*\\\nb\n'],
+    ['emphasis ending in a hard break and a space', [['a', ['em']], ['br', ['em']], [' ', ['em']]], '*a*\n'],
+    ['bold that is only a space inside emphasis', [['a', ['em']], [' ', ['em', 'strong']], ['b', []]], '*a* b\n'],
+    ['struck text that is only a space inside bold', [['a', ['strong']], [' ', ['strong', 'del']], ['b', []]], '**a** b\n'],
+    ['emphasis and bold that are only spaces', [['x', []], [' ', ['em']], [' ', ['em', 'strong']], ['y', []]], 'x  y\n'],
+    ['emphasis that begins with spaces before bold', [['x', []], [' ', ['em']], [' b', ['em', 'strong']]], 'x  ***b***\n'],
+    ['a no-break space starting emphasis', [['\u00a0x', ['em']]], '\u00a0*x*\n'],
+  ])('%s', (_, runs, want) => {
+    const doc = docSchema.node('doc', null, [docSchema.node('paragraph', null, runs.map(([text, marks]) => {
+      const ms = marks.map((name) => docSchema.mark(name))
+      return text === 'br' ? docSchema.node('hard_break', null, [], ms) : docSchema.text(text, ms)
+    }))])
+    const out = serializeMarkdown(doc)
+    expect(out).toBe(want)
+    const shape = (p: Node) => {
+      const chars: string[] = []
+      p.forEach((n) => { for (const c of n.text ?? '') if (/[^ \t\n]/.test(c)) chars.push(c + n.marks.map((m) => m.type.name).join('+')) })
+      return chars
+    }
+    const back = parseMarkdown(out)
+    expect(back.childCount).toBe(1)
+    expect(shape(back.firstChild!)).toEqual(shape(doc.firstChild!).map((c) => c.startsWith('\u00a0') ? '\u00a0' : c))
+    expect(rt(out)).toBe(out)
+  })
+
+  // An escaped backslash before a `!` leaves the `!` bare: a link after it
+  // made it an image.
+  it('a backslash and a ! before a link stay text', () => {
+    const doc = docSchema.node('doc', null, [docSchema.node('paragraph', null, [
+      docSchema.text('x\\!'), docSchema.text('a', [docSchema.mark('link', { href: 'u' })]),
+    ])])
+    const out = serializeMarkdown(doc)
+    expect(out).toBe('x\\\\\\![a](u)\n')
+    expect(json(out)).toBe(JSON.stringify(doc.toJSON()))
+  })
+
+  // Serializing read the end of the string it was building once per inline
+  // node, copying all of it each time: one 200 KB paragraph took seconds.
+  it('a paragraph of 50,000 inline nodes saves in linear time', () => {
+    const em = [docSchema.mark('em')]
+    const runs: Node[] = []
+    for (let i = 0; i < 50_000; i++) runs.push(docSchema.text(`w${i} `, i % 2 ? em : []))
+    const doc = docSchema.node('doc', null, [docSchema.node('paragraph', null, runs)])
+    const start = performance.now()
+    serializeMarkdown(doc)
+    expect(performance.now() - start).toBeLessThan(2000)
   })
 })
 

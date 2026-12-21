@@ -5,7 +5,7 @@
   import { api, FILE_LEVEL, FILE_TYPE_LABELS, IMAGE_RE, type FileChange, type DiffSide } from './api'
   import { anchorText, isReviewedReview, SEVERITY_RANK, type PlacedReview, type Resolution } from './review'
   import type { CommentVisibility } from './comment-visibility.svelte'
-  import { findConflicts } from './conflict-parser'
+  import { findFileConflicts } from './conflict-parser'
   import { hunkKey, fileSelectionState, type SelectionState } from './hunk-apply'
   import type { SearchMatch } from './DiffPanel.svelte'
   import type { ContextMenuItem, ContextMenuHandler } from './ContextMenu.svelte'
@@ -540,15 +540,20 @@
     oncontextmenu(items, e.clientX, e.clientY)
   }
 
-  function highlightSearchInText(text: string, matches: LineMatch[], currentIdx: number): string {
+  /** `skip`: characters of the searched text (the line after its diff marker)
+   *  that `text` leaves out — the inner +/-/space of a line in a conflict's
+   *  diff section, which the row shows as its prefix. */
+  function highlightSearchInText(text: string, matches: LineMatch[], currentIdx: number, skip = 0): string {
     const sorted = [...matches].sort((a, b) => a.startCol - b.startCol)
     let result = ''
     let pos = 0
     for (const m of sorted) {
-      result += escapeHtml(text.slice(pos, m.startCol))
+      const start = Math.max(pos, m.startCol - skip), end = m.endCol - skip
+      if (end <= start) continue
+      result += escapeHtml(text.slice(pos, start))
       const cls = m.globalIndex === currentIdx ? 'search-match search-match-current' : 'search-match'
-      result += `<mark class="${cls}">${escapeHtml(text.slice(m.startCol, m.endCol))}</mark>`
-      pos = m.endCol
+      result += `<mark class="${cls}">${escapeHtml(text.slice(start, end))}</mark>`
+      pos = end
     }
     result += escapeHtml(text.slice(pos))
     return result
@@ -560,8 +565,9 @@
     if (!isConflict) return null
     const lineMeta = new Map<number, Map<number, ConflictLineMeta>>()
     let totalConflicts = 0
+    const hunkRegions = findFileConflicts(file.hunks)
     for (let hunkIdx = 0; hunkIdx < file.hunks.length; hunkIdx++) {
-      const regions = findConflicts(file.hunks[hunkIdx].lines)
+      const regions = hunkRegions[hunkIdx]
       if (regions.length === 0) continue
       totalConflicts += regions.length
       const metaMap = new Map<number, ConflictLineMeta>()
@@ -674,7 +680,7 @@
       data-search-match-current={hasCurrent ? 'true' : undefined}
       onclick={(e) => handleAltClick(e, annOld, annNew, rawContent)}
       oncontextmenu={(e) => handleLineContextMenu(e, line, annOld, annNew)}
-    >{@render gutter(lineNumbers, rawContent, annOld, annNew)}<span class="diff-prefix">{displayPrefix}</span>{@html highlightSearchInText(displayContent, lm, currentMatchIdx)}</div>
+    >{@render gutter(lineNumbers, rawContent, annOld, annNew)}<span class="diff-prefix">{displayPrefix}</span>{@html highlightSearchInText(displayContent, lm, currentMatchIdx, rawContent.length - displayContent.length)}</div>
   {:else if highlightedLines.has(hlKey)}
     <div
       class="diff-line highlighted {cellClass}"
@@ -822,7 +828,7 @@
       <button class="btn btn-sm" disabled={editBusy} onclick={(e: MouseEvent) => { e.stopPropagation(); if (editorRef) editorRef.requestCancel(); else oncanceledit(filePath) }} title="Cancel editing (Esc)">Cancel</button>
     {/if}
     {#if isConflict}
-      <!-- Gate on fileStats.conflict (backend truth), not findConflicts:
+      <!-- Gate on fileStats.conflict (backend truth), not findFileConflicts:
            markers unchanged from parent appear as context lines → found=0
            → indicator/button would hide despite the file still conflicting. -->
       <span class="conflict-indicator">

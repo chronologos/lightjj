@@ -1447,6 +1447,14 @@ export const api = {
       revision, path, content, base_commit_id: guard?.baseCommitId,
     }, expect),
 
+  /** Resolves `path` at `revision` to one whole side with jj's own `:ours` /
+   *  `:theirs` (deletes the file when that side deleted it). Same guard and
+   *  response as mergeResolve; works in SSH mode too. */
+  resolveSide: (revision: string, path: string, side: 'ours' | 'theirs', guard?: { baseCommitId?: string }, expect?: Expect) =>
+    post<MutationResult & { commit_id?: string }>('/api/merge-resolve', {
+      revision, path, side, base_commit_id: guard?.baseCommitId,
+    }, expect),
+
   remotes: () => _remotes ??= request<RemotesResponse>('/api/remotes').catch(e => { _remotes = undefined; throw e }),
 
   info: () => _info ??= request<InfoResponse>('/api/info')
@@ -1560,8 +1568,12 @@ export const api = {
       simplify_parents: opts?.simplifyParents,
     }, opts?.expect),
 
-  split: (revision: string, files: string[], parallel?: boolean, expect?: Expect) =>
-    post<MutationResult>('/api/split', { revision, files, parallel }, expect),
+  // `files` stay in the revision, the rest move out. `description` becomes the
+  // description of the commit that stays (jj split --message sets the FIRST
+  // commit's; the second keeps the original): pass the revision's own, or it
+  // is left empty.
+  split: (revision: string, files: string[], parallel?: boolean, expect?: Expect, description = '') =>
+    post<MutationResult>('/api/split', { revision, files, parallel, description }, expect),
 
   // Spec is the output of hunk-apply.ts:resolvePlan — handler is an opaque
   // courier (json.RawMessage), schema is frontend↔apply_hunks.go. 501 in
@@ -1590,8 +1602,11 @@ export const api = {
   opRestore: (id: string) => post<MutationResult>('/api/op/restore', { id }),
 
   // expect: `to` must still be the version the evolog showed as current.
-  restoreFrom: (from: string, to: string, expect?: Expect) =>
-    post<MutationResult>('/api/restore-from', { from, to }, expect),
+  // sameParents: refused (409 parents_changed) unless `from` was made on parents
+  // holding what `to`'s hold now — jj restore copies the whole tree, so a
+  // version from before a rebase would also undo what the new parents brought.
+  restoreFrom: (from: string, to: string, expect?: Expect, sameParents?: boolean) =>
+    post<MutationResult>('/api/restore-from', sameParents ? { from, to, same_parents: true } : { from, to }, expect),
 
   openFile: (path: string, line?: number) =>
     post<MutationResult>('/api/open-file', { path, line }),
@@ -1635,8 +1650,8 @@ export const api = {
   bookmarkAdvance: (name: string, revision: string, expect?: Expect) =>
     post<MutationResult>('/api/bookmark/advance', { name, revision }, expect),
 
-  bookmarkForget: (name: string) =>
-    post<MutationResult>('/api/bookmark/forget', { name }),
+  bookmarkForget: (name: string, includeRemotes = false) =>
+    post<MutationResult>('/api/bookmark/forget', includeRemotes ? { name, include_remotes: true } : { name }),
 
   bookmarkTrack: (name: string, remote: string) =>
     post<MutationResult>('/api/bookmark/track', { name, remote }),

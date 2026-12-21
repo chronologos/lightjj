@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -850,4 +851,94 @@ func TestTabs_RefuseStaleRun(t *testing.T) {
 		assert.Equal(t, http.StatusNotFound, serve(run2, httptest.NewRequest("GET", "/tab/99/api/log", nil), run).Code)
 		assert.Equal(t, http.StatusBadRequest, serve(run2, httptest.NewRequest("DELETE", "/tabs/0", nil), run).Code)
 	}
+}
+
+// drainTab is newTestTab with routes of its own on the tab: POST /api/held,
+// which runs until release is closed, POST /api/quick, which answers at once,
+// and GET /api/read. ran counts the POSTs that reached their handler.
+func drainTab(t *testing.T) (tm *TabManager, started <-chan struct{}, release chan struct{}, ran *atomic.Int32) {
+	t.Helper()
+	tm, _ = newTestTab(t)
+	srv := tm.tabs[LaunchTabID].srv
+	st := make(chan struct{}, 8)
+	release = make(chan struct{})
+	ran = new(atomic.Int32)
+	srv.Mux.HandleFunc("POST /api/held", func(w http.ResponseWriter, r *http.Request) {
+		ran.Add(1)
+		st <- struct{}{}
+		<-release
+		w.WriteHeader(http.StatusOK)
+	})
+	srv.Mux.HandleFunc("POST /api/quick", func(w http.ResponseWriter, r *http.Request) {
+		ran.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+	srv.Mux.HandleFunc("GET /api/read", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	return tm, st, release, ran
+}
+
+// Shutdown waits for a write in flight (a git push, a rebase, a file save) and
+// refuses new ones meanwhile, coded, without running them; reads are served.
+func TestTabManager_DrainWaitsForWrites(t *testing.T) {
+	tm, started, release, ran := drainTab(t)
+	held := make(chan *httptest.ResponseRecorder)
+	go func() {
+		w := httptest.NewRecorder()
+		tm.Mux.ServeHTTP(w, jsonPost("/tab/0/api/held", []byte(`{}`)))
+		held <- w
+	}()
+	<-started
+
+	drained := make(chan []string)
+	go func() { drained <- tm.Drain(time.Minute) }()
+	// Drain has begun once a new write is refused.
+	require.Eventually(t, func() bool {
+		w := httptest.NewRecorder()
+		tm.Mux.ServeHTTP(w, jsonPost("/tab/0/api/quick", []byte(`{}`)))
+		return w.Code == http.StatusServiceUnavailable
+	}, idleFireWait, time.Millisecond)
+	before := ran.Load()
+	w := httptest.NewRecorder()
+	tm.Mux.ServeHTTP(w, jsonPost("/tab/0/api/held", []byte(`{}`)))
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+	assert.JSONEq(t, `{"error":"lightjj is shutting down, so this didn't run","code":"`+ErrCodeShuttingDown+`"}`, w.Body.String())
+	assert.Equal(t, before, ran.Load(), "a refused write never reaches its handler")
+	r := httptest.NewRecorder()
+	tm.Mux.ServeHTTP(r, httptest.NewRequest("GET", "/tab/0/api/read", nil))
+	assert.Equal(t, http.StatusOK, r.Code, "reads are still served")
+
+	select {
+	case <-drained:
+		t.Fatal("Drain returned while a write was running")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	assert.Equal(t, http.StatusOK, (<-held).Code, "the running write ran to its end and answered")
+	select {
+	case left := <-drained:
+		assert.Empty(t, left)
+	case <-time.After(idleFireWait):
+		t.Fatal("Drain didn't return once the write ended")
+	}
+}
+
+// Nothing running: Drain returns at once, and refuses writes from then on.
+func TestTabManager_DrainIdle(t *testing.T) {
+	tm, _, _, ran := drainTab(t)
+	assert.Empty(t, tm.Drain(time.Minute))
+	w := httptest.NewRecorder()
+	tm.Mux.ServeHTTP(w, jsonPost("/tab/0/api/held", []byte(`{}`)))
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+	assert.Zero(t, ran.Load())
+}
+
+// The wait is bounded: Drain gives up and names what still runs.
+func TestTabManager_DrainBounded(t *testing.T) {
+	tm, started, release, _ := drainTab(t)
+	defer close(release)
+	go tm.Mux.ServeHTTP(httptest.NewRecorder(), jsonPost("/tab/0/api/held", []byte(`{}`)))
+	<-started
+	assert.Equal(t, []string{"POST /tab/0/api/held"}, tm.Drain(20*time.Millisecond))
 }

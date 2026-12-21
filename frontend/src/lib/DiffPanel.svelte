@@ -3,7 +3,7 @@
   import type { Snippet } from 'svelte'
   import { SvelteSet, SvelteMap } from 'svelte/reactivity'
   import { api, diffTargetKey, imageBaseRevision, FILE_TYPE_LABELS, type FileChange, type DiffTarget, type DiffSide } from './api'
-  import { parseDiffContent, firstChangedLine, hunkIndexForLine, type DiffFile, type DiffLine } from './diff-parser'
+  import { parseDiffContent, fileChangesOf, firstChangedLine, hunkIndexForLine, type DiffFile, type DiffLine } from './diff-parser'
   import { showsSplit } from './split-view'
   import { expandGaps, type ExpandedDiff } from './context-expand'
   import type { WordSpan } from './word-diff'
@@ -139,7 +139,7 @@
     return () => ro.disconnect()
   })
   $effect(() => {
-    void changedFiles.length
+    void listedFiles.length
     measureTabsOverflow()
   })
   let activeFilePath: string | null = $state(null)
@@ -794,10 +794,19 @@
     splitView = !splitView
   }
 
+  // The file list the panel shows. For several checked revisions, changedFiles
+  // is each one's own changes path by path, counts summed (what squash acts
+  // on, so the file-selection panel keeps it), but the diff shown is ONE diff
+  // from their roots' parents to their heads: list ITS files, once it's here.
+  let listedFiles = $derived(
+    diffTarget?.kind !== 'multi' ? changedFiles
+    : contentMatchesTarget ? fileChangesOf(parsedDiff, changedFiles)
+    : [])
+
   // Aggregate diff stats across all files
   let totalStats = $derived.by(() => {
     let add = 0, del = 0
-    for (const f of changedFiles) {
+    for (const f of listedFiles) {
       add += f.additions
       del += f.deletions
     }
@@ -807,7 +816,7 @@
   let conflictCount = $derived(changedFiles.filter(f => f.conflict).length)
 
   // Pre-built map for O(1) file stats lookup
-  let fileStatsMap = $derived(new Map(changedFiles.map(f => [f.path, f])))
+  let fileStatsMap = $derived(new Map(listedFiles.map(f => [f.path, f])))
 
   // Rename destination → source (issue #44), from the parser's `rename from`
   // header — the file list (FileChange) only carries the destination path.
@@ -830,7 +839,8 @@
 
   // Pure: `jj file show` content → DiffFile with all-add lines.
   function conflictContentToDiffFile(path: string, content: string): DiffFile {
-    const lines: DiffLine[] = content.split('\n').map(line => ({
+    // A final newline ends the last line; it doesn't start an empty one.
+    const lines: DiffLine[] = content.replace(/\n$/, '').split('\n').map(line => ({
       type: 'add' as const,
       content: '+' + line,
     }))
@@ -1573,7 +1583,7 @@
     })
   }
 
-  // Keyboard [/] step. Uses changedFiles order (same as file-tab bar).
+  // Keyboard [/] step. Uses listedFiles order (same as file-tab bar).
   // Clamps at ends (no wrap). Writes activeFilePath DIRECTLY — the
   // IntersectionObserver callback is async (fires after layout) so rapid ]
   // spam would read a stale path and re-step to the same file. Manual scroll
@@ -1581,11 +1591,11 @@
   // top-20% zone. found<0 handles both null and truthy-but-unmatched.
   // expand=false: auto-collapsed huge files stay collapsed during [/] spam.
   export function stepFile(dir: 1 | -1) {
-    if (changedFiles.length === 0) return
-    const found = activeFilePath ? changedFiles.findIndex(f => f.path === activeFilePath) : -1
-    const curIdx = found >= 0 ? found : (dir > 0 ? -1 : changedFiles.length)
-    const next = Math.max(0, Math.min(changedFiles.length - 1, curIdx + dir))
-    const path = changedFiles[next].path
+    if (listedFiles.length === 0) return
+    const found = activeFilePath ? listedFiles.findIndex(f => f.path === activeFilePath) : -1
+    const curIdx = found >= 0 ? found : (dir > 0 ? -1 : listedFiles.length)
+    const next = Math.max(0, Math.min(listedFiles.length - 1, curIdx + dir))
+    const path = listedFiles[next].path
     activeFilePath = path // sync write — observer would set this async, too late for spam
     scrollToFile(path, { expand: false, smooth: false })
   }
@@ -1828,9 +1838,9 @@
   {#if fileSelectionMode}
     <FileSelectionPanel mode={fileSelectionMode} files={changedFiles} selected={selectedFiles} ontoggle={ontogglefile} {oncontextmenu} {renameSources} />
   {/if}
-  {#if diffTarget && changedFiles.length > 0 && !fileSelectionMode}
+  {#if diffTarget && listedFiles.length > 0 && !fileSelectionMode}
     <div class="file-list-bar">
-      <span class="file-list-label">Files <kbd class="nav-hint">[</kbd><kbd class="nav-hint">]</kbd> ({changedFiles.length}){#if conflictCount > 0}<span class="conflict-count-label"> · {conflictCount} conflict{conflictCount !== 1 ? 's' : ''}</span>{/if}</span>
+      <span class="file-list-label">Files <kbd class="nav-hint">[</kbd><kbd class="nav-hint">]</kbd> ({listedFiles.length}){#if conflictCount > 0}<span class="conflict-count-label"> · {conflictCount} conflict{conflictCount !== 1 ? 's' : ''}</span>{/if}</span>
       {#if totalStats.add > 0 || totalStats.del > 0}
         <span class="total-stats">
           {#if totalStats.add > 0}<span class="stat-add">+{totalStats.add}</span>{/if}
@@ -1839,7 +1849,7 @@
       {/if}
       <div class="file-tabs-wrapper" class:has-overflow={fileTabsOverflow}>
         <div class="file-tabs" role="navigation" aria-label="Changed files" bind:this={fileTabsEl}>
-          {#each changedFiles as file (file.path)}
+          {#each listedFiles as file (file.path)}
             <button
               class="file-tab"
               class:file-tab-active={activeFilePath === file.path}

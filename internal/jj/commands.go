@@ -148,15 +148,20 @@ func Edit(changeId string, ignoreImmutable bool) CommandArgs {
 	return args
 }
 
-func Split(revision string, files []string, parallel bool) CommandArgs {
+// Split splits revision by files: the files given stay in it, the rest move to
+// a new commit (its child, or with parallel its sibling). With files,
+// `--message=` suppresses jj's description editor and sets the FIRST commit's
+// description: the one that keeps the change id and the files given. The
+// second keeps the original automatically. Callers pass the original, which is
+// what jj's own editor pre-fills for the first commit; `-m ""` left the
+// revision that stayed with an empty description.
+func Split(revision string, files []string, parallel bool, description string) CommandArgs {
 	args := []string{"split", "-r", PinRevision(revision)}
 	if parallel {
 		args = append(args, "--parallel")
 	}
-	// Suppress the description editor when filesets are provided. The second
-	// commit keeps the original description automatically.
 	if len(files) > 0 {
-		args = append(args, "-m", "")
+		args = append(args, "--message="+description)
 	}
 	args = append(args, escapeFiles(files)...)
 	return args
@@ -297,9 +302,12 @@ func IsBareSymbol(s string) bool {
 }
 
 // BookmarkSet: `bookmark set` creates by literal name (no globs), but still parses
-// the argument as a symbol, so it is quoted too.
+// the argument as a symbol, so it is quoted too. "Set bookmark here" offers an
+// existing bookmark as a move to the revision, wherever it points now, so it
+// passes --allow-backwards like the move route: jj ≤0.47 refuses a backward or
+// sideways set without it, while 0.48 always moves (see BookmarkSetToRemote).
 func BookmarkSet(revision string, name string) CommandArgs {
-	return []string{"bookmark", "set", "-r", PinRevision(revision), QuoteSymbol(name)}
+	return []string{"bookmark", "set", "-r", PinRevision(revision), QuoteSymbol(name), "--allow-backwards"}
 }
 
 // BookmarkSetToRemote snaps a (typically conflicted) local bookmark to its
@@ -308,7 +316,7 @@ func BookmarkSet(revision string, name string) CommandArgs {
 // remote": a conflicted bookmark has multiple targets that aren't in any
 // ancestry relation, and even non-conflicted overrides may move backwards.
 //
-// --allow-backwards (here and on the bookmark-move route) is required up to jj
+// --allow-backwards (here, in BookmarkSet and on the bookmark-move route) is required up to jj
 // 0.47 and a hidden no-op from 0.48, where set/move always allow it and print
 // "Warning: Moving bookmarks backwards or sideways" instead. jj plans to delete
 // the flag ("0.54+"); drop it when jj.MinVersion reaches 0.48 (BACKLOG.md).
@@ -347,8 +355,16 @@ func BookmarkDelete(name string) CommandArgs {
 	return []string{"bookmark", "delete", exactName(name)}
 }
 
-func BookmarkForget(name string) CommandArgs {
-	return []string{"bookmark", "forget", exactName(name)}
+// BookmarkForget forgets the local bookmark; jj then untracks its remote
+// bookmarks but keeps them. includeRemotes forgets those too: for a bookmark
+// with no local ref (only on a remote, or deleted locally) a plain forget has
+// nothing to forget (jj: "Nothing changed.", exit 0), or only untracks.
+func BookmarkForget(name string, includeRemotes bool) CommandArgs {
+	args := []string{"bookmark", "forget", exactName(name)}
+	if includeRemotes {
+		args = append(args, "--include-remotes")
+	}
+	return args
 }
 
 // BookmarkTrack: --remote is a string pattern too, like the name — a remote

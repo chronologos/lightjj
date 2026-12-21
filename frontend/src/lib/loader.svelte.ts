@@ -34,7 +34,12 @@ export function createLoader<T, A extends unknown[]>(
   onError?: (e: unknown) => void,
   opts?: { keepValueOnError?: boolean },
 ): Loader<T, A> {
-  let value = $state<T>(initial)
+  // Raw, not deep: a loaded value is a server snapshot that is only ever replaced
+  // (load/set), never edited in place — and it is often the object api.ts caches,
+  // which a deep $state would wrap in a fresh proxy. That proxy never equals the
+  // raw result, so the cache-hit guard in load() could never skip, and every
+  // consumer paid proxy reads on every row. To change a loaded value, set() a new one.
+  let value = $state.raw<T>(initial)
   let loading = $state(false)
   let error = $state('')
   let generation = 0
@@ -57,7 +62,8 @@ export function createLoader<T, A extends unknown[]>(
       if (gen !== generation) return false
       clearTimeout(loadingTimer)
       // Reference-equality guard: skip assignment on cache hits returning
-      // the same value, so downstream $derived chains don't re-run.
+      // the same value, so downstream $derived chains don't re-run. Needs the
+      // raw $state above: a deep one would compare a proxy with the raw result.
       if (value !== result) value = result
       if (error) error = '' // clear prior error on successful load
       return true

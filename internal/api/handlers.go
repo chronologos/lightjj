@@ -1148,6 +1148,12 @@ func (s *Server) bookmarkRemoteTargetMutation(build func(name, remote string) jj
 type restoreFromRequest struct {
 	From string `json:"from"`
 	To   string `json:"to"`
+	// SameParents (the evolog's restore): refuse, 409 parents_changed, unless
+	// From was made on parents with the content To's parents have now
+	// (checkSameParents). `jj restore` copies From's whole tree, so a version
+	// from before a rebase would also undo, inside To, every change the new
+	// parents brought.
+	SameParents bool `json:"same_parents,omitempty"`
 }
 
 func (q restoreFromRequest) validate() error {
@@ -1164,6 +1170,23 @@ func (q restoreFromRequest) build() (jj.CommandArgs, error) {
 // operands is To only: From is read, and the evolog restores old versions,
 // which are hidden.
 func (q restoreFromRequest) operands() []string { return []string{q.To} }
+
+func (s *Server) handleRestoreFrom(w http.ResponseWriter, r *http.Request) {
+	var req restoreFromRequest
+	if err := decodeBody(w, r, &req); err != nil {
+		s.writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := req.validate(); err != nil {
+		s.writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.SameParents && !s.checkSameParents(r.Context(), w, req.From, req.To) {
+		return
+	}
+	args, _ := req.build()
+	s.runMutationOn(w, r, args, req.operands())
+}
 
 // handleSnapshot asks jj to observe the working copy on demand. Called by the
 // frontend on tab focus so users don't wait up to 5s for the periodic loop
@@ -1558,6 +1581,24 @@ type bookmarkNameRequest struct {
 	Name string `json:"name"`
 }
 
+// bookmarkForgetRequest: include_remotes is set by the Branches view for a
+// row with no local bookmark (jj.BookmarkForget).
+type bookmarkForgetRequest struct {
+	Name           string `json:"name"`
+	IncludeRemotes bool   `json:"include_remotes"`
+}
+
+func (q bookmarkForgetRequest) validate() error {
+	if q.Name == "" {
+		return fmt.Errorf("name is required")
+	}
+	return nil
+}
+
+func (q bookmarkForgetRequest) build() (jj.CommandArgs, error) {
+	return jj.BookmarkForget(q.Name, q.IncludeRemotes), nil
+}
+
 type bookmarkRemoteRequest struct {
 	Name   string `json:"name"`
 	Remote string `json:"remote"`
@@ -1615,6 +1656,9 @@ type splitRequest struct {
 	Revision string   `json:"revision"`
 	Files    []string `json:"files"`
 	Parallel bool     `json:"parallel"`
+	// The revision's description, for the commit that keeps the listed files
+	// (jj.Split). Absent = empty, as before.
+	Description string `json:"description"`
 }
 
 func (q splitRequest) validate() error {
@@ -1628,7 +1672,7 @@ func (q splitRequest) validate() error {
 }
 
 func (q splitRequest) build() (jj.CommandArgs, error) {
-	return jj.Split(q.Revision, q.Files, q.Parallel), nil
+	return jj.Split(q.Revision, q.Files, q.Parallel, q.Description), nil
 }
 
 func (q splitRequest) operands() []string { return []string{q.Revision} }
@@ -1765,23 +1809,30 @@ type mergeResolveRequest struct {
 	// BaseCommitId (optional): the commit the conflict was read from. The file
 	// at Revision must still equal its content there (checkResolveBase).
 	BaseCommitId string `json:"base_commit_id,omitempty"`
+	// Side ("ours"/"theirs", optional, with no Content): resolve to that whole
+	// side with jj's own `:ours`/`:theirs` instead of writing Content. jj
+	// materializes a side that deleted the file like one that emptied it (no
+	// lines), so an empty result can't say which; jj's tool deletes the file
+	// where that side deleted it. Needs no tempfile, so it works in SSH mode.
+	Side string `json:"side,omitempty"`
 }
 
 // handleMergeResolve commits MergePanel's resolved content at any mutable
 // revision via `jj resolve --tool ljjcp` (cp). Local-only — the result
 // tempfile must be readable by the jj subprocess; SSH 501 matches
-// handleSplitHunks. Frontend keeps api.fileWrite for @ (SSH-compatible,
+// handleSplitHunks. A `side` request (`jj resolve --tool :ours|:theirs`) has
+// no tempfile and works in either mode. Frontend keeps api.fileWrite for @ (SSH-compatible,
 // handles empty content natively); this is the non-@ branch only.
 // The response carries the revision's commit after the resolve as
 // `commit_id`, the base for writing the same file again (as file-write's does).
 func (s *Server) handleMergeResolve(w http.ResponseWriter, r *http.Request) {
-	if !s.hasLocalFS() || s.SelfBinary == "" {
-		s.writeError(w, http.StatusNotImplemented, "merge-resolve requires local mode")
-		return
-	}
 	var req mergeResolveRequest
 	if err := decodeBodyLimit(w, r, &req, fileContentBodyLimit); err != nil {
 		s.writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.Side == "" && (!s.hasLocalFS() || s.SelfBinary == "") {
+		s.writeError(w, http.StatusNotImplemented, "merge-resolve requires local mode")
 		return
 	}
 	if req.Revision == "" || req.Path == "" {
@@ -1792,9 +1843,17 @@ func (s *Server) handleMergeResolve(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "base_commit_id must be a commit id")
 		return
 	}
+	if req.Side != "" && (req.Side != "ours" && req.Side != "theirs" || req.Content != "") {
+		s.writeError(w, http.StatusBadRequest, `side must be "ours" or "theirs", with no content`)
+		return
+	}
 	ctx, cancel := mutationContext(r)
 	defer cancel()
 	if !s.checkResolveBase(ctx, w, req.Revision, req.BaseCommitId, req.Path) {
+		return
+	}
+	if req.Side != "" {
+		s.runResolve(w, r, req, jj.Resolve(req.Revision, req.Path, ":"+req.Side))
 		return
 	}
 	// jj rejects an empty-or-unchanged $output ("output file is either
@@ -1818,11 +1877,17 @@ func (s *Server) handleMergeResolve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.Close()
+	s.runResolve(w, r, req, jj.ResolveApply(req.Revision, s.SelfBinary, resultPath, req.Path))
+}
+
+// runResolve runs a merge-resolve's `jj resolve` and reports the revision's
+// commit after it as `commit_id`.
+func (s *Server) runResolve(w http.ResponseWriter, r *http.Request, req mergeResolveRequest, args jj.CommandArgs) {
 	var revs []string // with a base, checkResolveBase has refused a hidden revision
 	if req.BaseCommitId == "" {
 		revs = []string{req.Revision}
 	}
-	s.runMutationReporting(w, r, jj.ResolveApply(req.Revision, s.SelfBinary, resultPath, req.Path), "", s.hiddenOperands(revs), func(ctx context.Context) map[string]string {
+	s.runMutationReporting(w, r, args, "", s.hiddenOperands(revs), func(ctx context.Context) map[string]string {
 		// A hidden commit (the divergent commit id the resolve just rewrote) is
 		// no base: the client keeps the one it has.
 		out, err := s.Runner.Run(ctx, jj.SnapshotIdentity(req.Revision))

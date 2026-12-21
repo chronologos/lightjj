@@ -35,6 +35,9 @@ const (
 	codeRevisionChanged = "revision_changed"
 	codeWCMoved         = "wc_moved"
 	codeContentChanged  = "content_changed"
+	// Restore-from with same_parents: the version was made on parents whose
+	// content differs from the target's parents now (checkSameParents).
+	codeParentsChanged = "parents_changed"
 	// A pinned id names no visible revision, or more than one (runMutation);
 	// or set-to-remote's remote bookmark is conflicted (checkRemoteTarget).
 	codeNotOneRevision = "not_one_revision"
@@ -398,4 +401,49 @@ func (s *Server) checkDescriptionBase(ctx context.Context, w http.ResponseWriter
 		return false
 	}
 	return true
+}
+
+// checkSameParents enforces restore-from's same_parents: `jj restore --from
+// from --to to` gives `to` from's whole tree, which is from's change only when
+// from's parents hold what to's parents hold now. A version from before a
+// rebase (onto a moved trunk, or below a parent edited since) would also undo
+// the parents' new content inside `to`, which the evolog, showing each
+// version's own changes, never showed. The same parent commits pass at once;
+// one parent on each side passes when the two parents' trees are the same (a
+// parent only reworded); anything else — other content, merges that differ —
+// is refused with 409 parents_changed. On failure it has written the response.
+func (s *Server) checkSameParents(ctx context.Context, w http.ResponseWriter, from, to string) bool {
+	var fromOut, toOut []byte
+	var fromErr, toErr error
+	var wg sync.WaitGroup
+	wg.Go(func() { fromOut, fromErr = s.Runner.Run(ctx, jj.Parents(from)) })
+	wg.Go(func() { toOut, toErr = s.Runner.Run(ctx, jj.Parents(to)) })
+	wg.Wait()
+	if err := errors.Join(fromErr, toErr); err != nil {
+		s.writeError(w, http.StatusInternalServerError, err.Error())
+		return false
+	}
+	was, ok1 := jj.ParseParents(string(fromOut))
+	now, ok2 := jj.ParseParents(string(toOut))
+	if !ok1 || !ok2 {
+		s.writeError(w, http.StatusInternalServerError, "could not read the parents of "+shortID(from)+" and "+shortID(to))
+		return false
+	}
+	if slices.Equal(was.Parents, now.Parents) {
+		return true
+	}
+	if len(was.Parents) == 1 && len(now.Parents) == 1 {
+		out, err := s.Runner.Run(ctx, jj.DiffNames(was.Parents[0], now.Parents[0]))
+		if err != nil {
+			s.writeError(w, http.StatusInternalServerError, err.Error())
+			return false
+		}
+		if len(bytes.TrimSpace(out)) == 0 {
+			return true
+		}
+	}
+	s.writeConflict(w, codeParentsChanged, fmt.Sprintf(
+		"version %s was made on other parents than %s has now (it was rebased since), so restoring its whole tree would also undo what changed in them. To do that anyway: jj restore --from %s --to %s",
+		shortID(from), shortID(to), from, to))
+	return false
 }
