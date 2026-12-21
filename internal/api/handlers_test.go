@@ -1945,8 +1945,9 @@ func TestHandleBookmarkSetToRemote(t *testing.T) {
 }
 
 // Set-to-remote with no such remote bookmark (a fetch deleted it since the log
-// was loaded) is a 404 that names it, not jj's "Revision … doesn't exist" as
-// a 500; the command doesn't run.
+// was loaded) is a 409 no_remote_bookmark that names it, not jj's "Revision …
+// doesn't exist" as a 500; the command doesn't run. It carries the op-id, as
+// every refusal of a stale view does, so the client reloads its log.
 func TestHandleBookmarkSetToRemote_Missing(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
 	runner.Allow(jj.CurrentOpId()).SetOutput([]byte("abc123"))
@@ -1956,9 +1957,11 @@ func TestHandleBookmarkSetToRemote_Missing(t *testing.T) {
 	body, _ := json.Marshal(bookmarkRemoteRequest{Name: "gone", Remote: "origin"})
 	w := httptest.NewRecorder()
 	srv.Mux.ServeHTTP(w, jsonPost("/api/bookmark/set-to-remote", body))
-	assert.Equal(t, http.StatusNotFound, w.Code)
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.Equal(t, "abc123", w.Header().Get("X-JJ-Op-Id"))
 	var resp map[string]string
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, codeNoRemoteBookmark, resp["code"])
 	assert.Equal(t, "there is no remote bookmark gone@origin (fetch to see what origin has now)", resp["error"])
 }
 
