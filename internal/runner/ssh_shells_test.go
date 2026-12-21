@@ -214,6 +214,9 @@ func exercise(t *testing.T, rm *remote) {
 		ds := dumps(out)
 		require.Len(t, ds, 1)
 		assert.Equal(t, wantJJ(args), ds[0].args)
+		// From the repo, as in local mode: jj reads the repo's aliases from
+		// its working directory, and a script alias runs there.
+		assert.Equal(t, rm.repo, ds[0].cwd)
 	}
 
 	// Hostile words, one call each, then all of them as one argv — adjacent
@@ -261,20 +264,28 @@ func exercise(t *testing.T, rm *remote) {
 	require.Len(t, ds, 1)
 	assert.Equal(t, msg, ds[0].stdin)
 
+	assert.Equal(t, rm.repo, ds[0].cwd)
+
 	stdout, _, err := r.RunForMutation(ctx, []string{"new", "-m", "it's"}, "")
 	require.NoError(t, err)
-	assert.Equal(t, wantJJ([]string{"new", "-m", "it's"}), dumps(stdout)[0].args)
+	ds = dumps(stdout)
+	assert.Equal(t, wantJJ([]string{"new", "-m", "it's"}), ds[0].args)
+	assert.Equal(t, rm.repo, ds[0].cwd)
 
 	b, err := r.ReadBytes(ctx, []string{"file", "show", "a b's"})
 	require.NoError(t, err)
-	assert.Equal(t, wantJJ([]string{"file", "show", "a b's"}), dumps(b)[0].args)
+	ds = dumps(b)
+	assert.Equal(t, wantJJ([]string{"file", "show", "a b's"}), ds[0].args)
+	assert.Equal(t, rm.repo, ds[0].cwd)
 
 	rc, err := r.StreamCombined(ctx, []string{"git", "push", "--remote", "a'b"})
 	require.NoError(t, err)
 	b, err = io.ReadAll(rc)
 	require.NoError(t, err)
 	require.NoError(t, rc.Close())
-	assert.Equal(t, wantJJ([]string{"git", "push", "--remote", "a'b"}), dumps(b)[0].args)
+	ds = dumps(b)
+	assert.Equal(t, wantJJ([]string{"git", "push", "--remote", "a'b"}), ds[0].args)
+	assert.Equal(t, rm.repo, ds[0].cwd)
 
 	// RunRaw: cd into the repo, no jj flags.
 	raw := append([]string{"gh", "pr", "list"}, words...)
@@ -308,18 +319,22 @@ func exercise(t *testing.T, rm *remote) {
 	_, err = os.Lstat(filepath.Join(rm.repo, ".git", "x"))
 	assert.True(t, errors.Is(err, os.ErrNotExist), "nothing may be written in .git")
 
-	// ResolveWorkspaceRoot: ~/ is the remote home, the rest literal. Its
-	// first jj runs inside the script (see resolveRootScript), so only the
-	// second is checked for LC_ALL.
+	// ResolveWorkspaceRoot: ~/ is the remote home, the rest literal, and jj
+	// runs from there (it searches upward for the workspace). Its first jj
+	// runs inside the script (see resolveRootScript), so only the second is
+	// checked for LC_ALL.
 	sub := "sub 'x' $y"
+	p := filepath.Join(rm.home, sub)
+	require.NoError(t, os.MkdirAll(p, 0o755))
 	out2, err := r.ResolveWorkspaceRoot(ctx, "~/"+sub)
 	require.NoError(t, err)
 	ds = parseDumps(t, []byte(out2+"\n"))
 	require.Len(t, ds, 2)
 	dumps([]byte(strings.SplitAfter(out2, "end\n")[1] + "\n"))
-	p := filepath.Join(rm.home, sub)
-	assert.Equal(t, []string{"-R", p, "log", "-r", "@", "--no-graph", "--ignore-working-copy", "--color", "never", "-T", `""`}, ds[0].args)
-	assert.Equal(t, []string{"-R", p, "workspace", "root"}, ds[1].args)
+	assert.Equal(t, []string{"log", "-r", "@", "--no-graph", "--ignore-working-copy", "--color", "never", "-T", `""`}, ds[0].args)
+	assert.Equal(t, []string{"workspace", "root"}, ds[1].args)
+	assert.Equal(t, p, ds[0].cwd)
+	assert.Equal(t, p, ds[1].cwd)
 
 	_, err = os.Stat(rm.marker)
 	assert.True(t, errors.Is(err, os.ErrNotExist), "a shell ran injected text")
@@ -489,6 +504,7 @@ func TestSSHRunner_ForRepoSharesTheCheck(t *testing.T) {
 	require.NoError(t, err)
 	rm := newRemote(t, sh, "")
 	other := filepath.Join(t.TempDir(), "other repo")
+	require.NoError(t, os.Mkdir(other, 0o755))
 	tab := rm.r.ForRepo(other)
 	ctx := context.Background()
 

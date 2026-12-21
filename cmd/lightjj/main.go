@@ -421,14 +421,32 @@ func openBrowser(url string) {
 	}
 }
 
-// parseRemoteSpec parses "user@host:/path" into host and path parts.
+// parseRemoteSpec parses "user@host:/path" into host and path parts. It
+// splits at the first colon outside [...], as scp does: a path may hold a
+// colon, a host can't. An IPv6 address goes in brackets (user@[::1]:/path),
+// which are dropped, as scp drops them: ssh doesn't take them.
 func parseRemoteSpec(spec string) (host string, path string, err error) {
-	idx := strings.LastIndex(spec, ":")
+	idx, inBrackets := -1, false
+	for i := 0; i < len(spec) && idx == -1; i++ {
+		switch spec[i] {
+		case '[':
+			inBrackets = true
+		case ']':
+			inBrackets = false
+		case ':':
+			if !inBrackets {
+				idx = i
+			}
+		}
+	}
 	if idx == -1 {
 		return "", "", fmt.Errorf("expected format user@host:/path, got %q", spec)
 	}
 	host = spec[:idx]
 	path = spec[idx+1:]
+	if at := strings.LastIndex(host, "@") + 1; strings.HasPrefix(host[at:], "[") && strings.HasSuffix(host, "]") {
+		host = host[:at] + host[at+1:len(host)-1]
+	}
 	if host == "" || path == "" {
 		return "", "", fmt.Errorf("expected format user@host:/path, got %q", spec)
 	}

@@ -5,12 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // Every ssh invocation is sshBaseOpts, then host, then the trampoline.
@@ -31,8 +36,10 @@ func TestSSHRunner_jjScript(t *testing.T) {
 	r := NewSSHRunner("user@host", "/home/user/repo")
 	// jjNoWrap injected at the runner boundary so every jj command gets
 	// wrap-safe output without per-builder overrides.
+	// It runs from the repo, as LocalRunner does: jj finds the repo's own
+	// config (its aliases) from its working directory, not from -R.
 	assert.Equal(t,
-		"set -- jj -R '/home/user/repo' '--config=ui.log-word-wrap=false' 'log' '-r' '@'",
+		"cd -- '/home/user/repo' && set -- jj -R '/home/user/repo' '--config=ui.log-word-wrap=false' 'log' '-r' '@'",
 		r.jjScript([]string{"log", "-r", "@"}))
 }
 
@@ -88,10 +95,64 @@ func TestQuoteRemotePath(t *testing.T) {
 }
 
 func TestResolveRootScript(t *testing.T) {
-	// The @ probe comes first: `workspace root` alone succeeds in a forgotten workspace.
-	assert.Equal(t,
-		`jj -R "$HOME"/'re po' log -r @ --no-graph --ignore-working-copy --color never -T '""' && set -- jj -R "$HOME"/'re po' workspace root`,
-		resolveRootScript("~/re po"))
+	// jj runs from the path, not with -R, so that it searches upward for the
+	// workspace (with -R it refuses a subdirectory). The @ probe comes first:
+	// `workspace root` alone succeeds in a forgotten workspace.
+	probe := ` && jj log -r @ --no-graph --ignore-working-copy --color never -T '""' && set -- jj workspace root`
+	for path, cd := range map[string]string{
+		"~/re po":    `cd -- "$HOME"/'re po'`,
+		"~":          `cd -- "$HOME"`,
+		"/abs/it's":  `cd -- '/abs/it'\''s'`,
+		"rel/dir":    `cd -- './rel/dir'`, // from the remote home; "./" keeps cd off CDPATH
+		"-dash":      `cd -- './-dash'`,
+		"~alice/rep": `cd -- './~alice/rep'`, // not expanded, as before: relative
+	} {
+		assert.Equal(t, cd+probe, resolveRootScript(path), path)
+	}
+}
+
+// TestSSHRunner_StalledConnectFails runs the real ssh client against a server
+// that accepts the connection and never answers, as a stalled network or a
+// frozen sshd does. The command must fail within ssh's connect timeout, not
+// wait for the network to come back and run then, after the browser gave up.
+func TestSSHRunner_StalledConnectFails(t *testing.T) {
+	ssh, err := exec.LookPath("ssh")
+	if err != nil {
+		t.Skip("no ssh client")
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	var held []net.Conn
+	var mu sync.Mutex
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			held = append(held, c) // never written to: no banner
+			mu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range held {
+			_ = c.Close()
+		}
+	})
+
+	r := NewSSHRunner("ssh://lightjj-test@"+ln.Addr().String(), "/repo")
+	r.local.Binary = ssh
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err = r.Run(ctx, []string{"new"})
+	require.Error(t, err)
+	assert.NoError(t, ctx.Err(), "ssh waited for the stalled server until the caller gave up")
+	assert.Less(t, time.Since(start), 30*time.Second)
 }
 
 func TestPosixQuote(t *testing.T) {

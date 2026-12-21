@@ -37,7 +37,22 @@ type SSHRunner struct {
 // MessageBar toasts for every SSH mutation. ERROR-level (auth failure,
 // connection refused) still passes through and becomes a proper Go error.
 // Not `ssh -q`: that silences errors too.
-var sshBaseOpts = []string{"-o", "LogLevel=ERROR"}
+//
+// ConnectTimeout bounds the TCP connect and the banner exchange. Without it a
+// command sent during a network stall (a dropped Wi-Fi, a laptop waking up)
+// waits for the network to come back and then runs, up to mutationTimeout
+// later, after the browser has given up and the user may have retried: two
+// clicks on New made two commits. With it the command fails before it reaches
+// the remote. ServerAliveInterval × ServerAliveCountMax does the same for a
+// connection that goes silent once established (45s with no answer from the
+// server; a long push that prints nothing still answers keepalives). Options
+// on the command line take precedence over ~/.ssh/config.
+var sshBaseOpts = []string{
+	"-o", "LogLevel=ERROR",
+	"-o", "ConnectTimeout=10",
+	"-o", "ServerAliveInterval=15",
+	"-o", "ServerAliveCountMax=3",
+}
 
 func NewSSHRunner(host string, repoPath string) *SSHRunner {
 	return &SSHRunner{
@@ -63,12 +78,19 @@ func (r *SSHRunner) sshArgv(script string) []string {
 	return append(append([]string(nil), sshBaseOpts...), r.Host, remoteCommand(script))
 }
 
-// jjScript sets the argv of jj on RepoPath. See local.go:jjNoWrap — injected
-// once at the runner boundary so every jj builder gets wrap-safe output.
-// SSHRunner's inner local uses Binary="ssh", so local.go's prependJJFlags
-// doesn't fire here.
+// jjScript sets the argv of jj on RepoPath, run from RepoPath as LocalRunner
+// runs it (cmd.Dir): jj reads the repository's own config (its aliases among
+// it) from the workspace it finds from its working directory, not from -R, and
+// an alias that runs a program (`util exec`) runs it there. From sshd's
+// starting directory, the remote home, a repository alias was an unrecognized
+// subcommand and a script alias acted on ~. -R stays, naming the workspace
+// explicitly. A cd that fails stops the script (remoteCommand's `|| exit`).
+// See local.go:jjNoWrap — injected once at the runner boundary so every jj
+// builder gets wrap-safe output. SSHRunner's inner local uses Binary="ssh", so
+// local.go's prependJJFlags doesn't fire here.
 func (r *SSHRunner) jjScript(jjArgs []string) string {
-	return "set -- jj -R " + posixQuote(r.RepoPath) + " " + quoteAll(append([]string{jjNoWrap}, jjArgs...))
+	p := posixQuote(r.RepoPath)
+	return "cd -- " + p + " && set -- jj -R " + p + " " + quoteAll(append([]string{jjNoWrap}, jjArgs...))
 }
 
 func (r *SSHRunner) wrapArgs(jjArgs []string) []string {
@@ -245,8 +267,9 @@ func (r *SSHRunner) WriteFile(ctx context.Context, relPath string, content []byt
 
 // ResolveWorkspaceRoot returns the jj workspace root for an arbitrary path on
 // the remote host (NOT r.RepoPath — used for tab-open validation where path
-// is user input). -R lets jj do the upward .jj search, same as the local
-// `cmd.Dir = dir` approach.
+// is user input), which may be a directory inside the workspace: jj is run
+// from it, as local mode does (`cmd.Dir = dir`), so jj searches upward for
+// .jj. (With -R jj doesn't: it refuses a subdirectory, "There is no jj repo".)
 func (r *SSHRunner) ResolveWorkspaceRoot(ctx context.Context, path string) (string, error) {
 	if err := r.checkShell(ctx); err != nil {
 		return "", err
@@ -262,10 +285,14 @@ func (r *SSHRunner) ResolveWorkspaceRoot(ctx context.Context, path string) (stri
 // probeWorkspace: `workspace root` succeeds in a forgotten workspace, resolving @
 // doesn't. The probe runs inside the script, so it gets the C locale if the
 // user's LC_ALL is set (see remoteCommand); it prints nothing, and only its
-// exit status is used.
+// exit status is used. A relative path is relative to the remote home, sshd's
+// starting directory, and gets "./" so that cd doesn't search CDPATH (and
+// print where it went, ahead of the root).
 func resolveRootScript(path string) string {
-	p := quoteRemotePath(path)
-	return "jj -R " + p + ` log -r @ --no-graph --ignore-working-copy --color never -T '""' && set -- jj -R ` + p + " workspace root"
+	if path != "~" && !strings.HasPrefix(path, "~/") && !strings.HasPrefix(path, "/") {
+		path = "./" + path
+	}
+	return "cd -- " + quoteRemotePath(path) + ` && jj log -r @ --no-graph --ignore-working-copy --color never -T '""' && set -- jj workspace root`
 }
 
 // quoteRemotePath quotes a user-supplied remote path for sh, but lets a
