@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { resizeFromDelta, startResizeDrag } from './drag-resize'
 
 describe('resizeFromDelta', () => {
@@ -24,8 +24,8 @@ describe('resizeFromDelta', () => {
     expect(resizeFromDelta(200, 0, 0, 1, 280, 100)).toBe(280)
   })
 
-  it('property: inside the clamp the panel edge moves exactly with the pointer', () => {
-    fc.assert(fc.property(
+  it('property: inside the clamp the panel edge moves exactly with the pointer', async () => {
+    await fc.assert(fc.property(
       fc.integer({ min: 120, max: 600 }), fc.integer({ min: 0, max: 1000 }),
       fc.integer({ min: -2000, max: 2000 }), fc.constantFrom(1 as const, -1 as const),
       (start, p0, delta, sign) => {

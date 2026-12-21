@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { captureAnchor, refind, normalizeForMatch, type Anchor } from './reanchor'
 
 describe('captureAnchor', () => {
@@ -94,8 +94,8 @@ describe('refind', () => {
     })
   })
 
-  it('property: round-trip on unchanged text', () => {
-    fc.assert(
+  it('property: round-trip on unchanged text', async () => {
+    await fc.assert(
       fc.property(
         // Restrict to non-degenerate inputs: enough text, non-empty selection.
         // Unicode-heavy strings exercise slice/indexOf consistency.
@@ -117,8 +117,8 @@ describe('refind', () => {
     )
   })
 
-  it('property: survives unrelated prefix insertion', () => {
-    fc.assert(
+  it('property: survives unrelated prefix insertion', async () => {
+    await fc.assert(
       fc.property(
         fc.string({ minLength: 80, maxLength: 200 }),
         fc.nat(40),
