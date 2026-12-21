@@ -88,8 +88,15 @@
     previousFocus?.focus()
   }
 
+  // Enter: the highlighted row, else the typed text.
   function submit() {
-    const name = filtered[cursor.index]?.name ?? value.trim()
+    pick(filtered[cursor.index]?.name ?? value.trim())
+  }
+
+  // A click picks the clicked row by name, not through the highlight: writing
+  // `value` re-ranks `filtered`, so an arrow-highlighted index would then name
+  // whichever bookmark sits there in the new list.
+  function pick(name: string) {
     if (!name) return
     if (closeOnPick) close()
     onpick(name, bookmarks.some(b => b.name === name))
@@ -127,7 +134,7 @@
             class:active={i === cursor.index}
             class:hovered={i === cursor.hovered && i !== cursor.index}
             data-idx={i}
-            onmousedown={(e: MouseEvent) => { e.preventDefault(); value = bm.name; submit() }}
+            onmousedown={(e: MouseEvent) => { e.preventDefault(); value = bm.name; pick(bm.name) }}
           >
             {@render row(bm)}
           </button>
