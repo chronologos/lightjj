@@ -2216,14 +2216,25 @@
    *  load, so the refusal's reload shows the list as it is now. On the working
    *  copy the refusal is a snapshot of edits the list didn't show yet, and it
    *  repeats while something keeps writing there (a dev server, an agent), so
-   *  its message says that instead of "review it again". */
+   *  its message says that instead of "review it again".
+   *  The list shows each version's own changes, so a version made on parents
+   *  with other content (before a rebase) is refused too (parents_changed):
+   *  `jj restore` copies its whole tree, which would also undo, inside the
+   *  change, what the new parents brought. */
   function handleRestoreVersion(fromCommitId: string) {
     const { id: to, entries } = evolog.value
     if (!to || entries.length === 0) return
     const changedText = evologRevision?.commit.is_working_copy
       ? 'Not restored — the working copy changed since its history was listed. The list now shows it as it is: restore again. If it keeps changing, stop whatever is writing to it first.'
       : undefined
-    runMutation(() => api.restoreFrom(fromCommitId, to, { [to]: entries[0].commit_id }), `Restored version ${fromCommitId.slice(0, 8)}`, { changedText })
+    runMutation(async () => {
+      try {
+        return await api.restoreFrom(fromCommitId, to, { [to]: entries[0].commit_id }, true)
+      } catch (e) {
+        if (apiErrorCode(e) !== 'parents_changed') throw e
+        throw new Error(`Not restored — ${e instanceof Error ? e.message : String(e)}`)
+      }
+    }, `Restored version ${fromCommitId.slice(0, 8)}`, { changedText })
   }
 
   function handleOpenFile(path: string, line?: number) {
