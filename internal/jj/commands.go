@@ -302,9 +302,12 @@ func IsBareSymbol(s string) bool {
 }
 
 // BookmarkSet: `bookmark set` creates by literal name (no globs), but still parses
-// the argument as a symbol, so it is quoted too.
+// the argument as a symbol, so it is quoted too. "Set bookmark here" offers an
+// existing bookmark as a move to the revision, wherever it points now, so it
+// passes --allow-backwards like the move route: jj ≤0.47 refuses a backward or
+// sideways set without it, while 0.48 always moves (see BookmarkSetToRemote).
 func BookmarkSet(revision string, name string) CommandArgs {
-	return []string{"bookmark", "set", "-r", PinRevision(revision), QuoteSymbol(name)}
+	return []string{"bookmark", "set", "-r", PinRevision(revision), QuoteSymbol(name), "--allow-backwards"}
 }
 
 // BookmarkSetToRemote snaps a (typically conflicted) local bookmark to its
@@ -313,7 +316,7 @@ func BookmarkSet(revision string, name string) CommandArgs {
 // remote": a conflicted bookmark has multiple targets that aren't in any
 // ancestry relation, and even non-conflicted overrides may move backwards.
 //
-// --allow-backwards (here and on the bookmark-move route) is required up to jj
+// --allow-backwards (here, in BookmarkSet and on the bookmark-move route) is required up to jj
 // 0.47 and a hidden no-op from 0.48, where set/move always allow it and print
 // "Warning: Moving bookmarks backwards or sideways" instead. jj plans to delete
 // the flag ("0.54+"); drop it when jj.MinVersion reaches 0.48 (BACKLOG.md).

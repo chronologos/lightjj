@@ -1924,6 +1924,36 @@ func TestIntegrationBookmarkMoveBackwards(t *testing.T) {
 		b.CommitId, commitA.Commit.CommitId)
 }
 
+// "Set bookmark here" on an existing bookmark moves it to the revision, as
+// the picker's "move → here" says, backwards and sideways included: jj ≤0.47
+// refused both without --allow-backwards ("Refusing to move bookmark
+// backwards or sideways"), while 0.48 moved it.
+func TestIntegrationBookmarkSetBackwardsAndSideways(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	writeFile(t, r.RepoDir, "a.txt", "a")
+	jjExec("describe", "-m", "commit A")
+	jjExec("new", "-m", "commit B")
+	jjExec("bookmark", "set", "movable", "-r", "@")
+	jjExec("new", "description(substring:\"commit A\")", "-m", "commit C")
+
+	srv := NewServer(r, "")
+	rows := getLogRows(t, srv, "revset=all()")
+	for _, target := range []string{"commit A", "commit C"} { // backwards, then sideways
+		row := findRow(t, rows, target)
+		w := apiPost(t, srv, "/api/bookmark/set", map[string]any{
+			"revision": row.Commit.ChangeId,
+			"name":     "movable",
+		})
+		require.Equal(t, http.StatusOK, w.Code, "%s: %s", target, w.Body.String())
+		b := findBookmark(t, getBookmarks(t, srv), "movable")
+		assert.True(t, strings.HasPrefix(row.Commit.CommitId, b.CommitId) ||
+			strings.HasPrefix(b.CommitId, row.Commit.CommitId),
+			"bookmark should point to %s (got %s, want %s)", target, b.CommitId, row.Commit.CommitId)
+	}
+}
+
 func TestIntegrationBookmarkForget(t *testing.T) {
 	r, jjExec := jjTestRepo(t)
 	t.Parallel()
