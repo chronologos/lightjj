@@ -365,6 +365,34 @@ func TestHandleRestore(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code)
 }
 
+// jj exits 0 when a path matches nothing, with only a warning. That's never
+// what the client asked for, so it isn't a success: 409 paths_unmatched, and
+// the message says whether anything changed.
+func TestHandleRestore_UnmatchedPath(t *testing.T) {
+	for _, c := range []struct {
+		stderr, want string
+	}{
+		{"Warning: No matching entries for paths: nomatch\nNothing changed.", "no file matches nomatch; nothing changed"},
+		{"Warning: No matching entries for paths: gone\nWorking copy  (@) now at: xyz 123abc\nAdded 0 files, modified 1 files, removed 0 files",
+			"no file matches gone; jj ran the command without it (undo reverts that)"},
+	} {
+		runner := testutil.NewMockRunner(t)
+		expectVisible(runner, "abc")
+		runner.Expect(jj.Restore("abc", []string{"a.go", "nomatch"})).SetStderr([]byte(c.stderr))
+		srv := newTestServer(runner)
+		body, _ := json.Marshal(restoreRequest{Revision: "abc", Files: []string{"a.go", "nomatch"}})
+		w := httptest.NewRecorder()
+		srv.Mux.ServeHTTP(w, jsonPost("/api/restore", body))
+		runner.Verify()
+
+		assert.Equal(t, http.StatusConflict, w.Code)
+		var resp map[string]string
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		assert.Equal(t, codePathsUnmatched, resp["code"])
+		assert.Equal(t, c.want, resp["error"])
+	}
+}
+
 func TestHandleRestore_NoRevision(t *testing.T) {
 	srv := newTestServer(testutil.NewMockRunner(t))
 	body, _ := json.Marshal(restoreRequest{Files: []string{"main.go"}})

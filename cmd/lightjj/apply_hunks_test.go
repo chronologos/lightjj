@@ -17,8 +17,7 @@ func mkTree(t *testing.T, root string, files tree) {
 	t.Helper()
 	// jj always creates $left/ and $right/ even when one side is empty
 	// (D+none materializes an empty $right, A+none an empty $left). Tests
-	// with only-absent files ({"f": ""}) still need the root to exist —
-	// EvalSymlinks(rightDir) fails otherwise.
+	// with only-absent files ({"f": ""}) still need the root to exist.
 	if err := os.MkdirAll(root, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -353,7 +352,9 @@ func TestApplyHunkSpec_SymlinkEscape(t *testing.T) {
 		assertAbsent(t, filepath.Join(rightDir, "d", "f"))
 	})
 
-	// A link that stays inside $left is fine to read through.
+	// A link that stays inside $left is refused too: a tree holding a link at
+	// `d` holds nothing at `d/f`, so reading through it would put another
+	// file's content (real/f's) at d/f.
 	t.Run("revert through a symlinked directory inside $left", func(t *testing.T) {
 		dir := t.TempDir()
 		leftDir, rightDir := filepath.Join(dir, "left"), filepath.Join(dir, "right")
@@ -361,11 +362,118 @@ func TestApplyHunkSpec_SymlinkEscape(t *testing.T) {
 		mkTree(t, rightDir, tree{"d/other": "x"})
 		os.Symlink("real", filepath.Join(leftDir, "d"))
 		spec := writeSpec(t, []hunkSpecFile{{Path: "d/f", Action: "revert"}})
-		if err := applyHunkSpec(spec, leftDir, rightDir); err != nil {
-			t.Fatal(err)
+		if err := applyHunkSpec(spec, leftDir, rightDir); err == nil {
+			t.Error("expected a parent-symlink error")
 		}
-		if got := readFile(t, filepath.Join(rightDir, "d", "f")); got != "from-left" {
-			t.Errorf("d/f = %q", got)
+		assertAbsent(t, filepath.Join(rightDir, "d", "f"))
+	})
+}
+
+// A link among a path's parents that points inside $right is refused like one
+// that points out of it. The selection that reaches it is one no tree can
+// hold: the commit turned directory d into a link to x, and the review keeps
+// the link but leaves out the deletion of d/g.txt. Followed, the revert would
+// write d/g.txt's old content into x/g.txt, a file of the selected half.
+func TestApplyHunkSpec_SymlinkParentInsideRight(t *testing.T) {
+	for _, action := range []string{"revert", "write", "delete"} {
+		t.Run(action, func(t *testing.T) {
+			dir := t.TempDir()
+			leftDir, rightDir := filepath.Join(dir, "left"), filepath.Join(dir, "right")
+			mkTree(t, leftDir, tree{"d/g.txt": "old d/g\n"})
+			mkTree(t, rightDir, tree{"x/g.txt": "x g\n"})
+			if err := os.Symlink("x", filepath.Join(rightDir, "d")); err != nil {
+				t.Skip("symlinks unavailable:", err)
+			}
+			spec := writeSpec(t, []hunkSpecFile{{Path: "d/g.txt", Action: action, Content: "written\n"}})
+			if err := applyHunkSpec(spec, leftDir, rightDir); err == nil {
+				t.Fatal("expected a parent-symlink error")
+			}
+			if got := readFile(t, filepath.Join(rightDir, "x", "g.txt")); got != "x g\n" {
+				t.Errorf("x/g.txt = %q, written through the link", got)
+			}
+		})
+	}
+}
+
+// The commit turned a path from one kind into another, with a path beneath it
+// (a link or a file into a directory, or the reverse), and the review leaves
+// both entries out. jj lists them in path order, the shallower first; the
+// deletes have to run before the revert can put the old entry back.
+func TestApplyHunkSpec_KindChangeLeftOut(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		setup func(t *testing.T, leftDir, rightDir string)
+		spec  []hunkSpecFile
+		check func(t *testing.T, rightDir string)
+	}{
+		{"link turned into a directory", func(t *testing.T, l, r string) {
+			if err := os.Symlink("target", filepath.Join(l, "d")); err != nil {
+				t.Skip("symlinks unavailable:", err)
+			}
+			mkTree(t, r, tree{"d/g.txt": "new\n", "d/h.txt": "new\n"})
+		}, []hunkSpecFile{{Path: "d", Action: "revert"}, {Path: "d/g.txt", Action: "delete"}, {Path: "d/h.txt", Action: "delete"}},
+			func(t *testing.T, r string) {
+				if got, err := os.Readlink(filepath.Join(r, "d")); err != nil || got != "target" {
+					t.Errorf("d → %q (%v), want the link back", got, err)
+				}
+			}},
+		{"file turned into a directory", func(t *testing.T, l, r string) {
+			mkTree(t, l, tree{"f": "a file\n"})
+			mkTree(t, r, tree{"f/x": "new\n"})
+		}, []hunkSpecFile{{Path: "f", Action: "revert"}, {Path: "f/x", Action: "delete"}},
+			func(t *testing.T, r string) {
+				if got := readFile(t, filepath.Join(r, "f")); got != "a file\n" {
+					t.Errorf("f = %q", got)
+				}
+			}},
+		// A rename up into a directory's place, and one down beneath a file's.
+		{"rename of a/b to a, left out", func(t *testing.T, l, r string) {
+			mkTree(t, l, tree{"a/b": "old\n"})
+			mkTree(t, r, tree{"a": "old\n"})
+		}, []hunkSpecFile{{Path: "a/b", Action: "revert"}, {Path: "a", Action: "delete"}},
+			func(t *testing.T, r string) {
+				if got := readFile(t, filepath.Join(r, "a", "b")); got != "old\n" {
+					t.Errorf("a/b = %q", got)
+				}
+			}},
+		{"rename of a to a/b, left out", func(t *testing.T, l, r string) {
+			mkTree(t, l, tree{"a": "old\n"})
+			mkTree(t, r, tree{"a/b": "old\n"})
+		}, []hunkSpecFile{{Path: "a", Action: "revert"}, {Path: "a/b", Action: "delete"}},
+			func(t *testing.T, r string) {
+				if got := readFile(t, filepath.Join(r, "a")); got != "old\n" {
+					t.Errorf("a = %q", got)
+				}
+			}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			leftDir, rightDir := filepath.Join(dir, "left"), filepath.Join(dir, "right")
+			mkTree(t, leftDir, tree{})
+			mkTree(t, rightDir, tree{})
+			c.setup(t, leftDir, rightDir)
+			if err := applyHunkSpec(writeSpec(t, c.spec), leftDir, rightDir); err != nil {
+				t.Fatal(err)
+			}
+			c.check(t, rightDir)
+		})
+	}
+
+	// Leaving out the old entry but keeping a file of the new directory is a
+	// selection no tree can hold: refused, and the kept file stays.
+	t.Run("link left out, a file of the directory kept", func(t *testing.T) {
+		dir := t.TempDir()
+		leftDir, rightDir := filepath.Join(dir, "left"), filepath.Join(dir, "right")
+		mkTree(t, leftDir, tree{})
+		mkTree(t, rightDir, tree{"d/g.txt": "new\n"})
+		if err := os.Symlink("target", filepath.Join(leftDir, "d")); err != nil {
+			t.Skip("symlinks unavailable:", err)
+		}
+		if err := applyHunkSpec(writeSpec(t, []hunkSpecFile{{Path: "d", Action: "revert"}}), leftDir, rightDir); err == nil {
+			t.Fatal("expected the revert to be refused")
+		}
+		if got := readFile(t, filepath.Join(rightDir, "d", "g.txt")); got != "new\n" {
+			t.Errorf("d/g.txt = %q", got)
 		}
 	})
 }

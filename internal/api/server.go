@@ -597,6 +597,20 @@ func (s *Server) runMutationReporting(w http.ResponseWriter, r *http.Request, ar
 	s.refreshOpId()
 	out := strings.TrimSpace(string(stdout))
 	errOut := strings.TrimSpace(string(stderr))
+	// A path the client named that matches nothing is a client bug (a
+	// misread diff header, a stale file list), never what it asked for, and
+	// jj only warns: restore and squash then change nothing, split makes an
+	// empty commit. Exit 0 must not read as success.
+	if paths, ok := unmatchedPaths(errOut); ok {
+		msg := "no file matches " + paths
+		if hasLine(errOut, "Nothing changed.") {
+			msg += "; nothing changed"
+		} else {
+			msg += "; jj ran the command without it (undo reverts that)"
+		}
+		s.writeConflict(w, codePathsUnmatched, msg)
+		return false
+	}
 	if hasWarningLine(errOut) {
 		resp["output"] = out
 		resp["warnings"] = errOut
@@ -609,6 +623,29 @@ func (s *Server) runMutationReporting(w http.ResponseWriter, r *http.Request, ar
 
 func hasWarningLine(s string) bool {
 	return strings.HasPrefix(s, "Warning:") || strings.Contains(s, "\nWarning:")
+}
+
+// unmatchedPaths reads jj's warning that a path argument matched no file in
+// the trees the command looks at (`Warning: No matching entries for paths: a,
+// b`, jj 0.40 through 0.48), and returns the paths as jj lists them.
+func unmatchedPaths(stderr string) (string, bool) {
+	const warning = "Warning: No matching entries for paths: "
+	for line := range strings.Lines(stderr) {
+		if rest, ok := strings.CutPrefix(line, warning); ok {
+			return strings.TrimRight(rest, "\r\n"), true
+		}
+	}
+	return "", false
+}
+
+// hasLine reports whether stderr holds line as a whole line.
+func hasLine(stderr, line string) bool {
+	for l := range strings.Lines(stderr) {
+		if strings.TrimRight(l, "\r\n") == line {
+			return true
+		}
+	}
+	return false
 }
 
 // streamMutation is runMutation for slow network ops (git push/fetch). Streams

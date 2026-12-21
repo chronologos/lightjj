@@ -200,6 +200,59 @@ func TestIntegrationLog(t *testing.T) {
 	}
 }
 
+// A path that matches nothing: jj warns and exits 0. Restore then changes
+// nothing, and split makes an empty commit; neither is a success (409
+// paths_unmatched). A path that holds a newline matches, raw in root-file:"…".
+func TestIntegrationMutation_UnmatchedPath(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	writeFile(t, r.RepoDir, "a.txt", "a\n")
+	writeFile(t, r.RepoDir, "x\ny", "x\n")
+	jjExec("commit", "-m", "base")
+	writeFile(t, r.RepoDir, "a.txt", "A\n")
+	writeFile(t, r.RepoDir, "x\ny", "X\n")
+	jjExec("describe", "-m", "target")
+	srv := NewServer(r, "")
+	opLog := func() string { return jjExec("op", "log", "--no-graph", "-T", "id ++ \"\\n\"") }
+	tree := func(rev string) string { return jjExec("diff", "--summary", "-r", rev) }
+
+	code := func(w *httptest.ResponseRecorder) string {
+		t.Helper()
+		var resp map[string]string
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp), w.Body.String())
+		return resp["code"]
+	}
+
+	ops, before := opLog(), tree("@")
+	w := apiPost(t, srv, "/api/restore", restoreRequest{Revision: "@", Files: []string{"nomatch"}})
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.Equal(t, codePathsUnmatched, code(w))
+	assert.Contains(t, w.Body.String(), "nothing changed")
+	assert.Equal(t, ops, opLog(), "restore of nothing ran no operation")
+	assert.Equal(t, before, tree("@"))
+
+	// One path matches, one doesn't: jj restores the one, and says so.
+	w = apiPost(t, srv, "/api/restore", restoreRequest{Revision: "@", Files: []string{"a.txt", "nomatch"}})
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.Equal(t, codePathsUnmatched, code(w))
+	assert.Contains(t, w.Body.String(), "undo reverts that")
+	assert.NotContains(t, tree("@"), "a.txt")
+	jjExec("undo")
+
+	// Split by a path that matches nothing would leave an empty first commit.
+	w = apiPost(t, srv, "/api/split", splitRequest{Revision: "@", Files: []string{"nomatch"}})
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.Equal(t, codePathsUnmatched, code(w))
+	jjExec("undo")
+	assert.Equal(t, before, tree("@"))
+
+	// A newline in a path is no obstacle to matching it.
+	w = apiPost(t, srv, "/api/restore", restoreRequest{Revision: "@", Files: []string{"x\ny"}})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, "M a.txt\n", tree("@"))
+}
+
 func TestIntegrationLogWithRevset(t *testing.T) {
 	r, jjExec := jjTestRepo(t)
 	t.Parallel()
