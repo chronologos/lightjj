@@ -1383,17 +1383,19 @@ func TestHandleBookmarkAdvance_Validation(t *testing.T) {
 }
 
 func TestHandleBookmarkForget(t *testing.T) {
-	runner := testutil.NewMockRunner(t)
-	runner.Expect(jj.BookmarkForget("feature")).SetOutput([]byte(""))
-	defer runner.Verify()
+	for _, include := range []bool{false, true} {
+		runner := testutil.NewMockRunner(t)
+		runner.Expect(jj.BookmarkForget("feature", include)).SetOutput([]byte(""))
 
-	srv := newTestServer(runner)
-	body, _ := json.Marshal(bookmarkNameRequest{Name: "feature"})
-	req := jsonPost("/api/bookmark/forget", body)
-	w := httptest.NewRecorder()
-	srv.Mux.ServeHTTP(w, req)
+		srv := newTestServer(runner)
+		body, _ := json.Marshal(bookmarkForgetRequest{Name: "feature", IncludeRemotes: include})
+		req := jsonPost("/api/bookmark/forget", body)
+		w := httptest.NewRecorder()
+		srv.Mux.ServeHTTP(w, req)
 
-	assert.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, http.StatusOK, w.Code)
+		runner.Verify()
+	}
 }
 
 // --- Error path tests ---
@@ -4074,7 +4076,7 @@ func TestHandleBookmarkAdvance_RunnerError(t *testing.T) {
 
 func TestHandleBookmarkForget_RunnerError(t *testing.T) {
 	body, _ := json.Marshal(bookmarkNameRequest{Name: "main"})
-	runnerErrorTest(t, "POST", "/api/bookmark/forget", jj.BookmarkForget("main"), "forget failed", body)
+	runnerErrorTest(t, "POST", "/api/bookmark/forget", jj.BookmarkForget("main", false), "forget failed", body)
 }
 
 func TestHandleBookmarkTrack_RunnerError(t *testing.T) {

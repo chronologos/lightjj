@@ -1821,6 +1821,42 @@ func TestIntegrationBookmarkForget(t *testing.T) {
 		"bookmark should be forgotten")
 }
 
+// The Branches view's Forget on a row with no local bookmark: one only on a
+// remote (untracked), and one deleted locally whose deletion is not pushed
+// yet (tracked). A plain forget leaves the first as it was ("Nothing
+// changed.", exit 0) and only untracks the second; include_remotes forgets
+// both remote bookmarks.
+func TestIntegrationBookmarkForget_RemoteOnly(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+	src := t.TempDir()
+	for _, args := range [][]string{
+		{"init", "-q", "-b", "theirs"},
+		{"commit", "-q", "--allow-empty", "-m", "remote tip"},
+	} {
+		out, err := exec.Command("git", append([]string{"-C", src, "-c", "user.name=T", "-c", "user.email=t@t"}, args...)...).CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
+	jjExec("git", "remote", "add", "origin", src)
+	jjExec("git", "fetch")
+	jjExec("describe", "-m", "mine")
+	jjExec("bookmark", "create", "old", "-r", "@")
+	jjExec("git", "push", "--bookmark", "old")
+	jjExec("bookmark", "delete", "old")
+	srv := NewServer(r, "")
+	for _, name := range []string{"theirs", "old"} {
+		b := findBookmark(t, getBookmarks(t, srv), name)
+		require.Nil(t, b.Local, name)
+		require.Len(t, b.Remotes, 1, name)
+	}
+
+	for _, name := range []string{"theirs", "old"} {
+		w := apiPost(t, srv, "/api/bookmark/forget", bookmarkForgetRequest{Name: name, IncludeRemotes: true})
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.False(t, hasBookmark(getBookmarks(t, srv), name), "%s should be forgotten", name)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // User journey tests — multi-step workflows
 // ---------------------------------------------------------------------------

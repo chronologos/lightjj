@@ -1646,8 +1646,8 @@ export const api = {
   bookmarkAdvance: (name: string, revision: string, expect?: Expect) =>
     post<MutationResult>('/api/bookmark/advance', { name, revision }, expect),
 
-  bookmarkForget: (name: string) =>
-    post<MutationResult>('/api/bookmark/forget', { name }),
+  bookmarkForget: (name: string, includeRemotes = false) =>
+    post<MutationResult>('/api/bookmark/forget', includeRemotes ? { name, include_remotes: true } : { name }),
 
   bookmarkTrack: (name: string, remote: string) =>
     post<MutationResult>('/api/bookmark/track', { name, remote }),

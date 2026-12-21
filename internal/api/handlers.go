@@ -1581,6 +1581,24 @@ type bookmarkNameRequest struct {
 	Name string `json:"name"`
 }
 
+// bookmarkForgetRequest: include_remotes is set by the Branches view for a
+// row with no local bookmark (jj.BookmarkForget).
+type bookmarkForgetRequest struct {
+	Name           string `json:"name"`
+	IncludeRemotes bool   `json:"include_remotes"`
+}
+
+func (q bookmarkForgetRequest) validate() error {
+	if q.Name == "" {
+		return fmt.Errorf("name is required")
+	}
+	return nil
+}
+
+func (q bookmarkForgetRequest) build() (jj.CommandArgs, error) {
+	return jj.BookmarkForget(q.Name, q.IncludeRemotes), nil
+}
+
 type bookmarkRemoteRequest struct {
 	Name   string `json:"name"`
 	Remote string `json:"remote"`

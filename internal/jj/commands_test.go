@@ -536,8 +536,10 @@ func TestBookmarkAdvance(t *testing.T) {
 }
 
 func TestBookmarkForget(t *testing.T) {
-	got := BookmarkForget("feature")
+	got := BookmarkForget("feature", false)
 	assert.Equal(t, []string{"bookmark", "forget", `exact:"feature"`}, got)
+	got = BookmarkForget("feature", true)
+	assert.Equal(t, []string{"bookmark", "forget", `exact:"feature"`, "--include-remotes"}, got)
 }
 
 func TestBookmarkDelete(t *testing.T) {

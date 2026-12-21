@@ -1,7 +1,7 @@
 <script lang="ts">
   import { untrack } from 'svelte'
   import { prLabel, prRef, type Bookmark, type PullRequest, type RemoteVisibility, type RemoteVisibilityEntry } from './api'
-  import { classifyBookmark, syncLabel, syncLabelAction, trackOptions, compareBookmarks, bookmarkSortTs, matchBookmark, type SyncState, type SortMode, type SortEntry, type TrackOption } from './bookmark-sync'
+  import { classifyBookmark, forgetOp, syncLabel, syncLabelAction, trackOptions, compareBookmarks, bookmarkSortTs, matchBookmark, type SyncState, type SortMode, type SortEntry, type TrackOption } from './bookmark-sync'
   import { fuzzyMatch } from './fuzzy'
   import { relativeTime } from './time-format'
   import { createConfirmGate } from './confirm-gate.svelte'
@@ -413,7 +413,7 @@
       case 'f':
         e.preventDefault()
         if (confirm.gate('f', true)) return
-        fire({ action: 'forget', bookmark: selected.bm.name })
+        fire(forgetOp(selected.bm))
         return
       case 't': {
         e.preventDefault()
@@ -677,7 +677,7 @@
         · Esc to cancel
       </span>
     {:else if confirm.armed === 'f'}
-      <span class="bp-confirm"><kbd>f</kbd> again to forget <b>{selected?.kind === 'bookmark' ? selected.bm.name : ''}</b> · Esc to cancel</span>
+      <span class="bp-confirm"><kbd>f</kbd> again to forget <b>{selected?.kind === 'bookmark' ? selected.bm.name : ''}</b>{selected?.kind === 'bookmark' && !selected.bm.local ? ' and its remote bookmarks' : ''} · Esc to cancel</span>
     {:else if confirm.armed === 't'}
       <span class="bp-confirm"><kbd>t</kbd> again to untrack <b>{selected?.kind === 'bookmark' ? selected.bm.name : ''}</b>@{trackInfo[0]?.remote} · Esc to cancel</span>
     {:else}
