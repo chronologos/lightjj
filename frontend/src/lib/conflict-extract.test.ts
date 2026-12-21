@@ -453,6 +453,30 @@ describe('reconstructSides', () => {
     expect(r.blocks).toEqual([{ aFrom: 3, aTo: 4, bFrom: 3, bTo: 4 }])
   })
 
+  it('a `<` run followed by a non-ASCII space is text, as it is to jj', () => {
+    // jj 0.40 and 0.48 keep their markers at 7 in a file holding this line:
+    // to jj (Rust's is_ascii_whitespace) `<<<<<<<<<<` + NBSP is no lookalike.
+    // Taking JS's Unicode \s for marker whitespace made it the file's width →
+    // no region matched → null.
+    const raw = [
+      'line 1',
+      '<<<<<<< conflict 1 of 1',
+      '%%%%%%% diff from: yskwpupk c2d1cfa1 "base"',
+      '\\\\\\\\\\\\\\        to: vqvwqnrp a06e49fa "left"',
+      '-line 2',
+      '+left 2',
+      '+++++++ xysoyrkq 65279e42 "right"',
+      'right 2',
+      '>>>>>>> conflict 1 of 1 ends',
+      '<<<<<<<<<<\u00a0z',
+      '',
+    ].join('\n')
+    const r = reconstructSides(raw)!
+    expect(r).not.toBeNull()
+    expect(r.ours).toBe('line 1\nleft 2\n<<<<<<<<<<\u00a0z\n')
+    expect(r.theirs).toBe('line 1\nright 2\n<<<<<<<<<<\u00a0z\n')
+  })
+
   it('marker-lookalike content OUTSIDE regions is treated as content', () => {
     // `-------` markdown rule, `+++++++` ASCII art, etc. in normal file content
     // should NOT trigger the !inRegion → return null path.

@@ -3,8 +3,10 @@
 //   - conflict-extract.ts  — raw `jj file show` content → MergePanel sides
 //   - conflict-parser.ts   — diff-wrapped `+` lines → DiffFileView regions
 //
-// jj escalates marker length when file content already contains 7-char marker
-// lookalikes (jj-lib conflicts.rs: max(7, longest-content-lookalike + 1)).
+// jj escalates marker length when file content already contains marker
+// lookalikes (jj-lib conflicts.rs: max(7, longest-content-lookalike + 4); a
+// lookalike is a run of one marker character followed by nothing or ASCII
+// whitespace, of any length).
 // All markers in one region share that exact length, so:
 //   1. The `<<<<<<<` start marker DISCOVERS the width for its region.
 //   2. Every other marker must match EXACTLY that width — a shorter run is the
@@ -14,10 +16,12 @@
 //
 // Escalation is per FILE, so a lookalike OUTSIDE every region (a `<<<<<<<` line
 // the file holds as text, above its first conflict) would open a region of its
-// own if the start marker discovered the width line by line. Consumers that see
-// the whole marker stream pass `markerLen` (fileMarkerLen): every real marker
-// is exactly as long as the longest `<<<<<<<` run, since jj makes its markers
-// longer than every lookalike in the file.
+// own if the start marker discovered the width line by line. Consumers pass
+// `markerLen` (fileMarkerLen) taken over the WHOLE file — every real marker is
+// exactly as long as the longest `<<<<<<<` run, since jj makes its markers
+// longer than every lookalike in the file. A diff shows the file in hunks, so
+// its width comes from all of them (conflict-parser.ts findFileConflicts): one
+// hunk's own longest run is a lookalike's when that hunk holds no conflict.
 
 /** Marker classification for one scanned line. */
 export type MarkerEvent =
@@ -47,10 +51,19 @@ export interface ConflictScanner {
   readonly inRegion: boolean
 }
 
+// What jj takes for whitespace after a marker run: Rust's `is_ascii_whitespace`
+// (space, tab, LF, FF, CR — not VT, not NBSP or other Unicode spaces), in
+// jj-lib conflicts.rs `parse_conflict_marker_any_len`. A run followed by
+// anything else is text to jj, so it neither escalates jj's markers nor is
+// one. CR is in it, so a CRLF file's markers, which keep their `\r` in a
+// diff, are markers.
+const MARKER_WS = /[\t\n\f\r ]/
+
 // Width discovery for region starts: ≥7 `<` chars, then end-of-line or
 // whitespace+label. Only the START marker uses a regex — every other marker is
-// matched at the exact width this discovers.
-const M_START = /^(<{7,})(?:\s+(.*))?$/
+// matched at the exact width this discovers. The label is whatever follows
+// (`[^]`: `.` would stop at a CRLF line's `\r`), trimmed by the caller.
+const M_START = /^(<{7,})(?:[\t\n\f\r ]([^]*))?$/
 
 /** True if line is EXACTLY `len` repetitions of `ch` followed by nothing or
  *  whitespace+label. Returns the label (or '') on match, null otherwise.
@@ -64,14 +77,14 @@ function matchMarker(line: string, ch: string, len: number): string | null {
   // like `--------` (8 dashes) when markers are 7, or vice versa.
   if (line.length === len) return ''
   if (line[len] === ch) return null
-  if (!/\s/.test(line[len])) return null
+  if (!MARKER_WS.test(line[len])) return null
   return line.slice(len + 1).trim()
 }
 
 /** The file's conflict-marker width: the longest `<<<<<<<` start-marker run
  *  among `lines` (raw marker lines), or 0 when there is none. jj makes every
- *  marker of a file one longer than the longest lookalike in it, so the real
- *  start markers are exactly the longest runs. */
+ *  marker of a file longer than the longest lookalike in it (by 4, jj 0.40
+ *  through 0.48), so the real start markers are exactly the longest runs. */
 export function fileMarkerLen(lines: Iterable<string>): number {
   let len = 0
   for (const line of lines) {

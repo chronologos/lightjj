@@ -5,7 +5,7 @@
   import { api, FILE_LEVEL, FILE_TYPE_LABELS, IMAGE_RE, type FileChange, type DiffSide } from './api'
   import { anchorText, isReviewedReview, SEVERITY_RANK, type PlacedReview, type Resolution } from './review'
   import type { CommentVisibility } from './comment-visibility.svelte'
-  import { findConflicts } from './conflict-parser'
+  import { findFileConflicts } from './conflict-parser'
   import { hunkKey, fileSelectionState, type SelectionState } from './hunk-apply'
   import type { SearchMatch } from './DiffPanel.svelte'
   import type { ContextMenuItem, ContextMenuHandler } from './ContextMenu.svelte'
@@ -556,8 +556,9 @@
     if (!isConflict) return null
     const lineMeta = new Map<number, Map<number, ConflictLineMeta>>()
     let totalConflicts = 0
+    const hunkRegions = findFileConflicts(file.hunks)
     for (let hunkIdx = 0; hunkIdx < file.hunks.length; hunkIdx++) {
-      const regions = findConflicts(file.hunks[hunkIdx].lines)
+      const regions = hunkRegions[hunkIdx]
       if (regions.length === 0) continue
       totalConflicts += regions.length
       const metaMap = new Map<number, ConflictLineMeta>()
@@ -818,7 +819,7 @@
       <button class="btn btn-sm" disabled={editBusy} onclick={(e: MouseEvent) => { e.stopPropagation(); if (editorRef) editorRef.requestCancel(); else oncanceledit(filePath) }} title="Cancel editing (Esc)">Cancel</button>
     {/if}
     {#if isConflict}
-      <!-- Gate on fileStats.conflict (backend truth), not findConflicts:
+      <!-- Gate on fileStats.conflict (backend truth), not findFileConflicts:
            markers unchanged from parent appear as context lines → found=0
            → indicator/button would hide despite the file still conflicting. -->
       <span class="conflict-indicator">
