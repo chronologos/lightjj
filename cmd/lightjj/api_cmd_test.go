@@ -859,6 +859,14 @@ func TestRunAPISubcommandExitCodes(t *testing.T) {
 		{"stream failed, no trailing newline → exit 5", `{"done":true,"error":"x","op_id":"ab"}`, "application/x-ndjson", 5},
 		{"stream succeeded → exit 0", `{"line":"ok"}` + "\n" + `{"done":true,"output":"ok","op_id":"ab"}` + "\n", "application/x-ndjson", 0},
 		{"plain JSON with an error field → exit 0", `{"done":true,"error":"x"}`, "application/json", 0},
+		// On failure the done frame carries the command's whole output, so
+		// it can be far longer than any one {"line":…} frame.
+		{"stream failed with a 2 MiB error frame → exit 5", `{"line":"a"}` + "\n" + `{"done":true,"error":"` + strings.Repeat("x", 2<<20) + `","op_id":"ab"}` + "\n", "application/x-ndjson", 5},
+		{"stream succeeded with a 2 MiB output frame → exit 0", `{"done":true,"output":"` + strings.Repeat("x", 2<<20) + `","op_id":"ab"}` + "\n", "application/x-ndjson", 0},
+		// The server writes a done frame unless the client has gone: a stream
+		// that ends without one was cut short.
+		{"stream with no done frame → exit 1", `{"line":"Fetching"}` + "\n", "application/x-ndjson", 1},
+		{"empty stream → exit 1", "", "application/x-ndjson", 1},
 	}
 	for _, c := range streamCases {
 		t.Run(c.name, func(t *testing.T) {

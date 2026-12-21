@@ -39,7 +39,13 @@ piped to `jq`. Status and discovery errors go to **stderr**. Exit codes:
 `0` HTTP 2xx, `1` discovery/connection error, `2` usage error,
 `4` HTTP 4xx (request was wrong, don't retry), `5` HTTP 5xx (server error,
 maybe retry) or a streamed command whose last line reports an error. A
-response cut off before its end exits `1`.
+response cut off before its end exits `1`, and so does a streamed command
+whose last line isn't its `{"done":true,…}` frame: its outcome is unknown.
+
+Streamed commands (git push and fetch, alias runs) run on the server only
+while `lightjj api` waits for them: interrupting it, or a shell timeout
+killing it, stops the command partway. Give a push or fetch a timeout long
+enough for the remote.
 
 **Quote query strings.** A bare `&` backgrounds the shell command:
 

@@ -350,8 +350,12 @@ func doAPIRequest(addr, method, path string, body io.Reader, extraHeaders []stri
   - `4` — HTTP 4xx (request was wrong, don't retry)
   - `5` — HTTP 5xx (server error, maybe retry), or a streamed (`application/x-ndjson`)
     200 whose last frame is `{"done":true,"error":…}`: the command failed, as a
-    plain mutation's 500 says
-  - a body cut off before its end (the connection dropped) → `1`, whatever the status
+    plain mutation's 500 says. The CLI keeps that last line whole (`lastLine`):
+    on failure the frame holds the command's entire output, so it has no size
+    cap, unlike the 1 MiB `{"line":…}` frames
+  - a body cut off before its end (the connection dropped) → `1`, whatever the status;
+    so does a streamed 200 whose last line isn't a done frame (the server
+    writes one unless the client has gone)
 
   Any status not covered above → `0` if `< 400`, else `1` (catches
   non-standard codes; 3xx shouldn't happen — the server doesn't redirect).

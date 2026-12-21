@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -382,11 +383,19 @@ flags:
   -H       "Key: Value" — extra header (repeatable)
 
 flags must come before METHOD.
+
+exit codes:
+  0  HTTP 2xx
+  1  no server found, connection error, or a response cut off before its end
+  2  usage error
+  4  HTTP 4xx: the request was wrong, don't retry
+  5  HTTP 5xx, or a streamed command whose last line reports an error
 `
 
 // runAPISubcommand implements `lightjj api`. Returns an exit code per the
-// Output contract in api-cli.md: 0=2xx, 1=discovery/connection, 2=usage,
-// 4=4xx, 5=5xx, else <400→0/≥400→1.
+// Output contract in api-cli.md: 0=2xx, 1=discovery/connection or a body cut
+// off (a stream with no done frame included), 2=usage, 4=4xx, 5=5xx or a
+// stream whose done frame has an error, else <400→0/≥400→1.
 func runAPISubcommand(args []string) int {
 	fs := flag.NewFlagSet("api", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -499,20 +508,35 @@ func runAPISubcommand(args []string) int {
 	defer resp.Body.Close()
 	// stdout: response body, always — even on 4xx/5xx (the API returns JSON
 	// error objects that agents pipe to jq).
+	// A streamed command (git push, fetch, an alias run) answers 200 before
+	// it runs and reports how it ended in its last frame, so keep that line
+	// to read it. Only for a stream: another body can be one line of any size.
+	stream := strings.HasPrefix(resp.Header.Get("Content-Type"), "application/x-ndjson")
 	tail := &lastLine{}
-	if _, err := io.Copy(io.MultiWriter(os.Stdout, tail), resp.Body); err != nil {
+	var out io.Writer = os.Stdout
+	if stream {
+		out = io.MultiWriter(os.Stdout, tail)
+	}
+	if _, err := io.Copy(out, resp.Body); err != nil {
 		// What reached stdout is a cut-off body (the connection dropped, the
 		// server stopped): not the response the status promised.
 		fmt.Fprintf(os.Stderr, "\nlightjj api: response cut off after HTTP %d: %v\n", resp.StatusCode, err)
 		return 1
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		// A streamed command (git push, fetch) answers 200 before it runs and
-		// reports its failure in the last frame, {"done":true,"error":…}: the
-		// same failure a plain mutation answers with 500.
-		if strings.HasPrefix(resp.Header.Get("Content-Type"), "application/x-ndjson") && tail.failedFrame() {
-			fmt.Fprintln(os.Stderr, "lightjj api: the command failed (its error is in the last line)")
-			return 5
+		// A stream's failure is its last frame, {"done":true,"error":…}: the
+		// same failure a plain mutation answers with 500. A stream with no
+		// done frame at the end didn't run to its end.
+		if stream {
+			done, failed := tail.doneFrame()
+			switch {
+			case !done:
+				fmt.Fprintln(os.Stderr, "lightjj api: the stream ended before its final {\"done\":true} line; the command's outcome is unknown")
+				return 1
+			case failed:
+				fmt.Fprintln(os.Stderr, "lightjj api: the command failed (its error is in the last line)")
+				return 5
+			}
 		}
 		return 0
 	}
@@ -529,28 +553,30 @@ func runAPISubcommand(args []string) int {
 	}
 }
 
-// lastLine keeps the last non-empty line written to it (up to 1 MiB, the most
-// a stream frame holds), for the exit code of a streamed response.
+// lastLine keeps the last non-empty line written to it, whole: a stream's
+// final frame carries the command's entire output when it fails, so no size
+// short of that is safe to cut it at.
 type lastLine struct{ cur, last []byte }
 
 func (l *lastLine) Write(p []byte) (int, error) {
-	for _, b := range p {
-		if b != '\n' {
-			if len(l.cur) < 1<<20 {
-				l.cur = append(l.cur, b)
-			}
-			continue
+	n := len(p)
+	for {
+		i := bytes.IndexByte(p, '\n')
+		if i < 0 {
+			l.cur = append(l.cur, p...)
+			return n, nil
 		}
+		l.cur = append(l.cur, p[:i]...)
 		if len(l.cur) > 0 {
-			l.last, l.cur = l.cur, nil
+			l.last, l.cur = l.cur, l.last[:0]
 		}
+		p = p[i+1:]
 	}
-	return len(p), nil
 }
 
-// failedFrame reports whether the stream's last frame is a done frame with an
-// error.
-func (l *lastLine) failedFrame() bool {
+// doneFrame reports whether the stream's last line is its done frame, and
+// whether that frame carries an error.
+func (l *lastLine) doneFrame() (done, failed bool) {
 	line := l.last
 	if len(l.cur) > 0 {
 		line = l.cur
@@ -559,7 +585,10 @@ func (l *lastLine) failedFrame() bool {
 		Done  bool   `json:"done"`
 		Error string `json:"error"`
 	}
-	return json.Unmarshal(line, &frame) == nil && frame.Done && frame.Error != ""
+	if json.Unmarshal(line, &frame) != nil || !frame.Done {
+		return false, false
+	}
+	return true, frame.Error != ""
 }
 
 // runSessionsSubcommand implements `lightjj sessions`. Lists ALL alive
