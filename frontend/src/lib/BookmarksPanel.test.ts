@@ -264,6 +264,21 @@ describe('BookmarksPanel — actions', () => {
     expect(onexecute).toHaveBeenCalledWith({ action: 'forget', bookmark: 'feat' })
   })
 
+  it('f on a bookmark with no local ref forgets its remote bookmarks too', async () => {
+    // A plain jj forget has nothing to forget there ("Nothing changed.") or
+    // only untracks: the row stayed while lightjj reported success.
+    const onexecute = vi.fn()
+    const bms = [mkBm({ name: 'theirs', remotes: [mkRemote({ tracked: false })] })]
+    render(BookmarksPanel, { props: props({ bookmarks: bms, onexecute }) })
+    await fireEvent.keyDown(list(), { key: 'j' }) // ORIGIN header
+    await fireEvent.keyDown(list(), { key: 'j' }) // theirs
+    expect(activeName()).toBe('theirs')
+    await fireEvent.keyDown(list(), { key: 'f' })
+    expect(footer()).toContain('forget theirs and its remote bookmarks')
+    await fireEvent.keyDown(list(), { key: 'f' })
+    expect(onexecute).toHaveBeenCalledWith({ action: 'forget', bookmark: 'theirs', includeRemotes: true })
+  })
+
   it('t tracks on single press (non-destructive)', async () => {
     const onexecute = vi.fn()
     // Untracked remote entry → trackOptions offers {track, origin}. Local-only

@@ -74,7 +74,7 @@
   import RevsetInput from './lib/RevsetInput.svelte'
   import { REVSET_FUNCTIONS, aliasDoc, type RevsetSources } from './lib/revset-complete'
   import { changeLink, findRevisionIndexByRef, isRevisionIdLike, locatorRevset } from './lib/url-intent'
-  import { canCreatePR, bookmarkCreatePREligibility, prCompareUrl } from './lib/bookmark-sync'
+  import { canCreatePR, bookmarkCreatePREligibility, prCompareUrl, forgetOp } from './lib/bookmark-sync'
   import MessageBar, { errorMessage, SUCCESS_CLEAR_MS, type Message } from './lib/MessageBar.svelte'
   import { clearDiffCaches, parseDiffCached } from './lib/diff-cache'
   import { withRenameSources } from './lib/diff-parser'
@@ -1847,7 +1847,7 @@
       { label: delLabel, shortcut: 'd', danger: true, disabled: !actions.del && !pd[0],
         action: () => handleBookmarkOp(delOp) },
       { label: 'Forget', shortcut: 'f', danger: true,
-        action: () => handleBookmarkOp({ action: 'forget', bookmark: bm.name }) },
+        action: () => handleBookmarkOp(forgetOp(bm)) },
     )
     for (const t of actions.track) {
       items.push({
@@ -2438,7 +2438,7 @@
       move: () => api.bookmarkMove(op.bookmark, changeId, operandsExpect([changeId])),
       advance: () => api.bookmarkAdvance(op.bookmark, changeId, operandsExpect([changeId])),
       delete: () => api.bookmarkDelete(op.bookmark),
-      forget: () => api.bookmarkForget(op.bookmark),
+      forget: () => api.bookmarkForget(op.bookmark, op.includeRemotes),
       track: () => api.bookmarkTrack(op.bookmark, op.remote!),
       untrack: () => api.bookmarkUntrack(op.bookmark, op.remote!),
       'set-to-remote': () => api.bookmarkSetToRemote(op.bookmark, op.remote!),

@@ -355,8 +355,16 @@ func BookmarkDelete(name string) CommandArgs {
 	return []string{"bookmark", "delete", exactName(name)}
 }
 
-func BookmarkForget(name string) CommandArgs {
-	return []string{"bookmark", "forget", exactName(name)}
+// BookmarkForget forgets the local bookmark; jj then untracks its remote
+// bookmarks but keeps them. includeRemotes forgets those too: for a bookmark
+// with no local ref (only on a remote, or deleted locally) a plain forget has
+// nothing to forget (jj: "Nothing changed.", exit 0), or only untracks.
+func BookmarkForget(name string, includeRemotes bool) CommandArgs {
+	args := []string{"bookmark", "forget", exactName(name)}
+	if includeRemotes {
+		args = append(args, "--include-remotes")
+	}
+	return args
 }
 
 // BookmarkTrack: --remote is a string pattern too, like the name — a remote

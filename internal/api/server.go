@@ -300,7 +300,7 @@ func (s *Server) routes() {
 		return jj.BookmarkMove(rev, name, "--allow-backwards")
 	}))
 	reg("POST /api/bookmark/advance", s.bookmarkRevMutation(jj.BookmarkAdvance))
-	reg("POST /api/bookmark/forget", s.bookmarkMutation(jj.BookmarkForget))
+	reg("POST /api/bookmark/forget", mutation(s, bookmarkForgetRequest.validate, bookmarkForgetRequest.build))
 	reg("POST /api/bookmark/track", s.bookmarkRemoteTargetMutation(jj.BookmarkTrack, false))
 	reg("POST /api/bookmark/untrack", s.bookmarkRemoteMutation(jj.BookmarkUntrack))
 	reg("POST /api/bookmark/set-to-remote", s.bookmarkRemoteTargetMutation(jj.BookmarkSetToRemote, true))
