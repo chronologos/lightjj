@@ -1121,14 +1121,19 @@ func (s *Server) bookmarkRevMutation(build func(revision, name string) jj.Comman
 }
 
 func (s *Server) bookmarkRemoteMutation(build func(name, remote string) jj.CommandArgs) http.HandlerFunc {
-	return mutation(s,
-		func(req bookmarkRemoteRequest) error {
-			if req.Name == "" || req.Remote == "" {
-				return fmt.Errorf("name and remote are required")
-			}
-			return nil
-		},
+	return mutation(s, bookmarkRemoteRequest.validate,
 		func(req bookmarkRemoteRequest) (jj.CommandArgs, error) { return build(req.Name, req.Remote), nil })
+}
+
+// bookmarkRemoteTargetMutation is bookmarkRemoteMutation for a command that
+// puts the local bookmark on the remote bookmark's target (track,
+// set-to-remote): that target is its operand, so checkHidden refuses it when
+// hidden — after a pushed commit is rewritten here, `name@remote` still names
+// the old version, and landing the bookmark on it brings it back as a
+// divergent copy of its change (jj 0.40, 0.48). Untrack moves nothing.
+func (s *Server) bookmarkRemoteTargetMutation(build func(name, remote string) jj.CommandArgs) http.HandlerFunc {
+	return mutation(s, bookmarkRemoteTargetRequest.validate,
+		func(req bookmarkRemoteTargetRequest) (jj.CommandArgs, error) { return build(req.Name, req.Remote), nil })
 }
 
 type restoreFromRequest struct {
@@ -1549,6 +1554,21 @@ type bookmarkRemoteRequest struct {
 	Remote string `json:"remote"`
 }
 
+func (q bookmarkRemoteRequest) validate() error {
+	if q.Name == "" || q.Remote == "" {
+		return fmt.Errorf("name and remote are required")
+	}
+	return nil
+}
+
+// bookmarkRemoteTargetRequest is a bookmarkRemoteRequest whose command lands
+// the local bookmark on the remote's target (bookmarkRemoteTargetMutation).
+type bookmarkRemoteTargetRequest struct{ bookmarkRemoteRequest }
+
+func (q bookmarkRemoteTargetRequest) operands() []string {
+	return []string{jj.RemoteBookmark(q.Name, q.Remote)}
+}
+
 type gitFlagsRequest struct {
 	Flags []string `json:"flags,omitempty"`
 }
@@ -1567,7 +1587,8 @@ func (s *Server) handleGitPush(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.streamMutation(w, r, jj.GitPush(req.Flags...))
+	// A --change on a hidden commit would bring it back (jj.GitPushChanges).
+	s.streamMutationOn(w, r, jj.GitPush(req.Flags...), jj.GitPushChanges(req.Flags))
 }
 
 // validatePushRemotes refuses a push to a remote whose name isn't a plain

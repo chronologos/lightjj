@@ -286,9 +286,9 @@ func (s *Server) routes() {
 	}))
 	reg("POST /api/bookmark/advance", s.bookmarkRevMutation(jj.BookmarkAdvance))
 	reg("POST /api/bookmark/forget", s.bookmarkMutation(jj.BookmarkForget))
-	reg("POST /api/bookmark/track", s.bookmarkRemoteMutation(jj.BookmarkTrack))
+	reg("POST /api/bookmark/track", s.bookmarkRemoteTargetMutation(jj.BookmarkTrack))
 	reg("POST /api/bookmark/untrack", s.bookmarkRemoteMutation(jj.BookmarkUntrack))
-	reg("POST /api/bookmark/set-to-remote", s.bookmarkRemoteMutation(jj.BookmarkSetToRemote))
+	reg("POST /api/bookmark/set-to-remote", s.bookmarkRemoteTargetMutation(jj.BookmarkSetToRemote))
 
 	reg("GET /api/aliases", s.handleAliases)
 	reg("GET /api/revset-symbols", s.handleRevsetSymbols)
@@ -595,8 +595,24 @@ func hasWarningLine(s string) bool {
 // can dedup against SSE — without this, SSE arrives with the new op-id and
 // fires a redundant loadLog() (the race runMutation's doc warns about).
 func (s *Server) streamMutation(w http.ResponseWriter, r *http.Request, args []string) {
+	s.streamMutationOn(w, r, args, nil)
+}
+
+// streamMutationOn is streamMutation for a command that builds on revs (git
+// push's --change): none of them may name a hidden commit (checkHidden), and
+// a refusal is a plain 409 written before the stream starts. The look runs
+// detached (mutationContext), as runMutation's does: it snapshots.
+func (s *Server) streamMutationOn(w http.ResponseWriter, r *http.Request, args []string, revs []string) {
 	resume := s.pauseSnapshot()
 	defer resume()
+	if len(revs) > 0 {
+		ctx, cancel := mutationContext(r)
+		ok := s.checkHidden(ctx, w, revs, nil)
+		cancel()
+		if !ok {
+			return
+		}
+	}
 	rc, err := s.Runner.StreamCombined(r.Context(), args)
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, err.Error())
