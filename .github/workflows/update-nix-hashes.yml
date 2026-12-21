@@ -7,7 +7,9 @@ name: Update Nix hashes
 # The maintainer's dev machines don't have nix installed, so this workflow
 # regenerates them in CI (.github/scripts/regen-nix-hashes.sh: build, parse
 # the "hash mismatch" error, substitute, repeat until the build passes), then
-# commits the result back to main.
+# commits the result back to main. Every build goes through
+# .github/scripts/nix-build-retry.sh, so a brief binary-cache outage is built
+# through instead of leaving main without its hash commit.
 #
 # Pull requests that change dependencies (Dependabot's included) don't carry
 # the new hashes: nix.yml regenerates them in its own checkout, builds with
@@ -80,7 +82,7 @@ jobs:
       - name: Verify final build
         if: steps.flake.outputs.exists == 'true'
         run: |
-          nix build --print-build-logs .#
+          .github/scripts/nix-build-retry.sh "$RUNNER_TEMP/build.log" --print-build-logs .#
           ./result/bin/lightjj --version
 
       - name: Commit and push
