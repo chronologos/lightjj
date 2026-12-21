@@ -285,6 +285,7 @@ describe('agent hint', () => {
     await openDoc()
     doc.dirty = false
     await fireEvent.click(button('.doc-mode-header', 'Agent hint')!)
+    await waitFor(() => qs('.doc-add-comment') !== null) // as openComment does
     await fireEvent.click(qs('.doc-add-comment')!)
     await waitFor(() => qs('.doc-comment-bubble') !== null)
     await press('Escape')
