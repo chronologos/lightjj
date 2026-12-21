@@ -103,3 +103,49 @@ func jjRaw(dir, stdin string, args ...string) (string, error) {
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
+
+// IdIdentities resolves an id or a prefix of one to the commits it names: every
+// copy of a divergent change, a commit rewritten since (hidden), and nothing
+// for an id that names nothing — and never a bookmark named like the prefix.
+func TestIdIdentities_OnRealJJ(t *testing.T) {
+	dir := t.TempDir()
+	run := jjIn(t, dir)
+	run("git", "init")
+	run("describe", "-m", "target")
+	run("new", "root()", "-m", "other")
+	chg, oldCmt := idsOf(run, "description(substring:target)")
+	_, otherCmt := idsOf(run, "description(substring:other)")
+	fullChg := strings.TrimSpace(run("log", "--no-graph", "--ignore-working-copy", "-r", "description(substring:target)", "-T", "change_id"))
+	run("bookmark", "create", "-r", otherCmt, chg[:8])
+	resolve := func(id string) []jj.RevIdentity {
+		t.Helper()
+		args, ok := jj.IdIdentities(id)
+		require.True(t, ok, id)
+		return jj.ParseIdentities(run(args...))
+	}
+	changes := func(rows []jj.RevIdentity) []string {
+		var ids []string
+		for _, r := range rows {
+			ids = append(ids, r.ChangeId)
+		}
+		return ids
+	}
+
+	assert.Equal(t, []string{chg}, changes(resolve(chg[:8])), "a prefix, though a bookmark has that name")
+	assert.Equal(t, []string{chg}, changes(resolve(fullChg)))
+	assert.Equal(t, []string{chg}, changes(resolve(oldCmt[:8])))
+	assert.Empty(t, resolve("kkkkkkkkkkkkkkkk"))
+
+	// Rewritten: the old commit is hidden, and still the change's.
+	run("describe", "-r", chg, "-m", "target v2")
+	rows := resolve(oldCmt)
+	require.Len(t, rows, 1)
+	assert.Equal(t, chg, rows[0].ChangeId)
+	assert.True(t, rows[0].Hidden)
+
+	// Divergent: both copies, one change.
+	before := strings.TrimSpace(run("op", "log", "--no-graph", "--limit", "1", "-T", "id.short()"))
+	run("describe", "-r", chg, "-m", "target v3")
+	run("describe", "-r", chg, "-m", "target v4", "--at-op", before)
+	assert.Equal(t, []string{chg, chg}, changes(resolve(chg[:8])))
+}

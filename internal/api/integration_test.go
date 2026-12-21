@@ -3,6 +3,7 @@
 package api
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/chronologos/lightjj/internal/jj"
 	"github.com/chronologos/lightjj/internal/parser"
@@ -1198,6 +1200,70 @@ func TestIntegrationGitPush_HiddenChange(t *testing.T) {
 	assert.NotContains(t, w.Body.String(), `"error"`)
 	assert.Contains(t, bookmarks(), "push-"+cur.ChangeId+"@origin")
 	assert.Empty(t, strings.TrimSpace(jjExec("log", "--no-graph", "-r", "divergent()", "-T", "commit_id")))
+}
+
+// A push whose client goes away (a tab closed or reloaded, `lightjj api`
+// interrupted) runs to its end, and jj records it: the remote bookmark is
+// where the push put it. Killed on the disconnect, jj left its git child to
+// finish the push and recorded nothing, so the bookmark showed as not pushed
+// (jj 0.40, 0.48). The remote's pre-receive hook holds the push until the
+// server has seen the client go.
+func TestIntegrationGitPush_ClientGone(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	remote := t.TempDir()
+	out, err := exec.Command("git", "init", "-q", "--bare", remote).CombinedOutput()
+	require.NoError(t, err, string(out))
+	gone := filepath.Join(t.TempDir(), "gone")
+	hook := "#!/bin/sh\ni=0\nwhile [ ! -e '" + gone + "' ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done\n"
+	require.NoError(t, os.WriteFile(filepath.Join(remote, "hooks", "pre-receive"), []byte(hook), 0o755))
+	jjExec("git", "remote", "add", "origin", remote)
+	writeFile(t, r.RepoDir, "a.txt", "a\n")
+	jjExec("describe", "-m", "c")
+	srv := NewServer(r, r.RepoDir)
+	c := findRow(t, getLogRows(t, srv, ""), "c").Commit
+
+	disconnected, served := make(chan struct{}), make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		defer close(served)
+		stop := context.AfterFunc(req.Context(), func() { close(disconnected) })
+		defer stop()
+		srv.Mux.ServeHTTP(w, req)
+	}))
+	defer ts.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	body, err := json.Marshal(gitFlagsRequest{Flags: []string{"--change", c.ChangeId, "--remote", "origin"}})
+	require.NoError(t, err)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/git/push", bytes.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	// jj's first line comes before git's push, which the hook holds.
+	first, err := bufio.NewReader(resp.Body).ReadString('\n')
+	require.NoError(t, err, first)
+	require.Contains(t, first, `"line"`)
+	cancel()
+	resp.Body.Close()
+	select {
+	case <-disconnected:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the server never saw the client go")
+	}
+	require.NoError(t, os.WriteFile(gone, nil, 0o644)) // let the push through
+	select {
+	case <-served:
+	case <-time.After(60 * time.Second):
+		t.Fatal("the push never finished")
+	}
+
+	pushed := strings.TrimSpace(jjExec("log", "--no-graph", "--ignore-working-copy",
+		"-r", `remote_bookmarks(exact:"push-`+c.ChangeId+`", exact:"origin")`, "-T", "commit_id"))
+	assert.True(t, pushed != "" && strings.HasPrefix(pushed, c.CommitId), "jj recorded the push: %q, want %s", pushed, c.CommitId)
+	assert.Contains(t, jjExec("op", "log", "--no-graph", "--ignore-working-copy", "-n", "1", "-T", "description"), "push")
 }
 
 // The app's own way to the hidden-commit refusal: it pushes a divergent row
@@ -4220,4 +4286,79 @@ func TestIntegration_KeepAbandonAnyway(t *testing.T) {
 		assert.Equal(t, []string{"b.txt", "m.txt", "one.txt", "t.txt"}, files(sh, `description(exact:"M\n")`), "B's content is still below M, through the kept version")
 		noDivergence(t, sh)
 	})
+}
+
+// Review comments on real jj: an id names a change's one file whatever its form,
+// and a prefix that begins more than one id is the caller's mistake (400), not
+// the server's (500). jj refuses such a prefix rather than listing every match.
+func TestIntegrationAnnotations_IdForms(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	withConfigDir(t)
+	srv := NewServer(r, "")
+	// 18 commits besides the root: two of them share a first character of
+	// change id, and two of commit id (16 characters each alphabet).
+	for i := range 17 {
+		jjExec("commit", "-m", fmt.Sprintf("c%d", i))
+	}
+	firstChars := func(field string) string {
+		seen := map[string]bool{}
+		for _, line := range strings.Fields(jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "all() ~ root()", "-T", field+".short(1) ++ \"\\n\"")) {
+			if seen[line] {
+				return line
+			}
+			seen[line] = true
+		}
+		t.Fatalf("no shared first character of %s", field)
+		return ""
+	}
+	post := func(changeId string) *httptest.ResponseRecorder {
+		return apiPost(t, srv, "/api/annotations", Annotation{ID: "a-" + changeId, ChangeId: changeId, FilePath: "f", Comment: "x"})
+	}
+	for _, prefix := range []string{firstChars("change_id"), firstChars("commit_id")} {
+		w := post(prefix)
+		assert.Equal(t, http.StatusBadRequest, w.Code, prefix)
+		assert.Contains(t, w.Body.String(), "begins more than one id", prefix)
+	}
+
+	ids := strings.Fields(jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "description(exact:\"c3\n\")", "-T", `change_id.short() ++ " " ++ change_id ++ " " ++ commit_id`))
+	require.Len(t, ids, 3)
+	change, fullChange, fullCommit := ids[0], ids[1], ids[2]
+	for _, id := range []string{fullChange, fullCommit, fullCommit[:8], change} {
+		w := post(id)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	}
+	var anns []Annotation
+	require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/annotations?changeId="+fullCommit[:10]).Body.Bytes(), &anns))
+	assert.Len(t, anns, 4)
+	for _, a := range anns {
+		assert.Equal(t, change, a.ChangeId, a.ID)
+	}
+}
+
+// A commit id's old file and the change's file each hold an "a1", for two
+// different comments: the fold, through jj's lookup of the commit id, keeps
+// both.
+func TestIntegrationAnnotations_FoldKeepsATakenId(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	withConfigDir(t)
+	srv := NewServer(r, "")
+	jjExec("commit", "-m", "c")
+	ids := strings.Fields(jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "description(exact:\"c\n\")", "-T", `change_id.short() ++ " " ++ commit_id`))
+	require.Len(t, ids, 2)
+	change, commit := ids[0], ids[1]
+	seed := func(key string, ann Annotation) {
+		path := must(annotationsPath(key))
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, atomicWriteJSON(path, []Annotation{ann}))
+	}
+	seed(change, Annotation{ID: "a1", ChangeId: change, FilePath: "f", Comment: "run 2"})
+	seed(commit, Annotation{ID: "a1", ChangeId: commit, FilePath: "f", Comment: "run 1"})
+
+	var anns []Annotation
+	require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/annotations?changeId="+commit).Body.Bytes(), &anns))
+	got := map[string]string{}
+	for _, a := range anns {
+		got[a.ID] = a.Comment
+	}
+	assert.Equal(t, map[string]string{"a1": "run 2", "a1-" + commit: "run 1"}, got)
 }

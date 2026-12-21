@@ -32,12 +32,6 @@ jobs:
   integration:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      # As in test.yml: retry a failed download, and never stop at dpkg's
-      # prompt about a config file the image already has (DEBIAN_FRONTEND
-      # doesn't cover that prompt); keep the image's copy. DEBIAN_FRONTEND
-      # goes on sudo's command line: sudo's env_reset would drop it from env.
-      APT_OPTS: -o Acquire::Retries=3 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold
     steps:
       - uses: actions/checkout@v7
         with:
@@ -92,8 +86,7 @@ jobs:
       - name: Install legacy CJK locales
         run: |
           if [ ! -e /usr/share/i18n/charmaps/GB18030.gz ]; then
-            sudo apt-get update -qq $APT_OPTS
-            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $APT_OPTS locales
+            .github/scripts/apt-install.sh locales
           fi
           sudo localedef -i zh_CN -f GB18030 zh_CN.GB18030
           sudo localedef -i zh_CN -f GBK zh_CN.GBK

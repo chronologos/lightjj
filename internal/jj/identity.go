@@ -28,6 +28,26 @@ func Identity(revision string) CommandArgs {
 	return append(SnapshotIdentity(revision), "--ignore-working-copy")
 }
 
+// IdIdentities lists the commits an id names, as identity rows (ParseIdentities
+// reads them): a change id or any prefix of one through change_id() (visible
+// commits: every copy of a divergent change), a commit id or any prefix of one
+// through commit_id() (hidden commits too). The id is never a symbol, so no tag
+// or bookmark named like it stands in for it. The rows are one change's, or
+// none: jj refuses a prefix that begins more than one id (AmbiguousIdPrefix).
+// ok is false for anything else, which jj would read as revset syntax.
+func IdIdentities(id string) (args CommandArgs, ok bool) {
+	var revset string
+	switch {
+	case changeIdChars.MatchString(id):
+		revset = "change_id(" + id + ")"
+	case commitIdChars.MatchString(id):
+		revset = "commit_id(" + id + ")"
+	default:
+		return nil, false
+	}
+	return []string{"log", "-r", revset, "--no-graph", "--color", "never", "--ignore-working-copy", "-T", identityTemplate}, true
+}
+
 // Lineage lists the commits a revision has been: its own, then each earlier
 // version of it (`jj evolog`), newest first, as identity rows (ParseIdentities
 // reads them). A copy of a divergent change is told from
