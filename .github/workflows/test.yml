@@ -166,7 +166,7 @@ jobs:
         if: runner.os == 'Linux'
         with:
           package_json_file: frontend/package.json
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         if: runner.os == 'Linux'
         with:
           node-version: 22
@@ -223,7 +223,7 @@ jobs:
           # "packageManager" (Dependabot reads it too).
           package_json_file: frontend/package.json
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: pnpm
