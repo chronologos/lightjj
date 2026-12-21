@@ -257,8 +257,8 @@ func (s *Server) routes() {
 	reg("POST /api/metaedit-change-id", mutation(s, metaeditChangeIdRequest.validate, metaeditChangeIdRequest.build))
 	reg("POST /api/restore", mutation(s, restoreRequest.validate, restoreRequest.build))
 	reg("POST /api/describe", s.handleDescribe) // stdin → runMutationWithInput
-	reg("POST /api/rebase", s.handleRebase)     // hand-rolled: checkOnto refuses a hidden destination
-	reg("POST /api/squash", s.handleSquash)     // hand-rolled: source/combine description modes read descriptions first (issue #22)
+	reg("POST /api/rebase", mutation(s, rebaseRequest.validate, rebaseRequest.build))
+	reg("POST /api/squash", s.handleSquash) // hand-rolled: source/combine description modes read descriptions first (issue #22)
 	reg("POST /api/split", mutation(s, splitRequest.validate, splitRequest.build))
 	reg("POST /api/split-hunks", s.handleSplitHunks) // tempfile setup, local-only
 	reg("POST /api/resolve", mutation(s, resolveRequest.validate, resolveRequest.build))
@@ -506,10 +506,17 @@ func mutationContext(r *http.Request) (context.Context, context.CancelFunc) {
 // client sees old op-id → SSE arrives with new op-id → dedup fails → redundant
 // loadLog() fire. The ~15ms cost of one `jj op log --limit 1` call is acceptable.
 func (s *Server) runMutation(w http.ResponseWriter, r *http.Request, args []string) bool {
-	return s.runMutationWithInput(w, r, args, "")
+	return s.runMutationReporting(w, r, args, "", nil, nil)
 }
 
-// runMutationWithInput is runMutation for commands that need stdin (describe).
+// runMutationOn is runMutation for a command that acts on, builds on or lands
+// on revs: none of them may name a hidden commit (checkHidden, after the
+// expect). The mutation() factory calls it with a request's operands().
+func (s *Server) runMutationOn(w http.ResponseWriter, r *http.Request, args []string, revs []string) bool {
+	return s.runMutationReporting(w, r, args, "", revs, nil)
+}
+
+// runMutationWithInput is runMutationOn for commands that need stdin (describe).
 // Empty stdin = plain Run (LocalRunner.runSeparate only sets cmd.Stdin when stdin != "").
 //
 // jj writes ALL informational output to stderr (working-copy status, rebase
@@ -517,28 +524,23 @@ func (s *Server) runMutation(w http.ResponseWriter, r *http.Request, args []stri
 // warnings are prefixed "Warning:" (with follow-up "Hint:" lines). Only stderr
 // containing a "Warning:" line is returned as "warnings"; otherwise it's merged
 // into "output" so the MessageBar shows success but details are still expandable.
-func (s *Server) runMutationWithInput(w http.ResponseWriter, r *http.Request, args []string, stdin string) bool {
-	return s.runMutationReporting(w, r, args, stdin, nil, nil)
-}
-
-// runMutationOnto is runMutation for a rebase or squash: onto, its
-// destinations, must not name a hidden commit (checkOnto, after the expect).
-func (s *Server) runMutationOnto(w http.ResponseWriter, r *http.Request, args []string, onto []string) bool {
-	return s.runMutationReporting(w, r, args, "", onto, nil)
+func (s *Server) runMutationWithInput(w http.ResponseWriter, r *http.Request, args []string, stdin string, revs []string) bool {
+	return s.runMutationReporting(w, r, args, stdin, revs, nil)
 }
 
 // runMutationReporting is runMutationWithInput whose success response also
 // carries what report returns (merge-resolve's commit_id). report runs after the
-// command, in its context, before the op-id refresh. onto: runMutationOnto.
-func (s *Server) runMutationReporting(w http.ResponseWriter, r *http.Request, args []string, stdin string, onto []string, report func(context.Context) map[string]string) bool {
+// command, in its context, before the op-id refresh. revs: runMutationOn.
+func (s *Server) runMutationReporting(w http.ResponseWriter, r *http.Request, args []string, stdin string, revs []string, report func(context.Context) map[string]string) bool {
 	resume := s.pauseSnapshot()
 	defer resume()
 	ctx, cancel := mutationContext(r)
 	defer cancel()
-	if !s.checkExpect(ctx, w, r) {
+	expected, ok := s.checkExpect(ctx, w, r)
+	if !ok {
 		return false
 	}
-	if len(onto) > 0 && !s.checkOnto(ctx, w, r, onto) {
+	if len(revs) > 0 && !s.checkHidden(ctx, w, revs, expected) {
 		return false
 	}
 	stdout, stderr, err := s.Runner.RunForMutation(ctx, args, stdin)

@@ -4,6 +4,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -643,7 +644,7 @@ func TestIntegrationMutation_TypedDestinationNotOneRevision(t *testing.T) {
 // destination typed in the / box, or a hidden row the log shows): jj resolves
 // both to the hidden commit. Squash into one brings it back as a divergent
 // copy of its change; rebasing onto an old version of the source's own child
-// makes jj panic ("graph has cycle"), a 500. checkOnto refuses both first.
+// makes jj panic ("graph has cycle"), a 500. checkHidden refuses both first.
 func TestIntegrationMutation_HiddenDestination(t *testing.T) {
 	r, jjExec := jjTestRepo(t)
 	t.Parallel()
@@ -691,7 +692,7 @@ func TestIntegrationMutation_HiddenDestination(t *testing.T) {
 		require.Equal(t, http.StatusConflict, w.Code, "%s %v: %s", q.path, q.body, w.Body.String())
 		var body map[string]string
 		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
-		assert.Equal(t, codeHiddenDestination, body["code"], "%s %v", q.path, q.body)
+		assert.Equal(t, codeHiddenRevision, body["code"], "%s %v", q.path, q.body)
 		assert.Contains(t, body["error"], old.CommitId)
 	}
 	// Nothing moved, and nothing came back.
@@ -707,6 +708,88 @@ func TestIntegrationMutation_HiddenDestination(t *testing.T) {
 	})
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.ElementsMatch(t, []string{cur.CommitId, src.CommitId}, findRow(t, getLogRows(t, srv, ""), "y").Commit.ParentIds)
+}
+
+// Every mutation that rewrites a revision, builds on it or lands on it can be
+// sent a hidden commit — a row the log shows for a revset that names an old
+// commit id, an id or prefix typed by hand, any client of the API — and jj
+// acts on it (jj 0.40, 0.48): a rewritten commit comes back as one more copy of
+// its change, an abandoned one comes back. checkHidden refuses each of them
+// first, for a commit id, a prefix of one and a change id's offset form alike.
+// Two that name hidden commits on purpose still go through: the evolog's
+// restore reads an old version, and abandon of a hidden commit is jj's no-op.
+func TestIntegrationMutation_HiddenOperand(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	writeFile(t, r.RepoDir, "a.txt", "a\n")
+	jjExec("describe", "-m", "c")
+	jjExec("new", "root()", "-m", "l")
+	writeFile(t, r.RepoDir, "l.txt", "l\n")
+	jjExec("new", "root()", "-m", "w")
+	srv := NewServer(r, r.RepoDir)
+	srv.SelfBinary = "/nonexistent/lightjj" // split-hunks and merge-resolve are refused before jj would run it
+	rows := getLogRows(t, srv, "")
+	old, l, w := findRow(t, rows, "c").Commit, findRow(t, rows, "l").Commit, findRow(t, rows, "w").Commit
+	jjExec("describe", "-r", old.ChangeId, "-m", "c2")
+	jjExec("abandon", l.ChangeId)
+	cur := findRow(t, getLogRows(t, srv, ""), "c2").Commit
+	jjExec("bookmark", "create", "bm", "-r", w.ChangeId)
+	visible := func() string {
+		return jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "all()", "-T", `commit_id ++ "\n"`)
+	}
+	before := visible()
+
+	requests := func(id string) map[string]any {
+		return map[string]any{
+			"/api/new":                 newRequest{Revisions: []string{w.ChangeId, id}},
+			"/api/edit":                editRequest{Revision: id},
+			"/api/describe":            describeRequest{Revision: id, Description: "described"},
+			"/api/metaedit-change-id":  metaeditChangeIdRequest{Revision: id},
+			"/api/restore":             restoreRequest{Revision: id, Files: []string{"a.txt"}},
+			"/api/restore-from":        restoreFromRequest{From: w.ChangeId, To: id},
+			"/api/split":               splitRequest{Revision: id, Files: []string{"a.txt"}},
+			"/api/split-hunks":         map[string]any{"revision": id, "spec": map[string]any{"files": []any{}}},
+			"/api/resolve":             resolveRequest{Revision: id, File: "a.txt", Tool: ":ours"},
+			"/api/merge-resolve":       mergeResolveRequest{Revision: id, Path: "a.txt", Content: "x\n"},
+			"/api/bookmark/set":        bookmarkRevisionRequest{Revision: id, Name: "other"},
+			"/api/bookmark/move":       bookmarkRevisionRequest{Revision: id, Name: "bm"},
+			"/api/bookmark/advance":    bookmarkRevisionRequest{Revision: id, Name: "bm"},
+			"/api/workspace/add":       workspaceAddRequest{Name: "ws", Revision: id},
+			"/api/rebase":              rebaseRequest{Revisions: []string{id}, Destination: w.ChangeId, SourceMode: "-s"},
+			"/api/squash":              squashRequest{Revisions: []string{id}, Destination: w.ChangeId},
+			"/api/squash?part":         squashRequest{Revisions: []string{id}, Destination: w.ChangeId, Files: []string{"a.txt"}},
+			"/api/rebase?branch":       rebaseRequest{Revisions: []string{id}, Destination: w.ChangeId, SourceMode: "-b"},
+			"/api/rebase?one":          rebaseRequest{Revisions: []string{w.ChangeId, id}, Destination: "root()"},
+			"/api/rebase?destinations": rebaseRequest{Revisions: []string{w.ChangeId}, Destinations: []string{"root()", id}},
+		}
+	}
+	for _, id := range []string{old.CommitId, old.CommitId[:8], old.ChangeId + "/1", l.CommitId} {
+		for path, body := range requests(id) {
+			path, _, _ = strings.Cut(path, "?")
+			w := apiPost(t, srv, path, body)
+			require.Equal(t, http.StatusConflict, w.Code, "%s %+v: %s", path, body, w.Body.String())
+			var resp map[string]string
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+			assert.Equal(t, codeHiddenRevision, resp["code"], "%s %+v", path, body)
+		}
+	}
+	// Nothing changed, and nothing came back.
+	assert.Equal(t, before, visible())
+	assert.Empty(t, strings.TrimSpace(jjExec("log", "--no-graph", "-r", "divergent()", "-T", "commit_id")))
+
+	// The evolog's restore: from the old version, onto the current one.
+	resp := apiPost(t, srv, "/api/restore-from", restoreFromRequest{From: old.CommitId, To: cur.ChangeId})
+	assert.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+	// Abandon of a hidden commit: jj skips it, and says so.
+	resp = apiPost(t, srv, "/api/abandon", abandonRequest{Revisions: []string{old.CommitId}})
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+	assert.Contains(t, resp.Body.String(), "already hidden")
+	// A visible commit named by its id still goes.
+	resp = apiPost(t, srv, "/api/new", newRequest{Revisions: []string{cur.CommitId}})
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+	assert.Empty(t, strings.TrimSpace(jjExec("log", "--no-graph", "-r", "divergent()", "-T", "commit_id")))
+	assert.Empty(t, strings.TrimSpace(jjExec("log", "--no-graph", "-r", "change_id("+l.ChangeId+")", "-T", "commit_id")))
 }
 
 func TestIntegrationRebase(t *testing.T) {
@@ -2729,29 +2812,39 @@ func TestIntegration_RebaseDivergentOperandRewrittenOutside(t *testing.T) {
 		srv.Mux.ServeHTTP(w, req)
 		return w
 	}
-	t.Run("premise: unguarded, the hidden source comes back", func(t *testing.T) {
-		srv, jjExec, copies, other := setup(t)
+	t.Run("premise: jj itself brings a hidden source back", func(t *testing.T) {
+		_, jjExec, copies, other := setup(t)
 		seen := copies[0].Commit.CommitId
 		jjExec("describe", "-r", jj.PinRevision(seen), "-m", "x one, rewritten outside")
 		require.Equal(t, 2, copiesOfX(jjExec))
-		require.Equal(t, http.StatusOK, rebase(srv, seen, other, "").Code)
-		assert.Equal(t, 3, copiesOfX(jjExec), "jj no longer revives a hidden commit named by id — revisit the rebase mode's expect")
+		jjExec("rebase", "-r", jj.PinRevision(seen), "-d", other)
+		assert.Equal(t, 3, copiesOfX(jjExec), "jj no longer revives a hidden commit named by id — revisit the rebase mode's expect and checkHidden")
+	})
+	// So a source is checked even unguarded (checkHidden).
+	t.Run("unguarded, a hidden source is refused anyway", func(t *testing.T) {
+		srv, jjExec, copies, other := setup(t)
+		seen := copies[0].Commit.CommitId
+		jjExec("describe", "-r", jj.PinRevision(seen), "-m", "x one, rewritten outside")
+		w := rebase(srv, seen, other, "")
+		require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+		assert.Contains(t, w.Body.String(), codeHiddenRevision)
+		assert.Equal(t, 2, copiesOfX(jjExec))
 	})
 	t.Run("premise: jj itself brings a hidden destination back", func(t *testing.T) {
 		_, jjExec, copies, other := setup(t)
 		dest := copies[1].Commit.CommitId
 		jjExec("describe", "-r", jj.PinRevision(dest), "-m", "x two, rewritten outside")
 		jjExec("rebase", "-r", other, "-d", jj.PinRevision(dest))
-		assert.Equal(t, 3, copiesOfX(jjExec), "jj no longer revives a hidden destination — revisit checkOnto")
+		assert.Equal(t, 3, copiesOfX(jjExec), "jj no longer revives a hidden destination — revisit checkHidden")
 	})
-	// So a destination is checked even unguarded (checkOnto).
+	// So a destination is checked even unguarded (checkHidden).
 	t.Run("unguarded, a hidden destination is refused anyway", func(t *testing.T) {
 		srv, jjExec, copies, other := setup(t)
 		dest := copies[1].Commit.CommitId
 		jjExec("describe", "-r", jj.PinRevision(dest), "-m", "x two, rewritten outside")
 		w := rebase(srv, other, dest, "")
 		require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
-		assert.Contains(t, w.Body.String(), codeHiddenDestination)
+		assert.Contains(t, w.Body.String(), codeHiddenRevision)
 		assert.Equal(t, 2, copiesOfX(jjExec))
 	})
 	t.Run("source rewritten outside: refused", func(t *testing.T) {
@@ -2782,10 +2875,11 @@ func TestIntegration_RebaseDivergentOperandRewrittenOutside(t *testing.T) {
 // The UI's one-shot actions name a divergent row by commit id too (New, Edit,
 // Abandon, Describe, a bookmark, Add workspace here, and the divergence panel's
 // Split identity and Squash). Once a rewrite outside lightjj has hidden that
-// commit, each of them but abandon brings it back, or a rewrite of it, as one
-// more copy of the change, and abandon does nothing while reporting success.
-// The UI sends the commit it showed (idOperandsExpect, commitsExpect) and the
-// server refuses.
+// commit, jj's own command for each of them but abandon brings it back, or a
+// rewrite of it, as one more copy of the change, and abandon does nothing while
+// reporting success. The UI sends the commit it showed (idOperandsExpect,
+// commitsExpect) and the server refuses it as changed; unbound, the server
+// refuses the hidden commit anyway (checkHidden), all but abandon's.
 func TestIntegration_DivergentOneShotRewrittenOutside(t *testing.T) {
 	post := func(srv *Server, path string, body map[string]any, expect string) *httptest.ResponseRecorder {
 		data, _ := json.Marshal(body)
@@ -2801,27 +2895,40 @@ func TestIntegration_DivergentOneShotRewrittenOutside(t *testing.T) {
 	actions := []struct {
 		name, path string
 		body       func(seen, other string) map[string]any
-		revives    bool // unguarded, the hidden commit (or a rewrite of it) is a copy of x again; abandon instead does nothing
+		jj         func(t *testing.T, seen, other string) []string // jj's own command for it (premise)
+		revives    bool                                            // jj's command makes the hidden commit (or a rewrite of it) a copy of x again; abandon instead does nothing
 		localFS    bool
-		onto       bool // the hidden commit is a destination: refused even unguarded (checkOnto)
 	}{
-		{"new", "/api/new", func(seen, _ string) map[string]any { return map[string]any{"revisions": []string{seen}} }, true, false, false},
-		{"edit", "/api/edit", func(seen, _ string) map[string]any { return map[string]any{"revision": seen} }, true, false, false},
+		{"new", "/api/new", func(seen, _ string) map[string]any { return map[string]any{"revisions": []string{seen}} },
+			func(_ *testing.T, seen, _ string) []string { return jj.New(jj.FromIDs([]string{seen})) }, true, false},
+		{"edit", "/api/edit", func(seen, _ string) map[string]any { return map[string]any{"revision": seen} },
+			func(_ *testing.T, seen, _ string) []string { return jj.Edit(seen, false) }, true, false},
 		{"describe", "/api/describe", func(seen, _ string) map[string]any {
 			return map[string]any{"revision": seen, "description": "x one, described in the UI"}
-		}, true, false, false},
-		{"bookmark set", "/api/bookmark/set", func(seen, _ string) map[string]any { return map[string]any{"revision": seen, "name": "bm"} }, true, false, false},
-		{"split identity", "/api/metaedit-change-id", func(seen, _ string) map[string]any { return map[string]any{"revision": seen} }, true, false, false},
+		}, func(_ *testing.T, seen, _ string) []string {
+			return []string{"describe", "-r", jj.PinRevision(seen), "-m", "x one, described in the UI"}
+		}, true, false},
+		{"bookmark set", "/api/bookmark/set", func(seen, _ string) map[string]any { return map[string]any{"revision": seen, "name": "bm"} },
+			func(_ *testing.T, seen, _ string) []string { return jj.BookmarkSet(seen, "bm") }, true, false},
+		{"split identity", "/api/metaedit-change-id", func(seen, _ string) map[string]any { return map[string]any{"revision": seen} },
+			func(_ *testing.T, seen, _ string) []string { return jj.MetaeditUpdateChangeId(seen) }, true, false},
 		{"squash into", "/api/squash", func(seen, other string) map[string]any {
 			return map[string]any{"revisions": []string{other}, "destination": seen}
-		}, true, false, true},
-		{"workspace add", "/api/workspace/add", func(seen, _ string) map[string]any { return map[string]any{"name": "ws", "revision": seen} }, true, true, false},
-		{"abandon", "/api/abandon", func(seen, _ string) map[string]any { return map[string]any{"revisions": []string{seen}} }, false, false, false},
+		}, func(_ *testing.T, seen, other string) []string {
+			return jj.Squash(jj.FromIDs([]string{other}), seen, nil, false, false, "")
+		}, true, false},
+		{"workspace add", "/api/workspace/add", func(seen, _ string) map[string]any { return map[string]any{"name": "ws", "revision": seen} },
+			func(t *testing.T, seen, _ string) []string {
+				return jj.WorkspaceAdd(filepath.Join(t.TempDir(), "ws"), "ws", seen)
+			}, true, true},
+		{"abandon", "/api/abandon", func(seen, _ string) map[string]any { return map[string]any{"revisions": []string{seen}} },
+			func(_ *testing.T, seen, _ string) []string { return jj.Abandon(jj.FromIDs([]string{seen}), false) }, false, false},
 		// The diff panel's Discard and the evolog's restore (its target).
 		{"restore", "/api/restore", func(seen, _ string) map[string]any {
 			return map[string]any{"revision": seen, "files": []string{"x.txt"}}
-		}, true, false, false},
-		{"restore from", "/api/restore-from", func(seen, other string) map[string]any { return map[string]any{"from": other, "to": seen} }, true, false, false},
+		}, func(_ *testing.T, seen, _ string) []string { return jj.Restore(seen, []string{"x.txt"}) }, true, false},
+		{"restore from", "/api/restore-from", func(seen, other string) map[string]any { return map[string]any{"from": other, "to": seen} },
+			func(_ *testing.T, seen, other string) []string { return jj.RestoreFromTo(other, seen) }, true, false},
 	}
 	hidden := func(jjExec func(...string) string, id string) string {
 		return strings.TrimSpace(jjExec("log", "--no-graph", "--ignore-working-copy", "-r", jj.PinRevision(id), "-T", "self.hidden()"))
@@ -2836,31 +2943,28 @@ func TestIntegration_DivergentOneShotRewrittenOutside(t *testing.T) {
 	}
 	for _, a := range actions {
 		t.Run(a.name, func(t *testing.T) {
-			t.Run("premise: unguarded, it acts on the hidden commit", func(t *testing.T) {
-				srv, jjExec, seen, other := setup(t, a.localFS)
+			t.Run("premise: jj itself acts on the hidden commit", func(t *testing.T) {
+				_, jjExec, seen, other := setup(t, a.localFS)
 				jjExec("describe", "-r", jj.PinRevision(seen), "-m", "x one, rewritten outside")
 				require.Equal(t, "true", hidden(jjExec, seen))
-				if a.onto {
-					// jj itself would act on it; the server refuses it even
-					// unguarded (checkOnto).
-					_, jjExecRaw, seenRaw, otherRaw := setup(t, a.localFS)
-					jjExecRaw("describe", "-r", jj.PinRevision(seenRaw), "-m", "x one, rewritten outside")
-					jjExecRaw("squash", "--from", jj.PinRevision(otherRaw), "--into", jj.PinRevision(seenRaw), "--use-destination-message")
-					assert.Equal(t, 3, copiesOfX(jjExecRaw), "jj no longer revives a hidden destination — revisit checkOnto")
-				}
-				w := post(srv, a.path, a.body(seen, other), "")
-				if a.onto {
-					require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
-					assert.Contains(t, w.Body.String(), codeHiddenDestination)
-					assert.Equal(t, 2, copiesOfX(jjExec))
-					return
-				}
-				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+				jjExec(a.jj(t, seen, other)...)
 				if a.revives { // the commit itself, or a rewrite of it: one more copy of x
-					assert.Equal(t, 3, copiesOfX(jjExec), "jj no longer acts on a hidden commit named by id — revisit idOperandsExpect")
+					assert.Equal(t, 3, copiesOfX(jjExec), "jj no longer acts on a hidden commit named by id — revisit idOperandsExpect and checkHidden")
 				} else {
 					assert.Equal(t, 2, copiesOfX(jjExec), "jj abandon of a hidden commit did something")
 				}
+			})
+			t.Run("unbound: refused anyway, but abandon", func(t *testing.T) {
+				srv, jjExec, seen, other := setup(t, a.localFS)
+				jjExec("describe", "-r", jj.PinRevision(seen), "-m", "x one, rewritten outside")
+				w := post(srv, a.path, a.body(seen, other), "")
+				if a.revives {
+					require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+					assert.Contains(t, w.Body.String(), codeHiddenRevision)
+				} else {
+					require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+				}
+				assert.Equal(t, 2, copiesOfX(jjExec))
 			})
 			t.Run("rewritten outside: refused", func(t *testing.T) {
 				srv, jjExec, seen, other := setup(t, a.localFS)
@@ -3049,8 +3153,8 @@ func TestIntegration_KeepCollateralMerge(t *testing.T) {
 		seen := ids(sh.x1, sh.x2, sh.y1, sh.y2, sh.s, sh.m, sh.d)
 		w := keepPost(sh.srv, "/api/rebase", map[string]any{"revisions": ids(sh.s, sh.d), "destination": sh.x1.CommitId, "source_mode": "-s", "target_mode": "-d"}, seen...)
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-		w = keepPost(sh.srv, "/api/rebase", map[string]any{"revisions": ids(sh.m), "destination": sh.y1.CommitId, "source_mode": "-s", "target_mode": "-d"})
-		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		// The server refuses M's old id now (checkHidden); jj itself takes it.
+		sh.jjExec(jj.Rebase(jj.FromIDs(ids(sh.m)), []string{sh.y1.CommitId}, "-s", "-d", jj.RebaseOptions{})...)
 		assert.Contains(t, commits(sh.jjExec), "M parents=D,y divergent", "jj no longer brings a rebased hidden commit back — revisit keepSteps")
 		assert.Contains(t, commits(sh.jjExec), "M parents=y divergent", "the old M, its parents set to y alone")
 	})
@@ -3113,6 +3217,12 @@ func TestIntegration_KeepOutsideRewriteBetweenSteps(t *testing.T) {
 		}
 		return keepPost(p.srv, "/api/bookmark/set", map[string]any{"revision": p.keeper, "name": "feat"}, bound...)
 	}
+	// bookmarkRaw is the bookmark step as jj's own command: unbound, the server
+	// refuses a hidden kept copy anyway (checkHidden). jj 0.40 refuses the
+	// sideways move after the dropped copy was rewritten.
+	bookmarkRaw := func(p plan) {
+		_, _, _ = p.srv.Runner.RunForMutation(context.Background(), jj.BookmarkSet(p.keeper, "feat"), "")
+	}
 	describe := func(p plan, id, msg string) { p.jjExec("describe", "-r", jj.PinRevision(id), "-m", msg) }
 
 	t.Run("unchanged: every bound step goes through", func(t *testing.T) {
@@ -3145,7 +3255,7 @@ func TestIntegration_KeepOutsideRewriteBetweenSteps(t *testing.T) {
 				c.outside(p)
 				require.Equal(t, http.StatusOK, abandon(p, false).Code)
 				assert.Equal(t, c.afterAbandon, copiesOfX(p.jjExec))
-				bookmark(p, false) // jj 0.40 refuses the sideways move after the dropped copy was rewritten
+				bookmarkRaw(p)
 				assert.Equal(t, c.afterBookmark, copiesOfX(p.jjExec))
 			})
 			t.Run("bound: the abandon is refused, and nothing more changes", func(t *testing.T) {
@@ -3164,8 +3274,17 @@ func TestIntegration_KeepOutsideRewriteBetweenSteps(t *testing.T) {
 			p := setup(t)
 			require.Equal(t, http.StatusOK, abandon(p, true).Code)
 			describe(p, p.keeper, "x one, rewritten outside")
-			require.Equal(t, http.StatusOK, bookmark(p, false).Code)
+			bookmarkRaw(p)
 			assert.Equal(t, 2, copiesOfX(p.jjExec))
+		})
+		t.Run("unbound: the server refuses the hidden kept copy anyway", func(t *testing.T) {
+			p := setup(t)
+			require.Equal(t, http.StatusOK, abandon(p, true).Code)
+			describe(p, p.keeper, "x one, rewritten outside")
+			w := bookmark(p, false)
+			assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+			assert.Contains(t, w.Body.String(), codeHiddenRevision)
+			assert.Equal(t, 1, copiesOfX(p.jjExec))
 		})
 		// The bookmark stays where the abandon (--retain-bookmarks) left it:
 		// on the dropped copy's parent, which the stopped message names

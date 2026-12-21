@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -36,8 +37,9 @@ const (
 	codeContentChanged  = "content_changed"
 	// A pinned id names no visible revision, or more than one (runMutation).
 	codeNotOneRevision = "not_one_revision"
-	// A rebase or squash destination names a hidden commit (checkOnto).
-	codeHiddenDestination = "hidden_destination"
+	// A revision a mutation acts on, builds on or lands on names a hidden
+	// commit (checkHidden).
+	codeHiddenRevision = "hidden_revision"
 )
 
 // expectIdRe admits change/commit ids only — never revset syntax.
@@ -62,21 +64,22 @@ func parseExpect(header string) ([]jj.Expectation, error) {
 	return out, nil
 }
 
-// checkExpect enforces the X-JJ-Expect header. On failure it has written the
-// response. No header → no subprocess.
-func (s *Server) checkExpect(ctx context.Context, w http.ResponseWriter, r *http.Request) bool {
+// checkExpect enforces the X-JJ-Expect header and returns its entries, which
+// it has proven visible. On failure it has written the response. No header →
+// no subprocess.
+func (s *Server) checkExpect(ctx context.Context, w http.ResponseWriter, r *http.Request) ([]jj.Expectation, bool) {
 	expected, err := parseExpect(r.Header.Get(expectHeader))
 	if err != nil {
 		s.writeError(w, http.StatusBadRequest, err.Error())
-		return false
+		return nil, false
 	}
 	if len(expected) == 0 {
-		return true
+		return nil, true
 	}
 	// Snapshot first: a dirty working copy is a change the client hasn't seen.
 	if _, err := s.Runner.Run(ctx, jj.DebugSnapshot()); err != nil {
 		s.writeError(w, http.StatusInternalServerError, err.Error())
-		return false
+		return nil, false
 	}
 	// One jj call per batch that fits a command line (one, below ~210 entries);
 	// the first that doesn't hold decides.
@@ -93,31 +96,42 @@ func (s *Server) checkExpect(ctx context.Context, w http.ResponseWriter, r *http
 			what = fmt.Sprintf("one of %d revisions", len(expected))
 		}
 		s.writeConflict(w, codeRevisionChanged, what+" changed since you opened it")
-		return false
+		return nil, false
 	}
-	return true
+	return expected, true
 }
 
-// checkOnto refuses a rebase or squash whose destinations name a hidden commit
-// (rewritten or abandoned): jj resolves a commit id, and any prefix of one, to
-// hidden commits too, and would bring it back — squash into one leaves a
-// divergent copy of its change, and rebasing onto an old version of a source's
-// descendant panics jj (0.40, 0.48). A destination the client read off a row is
-// bound by its expect too (commitIdOperandsExpect), but a hidden row the log
-// shows gets no entry there, and a destination typed into the `/` box has no
-// row at all. Change ids skip the check: change_id() names visible commits
-// only. It runs after checkExpect and resolves against a fresh snapshot (the
-// one checkExpect took, else its own), as the command will: typing @'s commit
-// id over unsnapshotted edits would otherwise name the commit that snapshot
-// hides. On failure it has written the response.
-func (s *Server) checkOnto(ctx context.Context, w http.ResponseWriter, r *http.Request, onto []string) bool {
-	if !jj.MayNameHidden(onto) {
+// checkHidden refuses a mutation whose revisions — the ones it rewrites, builds
+// on or lands on — name a hidden commit (rewritten or abandoned). jj resolves a
+// commit id, any prefix of one, and a change id's offset form (c/1) to hidden
+// commits too, and acting on one brings it back (jj 0.40, 0.48): new, edit, a
+// bookmark or a workspace on it makes it visible again; describe, restore,
+// split, resolve, metaedit, rebasing it or squashing part of it rewrites it
+// into a visible commit; for a rewritten commit, either is one more copy of its
+// change, divergent with its current version. Rebasing onto an old version of
+// a source's own descendant panics jj instead. A hidden row the log shows has
+// no expect entry (commitIdOperandsExpect skips it), a destination typed into
+// the `/` box has no row at all, and an API client sends what it likes.
+//
+// Skipped: a change id (change_id() names visible commits only), and a
+// revision the expect header names, which checkExpect has just proven
+// visible. It resolves against a fresh snapshot (checkExpect's, else its own),
+// as the command will: typing @'s commit id over unsnapshotted edits would
+// otherwise name the commit that snapshot hides. Abandon passes no revisions:
+// jj skips a hidden one and says so, which is what was asked. Restore-from's
+// `from` isn't one either: it only reads it (the evolog restores old
+// versions). On failure it has written the response.
+func (s *Server) checkHidden(ctx context.Context, w http.ResponseWriter, revs []string, expected []jj.Expectation) bool {
+	revs = slices.DeleteFunc(slices.Clone(revs), func(rev string) bool {
+		return !jj.MayNameHidden([]string{rev}) ||
+			slices.ContainsFunc(expected, func(e jj.Expectation) bool { return e.Rev == rev })
+	})
+	if len(revs) == 0 {
 		return true
 	}
-	snapshot := r.Header.Get(expectHeader) == "" // checkExpect took none
-	out, err := s.Runner.Run(ctx, jj.HiddenAmong(onto, snapshot))
+	out, err := s.Runner.Run(ctx, jj.HiddenAmong(revs, len(expected) == 0))
 	if err != nil {
-		// A destination that doesn't parse, or a pinned id that doesn't name one
+		// A revision that doesn't parse, or a pinned id that doesn't name one
 		// revision: the command refuses it the same way, and runMutation answers
 		// that refusal with its own code.
 		return true
@@ -127,8 +141,8 @@ func (s *Server) checkOnto(ctx context.Context, w http.ResponseWriter, r *http.R
 		return true
 	}
 	s.refreshOpId() // a snapshot, checkExpect's or its own, may have advanced it
-	s.writeConflict(w, codeHiddenDestination, fmt.Sprintf(
-		"the destination names %s, a hidden commit (rewritten or abandoned): jj would bring it back", hidden[0].CommitId))
+	s.writeConflict(w, codeHiddenRevision, fmt.Sprintf(
+		"%s is a hidden commit (rewritten or abandoned), and jj would bring it back", hidden[0].CommitId))
 	return false
 }
 

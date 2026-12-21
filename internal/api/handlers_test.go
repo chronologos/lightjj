@@ -220,6 +220,7 @@ func TestHandleDiff_MissingRevision(t *testing.T) {
 
 func TestHandleNew(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc")
 	runner.Expect(jj.New(jj.NewSelectedRevisions(&jj.Commit{ChangeId: "abc"}))).SetOutput([]byte(""))
 	defer runner.Verify()
 
@@ -249,6 +250,7 @@ func TestHandleAbandon(t *testing.T) {
 
 func TestHandleMetaeditChangeId(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc")
 	runner.Expect(jj.MetaeditUpdateChangeId("abc")).SetOutput([]byte(""))
 	defer runner.Verify()
 
@@ -277,11 +279,11 @@ func TestHandleMetaeditChangeId_EmptyRevision(t *testing.T) {
 // "Warning: conflicts created" to stderr.
 func TestRunMutation_Warnings(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc", "def")
 	revs := jj.NewSelectedRevisions(&jj.Commit{ChangeId: "abc"})
 	runner.Expect(jj.Rebase(revs, []string{"def"}, "-r", "-d", jj.RebaseOptions{})).
 		SetOutput([]byte("Rebased 3 commits")).
 		SetStderr([]byte("Warning: conflict in src/foo.go\nWarning: conflict in src/bar.go"))
-	expectOnto(runner, []string{"def"})
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -304,6 +306,7 @@ func TestRunMutation_Warnings(t *testing.T) {
 // as success, not warning.
 func TestRunMutation_InfoStderr(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc")
 	runner.Expect(jj.New(jj.NewSelectedRevisions(&jj.Commit{ChangeId: "abc"}))).
 		SetOutput([]byte("")).
 		SetStderr([]byte("Working copy  (@) now at: xyz 123abc (empty)\nParent commit (@-)      : def 456def foo"))
@@ -327,6 +330,7 @@ func TestRunMutation_InfoStderr(t *testing.T) {
 // stderr is empty.
 func TestRunMutation_NoStderr(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc")
 	runner.Expect(jj.New(jj.NewSelectedRevisions(&jj.Commit{ChangeId: "abc"}))).
 		SetOutput([]byte("Working copy now at: xyz"))
 	defer runner.Verify()
@@ -347,6 +351,7 @@ func TestRunMutation_NoStderr(t *testing.T) {
 
 func TestHandleRestore(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc")
 	runner.Expect(jj.Restore("abc", []string{"main.go"})).SetOutput([]byte(""))
 	defer runner.Verify()
 
@@ -386,6 +391,7 @@ func TestHandleRestore_NoFiles(t *testing.T) {
 
 func TestHandleDescribe(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc")
 	args, _ := jj.SetDescription("abc", "new description")
 	runner.Expect(args).SetOutput([]byte(""))
 	defer runner.Verify()
@@ -401,9 +407,9 @@ func TestHandleDescribe(t *testing.T) {
 
 func TestHandleRebase(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc", "def")
 	revs := jj.NewSelectedRevisions(&jj.Commit{ChangeId: "abc"})
 	runner.Expect(jj.Rebase(revs, []string{"def"}, "-r", "-d", jj.RebaseOptions{})).SetOutput([]byte(""))
-	expectOnto(runner, []string{"def"})
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -419,9 +425,9 @@ func TestHandleRebase(t *testing.T) {
 // in place, emitting one repeated `-d` flag per parent.
 func TestHandleRebase_Destinations(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc", "p1", "p2", "p3")
 	revs := jj.NewSelectedRevisions(&jj.Commit{ChangeId: "abc"})
 	runner.Expect(jj.Rebase(revs, []string{"p1", "p2", "p3"}, "-r", "-d", jj.RebaseOptions{})).SetOutput([]byte(""))
-	expectOnto(runner, []string{"p1", "p2", "p3"})
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -458,9 +464,9 @@ func TestHandleRebase_DestinationValidation(t *testing.T) {
 
 func TestHandleSquash(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc", "def")
 	revs := jj.NewSelectedRevisions(&jj.Commit{ChangeId: "abc"})
 	runner.Expect(jj.Squash(revs, "def", nil, false, false, "")).SetOutput([]byte(""))
-	expectOnto(runner, []string{"def"})
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -476,11 +482,11 @@ func TestHandleSquash_CombineDescriptions(t *testing.T) {
 	// combine: read destination THEN sources, join destination-first with a
 	// blank line, pass via --message= (issue #22).
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc", "def")
 	revs := jj.FromIDs([]string{"abc"})
 	runner.Expect(jj.GetDescription("def")).SetOutput([]byte("dest desc\n"))
 	runner.Expect(jj.GetDescription("abc")).SetOutput([]byte("source desc\n"))
 	runner.Expect(jj.Squash(revs, "def", nil, false, false, "dest desc\n\nsource desc")).SetOutput([]byte(""))
-	expectOnto(runner, []string{"def"})
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -495,12 +501,12 @@ func TestHandleSquash_CombineMultiSource(t *testing.T) {
 	// (the frontend orders them by graph position); an empty source is skipped
 	// without leaving blank-line padding.
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc", "xyz", "def")
 	revs := jj.FromIDs([]string{"abc", "xyz"})
 	runner.Expect(jj.GetDescription("def")).SetOutput([]byte("dest\n"))
 	runner.Expect(jj.GetDescription("abc")).SetOutput([]byte("first\n"))
 	runner.Expect(jj.GetDescription("xyz")).SetOutput([]byte("\n")) // empty → skipped
 	runner.Expect(jj.Squash(revs, "def", nil, false, false, "dest\n\nfirst")).SetOutput([]byte(""))
-	expectOnto(runner, []string{"def"})
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -513,10 +519,10 @@ func TestHandleSquash_CombineMultiSource(t *testing.T) {
 func TestHandleSquash_SourceDescription(t *testing.T) {
 	// source: read only the source(s); destination is NOT read.
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc", "def")
 	revs := jj.FromIDs([]string{"abc"})
 	runner.Expect(jj.GetDescription("abc")).SetOutput([]byte("source desc\n"))
 	runner.Expect(jj.Squash(revs, "def", nil, false, false, "source desc")).SetOutput([]byte(""))
-	expectOnto(runner, []string{"def"})
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -530,10 +536,10 @@ func TestHandleSquash_EmptyChosenDescriptionFallsBack(t *testing.T) {
 	// source mode where the source has no description → composed message is
 	// empty → Squash falls back to --use-destination-message (message="").
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc", "def")
 	revs := jj.FromIDs([]string{"abc"})
 	runner.Expect(jj.GetDescription("abc")).SetOutput([]byte("\n"))
 	runner.Expect(jj.Squash(revs, "def", nil, false, false, "")).SetOutput([]byte(""))
-	expectOnto(runner, []string{"def"})
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -645,6 +651,7 @@ func TestHandleWorkspaceAddValidation(t *testing.T) {
 
 func TestHandleWorkspaceAddWithRevision(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "xyz")
 	runner.Expect(jj.WorkspaceAdd(filepath.FromSlash("/tmp/myrepo-feature"), "feature", "xyz")).
 		SetOutput([]byte("Created workspace"))
 	defer runner.Verify()
@@ -999,6 +1006,7 @@ func TestMutation_SurvivesClientDisconnect(t *testing.T) {
 
 func TestHandleBookmarkSet(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc")
 	runner.Expect(jj.BookmarkSet("abc", "feature")).SetOutput([]byte(""))
 	defer runner.Verify()
 
@@ -1269,6 +1277,7 @@ func TestHandleRevisionMeta(t *testing.T) {
 
 func TestHandleBookmarkMove(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc")
 	runner.Expect(jj.BookmarkMove("abc", "feature", "--allow-backwards")).SetOutput([]byte(""))
 	defer runner.Verify()
 
@@ -1283,6 +1292,7 @@ func TestHandleBookmarkMove(t *testing.T) {
 
 func TestHandleBookmarkAdvance(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc")
 	runner.Expect(jj.BookmarkAdvance("abc", "feature")).SetOutput([]byte(""))
 	defer runner.Verify()
 
@@ -1759,7 +1769,7 @@ func TestHandleRebase_Modes(t *testing.T) {
 			runner := testutil.NewMockRunner(t)
 			revs := jj.NewSelectedRevisions(&jj.Commit{ChangeId: "abc"})
 			runner.Expect(jj.Rebase(revs, []string{"def"}, tt.wantSource, tt.wantTarget, jj.RebaseOptions{})).SetOutput([]byte(""))
-			expectOnto(runner, []string{"def"})
+			expectVisible(runner, "abc", "def")
 			defer runner.Verify()
 
 			srv := newTestServer(runner)
@@ -1778,9 +1788,9 @@ func TestHandleRebase_Modes(t *testing.T) {
 
 func TestHandleRebase_Flags(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc", "def")
 	revs := jj.NewSelectedRevisions(&jj.Commit{ChangeId: "abc"})
 	runner.Expect(jj.Rebase(revs, []string{"def"}, "-r", "-d", jj.RebaseOptions{SkipEmptied: true, IgnoreImmutable: true, SimplifyParents: true})).SetOutput([]byte(""))
-	expectOnto(runner, []string{"def"})
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -1904,6 +1914,7 @@ func TestHandleBookmarkUntrack(t *testing.T) {
 
 func TestHandleNew_RunnerError(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc")
 	runner.Expect(jj.New(jj.NewSelectedRevisions(&jj.Commit{ChangeId: "abc"}))).SetError(errors.New("jj new failed"))
 	defer runner.Verify()
 
@@ -1934,36 +1945,50 @@ func TestHandleAbandon_RunnerError(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, w.Code)
 }
 
-// A rebase or squash destination that names a hidden commit is refused before
-// jj runs: jj would bring the commit back. A change id is never hidden, so it
-// costs nothing; after an expect check (which snapshotted) the look doesn't
-// snapshot again; a look jj fails leaves the refusal to the command itself.
-func TestCheckOnto(t *testing.T) {
+// checkHidden: a revision a mutation acts on, builds on or lands on that names
+// a hidden commit is refused before jj brings it back.
+func TestCheckHidden(t *testing.T) {
 	hiddenRow := []byte(`{"commit_id":"0123456789ab","change_id":"kxyzwvutsrqp","hidden":true}` + "\n")
-	revs := jj.FromIDs([]string{"kabcdefghijk"})
+	const src = "kqrstuvwxyzk" // a change id: never looked at
+	revs := jj.FromIDs([]string{src})
 
 	t.Run("hidden: refused, nothing runs", func(t *testing.T) {
 		for _, req := range []struct {
 			path string
 			body any
-			dest []string
+			look []string
 		}{
-			{"/api/rebase", rebaseRequest{Revisions: []string{"kabcdefghijk"}, Destination: "0123456789ab"}, []string{"0123456789ab"}},
-			{"/api/rebase", rebaseRequest{Revisions: []string{"kabcdefghijk"}, Destinations: []string{"kmnopqrstuvw", "01234567"}}, []string{"kmnopqrstuvw", "01234567"}},
-			{"/api/squash", squashRequest{Revisions: []string{"kabcdefghijk"}, Destination: "01234567"}, []string{"01234567"}},
+			// Destinations.
+			{"/api/rebase", rebaseRequest{Revisions: []string{src}, Destination: "0123456789ab"}, []string{"0123456789ab"}},
+			{"/api/rebase", rebaseRequest{Revisions: []string{src}, Destinations: []string{"kmnopqrstuvw", "01234567"}}, []string{"01234567"}},
+			{"/api/squash", squashRequest{Revisions: []string{src}, Destination: "01234567"}, []string{"01234567"}},
+			// What it acts on or builds on.
+			{"/api/rebase", rebaseRequest{Revisions: []string{"01234567", src}, Destination: "kmnopqrstuvw", SourceMode: "-s"}, []string{"01234567"}},
+			{"/api/squash", squashRequest{Revisions: []string{"0123456789ab"}, Destination: "@"}, []string{"0123456789ab", "@"}},
+			{"/api/new", newRequest{Revisions: []string{src, "0123456789ab"}}, []string{"0123456789ab"}},
+			{"/api/edit", editRequest{Revision: "0123456789ab"}, []string{"0123456789ab"}},
+			{"/api/describe", describeRequest{Revision: "0123456789ab", Description: "d"}, []string{"0123456789ab"}},
+			{"/api/metaedit-change-id", metaeditChangeIdRequest{Revision: "0123456789ab"}, []string{"0123456789ab"}},
+			{"/api/restore", restoreRequest{Revision: "0123456789ab", Files: []string{"f"}}, []string{"0123456789ab"}},
+			{"/api/restore-from", restoreFromRequest{From: src, To: "0123456789ab"}, []string{"0123456789ab"}},
+			{"/api/split", splitRequest{Revision: "0123456789ab", Files: []string{"f"}}, []string{"0123456789ab"}},
+			{"/api/resolve", resolveRequest{Revision: "0123456789ab", File: "f", Tool: ":ours"}, []string{"0123456789ab"}},
+			{"/api/bookmark/set", bookmarkRevisionRequest{Revision: "0123456789ab", Name: "b"}, []string{"0123456789ab"}},
+			{"/api/bookmark/move", bookmarkRevisionRequest{Revision: "0123456789ab", Name: "b"}, []string{"0123456789ab"}},
+			{"/api/bookmark/advance", bookmarkRevisionRequest{Revision: "0123456789ab", Name: "b"}, []string{"0123456789ab"}},
 		} {
 			runner := testutil.NewMockRunner(t)
-			runner.Expect(jj.HiddenAmong(req.dest, true)).SetOutput(hiddenRow)
+			runner.Expect(jj.HiddenAmong(req.look, true)).SetOutput(hiddenRow)
 			srv := newTestServer(runner)
 			body, _ := json.Marshal(req.body)
 			w := httptest.NewRecorder()
 			srv.Mux.ServeHTTP(w, jsonPost(req.path, body))
 			runner.Verify()
-			assert.Equal(t, http.StatusConflict, w.Code, req.path)
+			assert.Equal(t, http.StatusConflict, w.Code, "%s %s", req.path, body)
 			var m map[string]string
 			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &m))
-			assert.Equal(t, codeHiddenDestination, m["code"])
-			assert.Equal(t, "the destination names 0123456789ab, a hidden commit (rewritten or abandoned): jj would bring it back", m["error"])
+			assert.Equal(t, codeHiddenRevision, m["code"])
+			assert.Equal(t, "0123456789ab is a hidden commit (rewritten or abandoned), and jj would bring it back", m["error"])
 		}
 	})
 
@@ -1972,24 +1997,61 @@ func TestCheckOnto(t *testing.T) {
 		runner.Expect(jj.Rebase(revs, []string{"kmnopqrstuvw"}, "-r", "-d", jj.RebaseOptions{})).SetOutput(nil)
 		defer runner.Verify()
 		srv := newTestServer(runner)
-		body, _ := json.Marshal(rebaseRequest{Revisions: []string{"kabcdefghijk"}, Destination: "kmnopqrstuvw"})
+		body, _ := json.Marshal(rebaseRequest{Revisions: []string{src}, Destination: "kmnopqrstuvw"})
 		w := httptest.NewRecorder()
 		srv.Mux.ServeHTTP(w, jsonPost("/api/rebase", body))
 		assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	})
 
+	// Abandon: jj skips a hidden revision and says so. Restore-from's from:
+	// the evolog restores an old version, which is hidden.
+	t.Run("abandon, and restore-from's from: no look", func(t *testing.T) {
+		runner := testutil.NewMockRunner(t)
+		runner.Expect(jj.Abandon(jj.FromIDs([]string{"0123456789ab"}), false)).SetOutput(nil)
+		runner.Expect(jj.RestoreFromTo("0123456789ab", src)).SetOutput(nil)
+		defer runner.Verify()
+		srv := newTestServer(runner)
+		for path, req := range map[string]any{
+			"/api/abandon":      abandonRequest{Revisions: []string{"0123456789ab"}},
+			"/api/restore-from": restoreFromRequest{From: "0123456789ab", To: src},
+		} {
+			body, _ := json.Marshal(req)
+			w := httptest.NewRecorder()
+			srv.Mux.ServeHTTP(w, jsonPost(path, body))
+			assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		}
+	})
+
+	// A revision the expect header names, checkExpect has just proven visible:
+	// a divergent row, sent by commit id, costs no second look.
+	t.Run("named in the expect header: no look", func(t *testing.T) {
+		runner := testutil.NewMockRunner(t)
+		exp := []jj.Expectation{{Rev: "0123456789ab", CommitId: "0123456789ab"}}
+		runner.Expect(jj.DebugSnapshot()).SetOutput(nil)
+		runner.Expect(jj.ExpectedIdentities(exp)).SetOutput([]byte(`{"commit_id":"0123456789ab","change_id":"kxyzwvutsrqp","hidden":false}` + "\n"))
+		runner.Expect(jj.Edit("0123456789ab", false)).SetOutput(nil)
+		defer runner.Verify()
+		srv := newTestServer(runner)
+		body, _ := json.Marshal(editRequest{Revision: "0123456789ab"})
+		req := jsonPost("/api/edit", body)
+		req.Header.Set(expectHeader, "0123456789ab=0123456789ab")
+		w := httptest.NewRecorder()
+		srv.Mux.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	})
+
 	t.Run("after an expect check, no second snapshot", func(t *testing.T) {
 		runner := testutil.NewMockRunner(t)
-		exp := []jj.Expectation{{Rev: "kabcdefghijk", CommitId: "fedcba987654"}}
+		exp := []jj.Expectation{{Rev: src, CommitId: "fedcba987654"}}
 		runner.Expect(jj.DebugSnapshot()).SetOutput(nil)
-		runner.Expect(jj.ExpectedIdentities(exp)).SetOutput([]byte(`{"commit_id":"fedcba987654","change_id":"kabcdefghijk","hidden":false}` + "\n"))
+		runner.Expect(jj.ExpectedIdentities(exp)).SetOutput([]byte(`{"commit_id":"fedcba987654","change_id":"` + src + `","hidden":false}` + "\n"))
 		runner.Expect(jj.HiddenAmong([]string{"main"}, false)).SetOutput(nil)
 		runner.Expect(jj.Squash(revs, "main", nil, false, false, "")).SetOutput(nil)
 		defer runner.Verify()
 		srv := newTestServer(runner)
-		body, _ := json.Marshal(squashRequest{Revisions: []string{"kabcdefghijk"}, Destination: "main"})
+		body, _ := json.Marshal(squashRequest{Revisions: []string{src}, Destination: "main"})
 		req := jsonPost("/api/squash", body)
-		req.Header.Set(expectHeader, "kabcdefghijk=fedcba987654")
+		req.Header.Set(expectHeader, src+"=fedcba987654")
 		w := httptest.NewRecorder()
 		srv.Mux.ServeHTTP(w, req)
 		assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
@@ -2001,7 +2063,7 @@ func TestCheckOnto(t *testing.T) {
 		runner.Expect(jj.Rebase(revs, []string{"nosuch"}, "-r", "-d", jj.RebaseOptions{})).SetError(errors.New("exit code 1: Error: Revision `nosuch` doesn't exist"))
 		defer runner.Verify()
 		srv := newTestServer(runner)
-		body, _ := json.Marshal(rebaseRequest{Revisions: []string{"kabcdefghijk"}, Destination: "nosuch"})
+		body, _ := json.Marshal(rebaseRequest{Revisions: []string{src}, Destination: "nosuch"})
 		w := httptest.NewRecorder()
 		srv.Mux.ServeHTTP(w, jsonPost("/api/rebase", body))
 		assert.Equal(t, http.StatusInternalServerError, w.Code)
@@ -2037,6 +2099,7 @@ func TestRunMutation_NotOneRevision(t *testing.T) {
 
 func TestHandleDescribe_RunnerError(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc")
 	args, _ := jj.SetDescription("abc", "desc")
 	runner.Expect(args).SetError(errors.New("describe failed"))
 	defer runner.Verify()
@@ -2052,9 +2115,9 @@ func TestHandleDescribe_RunnerError(t *testing.T) {
 
 func TestHandleRebase_RunnerError(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc", "def")
 	revs := jj.NewSelectedRevisions(&jj.Commit{ChangeId: "abc"})
 	runner.Expect(jj.Rebase(revs, []string{"def"}, "-r", "-d", jj.RebaseOptions{})).SetError(errors.New("rebase failed"))
-	expectOnto(runner, []string{"def"})
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -2191,6 +2254,9 @@ func TestHandleDescribeCommit_BaseCommitId(t *testing.T) {
 			runner.Expect(jj.GetDescription(c.rev)).SetOutput([]byte("theirs\n"))
 			runner.Expect(jj.GetDescription("c1")).SetOutput([]byte("theirs\n"))
 			runner.Expect(c.write).SetExpectedStdin(c.stdin).SetOutput([]byte(""))
+			if c.path == "/api/describe" {
+				expectVisible(runner, c.rev)
+			}
 			defer runner.Verify()
 			w := post(newTestServer(runner), c.path, c.body)
 			assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
@@ -2249,6 +2315,7 @@ func TestHandleBookmarks_WithRevset(t *testing.T) {
 
 func TestHandleDescribe_StdinContent(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc")
 	args, _ := jj.SetDescription("abc", "new description")
 	runner.Expect(args).SetOutput([]byte("")).SetExpectedStdin("new description")
 	defer runner.Verify()
@@ -2431,6 +2498,7 @@ func TestHandleWorkspaces_RunnerError(t *testing.T) {
 
 func TestHandleSplit(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc")
 	runner.Expect(jj.Split("abc", []string{"src/main.go", "README.md"}, false)).SetOutput([]byte(""))
 	defer runner.Verify()
 
@@ -2445,6 +2513,7 @@ func TestHandleSplit(t *testing.T) {
 
 func TestHandleSplit_Parallel(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc")
 	runner.Expect(jj.Split("abc", []string{"src/main.go"}, true)).SetOutput([]byte(""))
 	defer runner.Verify()
 
@@ -2459,6 +2528,7 @@ func TestHandleSplit_Parallel(t *testing.T) {
 
 func TestHandleSplit_RunnerError(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc")
 	runner.Expect(jj.Split("abc", []string{"file.go"}, false)).SetError(errors.New("split failed"))
 	defer runner.Verify()
 
@@ -2590,6 +2660,7 @@ func TestHandleResolve(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			runner := testutil.NewMockRunner(t)
 			runner.Expect(jj.Resolve("abc", tt.file, tt.tool)).SetOutput([]byte(""))
+			expectVisible(runner, "abc")
 			defer runner.Verify()
 
 			srv := newTestServer(runner)
@@ -2634,6 +2705,7 @@ func TestHandleMergeResolve_Validation(t *testing.T) {
 
 func TestHandleMergeResolve_HappyPath(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc")
 	// Tempfile path is non-deterministic; match by prefix and inspect args.
 	exp := runner.ExpectPrefix([]string{"resolve", "-r", "abc"}).SetOutput([]byte(""))
 	// After the resolve: the revision's new commit, the base for the next write.
@@ -2670,6 +2742,7 @@ func TestHandleMergeResolve_EmptyContentNormalised(t *testing.T) {
 	// reaches jj rather than failing. Assert the call goes through; the
 	// normalisation itself is 3 lines, locked by this not 400ing.
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc")
 	runner.ExpectPrefix([]string{"resolve", "-r", "abc"}).SetOutput([]byte(""))
 	runner.Allow(jj.SnapshotIdentity("abc")).SetOutput([]byte(`{"commit_id":"c2","change_id":"abc","hidden":false}`))
 	defer runner.Verify()
@@ -2809,6 +2882,7 @@ func TestHandleResolve_MissingFields(t *testing.T) {
 
 func TestHandleResolve_RunnerError(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc")
 	runner.Expect(jj.Resolve("abc", "file.go", ":ours")).SetError(errors.New("resolve failed"))
 	defer runner.Verify()
 
@@ -3075,6 +3149,7 @@ func TestHandleFileRaw_PathValidation(t *testing.T) {
 
 func TestHandleEdit(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc")
 	runner.Expect(jj.Edit("abc", false)).SetOutput([]byte(""))
 	defer runner.Verify()
 
@@ -3089,6 +3164,7 @@ func TestHandleEdit(t *testing.T) {
 
 func TestHandleEdit_IgnoreImmutable(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc")
 	runner.Expect(jj.Edit("abc", true)).SetOutput([]byte(""))
 	defer runner.Verify()
 
@@ -3103,9 +3179,9 @@ func TestHandleEdit_IgnoreImmutable(t *testing.T) {
 
 func TestHandleSquash_RunnerError(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc", "def")
 	revs := jj.NewSelectedRevisions(&jj.Commit{ChangeId: "abc"})
 	runner.Expect(jj.Squash(revs, "def", nil, false, false, "")).SetError(errors.New("squash failed"))
-	expectOnto(runner, []string{"def"})
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -3122,9 +3198,9 @@ func TestHandleSquash_RunnerError(t *testing.T) {
 
 func TestHandleSquash_WithFiles(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc", "def")
 	revs := jj.NewSelectedRevisions(&jj.Commit{ChangeId: "abc"})
 	runner.Expect(jj.Squash(revs, "def", []string{"a.go", "b.go"}, false, false, "")).SetOutput([]byte(""))
-	expectOnto(runner, []string{"def"})
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -3138,9 +3214,9 @@ func TestHandleSquash_WithFiles(t *testing.T) {
 
 func TestHandleSquash_Flags(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc", "def")
 	revs := jj.NewSelectedRevisions(&jj.Commit{ChangeId: "abc"})
 	runner.Expect(jj.Squash(revs, "def", nil, true, true, "")).SetOutput([]byte(""))
-	expectOnto(runner, []string{"def"})
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -3157,6 +3233,7 @@ func TestHandleSquash_Flags(t *testing.T) {
 
 func TestHandleEdit_RunnerError(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "abc")
 	runner.Expect(jj.Edit("abc", false)).SetError(errors.New("edit failed"))
 	defer runner.Verify()
 
@@ -3685,8 +3762,8 @@ func TestHandleEvolog_RunnerError(t *testing.T) {
 }
 
 func TestHandleBookmarkSet_RunnerError(t *testing.T) {
-	body, _ := json.Marshal(bookmarkRevisionRequest{Revision: "abc", Name: "main"})
-	runnerErrorTest(t, "POST", "/api/bookmark/set", jj.BookmarkSet("abc", "main"), "set failed", body)
+	body, _ := json.Marshal(bookmarkRevisionRequest{Revision: "kxyzwvutsrqp", Name: "main"}) // a change id: no hidden check
+	runnerErrorTest(t, "POST", "/api/bookmark/set", jj.BookmarkSet("kxyzwvutsrqp", "main"), "set failed", body)
 }
 
 func TestHandleBookmarkDelete_RunnerError(t *testing.T) {
@@ -3695,13 +3772,13 @@ func TestHandleBookmarkDelete_RunnerError(t *testing.T) {
 }
 
 func TestHandleBookmarkMove_RunnerError(t *testing.T) {
-	body, _ := json.Marshal(bookmarkRevisionRequest{Revision: "abc", Name: "main"})
-	runnerErrorTest(t, "POST", "/api/bookmark/move", jj.BookmarkMove("abc", "main", "--allow-backwards"), "move failed", body)
+	body, _ := json.Marshal(bookmarkRevisionRequest{Revision: "kxyzwvutsrqp", Name: "main"})
+	runnerErrorTest(t, "POST", "/api/bookmark/move", jj.BookmarkMove("kxyzwvutsrqp", "main", "--allow-backwards"), "move failed", body)
 }
 
 func TestHandleBookmarkAdvance_RunnerError(t *testing.T) {
-	body, _ := json.Marshal(bookmarkRevisionRequest{Revision: "abc", Name: "main"})
-	runnerErrorTest(t, "POST", "/api/bookmark/advance", jj.BookmarkAdvance("abc", "main"), "advance failed", body)
+	body, _ := json.Marshal(bookmarkRevisionRequest{Revision: "kxyzwvutsrqp", Name: "main"})
+	runnerErrorTest(t, "POST", "/api/bookmark/advance", jj.BookmarkAdvance("kxyzwvutsrqp", "main"), "advance failed", body)
 }
 
 func TestHandleBookmarkForget_RunnerError(t *testing.T) {
@@ -4203,6 +4280,7 @@ func TestHandleOpRestore_InvalidId(t *testing.T) {
 
 func TestHandleRestoreFrom(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	expectVisible(runner, "def")
 	runner.Expect(jj.RestoreFromTo("abc", "def")).SetOutput([]byte(""))
 	defer runner.Verify()
 
@@ -4245,6 +4323,7 @@ func TestWireTypes(t *testing.T) {
 		route  string
 		body   string // RAW json — the frontend wire shape
 		expect []string
+		revs   []string // checkHidden's look (none for abandon)
 	}{
 		{
 			name:  "rebase: source_mode + target_mode + skip_emptied + ignore_immutable",
@@ -4253,18 +4332,21 @@ func TestWireTypes(t *testing.T) {
 			// If any of these 4 field names mismatch: -s→-r, --insert-after→-d,
 			// true→false — MockRunner.Expect fails.
 			expect: jj.Rebase(abc, []string{"def"}, "-s", "--insert-after", jj.RebaseOptions{SkipEmptied: true, IgnoreImmutable: true}),
+			revs:   []string{"abc", "def"},
 		},
 		{
 			name:   "squash: files + keep_emptied + ignore_immutable",
 			route:  "/api/squash",
 			body:   `{"revisions":["abc"],"destination":"def","files":["x.go"],"keep_emptied":true,"ignore_immutable":true}`,
 			expect: jj.Squash(abc, "def", []string{"x.go"}, true, true, ""),
+			revs:   []string{"abc", "def"},
 		},
 		{
 			name:   "edit: ignore_immutable",
 			route:  "/api/edit",
 			body:   `{"revision":"abc","ignore_immutable":true}`,
 			expect: jj.Edit("abc", true),
+			revs:   []string{"abc"},
 		},
 		{
 			name:   "abandon: ignore_immutable",
@@ -4277,8 +4359,8 @@ func TestWireTypes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := testutil.NewMockRunner(t)
 			r.Expect(tc.expect).SetOutput(nil)
-			if tc.route == "/api/rebase" || tc.route == "/api/squash" {
-				expectOnto(r, []string{"def"})
+			if tc.revs != nil {
+				expectVisible(r, tc.revs...)
 			}
 			defer r.Verify()
 			srv := newTestServer(r)
@@ -4676,9 +4758,9 @@ func TestHandleNavigateEmptyRevsetClears(t *testing.T) {
 	}
 }
 
-// expectOnto expects checkOnto's look at a rebase or squash destination that
-// may name a hidden commit (anything but a change id), finding none. Requests
-// without an expect header take their own snapshot there.
-func expectOnto(runner *testutil.MockRunner, dests []string) {
-	runner.Expect(jj.HiddenAmong(dests, true)).SetOutput(nil)
+// expectVisible expects checkHidden's look at the revisions a mutation acts on
+// that may name a hidden commit (anything but a change id), finding none.
+// Requests without an expect header take their own snapshot there.
+func expectVisible(runner *testutil.MockRunner, revs ...string) {
+	runner.Expect(jj.HiddenAmong(revs, true)).SetOutput(nil)
 }
