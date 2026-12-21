@@ -26,6 +26,7 @@ func TestAgentDocRoutesRegistered(t *testing.T) {
 	// these have no required params, so allow the resulting jj calls.
 	runner.Allow(jj.LogGraph("", 500)).SetOutput([]byte(""))
 	runner.Allow(jj.GitRemoteList()).SetOutput([]byte(""))
+	runner.Allow(jj.OpLog(50)).SetOutput([]byte(""))
 	runner.Allow(jj.ConfigGet("fsmonitor.watchman.register-snapshot-trigger")).SetOutput([]byte(""))
 	srv := newTestServer(runner)
 
