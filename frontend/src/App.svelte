@@ -74,7 +74,7 @@
   import RevsetInput from './lib/RevsetInput.svelte'
   import { REVSET_FUNCTIONS, aliasDoc, type RevsetSources } from './lib/revset-complete'
   import { changeLink, findRevisionIndexByRef, isRevisionIdLike, locatorRevset } from './lib/url-intent'
-  import { canCreatePR, bookmarkCreatePREligibility, prCompareUrl, forgetOp } from './lib/bookmark-sync'
+  import { canCreatePR, bookmarkCreatePREligibility, prCompareUrl, forgetOp, forgetRemotes } from './lib/bookmark-sync'
   import MessageBar, { errorMessage, SUCCESS_CLEAR_MS, type Message } from './lib/MessageBar.svelte'
   import { clearDiffCaches, parseDiffCached } from './lib/diff-cache'
   import { withRenameSources } from './lib/diff-parser'
@@ -1847,10 +1847,12 @@
         { separator: true },
       )
     }
+    // A remote-only bookmark's forget reaches the name on every remote: say which.
+    const forgetReach = forgetRemotes(bm).map(r => '@' + r).join(', ')
     items.push(
       { label: delLabel, shortcut: 'd', danger: true, disabled: !actions.del && !pd[0],
         action: () => handleBookmarkOp(delOp) },
-      { label: 'Forget', shortcut: 'f', danger: true,
+      { label: forgetReach ? `Forget ${forgetReach}` : 'Forget', shortcut: 'f', danger: true,
         action: () => handleBookmarkOp(forgetOp(bm)) },
     )
     for (const t of actions.track) {
@@ -3298,7 +3300,10 @@
   // With no filter applied there is nothing to clear: Escape (or `/` then
   // Escape, to leave the input) only drops the draft. Submitting '' again
   // would reload as a new revset does — cursor to @, checks cleared, message
-  // dismissed — for the same log.
+  // dismissed — for the same log. That holds when the default log's last load
+  // failed too: retrying is `r`'s job (userRefresh), and logSync tries once more
+  // by itself on the next op-id. An Escape that leaves the input (one Escape,
+  // one layer) must not also reload.
   function clearRevsetFilter() {
     if (revsetFilter === '') { revsetDraft = ''; return }
     userRevsetSubmit('')

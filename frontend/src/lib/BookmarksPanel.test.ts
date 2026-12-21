@@ -274,9 +274,32 @@ describe('BookmarksPanel — actions', () => {
     await fireEvent.keyDown(list(), { key: 'j' }) // theirs
     expect(activeName()).toBe('theirs')
     await fireEvent.keyDown(list(), { key: 'f' })
-    expect(footer()).toContain('forget theirs and its remote bookmarks')
+    expect(footer()).toContain('forget theirs@origin ·')
     await fireEvent.keyDown(list(), { key: 'f' })
     expect(onexecute).toHaveBeenCalledWith({ action: 'forget', bookmark: 'theirs', includeRemotes: true })
+  })
+
+  it('f on a remote-only bookmark names every remote the forget reaches, from any remote row', async () => {
+    // jj forgets by name only: from the ORIGIN row, theirs@upstream goes too.
+    const onexecute = vi.fn()
+    const bms = [mkBm({ name: 'theirs', remotes: [mkRemote({ tracked: false }), mkRemote({ remote: 'upstream', tracked: false })] })]
+    render(BookmarksPanel, { props: props({ bookmarks: bms, onexecute, allRemotes: ['origin', 'upstream'] }) })
+    // panelRows: LOCAL(0,empty), ORIGIN(1), theirs(2), UPSTREAM(3), theirs(4).
+    await fireEvent.keyDown(list(), { key: 'j' }) // ORIGIN header
+    await fireEvent.keyDown(list(), { key: 'j' }) // theirs under ORIGIN
+    expect(activeName()).toBe('theirs')
+    await fireEvent.keyDown(list(), { key: 'f' })
+    expect(footer()).toContain('forget theirs@origin, theirs@upstream ·')
+    await fireEvent.keyDown(list(), { key: 'f' })
+    expect(onexecute).toHaveBeenCalledWith({ action: 'forget', bookmark: 'theirs', includeRemotes: true })
+  })
+
+  it('f on a local bookmark names only the bookmark (a plain forget untracks its remotes)', async () => {
+    const bms = [mkBm({ name: 'feat', local: mkLocal(), remotes: [mkRemote()] })]
+    render(BookmarksPanel, { props: props({ bookmarks: bms }) })
+    await fireEvent.keyDown(list(), { key: 'j' })
+    await fireEvent.keyDown(list(), { key: 'f' })
+    expect(footer()).toContain('forget feat ·')
   })
 
   it('t tracks on single press (non-destructive)', async () => {
