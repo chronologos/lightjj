@@ -73,6 +73,7 @@ func TestHandleUndo_RunnerError(t *testing.T) {
 // the same way; nothing else runs.
 func TestHandleUndo_SnapshotFails(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	runner.Expect(jj.WorkspaceList()).SetOutput(workspaceRecords("default"))
 	runner.Expect(jj.DebugSnapshot()).SetError(errors.New("working copy is stale"))
 	defer runner.Verify()
 
@@ -136,10 +137,24 @@ func TestHandleUndo_NoWorkspaceToCompare(t *testing.T) {
 		runner := testutil.NewMockRunner(t)
 		runner.Expect(jj.DebugSnapshot()).SetOutput(nil)
 		runner.Expect(jj.OpAt("")).SetOutput(opRecord("aaaa", "add workspace 'two'", "", false))
+		runner.Expect(jj.WorkspaceList()).SetOutput(workspaceRecords("default", "two"))
 		runner.Expect(jj.Undo()).SetOutput(nil)
 		defer runner.Verify()
 		w, _ := postUndo(t, newTestServer(runner))
 		assert.Equal(t, http.StatusOK, w.Code)
+	})
+	// Unknown, a snapshot is still refused, and the message names its
+	// workspace rather than call it this working copy.
+	t.Run("this tab's workspace unknown, a snapshot", func(t *testing.T) {
+		runner := testutil.NewMockRunner(t)
+		runner.Expect(jj.DebugSnapshot()).SetOutput(nil)
+		runner.Expect(jj.OpAt("")).SetOutput(opRecord("aaaa", "snapshot working copy", "two@", true))
+		runner.Expect(jj.WorkspaceList()).SetOutput(append(workspaceRecords("default"), workspaceRecords("two")...))
+		defer runner.Verify()
+		w, resp := postUndo(t, newTestServer(runner))
+		assert.Equal(t, http.StatusConflict, w.Code)
+		assert.Equal(t, codeUndoSnapshot, resp["code"])
+		assert.Contains(t, resp["error"], `files changed in workspace "two"`)
 	})
 	t.Run("this tab's workspace unknown", func(t *testing.T) {
 		runner := testutil.NewMockRunner(t)
@@ -152,4 +167,30 @@ func TestHandleUndo_NoWorkspaceToCompare(t *testing.T) {
 		w, _ := postUndo(t, newTestServer(runner))
 		assert.Equal(t, http.StatusOK, w.Code)
 	})
+}
+
+// The snapshot a save in this tab recorded is the user's action: undone.
+func TestHandleUndo_UndoesOwnSave(t *testing.T) {
+	runner := testutil.NewMockRunner(t)
+	runner.Expect(jj.DebugSnapshot()).SetOutput(nil)
+	runner.Expect(jj.OpAt("")).SetOutput(opRecord("abc123def456789", "snapshot working copy", "default@", true))
+	runner.Expect(jj.WorkspaceList()).SetOutput(workspaceRecords("default"))
+	runner.Expect(jj.Undo()).SetOutput(nil)
+	defer runner.Verify()
+
+	srv := newTestServer(runner)
+	srv.rememberSave("abc123def456")
+	w, _ := postUndo(t, srv)
+	assert.Equal(t, http.StatusOK, w.Code)
+}
+
+func TestRememberSave_Bounded(t *testing.T) {
+	srv := newTestServer(testutil.NewMockRunner(t))
+	srv.rememberSave("")
+	for i := range maxSavedOps + 5 {
+		srv.rememberSave(fmt.Sprintf("%012x", i))
+	}
+	assert.Len(t, srv.savedOps, maxSavedOps)
+	assert.False(t, srv.isSave(fmt.Sprintf("%012x", 0)+"ff"), "the oldest fell off")
+	assert.True(t, srv.isSave(fmt.Sprintf("%012x", maxSavedOps+4)+"ff"))
 }

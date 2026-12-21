@@ -1984,7 +1984,7 @@ func (s *Server) handleFileWrite(w http.ResponseWriter, r *http.Request) {
 	// Not trySnapshot: the returned commit_id must include this write.
 	// The commit this write produced = the base for the client's next one.
 	out, err := s.Runner.Run(ctx, jj.SnapshotIdentity("@"))
-	s.refreshOpId()
+	s.rememberSave(s.refreshOpId())
 	if err == nil {
 		if id, ok := jj.ParseIdentity(string(out)); ok {
 			resp["commit_id"] = id.CommitId

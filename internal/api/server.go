@@ -51,6 +51,11 @@ type Server struct {
 	wsName   string
 	wsNameMu sync.Mutex
 
+	// savedOps are the operations this tab's own file saves recorded
+	// (handleFileWrite), newest last: snapshots that undo may undo (undo.go).
+	savedOps   []string
+	savedOpsMu sync.Mutex
+
 	// Watcher provides SSE auto-refresh. Nil only on --no-watch or constructor
 	// failure. Set by main.go after NewServer; routes() tolerates nil.
 	Watcher *Watcher

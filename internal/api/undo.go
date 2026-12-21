@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/chronologos/lightjj/internal/jj"
@@ -31,15 +32,19 @@ const (
 //     operation (an editor, an agent), recorded by the snapshot loop or by
 //     `jj undo`'s own snapshot. Undoing it takes those edits off disk and
 //     leaves the action the user meant in place. jj does that on every
-//     version; lightjj refuses.
+//     version; lightjj refuses. The snapshot of a save made in this tab
+//     (handleFileWrite: an editor save, a conflict resolution) is that
+//     action, and is undone (rememberSave).
 //
 // The op log's "Undo this operation" (jj op revert) still reverts any one
 // operation, these included, and keeps everything after it.
 //
 // It snapshots first, so the operation it inspects is the one `jj undo` will
 // see: undo's own snapshot then has nothing new to record. What remains is the
-// moment between the inspection and jj taking its lock; an operation landing
-// there is undone instead (jj 0.48 still refuses one from another workspace).
+// moment between the inspection and jj taking its lock (one op log read; the
+// workspace name is resolved before the snapshot to keep it short). An
+// operation landing there, say another tab's snapshot, is undone instead
+// (jj 0.48 still refuses one from another workspace).
 func (s *Server) handleUndo(w http.ResponseWriter, r *http.Request) {
 	if err := decodeBody(w, r, &struct{}{}); err != nil {
 		s.writeError(w, http.StatusBadRequest, err.Error())
@@ -49,13 +54,14 @@ func (s *Server) handleUndo(w http.ResponseWriter, r *http.Request) {
 	defer resume()
 	ctx, cancel := mutationContext(r)
 	defer cancel()
+	ours := s.resolveWsName(ctx)
 	target, err := s.undoTarget(ctx)
 	if err != nil {
 		s.refreshOpId()
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if code, msg := s.undoRefusal(ctx, target); code != "" {
+	if code, msg := s.undoRefusal(target, ours); code != "" {
 		s.refreshOpId() // the snapshot may have advanced it
 		s.writeConflict(w, code, msg)
 		return
@@ -93,26 +99,54 @@ func (s *Server) opAt(ctx context.Context, at string) (jj.OpInfo, error) {
 	return op, nil
 }
 
-// undoRefusal says why `jj undo` mustn't undo target from this tab, or returns
-// an empty code. A workspace name jj can't settle (pickCurrentWorkspace)
-// skips the workspace check rather than refuse every undo.
-func (s *Server) undoRefusal(ctx context.Context, target jj.OpInfo) (code, msg string) {
+// undoRefusal says why `jj undo` mustn't undo target from this tab, given
+// this tab's workspace name, or returns an empty code. A name jj can't settle
+// ("", pickCurrentWorkspace) skips the workspace check rather than refuse
+// every undo; jj 0.48 still refuses another workspace's operation itself.
+func (s *Server) undoRefusal(target jj.OpInfo, ours string) (code, msg string) {
 	what := fmt.Sprintf("%s (%s)", shortID(target.ID), firstLine(target.Description))
-	if target.Workspace != "" {
-		if ours := s.resolveWsName(ctx); ours != "" && ours != target.Workspace {
-			return codeUndoOtherWorkspace, fmt.Sprintf(
-				"Undo would reverse %s, made in workspace %q, not this one, so nothing was undone. "+
-					"Undo it from that workspace's tab, or choose an operation to undo in the op log.",
-				what, target.Workspace)
-		}
+	if target.Workspace != "" && ours != "" && ours != target.Workspace {
+		return codeUndoOtherWorkspace, fmt.Sprintf(
+			"Undo would reverse %s, made in workspace %q, not this one, so nothing was undone. "+
+				"Undo it from that workspace's tab, or choose an operation to undo in the op log.",
+			what, target.Workspace)
 	}
-	if target.Snapshot {
+	if target.Snapshot && !s.isSave(target.ID) {
+		where := "this working copy"
+		if target.Workspace != "" && target.Workspace != ours {
+			where = fmt.Sprintf("workspace %q", target.Workspace)
+		}
 		return codeUndoSnapshot, fmt.Sprintf(
-			"Undo would reverse %s, a snapshot of files changed in this working copy, and take those "+
+			"Undo would reverse %s, a snapshot of files changed in %s, and take those "+
 				"changes off disk, so nothing was undone. To undo an earlier operation, choose it in the op log.",
-			what)
+			what, where)
 	}
 	return "", ""
+}
+
+// maxSavedOps bounds savedOps: undo walks back one save per press.
+const maxSavedOps = 32
+
+// rememberSave records the operation a file save in this tab just made (the
+// op-id refreshed right after its snapshot; "" when that read failed).
+func (s *Server) rememberSave(opId string) {
+	if opId == "" {
+		return
+	}
+	s.savedOpsMu.Lock()
+	defer s.savedOpsMu.Unlock()
+	s.savedOps = append(s.savedOps, opId)
+	if len(s.savedOps) > maxSavedOps {
+		s.savedOps = s.savedOps[len(s.savedOps)-maxSavedOps:]
+	}
+}
+
+// isSave reports whether the operation (a full id) is one rememberSave
+// recorded (op-ids are cached short, as a prefix).
+func (s *Server) isSave(id string) bool {
+	s.savedOpsMu.Lock()
+	defer s.savedOpsMu.Unlock()
+	return slices.ContainsFunc(s.savedOps, func(saved string) bool { return strings.HasPrefix(id, saved) })
 }
 
 func firstLine(s string) string {

@@ -1102,7 +1102,7 @@ func TestIntegrationUndo_OtherWorkspaceOperation(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "agent's work", string(got))
 
-	// From its own tab, the other workspace's operation is undone as usual.
+	// Its own tab refuses it too: a snapshot of edits made outside lightjj.
 	w = apiPost(t, other, "/api/undo", map[string]any{})
 	require.Equal(t, http.StatusConflict, w.Code, "a snapshot, so refused there too: %s", w.Body.String())
 	assert.Contains(t, w.Body.String(), codeUndoSnapshot)
@@ -1131,6 +1131,36 @@ func TestIntegrationUndo_FileEditsSinceLastOperation(t *testing.T) {
 	desc := map[string]string{}
 	require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/description?revision=@").Body.Bytes(), &desc))
 	assert.Equal(t, "changed description", desc["description"])
+}
+
+// A save made in lightjj (the file editor, a conflict resolution) is recorded
+// as a snapshot too, but it is the user's action: `u` undoes it, one save per
+// press, while a snapshot of an edit made outside is still refused.
+func TestIntegrationUndo_SaveInLightjj(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+	writeFile(t, r.RepoDir, "f.txt", "v1")
+	jjExec("describe", "-m", "base")
+
+	srv := NewServer(r, r.RepoDir)
+	for _, v := range []string{"v2", "v3"} {
+		w := apiPost(t, srv, "/api/file-write", map[string]any{"path": "f.txt", "content": v})
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	}
+	for _, want := range []string{"v2", "v1"} {
+		w := apiPost(t, srv, "/api/undo", map[string]any{})
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		got, err := os.ReadFile(filepath.Join(r.RepoDir, "f.txt"))
+		require.NoError(t, err)
+		assert.Equal(t, want, string(got))
+	}
+
+	w := apiPost(t, srv, "/api/file-write", map[string]any{"path": "f.txt", "content": "saved"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	writeFile(t, r.RepoDir, "other.txt", "edited outside")
+	w = apiPost(t, srv, "/api/undo", map[string]any{})
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "this working copy")
 }
 
 // Repeated undo walks back through this workspace's own operations, as
