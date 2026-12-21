@@ -67,7 +67,7 @@ export function expandTabs(s: string, width = 4): string {
 
 // Multiline so the marker matches as its own header line, not mid-string. Its
 // paths may hold newlines (jj writes them raw), so the marker may span lines.
-const BINARY_MARKER_RE = /^(?:Binary files? [\s\S]*? differ|Binary file differs)$/m
+const BINARY_MARKER_RE = /^(?:Binary files (?:a\/|\/dev\/null)[\s\S]*? and (?:b\/|\/dev\/null)[\s\S]*? differ|Binary file differs)$/m
 
 export function parseDiffContent(raw: string): DiffFile[] {
   if (!raw) return []
@@ -204,12 +204,12 @@ export function parseDiffContent(raw: string): DiffFile[] {
 // acts on (`diff --git `, `@@`, a jj-style `Modified ` header) still splits
 // the file: no line-based reading can tell it apart.
 const GIT_MOVED_RE = /^diff --git a\/([\s\S]*) b\/([\s\S]*)\n(?:similarity index \d+%\n)?(rename|copy) from \1\n\3 to \2(?:\n|$)/
-const GIT_SAME_RE = /^diff --git a\/([\s\S]*?) b\/\1(?:$|\n(?=new file mode |deleted file mode |old mode |index |Binary files |--- ))/
+const GIT_SAME_RE = /^diff --git a\/([\s\S]*?) b\/\1(?:$|\n(?=(?:new file|deleted file|old) mode [0-7]+\n|index [0-9a-f]+\.\.[0-9a-f]+|Binary files a\/|--- (?:a\/|\/dev\/null)))/
 const GIT_SAME_ANY_RE = /^diff --git a\/([\s\S]*?) b\/\1(?:$|\n)/
 
 /** A git header's paths, or undefined when it fits neither shape above (the
  *  caller falls back to the first line alone). */
-export function gitHeaderPaths(header: string): { path: string; renamedFrom?: string; copiedFrom?: string } | undefined {
+function gitHeaderPaths(header: string): { path: string; renamedFrom?: string; copiedFrom?: string } | undefined {
   const moved = GIT_MOVED_RE.exec(header)
   if (moved) return moved[3] === 'rename' ? { path: moved[2], renamedFrom: moved[1] } : { path: moved[2], copiedFrom: moved[1] }
   const same = GIT_SAME_RE.exec(header) ?? GIT_SAME_ANY_RE.exec(header)

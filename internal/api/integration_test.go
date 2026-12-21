@@ -202,7 +202,8 @@ func TestIntegrationLog(t *testing.T) {
 
 // A path that matches nothing: jj warns and exits 0. Restore then changes
 // nothing, and split makes an empty commit; neither is a success (409
-// paths_unmatched). A path that holds a newline matches, raw in root-file:"…".
+// paths_unmatched). Squash's same warning about a deletion it moved is. A
+// path that holds a newline matches, raw in root-file:"…".
 func TestIntegrationMutation_UnmatchedPath(t *testing.T) {
 	r, jjExec := jjTestRepo(t)
 	t.Parallel()
@@ -251,6 +252,15 @@ func TestIntegrationMutation_UnmatchedPath(t *testing.T) {
 	w = apiPost(t, srv, "/api/restore", restoreRequest{Revision: "@", Files: []string{"x\ny"}})
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.Equal(t, "M a.txt\n", tree("@"))
+
+	// Squash warns about a deletion it moves (it looks only in what it takes
+	// from the source): that stays a success.
+	require.NoError(t, os.Remove(filepath.Join(r.RepoDir, "a.txt")))
+	jjExec("status")
+	w = apiPost(t, srv, "/api/squash", squashRequest{Revisions: []string{"@"}, Destination: "@-", Files: []string{"a.txt"}})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "No matching entries for paths: a.txt")
+	assert.NotContains(t, jjExec("file", "list", "-r", "@-"), "a.txt", "the deletion moved into the parent")
 }
 
 func TestIntegrationLogWithRevset(t *testing.T) {

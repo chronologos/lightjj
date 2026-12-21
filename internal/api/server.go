@@ -599,9 +599,9 @@ func (s *Server) runMutationReporting(w http.ResponseWriter, r *http.Request, ar
 	errOut := strings.TrimSpace(string(stderr))
 	// A path the client named that matches nothing is a client bug (a
 	// misread diff header, a stale file list), never what it asked for, and
-	// jj only warns: restore and squash then change nothing, split makes an
-	// empty commit. Exit 0 must not read as success.
-	if paths, ok := unmatchedPaths(errOut); ok {
+	// jj only warns: restore then changes nothing, split makes an empty
+	// commit. Exit 0 must not read as success.
+	if paths, ok := unmatchedPaths(args, errOut); ok {
 		msg := "no file matches " + paths
 		if hasLine(errOut, "Nothing changed.") {
 			msg += "; nothing changed"
@@ -627,8 +627,15 @@ func hasWarningLine(s string) bool {
 
 // unmatchedPaths reads jj's warning that a path argument matched no file in
 // the trees the command looks at (`Warning: No matching entries for paths: a,
-// b`, jj 0.40 through 0.48), and returns the paths as jj lists them.
-func unmatchedPaths(stderr string) (string, bool) {
+// b`, jj 0.40 through 0.48), and returns the paths as jj lists them. Only for
+// restore and split, which look in the revision's tree and its parent's, so
+// the warning means the path is in neither. Squash looks only in what it
+// takes from each source, which lacks a path the source deleted: it warns
+// about a deletion (or a rename's source) it did move.
+func unmatchedPaths(args []string, stderr string) (string, bool) {
+	if len(args) == 0 || (args[0] != "restore" && args[0] != "split") {
+		return "", false
+	}
 	const warning = "Warning: No matching entries for paths: "
 	for line := range strings.Lines(stderr) {
 		if rest, ok := strings.CutPrefix(line, warning); ok {

@@ -641,6 +641,18 @@ rename to dir with space/rënamed "fïle".txt
       expect(files.find(f => f.filePath === 's\n\\ back')?.hunks[0].lines).toEqual([{ type: 'add', content: '+s' }])
     })
 
+    // Lines in a path that look like the header lines jj writes after it.
+    it('reads a path line that begins like a header line', () => {
+      const [idx] = parseDiffContent('diff --git a/x b/x\nindex y b/x b/x\nindex y\nnew file mode 100644\nindex 0000000000..8ba3a16384\n--- /dev/null\n+++ b/x b/x\nindex y\n@@ -0,0 +1,1 @@\n+n\n')
+      expect(idx.filePath).toBe('x b/x\nindex y')
+      const [ren] = parseDiffContent('diff --git a/x\nrename from y b/x\nrename from y\nnew file mode 100644\nindex 0000000000..8ba3a16384\n--- /dev/null\n+++ b/x\nrename from y\n@@ -0,0 +1,1 @@\n+n\n')
+      expect(ren.filePath).toBe('x\nrename from y')
+      expect(ren.sourcePath).toBeUndefined()
+      const [mode] = parseDiffContent('diff --git a/a\nBinary files b\nc differ b/a\nBinary files b\nc differ\nold mode 100644\nnew mode 100755\n')
+      expect(mode.filePath).toBe('a\nBinary files b\nc differ')
+      expect(mode.isBinary).toBe(false)
+    })
+
     it('reads a header with a line jj doesn\'t write after the first', () => {
       expect(filePathFromHeader('diff --git a/x\ny b/x\ny\nsome new line')).toBe('x\ny')
     })

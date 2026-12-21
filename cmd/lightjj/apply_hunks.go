@@ -68,10 +68,12 @@ func applyHunkSpec(specPath, leftDir, rightDir string) error {
 		// an absolute path, one that climbs out once cleaned, and on Windows
 		// a rooted (`\x`) or drive-relative (`C:x`) one too, which IsAbs
 		// lets through.
-		if !filepath.IsLocal(f.Path) {
+		// "." (also "./" and "a/..", which IsLocal accepts) names $right
+		// itself, which no action may replace.
+		clean := filepath.Clean(f.Path)
+		if !filepath.IsLocal(f.Path) || clean == "." {
 			return fmt.Errorf("path escape: %q", f.Path)
 		}
-		clean := filepath.Clean(f.Path)
 
 		right := filepath.Join(rightDir, clean)
 

@@ -459,6 +459,21 @@ func TestApplyHunkSpec_KindChangeLeftOut(t *testing.T) {
 		})
 	}
 
+	// A file turned into a directory, the file left out but a file of the
+	// directory kept: copyPreserve won't remove a directory that holds one.
+	t.Run("file left out, a file of the directory kept", func(t *testing.T) {
+		dir := t.TempDir()
+		leftDir, rightDir := filepath.Join(dir, "left"), filepath.Join(dir, "right")
+		mkTree(t, leftDir, tree{"f": "a file\n"})
+		mkTree(t, rightDir, tree{"f/x": "new\n"})
+		if err := applyHunkSpec(writeSpec(t, []hunkSpecFile{{Path: "f", Action: "revert"}}), leftDir, rightDir); err == nil {
+			t.Fatal("expected the revert to be refused")
+		}
+		if got := readFile(t, filepath.Join(rightDir, "f", "x")); got != "new\n" {
+			t.Errorf("f/x = %q", got)
+		}
+	})
+
 	// Leaving out the old entry but keeping a file of the new directory is a
 	// selection no tree can hold: refused, and the kept file stays.
 	t.Run("link left out, a file of the directory kept", func(t *testing.T) {
@@ -667,17 +682,26 @@ func TestApplyHunkSpec_PathEscape(t *testing.T) {
 		"../etc/passwd",
 		"/etc/passwd",
 		"a/../../etc/passwd",
+		// $right itself: a revert would replace it with a file (#181 follow-up review).
+		".", "./", "a/..",
 	}
 	if runtime.GOOS == "windows" {
 		cases = append(cases, `\etc\passwd`, `C:\x`, "C:x", `\\srv\share\x`)
 	}
 	for _, bad := range cases {
 		t.Run(bad, func(t *testing.T) {
-			dir := t.TempDir()
-			spec := writeSpec(t, []hunkSpecFile{{Path: bad, Action: "delete"}})
-			err := applyHunkSpec(spec, dir, dir)
-			if err == nil {
-				t.Fatal("expected path-escape error")
+			for _, action := range []string{"delete", "revert"} {
+				dir := t.TempDir()
+				leftDir, rightDir := filepath.Join(dir, "left"), filepath.Join(dir, "right")
+				mkTree(t, leftDir, tree{})
+				mkTree(t, rightDir, tree{})
+				spec := writeSpec(t, []hunkSpecFile{{Path: bad, Action: action}})
+				if err := applyHunkSpec(spec, leftDir, rightDir); err == nil {
+					t.Fatalf("%s: expected path-escape error", action)
+				}
+				if fi, err := os.Lstat(rightDir); err != nil || !fi.IsDir() {
+					t.Fatalf("%s: $right replaced: %v", action, err)
+				}
 			}
 		})
 	}
@@ -692,10 +716,10 @@ func TestApplyHunkSpec_UnknownAction(t *testing.T) {
 }
 
 func TestApplyHunkSpec_MultipleFiles(t *testing.T) {
-	// Order-independent: each action is self-contained. jj commits the
-	// whole $right tree atomically after tool exit, so within-tool ordering
-	// doesn't matter for correctness — only for error-attribution (first
-	// failure stops the loop, later actions don't run).
+	// Independent actions on unrelated paths. jj commits the whole $right
+	// tree after tool exit; the only order that matters is deletes first
+	// (TestApplyHunkSpec_KindChangeLeftOut), and the first failure stops the
+	// loop.
 	dir := t.TempDir()
 	leftDir := filepath.Join(dir, "left")
 	rightDir := filepath.Join(dir, "right")
