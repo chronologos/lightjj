@@ -2782,6 +2782,15 @@
   function enterSquashMode() {
     const revs = effectiveRevisions
     if (revs.length === 0) return
+    // Checked revisions with others between them: the diff, and so the file
+    // list the mode offers, fills the gaps (connected()), but squash moves only
+    // the checked ones, so the files of those between were listed "to move"
+    // and stayed where they were.
+    if (impliedCommitIds.size > 0) {
+      const n = impliedCommitIds.size
+      setMessage({ kind: 'warning', text: `The diff also shows ${n} unchecked revision${n === 1 ? '' : 's'} between the checked ones, which squash wouldn't move: check ${n === 1 ? 'it' : 'them'} too, or squash in parts` })
+      return
+    }
     cancelInlineModes()
     if (!filesReady()) return
     fileSel.init(changedFiles)
@@ -2791,11 +2800,15 @@
       if (row) squashExpect[id] = row.commit.commit_id
     }
     squash.enter(revs)
-    // Move cursor to parent of first source (default squash target)
-    const sourceIdx = revisions.findIndex(r => effectiveId(r.commit) === revs[0])
-    if (sourceIdx >= 0 && sourceIdx < revisions.length - 1) {
-      selectRevisionCursorOnly(sourceIdx + 1)
-    }
+    // The cursor starts on the parent of the lowest source, jj squash's own
+    // destination. Not the row under it: that is the parent only in a straight
+    // line, and under a branch it is a sibling, another branch's commit or the
+    // other copy of a divergent change. A parent outside the log leaves the
+    // cursor where it is, for the user to pick.
+    const lowest = revisions.findLastIndex(r => revs.includes(effectiveId(r.commit)))
+    const parent = revisions[lowest]?.commit.parent_ids?.[0]
+    const parentIdx = parent ? revisions.findIndex(r => r.commit.commit_id === parent) : -1
+    if (parentIdx >= 0) selectRevisionCursorOnly(parentIdx)
   }
 
   async function executeSquash(typedDest?: string, destLabel?: string) {
