@@ -203,6 +203,18 @@ func TestGitPush(t *testing.T) {
 	assert.Equal(t, []string{"git", "push", "--bookmark", "main"}, got)
 }
 
+// A revision a flag names is pinned, in either spelling; other values, and an
+// id-shaped value that isn't a revision (a bookmark name), are left alone.
+func TestGitPush_PinsRevisions(t *testing.T) {
+	got := GitPush("--change", "kxyzwvutsrqp", "-r=0123456789ab", "--bookmark", "kxyzwvutsrqp", "-c", "@", "--change")
+	assert.Equal(t, []string{"git", "push",
+		"--change", "exactly(change_id(kxyzwvutsrqp), 1)",
+		"-r=exactly(commit_id(0123456789ab), 1)",
+		"--bookmark", "kxyzwvutsrqp",
+		"-c", "@",
+		"--change"}, got)
+}
+
 func TestGitFetch(t *testing.T) {
 	got := GitFetch("--remote", "origin")
 	assert.Equal(t, []string{"git", "fetch", "--remote", "origin"}, got)

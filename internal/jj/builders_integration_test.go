@@ -64,8 +64,10 @@ func TestBuilders_AcceptedByInstalledJJ(t *testing.T) {
 		"BookmarkList":           {BookmarkList("@")},
 		"BookmarkListAll":        {BookmarkListAll()},
 		"GitFetch":               {GitFetch("--all-remotes")},
-		"GitPush":                {GitPush("--dry-run")},
-		"GitRemoteList":          {GitRemoteList()},
+		// The remote is for the pinned --change: jj 0.48 checks for a remote
+		// before it parses the revision.
+		"GitPush":       {GitPush("--dry-run"), {"git", "remote", "add", "origin", "."}, GitPush("--dry-run", "--change", chg, "--change="+cmt)},
+		"GitRemoteList": {GitRemoteList()},
 		"Rebase": {
 			Rebase(one, []string{"@-"}, "-r", "-d", RebaseOptions{}),
 			Rebase(one, []string{"@-"}, "-s", "--insert-after", RebaseOptions{SkipEmptied: true, IgnoreImmutable: true, SimplifyParents: true}),

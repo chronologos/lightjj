@@ -61,7 +61,7 @@ var builderTakesNoRevision = []string{
 	"BookmarkDelete", "BookmarkForget", "BookmarkList", "BookmarkListAll", "BookmarkSetToRemote",
 	"BookmarkTrack", "BookmarkUntrack", "CommitWorkingCopy", "ConfigGet", "ConfigListAliases",
 	"ConfigRevsetAliases", "ConflictList", "CurrentOpId", "DebugSnapshot", "Divergence", "FileLog",
-	"GitFetch", "GitPush", "GitRemoteList", "IndexChangedPaths", "LogGraph", "OpLog", "OpRestore",
+	"GitFetch", "GitRemoteList", "IndexChangedPaths", "LogGraph", "OpLog", "OpRestore",
 	"OpRevert", "OpShow", "PollOpId", "StaleImmutable", "TagList", "Undo", "Version",
 	"WorkspaceForget", "WorkspaceList", "WorkspaceRename", "WorkspaceUpdateStale", "WorkspaceUpdateStaleAt",
 }
@@ -99,6 +99,7 @@ func TestBuilders_PinRevisionIds(t *testing.T) {
 		"DiffRange":              {DiffRange(cmt, chg, nil), []string{pm, pc}},
 		"Rebase":                 {Rebase(FromIDs([]string{chg}), []string{cmt, chg}, "-r", "-d", RebaseOptions{}), []string{pc, pm, pc}},
 		"Evolog":                 {Evolog(chg), []string{pc}},
+		"GitPush":                {GitPush("--change", chg, "--change="+cmt, "--remote", "origin"), []string{pc, pm}},
 		"FileShow":               {FileShow(cmt, "f", false), []string{pm}},
 		"ResolveApply":           {ResolveApply(chg, "bin", "out", "f"), []string{pc}},
 		"Resolve":                {Resolve(chg, "f", ":ours"), []string{pc}},

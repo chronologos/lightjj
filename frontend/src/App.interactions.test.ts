@@ -3252,3 +3252,51 @@ describe('App message bar: notice order', () => {
     await waitFor(() => barText().startsWith('1 stale immutable commit'))
   })
 })
+
+// "Push current change" sends the row's effectiveId: a divergent row's change
+// id names every copy (jj refuses it), so its commit id goes instead. A hidden
+// row gets no entry: pushing it would revive it as a divergent copy, and its
+// change id names the visible version, a different commit than the one shown.
+describe('Git modal: push current change', () => {
+  const pushes = () => calls.filter(c => c.method === 'gitPush').map(c => c.args[0])
+  const modal = () => qs('.modal[aria-label="Git operations"]') as HTMLElement | null
+  const entry = () => [...document.querySelectorAll('.modal .git-title')]
+    .find(e => e.textContent?.includes('Push current change'))
+
+  async function openOn(i: number) {
+    await fireEvent.click(qs(`.graph-row.node-row[data-entry="${i}"]`)!)
+    await waitFor(() => selectedEntry() === String(i))
+    await press('g')
+    await waitFor(() => modal() !== null)
+  }
+
+  it('pushes a plain row by its change id', async () => {
+    await mountApp()
+    await openOn(1)
+    await fireEvent.keyDown(modal()!, { key: 'c' })
+    await waitFor(() => pushes().length === 1)
+    expect(pushes()[0]).toEqual(['--change', 'cmid', '--remote', 'origin'])
+  })
+
+  it('pushes a divergent row by its commit id', async () => {
+    await mountDivergent()
+    await openOn(2)
+    await fireEvent.keyDown(modal()!, { key: 'c' })
+    await waitFor(() => pushes().length === 1)
+    expect(pushes()[0]).toEqual(['--change', 'kmid3', '--remote', 'origin'])
+  })
+
+  it('offers no push for a hidden row', async () => {
+    const f = defaultFixtures()
+    setFixtures({ revisions: [f.revisions[0],
+      mkRevision({ change_id: 'cmid', commit_id: 'kold', hidden: true }), f.revisions[2]] })
+    render(App)
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 3)
+    await openOn(1)
+    expect(qs('.modal .git-results')).not.toBeNull()
+    expect(entry()).toBeUndefined()
+    await fireEvent.keyDown(modal()!, { key: 'c' })
+    await new Promise(r => setTimeout(r, 20))
+    expect(pushes()).toEqual([])
+  })
+})

@@ -470,11 +470,28 @@ func GitFetch(flags ...string) CommandArgs {
 	return args
 }
 
+// GitPush passes flags through, except that a revision a flag names (`--change
+// x`, `--change=x`, `-c x`, and the same for --revisions/-r) goes through
+// PinRevision: a bare change id would push whatever tag or bookmark carries
+// that name instead of the revision the user picked.
 func GitPush(flags ...string) CommandArgs {
 	args := []string{"git", "push"}
-	args = append(args, flags...)
+	for i := 0; i < len(flags); i++ {
+		f := flags[i]
+		if gitPushRevisionFlags[f] && i+1 < len(flags) {
+			args = append(args, f, PinRevision(flags[i+1]))
+			i++
+			continue
+		}
+		if flag, value, ok := strings.Cut(f, "="); ok && gitPushRevisionFlags[flag] {
+			f = flag + "=" + PinRevision(value)
+		}
+		args = append(args, f)
+	}
 	return args
 }
+
+var gitPushRevisionFlags = map[string]bool{"--change": true, "-c": true, "--revisions": true, "-r": true}
 
 func GitRemoteList() CommandArgs {
 	return []string{"git", "remote", "list", "--color", "never", "--ignore-working-copy"}

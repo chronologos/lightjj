@@ -46,18 +46,18 @@ const nextId = () => (++_seq).toString(16).padStart(12, '0')
 /** Minimal-but-valid LogEntry. Defaults: mutable, mine, non-WC, single-line graph. */
 export function mkRevision(over: {
   change_id?: string; commit_id?: string; description?: string
-  is_working_copy?: boolean; immutable?: boolean; divergent?: boolean
+  is_working_copy?: boolean; immutable?: boolean; divergent?: boolean; hidden?: boolean
   parent_ids?: string[]
 } = {}): LogEntry {
   const change_id = over.change_id ?? `c${nextId()}`
   const commit_id = over.commit_id ?? `k${nextId()}`
-  const gutter = over.is_working_copy ? '@' : over.immutable ? '◆' : '○'
+  const gutter = over.is_working_copy ? '@' : over.hidden ? '◌' : over.immutable ? '◆' : '○'
   return {
     commit: {
       change_id, commit_id,
       change_prefix: 1, commit_prefix: 1,
       is_working_copy: over.is_working_copy ?? false,
-      hidden: false,
+      hidden: over.hidden ?? false,
       immutable: over.immutable ?? false,
       conflicted: false,
       divergent: over.divergent ?? false,
