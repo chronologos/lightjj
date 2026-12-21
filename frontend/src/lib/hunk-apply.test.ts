@@ -365,6 +365,35 @@ describe('planHunkSpec — decision table', () => {
     expect(plan.partials.map(p => p.path)).toEqual(['part.ts'])
   })
 
+  // A rename with edits: $left has only the source, $right only the
+  // destination (jj 0.40, 0.48 materialize them so). The hunks are numbered
+  // against the source. Reverting the destination (no such file in $left) or
+  // reading its left content at the destination failed the whole split.
+  describe('rename with edits', () => {
+    const renamed = (): DiffFile => ({ ...df('new.ts', [h(1, 1, '-a\n+A'), h(5, 5, '-e\n+E')]), sourcePath: 'old.ts' })
+    it('none → the source comes back, the destination goes', () => {
+      const plan = planHunkSpec([renamed()], sel(), () => 'M')
+      expect(plan.resolved).toEqual([{ path: 'old.ts', action: 'revert' }, { path: 'new.ts', action: 'delete' }])
+      expect(plan.partials).toEqual([])
+    })
+    it('some → the destination is written from the source\'s content', () => {
+      const plan = planHunkSpec([renamed()], sel('new.ts#0'), () => 'M')
+      expect(plan.resolved).toEqual([])
+      expect(plan.partials).toHaveLength(1)
+      expect(plan.partials[0]).toMatchObject({ path: 'new.ts', leftPath: 'old.ts', leftIsEmpty: false })
+      const spec = resolvePlan(plan, new Map([['old.ts', 'a\nb\nc\nd\ne\n']]))
+      expect(spec.files).toEqual([{ path: 'new.ts', action: 'write', content: 'A\nb\nc\nd\ne\n' }])
+    })
+    it('all → omitted (the whole rename stays selected)', () => {
+      const plan = planHunkSpec([renamed()], sel('new.ts#0', 'new.ts#1'), () => 'M')
+      expect(plan).toEqual({ resolved: [], partials: [] })
+    })
+    it('a file that is not renamed reads its own path', () => {
+      const plan = planHunkSpec([df('f.ts', [h(1, 1, '-a\n+A'), h(5, 5, '-e\n+E')])], sel('f.ts#1'), () => 'M')
+      expect(plan.partials[0].leftPath).toBe('f.ts')
+    })
+  })
+
   it('zero-hunk file (binary) → always omitted (state is always all)', () => {
     const plan = planHunkSpec([df('bin', [])], sel(), () => 'M')
     expect(plan.resolved).toEqual([])
@@ -381,7 +410,7 @@ describe('resolvePlan', () => {
     const plan = {
       resolved: [{ path: 'r', action: 'revert' as const }],
       partials: [{
-        path: 'p', leftIsEmpty: false,
+        path: 'p', leftPath: 'p', leftIsEmpty: false,
         accepted: [h(2, 2, '-b\n+B')],
       }],
     }
@@ -395,7 +424,7 @@ describe('resolvePlan', () => {
   it('leftIsEmpty=true → applyHunks against empty string (added-file partial)', () => {
     const plan = {
       resolved: [],
-      partials: [{ path: 'new', leftIsEmpty: true, accepted: [h(1, 1, '+a\n+b')] }],
+      partials: [{ path: 'new', leftPath: 'new', leftIsEmpty: true, accepted: [h(1, 1, '+a\n+b')] }],
     }
     // Map intentionally lacks 'new' — leftIsEmpty bypasses the lookup.
     const spec = resolvePlan(plan, new Map())
@@ -410,7 +439,7 @@ describe('resolvePlan', () => {
     // frontend crash mid-execute.
     const plan = {
       resolved: [],
-      partials: [{ path: 'p', leftIsEmpty: false, accepted: [h(1, 1, '-a\n+A')] }],
+      partials: [{ path: 'p', leftPath: 'p', leftIsEmpty: false, accepted: [h(1, 1, '-a\n+A')] }],
     }
     const spec = resolvePlan(plan, new Map())
     expect(spec.files[0].action).toBe('write')
