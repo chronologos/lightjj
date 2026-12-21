@@ -160,7 +160,7 @@ func TestSquash_Message(t *testing.T) {
 
 func TestBookmarkSet(t *testing.T) {
 	got := BookmarkSet("abc", "main")
-	assert.Equal(t, []string{"bookmark", "set", "-r", "abc", `"main"`}, got)
+	assert.Equal(t, []string{"bookmark", "set", "-r", "abc", `"main"`, "--allow-backwards"}, got)
 }
 
 func TestBookmarkSetToRemote(t *testing.T) {
