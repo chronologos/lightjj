@@ -553,6 +553,31 @@ func TestApplyHunkSpec_DeletePrunesEmptyDirs(t *testing.T) {
 	if len(entries) != 1 || entries[0].Name() != "a" {
 		t.Errorf("$right holds %v, want only a", entries)
 	}
+
+	// Every file deleted: the prune empties the tree up to $right and stops
+	// there. jj reads $right back as the selected half, so it must survive.
+	dir = t.TempDir()
+	leftDir, rightDir = filepath.Join(dir, "left"), filepath.Join(dir, "right")
+	mkTree(t, leftDir, tree{})
+	mkTree(t, rightDir, tree{"top.txt": "x\n", "a/b/gone.txt": "x\n", "a/keep.txt": "x\n"})
+	spec = []hunkSpecFile{
+		{Path: "a/b/gone.txt", Action: "delete"},
+		{Path: "a/keep.txt", Action: "delete"},
+		{Path: "top.txt", Action: "delete"},
+	}
+	if err := applyHunkSpec(writeSpec(t, spec), leftDir, rightDir); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Lstat(rightDir)
+	if err != nil {
+		t.Fatal("$right was removed:", err)
+	}
+	if !fi.IsDir() {
+		t.Fatalf("$right is %v, want a directory", fi.Mode())
+	}
+	if entries, err := os.ReadDir(rightDir); err != nil || len(entries) != 0 {
+		t.Errorf("$right holds %v (%v), want nothing", entries, err)
+	}
 }
 
 func TestApplyHunkSpec_RevertSymlink(t *testing.T) {
