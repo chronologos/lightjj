@@ -442,6 +442,57 @@ func TestDiscoverSession(t *testing.T) {
 		assert.Error(t, err)
 	})
 
+	// A jj workspace (or repo) nested inside an open tab's directory: `jj
+	// workspace add ./ws` in the repo, an agent's workspace under the repo, a
+	// nested repo. Each has its own .jj. The enclosing tab's @ and files aren't
+	// the cwd's, so it must not match.
+	t.Run("nested workspace not open as a tab doesn't match the enclosing tab", func(t *testing.T) {
+		root := t.TempDir()
+		repo := filepath.Join(root, "repo")
+		ws := filepath.Join(repo, "ws")
+		require.NoError(t, os.MkdirAll(filepath.Join(repo, ".jj"), 0o755))
+		require.NoError(t, os.MkdirAll(filepath.Join(ws, ".jj"), 0o755))
+		require.NoError(t, os.MkdirAll(filepath.Join(ws, "src"), 0o755))
+		dir := t.TempDir()
+		writeFakeSession(t, dir, sessionInfo{PID: 10, Addr: "127.0.0.1:5001", RepoDir: repo, Mode: "local",
+			Tabs: []sessionTab{{ID: "0", Path: repo}}})
+		stubPidAlive(t, 10)
+
+		for _, cwd := range []string{ws, filepath.Join(ws, "src")} {
+			_, tab, err := discoverSession(dir, cwd)
+			require.Error(t, err, "cwd %s matched tab %s, the enclosing repo's workspace", cwd, tab.ID)
+			assert.Contains(t, err.Error(), "is its own jj workspace, which no lightjj tab has open")
+			assert.Contains(t, err.Error(), "tab 0 of pid 10")
+		}
+		// The repo itself, and a plain directory in it, still match.
+		require.NoError(t, os.MkdirAll(filepath.Join(repo, "lib"), 0o755))
+		for _, cwd := range []string{repo, filepath.Join(repo, "lib")} {
+			_, tab, err := discoverSession(dir, cwd)
+			require.NoError(t, err, cwd)
+			assert.Equal(t, "0", tab.ID)
+		}
+	})
+
+	t.Run("nested workspace open as a tab matches it", func(t *testing.T) {
+		root := t.TempDir()
+		repo := filepath.Join(root, "repo")
+		ws := filepath.Join(repo, "ws")
+		require.NoError(t, os.MkdirAll(filepath.Join(repo, ".jj"), 0o755))
+		require.NoError(t, os.MkdirAll(filepath.Join(ws, ".jj"), 0o755))
+		dir := t.TempDir()
+		// In another session than the enclosing repo's, too: depth across
+		// sessions still decides.
+		writeFakeSession(t, dir, sessionInfo{PID: 10, Addr: "127.0.0.1:5001", RepoDir: repo, Mode: "local",
+			Tabs: []sessionTab{{ID: "0", Path: repo}}})
+		writeFakeSession(t, dir, sessionInfo{PID: 11, Addr: "127.0.0.1:5002", RepoDir: repoC, Mode: "local",
+			Tabs: []sessionTab{{ID: "0", Path: repoC}, {ID: "3", Path: ws}}})
+		stubPidAlive(t, 10, 11)
+		got, tab, err := discoverSession(dir, ws)
+		require.NoError(t, err)
+		assert.Equal(t, 11, got.PID)
+		assert.Equal(t, "3", tab.ID)
+	})
+
 	t.Run("root tab path filtered, session survives via other tabs", func(t *testing.T) {
 		dir := t.TempDir()
 		writeFakeSession(t, dir, sessionInfo{PID: 10, Addr: "127.0.0.1:5001", RepoDir: repoC, Mode: "local",

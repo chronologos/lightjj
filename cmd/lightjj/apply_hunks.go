@@ -67,15 +67,23 @@ func applyHunkSpec(specPath, leftDir, rightDir string) error {
 
 		// Symlink escape: jj materializes tracked symlinks into $right as
 		// real symlinks. A tracked `link → /etc/passwd` becomes a symlink in
-		// $right; WriteFile follows it. Same pattern as local.go:WriteFile.
-		// Parent check covers `a/link/b.go` where `link → /`; leaf check
-		// covers `a/link.go` where `link.go → /etc/passwd`.
-		if err := checkContained(right, resolvedRight); err != nil {
+		// $right, and writing through it lands outside $right. Same pattern
+		// as local.go:WriteFile. This parent check covers `a/link/b.go`
+		// where `link → /`, for every action. A symlink at the leaf itself
+		// (`a/link.go` where `link.go → /etc/passwd`) only endangers `write`,
+		// which refuses it below: `delete` and `revert` replace the leaf
+		// without following it (os.Remove unlinks the link, not its target).
+		if err := parentWithin(right, resolvedRight, "$right"); err != nil {
 			return fmt.Errorf("%s: %w", f.Path, err)
 		}
 
 		switch f.Action {
 		case "write":
+			// A link has one hunk (its target text), so no partial selection
+			// writes one; this refusal is the guard, not a path real specs take.
+			if isSymlink(right) {
+				return fmt.Errorf("%s: target is a symlink", f.Path)
+			}
 			// $right/path exists (jj materialized the current tree) —
 			// os.WriteFile truncates the inode, preserving its mode bits.
 			// Verified: mode arg to WriteFile is ignored when file exists.
@@ -108,7 +116,8 @@ func applyHunkSpec(specPath, leftDir, rightDir string) error {
 
 		case "delete":
 			// A+none: don't add this file. jj put it in $right; we remove.
-			// $left lacks it so revert isn't the right operation.
+			// $left lacks it so revert isn't the right operation. A symlink
+			// is removed itself; what it points at is untouched.
 			if err := os.Remove(right); err != nil && !os.IsNotExist(err) {
 				return fmt.Errorf("delete %s: %w", f.Path, err)
 			}
@@ -120,23 +129,16 @@ func applyHunkSpec(specPath, leftDir, rightDir string) error {
 	return nil
 }
 
-// checkContained verifies a write to target stays inside $right: its
-// directories resolve inside root, and target itself is not a symlink. root
-// must already be EvalSymlinks-resolved (callers resolve once, check per-file).
-func checkContained(target, root string) error {
-	if err := parentWithin(target, root, "$right"); err != nil {
-		return err
-	}
-	// Leaf: the file itself might be a symlink. Lstat not Stat — we want
-	// to detect the link, not follow it.
-	if fi, err := os.Lstat(target); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("target is a symlink")
-	}
-	return nil
+// isSymlink reports whether path itself is a symlink. Lstat, not Stat: we
+// want to detect the link, not follow it.
+func isSymlink(path string) bool {
+	fi, err := os.Lstat(path)
+	return err == nil && fi.Mode()&os.ModeSymlink != 0
 }
 
-// parentWithin verifies target's directories resolve inside root (resolved),
-// following any symlinks among them; name labels root in the error.
+// parentWithin verifies target's directories resolve inside root, following
+// any symlinks among them; name labels root in the error. root must already
+// be EvalSymlinks-resolved (callers resolve once, check per file).
 func parentWithin(target, root, name string) error {
 	// The NEAREST EXISTING ancestor decides where the write lands: the
 	// directories below it don't exist yet, and MkdirAll creates them under
@@ -184,11 +186,24 @@ func copyPreserve(src, dst string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
 		return err
 	}
+	// The commit may have turned this file into a symlink: remove the link
+	// (not what it points at), so the file is created in its place rather
+	// than written through it.
+	if isSymlink(dst) {
+		if err := os.Remove(dst); err != nil {
+			return err
+		}
+	}
 	// O_TRUNC: if dst exists (M+none — file present in both trees), truncate
 	// keeps its mode, so it's set to $left's below; if not (D+none —
-	// restoring), O_CREATE uses fi.Mode().
+	// restoring, or the link just removed), O_CREATE uses fi.Mode(), and
+	// O_EXCL refuses to follow a link that appeared there since.
+	flags := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
 	_, statErr := os.Lstat(dst)
-	df, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, fi.Mode())
+	if statErr != nil {
+		flags |= os.O_EXCL
+	}
+	df, err := os.OpenFile(dst, flags, fi.Mode())
 	if err != nil {
 		return err
 	}
@@ -213,8 +228,9 @@ func copyPreserve(src, dst string) error {
 }
 
 // restoreSymlink recreates the link at src — its target text, unresolved — at
-// dst, replacing a regular file there (this commit turned the link into a
-// file). checkContained has already refused a dst that is itself a symlink.
+// dst, replacing what is there: a regular file (this commit turned the link
+// into a file) or a link (this commit retargeted it). os.Remove unlinks a
+// link without following it, and os.Symlink refuses an existing dst.
 func restoreSymlink(src, dst string) error {
 	target, err := os.Readlink(src)
 	if err != nil {
