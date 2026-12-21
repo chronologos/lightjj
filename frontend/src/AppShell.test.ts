@@ -119,62 +119,95 @@ describe('AppShell after the server renumbers its tabs', () => {
   const tab = (id: string, path: string): TabInfo =>
     ({ id, kind: 'local', name: path.slice(1), path, repoRoot: '/r', wsName: path.slice(3) || 'default' })
   const active = () => qs('.tab.active')?.getAttribute('title')?.split(' — ')[0]
-
-  // The page shows tab 2 (/r-b); tab 1 was closed earlier.
-  async function onB() {
-    shell.tabs = [tab('0', '/r'), tab('2', '/r-b'), tab('3', '/r-c')]
-    render(AppShell)
-    await waitFor(() => qs('.tab[title="/r-b"]') !== null)
-    await fireEvent.click(qs('.tab[title="/r-b"]')!)
-    await waitFor(() => active() === '/r-b')
-    expect(shell.activeBase.at(-1)).toBe('2')
+  const revsetInput = () => qs('.revset-input') as HTMLInputElement
+  const click = (path: string) => fireEvent.click(qs(`.tab[title="${path}"], .tab[title^="${path} — "]`)!)
+  async function setRevset(r: string) {
+    revsetInput().value = r
+    await fireEvent.input(revsetInput())
+    await fireEvent.keyDown(revsetInput(), { key: 'Enter' })
   }
 
-  // lightjj restarted on the same address: it restores b and c as 1 and 2, so
-  // the page's tab 2 is c now. The page went on sending b's requests to c
-  // (an Edit moved c's working copy) while its tab bar quietly showed c.
-  it('follows the active workspace to its new id', async () => {
-    await onB()
-    shell.tabs = [tab('0', '/r'), tab('1', '/r-b'), tab('2', '/r-c')]
-    shell.tabsChanged!()
-    await waitFor(() => shell.activeBase.at(-1) === '1')
+  // The page shows b, with c open beside it. Ids other than the launch tab's
+  // are one server run's.
+  async function onB() {
+    shell.tabs = [tab('0', '/r'), tab('1001', '/r-b'), tab('1002', '/r-c')]
+    render(AppShell)
+    await waitFor(() => qs('.tab[title="/r-c"]') !== null)
+    await click('/r-c')
+    await waitFor(() => active() === '/r-c')
+    await setRevset('c()')
+    await click('/r-b')
     await waitFor(() => active() === '/r-b')
+    await setRevset('b()')
+    expect(shell.activeBase.at(-1)).toBe('1001')
+  }
+  // lightjj restarted on the same address and restored b and c under new ids.
+  // The old ids are refused, which brings this list.
+  const restart = (...open: TabInfo[]) => {
+    shell.tabs = [tab('0', '/r'), ...open]
+    shell.tabsChanged!()
+  }
+
+  it('follows the active workspace to its new id, and saved views follow theirs', async () => {
+    await onB()
+    restart(tab('2001', '/r-b'), tab('2002', '/r-c'))
+    await waitFor(() => shell.activeBase.at(-1) === '2001')
+    await waitFor(() => active() === '/r-b')
+    expect(revsetInput().value).toBe('b()')
     expect(qs('.message-bar')).toBeNull()
+    await click('/r-c')
+    await waitFor(() => active() === '/r-c')
+    expect(shell.activeBase.at(-1)).toBe('2002')
+    expect(revsetInput().value).toBe('c()')
   })
 
   // Chrome answers a confirm() in a background tab without showing it, and the
-  // page is usually in the background while lightjj restarts.
-  it('moves the requests even when the user keeps unsaved work', async () => {
+  // page is usually in the background while lightjj restarts. The App's own
+  // clients may be bound to the old id (bindTab), which the server now refuses,
+  // so the whole page acts on no tab rather than on part of one.
+  it('acts on no tab when the user keeps unsaved work, until they pick one', async () => {
     await onB()
+    const kept = revsetInput()
     shell.keepUnsaved = true
-    shell.tabs = [tab('0', '/r'), tab('1', '/r-b'), tab('2', '/r-c')]
-    shell.tabsChanged!()
-    await waitFor(() => shell.activeBase.at(-1) === '1')
-    await waitFor(() => active() === '/r-b')
-    expect(qs('.message-bar.kind-warning')?.textContent).toContain('/r-b is tab 1 now')
-    // The views stay keyed by workspace: leaving saves b's view under b's id.
-    shell.keepUnsaved = false
-    await fireEvent.click(qs('.tab[title="/r-c"]')!)
-    await waitFor(() => active() === '/r-c')
-    expect(shell.activeBase.at(-1)).toBe('2')
-  })
-
-  it('sends nothing anywhere when the kept work\'s workspace is gone', async () => {
-    await onB()
-    shell.keepUnsaved = true
-    shell.tabs = [tab('0', '/r'), tab('2', '/r-c')]
-    shell.tabsChanged!()
+    restart(tab('2001', '/r-b'), tab('2002', '/r-c'))
     await waitFor(() => shell.activeBase.at(-1) === 'none')
     expect(active()).toBeUndefined()
-    expect(qs('.message-bar.kind-warning')?.textContent).toContain('no longer has /r-b open')
+    expect(revsetInput()).toBe(kept) // not remounted: the work is still there
+    expect(qs('.message-bar.kind-warning')?.textContent).toContain("can't be saved")
+    // A later list doesn't ask again.
+    shell.tabsChanged!()
+    await new Promise(r => setTimeout(r, 50))
+    expect(shell.activeBase.at(-1)).toBe('none')
+    // Picking b, the workspace it was on, mounts it afresh.
+    shell.keepUnsaved = false
+    await click('/r-b')
+    await waitFor(() => active() === '/r-b')
+    expect(shell.activeBase.at(-1)).toBe('2001')
+    expect(revsetInput()).not.toBe(kept)
   })
 
-  // A tab opened before the page noticed the restart: the server's id 3 is d,
-  // and the page's stale list still has c as 3.
+  // A restart on another launch repo: the launch tab's id now names another
+  // workspace, and a page kept on it must not act there either.
+  it('acts on no tab when the launch tab changes workspace under kept work', async () => {
+    shell.tabs = [tab('0', '/r'), tab('1001', '/r-b')]
+    render(AppShell)
+    await waitFor(() => active() === '/r')
+    shell.keepUnsaved = true
+    shell.tabs = [tab('0', '/r-x'), tab('2001', '/r-b')]
+    shell.tabsChanged!()
+    await waitFor(() => shell.activeBase.at(-1) === 'none')
+    shell.keepUnsaved = false
+    await click('/r-x')
+    await waitFor(() => active() === '/r-x')
+    expect(shell.activeBase.at(-1)).toBe('0')
+  })
+
+  // A tab opened before the page noticed the restart: the server answers with
+  // the new run's id, and the next list keeps the page there.
   it('opening a tab mid-restart stays on the opened tab', async () => {
     await onB()
-    shell.opened = tab('3', '/r-d')
-    shell.tabs = [tab('0', '/r'), tab('1', '/r-b'), tab('2', '/r-c'), tab('3', '/r-d')]
+    shell.opened = tab('2003', '/r-d')
+    shell.tabs = [tab('0', '/r'), tab('2001', '/r-b'), tab('2002', '/r-c'), tab('2003', '/r-d')]
     await fireEvent.click(qs('.tab-new')!)
     await waitFor(() => qs('.tab-path-input') !== null)
     const input = qs('.tab-path-input') as HTMLInputElement
@@ -183,13 +216,12 @@ describe('AppShell after the server renumbers its tabs', () => {
     await waitFor(() => active() === '/r-d')
     await new Promise(r => setTimeout(r, 100)) // the follow-up GET /tabs
     expect(active()).toBe('/r-d')
-    expect(shell.activeBase.at(-1)).toBe('3')
+    expect(shell.activeBase.at(-1)).toBe('2003')
   })
 
   it('goes to the launch tab, and says so, when its workspace is no longer open', async () => {
     await onB()
-    shell.tabs = [tab('0', '/r'), tab('1', '/r-c')]
-    shell.tabsChanged!()
+    restart(tab('2001', '/r-c'))
     await waitFor(() => active() === '/r')
     expect(shell.activeBase.at(-1)).toBe('0')
     expect(qs('.message-bar.kind-warning')?.textContent).toContain('no longer has /r-b open')

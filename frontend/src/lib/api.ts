@@ -233,8 +233,9 @@ function notifyPollFail(err: string | null) {
 // same number, so switching tabs is not a change.
 const tabsChangedCallbacks = new Set<() => void>()
 let lastTabsRev: number | undefined
-/** A tab id this page used is refused (404): closed elsewhere, or renumbered by
- *  a restart — nothing on that tab's stream will say so. */
+/** A tab id this page used is refused (404): closed elsewhere, or from before a
+ *  restart, which gives every tab but the launch tab a new id. Nothing on that
+ *  tab's stream will say so. */
 function tabsMayHaveChanged() {
   for (const cb of tabsChangedCallbacks) cb()
 }
@@ -314,7 +315,7 @@ export function onPollFail(callback: (err: string | null) => void): () => void {
 /**
  * Subscribe to SSE connection state (true=connected, false=server unreachable).
  * Pushes current state immediately — module-level lastSSEConnected survives the
- * {#key activeTabId} remount, so a fresh App's $state(true) would otherwise miss
+ * per-tab {#key} remount, so a fresh App's $state(true) would otherwise miss
  * a pre-existing disconnect (edge-dedup swallows the next false).
  */
 export function onSSEState(callback: (connected: boolean) => void): () => void {
@@ -370,6 +371,8 @@ export interface TabInfo {
   wsName?: string
   /** Live working-copy staleness from this tab's Watcher.snapshotLoop. */
   stale?: boolean
+  /** The `--remote` host the session serves (user@host); absent locally. */
+  host?: string
 }
 
 export function setActiveTab(id: string): void {
@@ -530,8 +533,8 @@ export function wireAutoRefresh(): () => void {
       es = null
       if (!sawEventThisConn) closesWithoutEvent++
       // Refused after it had served events: the tab is gone — closed elsewhere, or
-      // lightjj restarted and numbered its tabs afresh. Its id has no state event
-      // to carry the news, so prompt the tab list check here.
+      // lightjj restarted and gave its tabs new ids. Its id has no state event to
+      // carry the news, so prompt the tab list check here.
       if (everSawEvent && !sawEventThisConn) tabsMayHaveChanged()
       // handleEvents sends the state immediately on connect. Never seeing it means
       // the watcher isn't wired. `everSawEvent` covers first-connect; the counter

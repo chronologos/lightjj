@@ -62,18 +62,22 @@ export function groupTabs(tabs: TabInfo[]): TabGroup[] {
   })
 }
 
+/** Where a tab's workspace is: its path, on the SSH host when there is one. Two
+ *  `--remote` sessions on different hosts can serve the same path on one address. */
+export const tabWhere = (t: Pick<TabInfo, 'host' | 'path'>): string => `${t.host ?? ''}\0${t.path}`
+
 /** The tab ids of `prev` that no longer name the workspace they did in `next`,
- *  each mapped to the id its path has now, or null when `next` doesn't have it
- *  open. Tab ids are one server run's numbering: a lightjj restarted on the same
- *  address (a fixed `--addr`, a port-forward, a reverse proxy) numbers the tabs
- *  it restores afresh, so a page left open across the restart would otherwise
- *  go on sending its tab's requests to whatever workspace now has that number. */
+ *  each mapped to the id that workspace has now, or null when `next` doesn't have
+ *  it open. A lightjj restarted on the same address (a fixed `--addr`, a
+ *  port-forward, a reverse proxy) gives every tab but the launch tab a new id,
+ *  may be launched on another repo, and a tab closed elsewhere is gone. */
 export function renumberedTabs(prev: readonly TabInfo[], next: readonly TabInfo[]): Map<string, string | null> {
-  const pathOf = new Map(next.map(t => [t.id, t.path]))
-  const idOf = new Map(next.map(t => [t.path, t.id]))
+  const whereOf = new Map(next.map(t => [t.id, tabWhere(t)]))
+  const idOf = new Map(next.map(t => [tabWhere(t), t.id]))
   const out = new Map<string, string | null>()
   for (const t of prev) {
-    if (pathOf.get(t.id) !== t.path) out.set(t.id, idOf.get(t.path) ?? null)
+    const where = tabWhere(t)
+    if (whereOf.get(t.id) !== where) out.set(t.id, idOf.get(where) ?? null)
   }
   return out
 }

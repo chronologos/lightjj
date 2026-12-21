@@ -60,25 +60,31 @@ describe('colorFor', () => {
 })
 
 describe('renumberedTabs', () => {
-  const tab = (id: string, path: string): TabInfo => ({ id, kind: 'repo', name: 'x', path })
+  const tab = (id: string, path: string, host?: string): TabInfo => ({ id, kind: 'repo', name: 'x', path, host })
 
-  it('is empty while every id still names its path', () => {
-    const tabs = [tab('0', '/r'), tab('2', '/r-b')]
-    expect(renumberedTabs(tabs, [...tabs, tab('3', '/r-c')]).size).toBe(0)
+  it('is empty while every id still names its workspace', () => {
+    const tabs = [tab('0', '/r'), tab('1002', '/r-b')]
+    expect(renumberedTabs(tabs, [...tabs, tab('1003', '/r-c')]).size).toBe(0)
   })
 
-  // A restart restores the persisted tabs in order from 1: with tab 1 closed
-  // before it, b moves from 2 to 1 and c from 3 to 2.
-  it('maps each id whose path moved to its new id', () => {
-    const before = [tab('0', '/r'), tab('2', '/r-b'), tab('3', '/r-c')]
-    const after = [tab('0', '/r'), tab('1', '/r-b'), tab('2', '/r-c')]
-    expect([...renumberedTabs(before, after)]).toEqual([['2', '1'], ['3', '2']])
+  // A restart gives every tab but the launch tab a new id.
+  it('maps each id whose workspace moved to its new id', () => {
+    const before = [tab('0', '/r'), tab('1002', '/r-b'), tab('1003', '/r-c')]
+    const after = [tab('0', '/r'), tab('2001', '/r-b'), tab('2002', '/r-c')]
+    expect([...renumberedTabs(before, after)]).toEqual([['1002', '2001'], ['1003', '2002']])
   })
 
-  it('maps an id to null when its path is no longer open', () => {
-    const before = [tab('0', '/r'), tab('1', '/r-a'), tab('2', '/r-b')]
-    expect([...renumberedTabs(before, [tab('0', '/r'), tab('1', '/r-b')])]).toEqual([['1', null], ['2', '1']])
+  it('maps an id to null when its workspace is no longer open', () => {
+    const before = [tab('0', '/r'), tab('1001', '/r-a'), tab('1002', '/r-b')]
+    expect([...renumberedTabs(before, [tab('0', '/r'), tab('2001', '/r-b')])]).toEqual([['1001', null], ['1002', '2001']])
     // The launch tab of a restart with another -R
     expect([...renumberedTabs([tab('0', '/r')], [tab('0', '/other')])]).toEqual([['0', null]])
+  })
+
+  // Two `--remote` sessions on different hosts can serve one path on one address.
+  it('tells the same path on two hosts apart', () => {
+    const before = [tab('0', '/r', 'u@a'), tab('1001', '/r-b', 'u@a')]
+    const after = [tab('0', '/r', 'u@b'), tab('2001', '/r-b', 'u@b')]
+    expect([...renumberedTabs(before, after)]).toEqual([['0', null], ['1001', null]])
   })
 })
