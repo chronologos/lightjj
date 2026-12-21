@@ -169,21 +169,7 @@ func (s *Server) resolveWsNameAsync() {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		workspaces, pathMap, err := s.workspacePathMap(ctx)
-		if err != nil {
-			return
-		}
-		var candidates []string
-		for _, ws := range workspaces {
-			if ws.Current {
-				candidates = append(candidates, ws.Name)
-			}
-		}
-		ourRoot := s.RepoDir
-		if ourRoot == "" {
-			ourRoot = s.RepoPath
-		}
-		name := pickCurrentWorkspace(candidates, pathMap, ourRoot)
+		name := s.resolveWsName(ctx)
 		if name == "" {
 			return
 		}
@@ -195,6 +181,27 @@ func (s *Server) resolveWsNameAsync() {
 			s.onWsName()
 		}
 	}()
+}
+
+// resolveWsName asks jj which workspace this Server is: "" when jj fails or
+// the answer is ambiguous (pickCurrentWorkspace). Undo calls it directly, so
+// a rename since the cached name was resolved can't fool its check.
+func (s *Server) resolveWsName(ctx context.Context) string {
+	workspaces, pathMap, err := s.workspacePathMap(ctx)
+	if err != nil {
+		return ""
+	}
+	var candidates []string
+	for _, ws := range workspaces {
+		if ws.Current {
+			candidates = append(candidates, ws.Name)
+		}
+	}
+	ourRoot := s.RepoDir
+	if ourRoot == "" {
+		ourRoot = s.RepoPath
+	}
+	return pickCurrentWorkspace(candidates, pathMap, ourRoot)
 }
 
 func NewServer(r runner.CommandRunner, repoDir string) *Server {
@@ -263,7 +270,7 @@ func (s *Server) routes() {
 	reg("POST /api/split-hunks", s.handleSplitHunks) // tempfile setup, local-only
 	reg("POST /api/resolve", mutation(s, resolveRequest.validate, resolveRequest.build))
 	reg("POST /api/merge-resolve", s.handleMergeResolve) // tempfile setup, local-only
-	reg("POST /api/undo", mutation(s, nil, undoRequest.build))
+	reg("POST /api/undo", s.handleUndo)                  // refuses another workspace's operation or a snapshot (undo.go)
 	reg("POST /api/op/undo", s.opMutation(jj.OpRevert))
 	reg("POST /api/op/restore", s.opMutation(jj.OpRestore))
 	reg("POST /api/restore-from", mutation(s, restoreFromRequest.validate, restoreFromRequest.build))

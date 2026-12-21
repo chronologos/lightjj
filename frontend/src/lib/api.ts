@@ -1434,7 +1434,8 @@ export const api = {
       description_mode: opts?.descriptionMode,
     }, opts?.expect),
 
-  undo: () => post<MutationResult>('/api/undo', {}),
+  // undone: the description of the operation undone (handleUndo, undo.go).
+  undo: () => post<MutationResult & { undone?: string }>('/api/undo', {}),
 
   opUndo: (id: string) => post<MutationResult>('/api/op/undo', { id }),
 

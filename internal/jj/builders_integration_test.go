@@ -50,6 +50,7 @@ func TestBuilders_AcceptedByInstalledJJ(t *testing.T) {
 		"OpRevert":               {OpRevert(op)},
 		"OpRestore":              {OpRestore(op)},
 		"OpShow":                 {OpShow(op)},
+		"OpAt":                   {OpAt(""), OpAt(op)},
 		"RestoreFromTo":          {RestoreFromTo("@", "@"), RestoreFromTo(cmt, chg)},
 		"BookmarkSet":            {BookmarkSet("@", "b"), BookmarkSet(chg, "b")},
 		"BookmarkSetToRemote":    {BookmarkSetToRemote("b", "origin")},

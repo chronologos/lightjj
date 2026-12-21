@@ -1069,6 +1069,94 @@ func TestIntegrationUndo(t *testing.T) {
 	assert.Equal(t, "original description", resp["description"])
 }
 
+// lightjj snapshots a background workspace tab now and then, and an agent may
+// run jj there: either leaves the newest operation in another workspace. `u`
+// then undid that snapshot on jj 0.40, reporting success with the user's own
+// action still in place, and jj 0.48 refused with a hint about flags lightjj
+// can't pass. It must refuse, by name, on both, and touch neither workspace.
+func TestIntegrationUndo_OtherWorkspaceOperation(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+	jjExec("describe", "-m", "original description")
+	twoDir := filepath.Join(t.TempDir(), "two")
+	jjExec("workspace", "add", "--name", "two", twoDir)
+
+	srv := NewServer(r, r.RepoDir)
+	w := apiPost(t, srv, "/api/describe", map[string]any{"revision": "@", "description": "changed description"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	// The other tab's snapshot of an agent's edit, as lightjj takes it.
+	writeFile(t, twoDir, "agent.txt", "agent's work")
+	other := NewServer(runner.NewLocalRunner(twoDir), twoDir)
+	require.Equal(t, http.StatusOK, apiPost(t, other, "/api/snapshot", map[string]any{}).Code)
+
+	w = apiPost(t, srv, "/api/undo", map[string]any{})
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), codeUndoOtherWorkspace)
+	assert.Contains(t, w.Body.String(), `workspace \"two\"`)
+
+	desc := map[string]string{}
+	require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/description?revision=@").Body.Bytes(), &desc))
+	assert.Equal(t, "changed description", desc["description"], "nothing was undone")
+	got, err := os.ReadFile(filepath.Join(twoDir, "agent.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "agent's work", string(got))
+
+	// From its own tab, the other workspace's operation is undone as usual.
+	w = apiPost(t, other, "/api/undo", map[string]any{})
+	require.Equal(t, http.StatusConflict, w.Code, "a snapshot, so refused there too: %s", w.Body.String())
+	assert.Contains(t, w.Body.String(), codeUndoSnapshot)
+}
+
+// Files edited since the last operation are a snapshot `jj undo` takes and then
+// undoes, on every jj version: `u` took the edits off disk and left the action
+// it was pressed for in place. It must refuse and leave the files alone.
+func TestIntegrationUndo_FileEditsSinceLastOperation(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+	jjExec("describe", "-m", "original description")
+
+	srv := NewServer(r, r.RepoDir)
+	w := apiPost(t, srv, "/api/describe", map[string]any{"revision": "@", "description": "changed description"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	writeFile(t, r.RepoDir, "edit.txt", "unsaved to jj") // no snapshot yet
+	w = apiPost(t, srv, "/api/undo", map[string]any{})
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), codeUndoSnapshot)
+
+	got, err := os.ReadFile(filepath.Join(r.RepoDir, "edit.txt"))
+	require.NoError(t, err, "the edit must stay on disk")
+	assert.Equal(t, "unsaved to jj", string(got))
+	desc := map[string]string{}
+	require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/description?revision=@").Body.Bytes(), &desc))
+	assert.Equal(t, "changed description", desc["description"])
+}
+
+// Repeated undo walks back through this workspace's own operations, as
+// `jj undo` does, and names each one it undid.
+func TestIntegrationUndo_Repeated(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+	jjExec("describe", "-m", "first")
+
+	srv := NewServer(r, r.RepoDir)
+	for _, d := range []string{"second", "third"} {
+		w := apiPost(t, srv, "/api/describe", map[string]any{"revision": "@", "description": d})
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	}
+	for _, want := range []string{"second", "first"} {
+		w := apiPost(t, srv, "/api/undo", map[string]any{})
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var resp map[string]string
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		assert.Contains(t, resp["undone"], "describe commit")
+		desc := map[string]string{}
+		require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/description?revision=@").Body.Bytes(), &desc))
+		assert.Equal(t, want, desc["description"])
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Bookmark mutation tests
 // ---------------------------------------------------------------------------

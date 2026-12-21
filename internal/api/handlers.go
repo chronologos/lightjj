@@ -1015,14 +1015,6 @@ func (s *Server) composeSquashMessage(ctx context.Context, mode, destination str
 	return strings.Join(parts, "\n\n"), nil
 }
 
-// undoRequest has no fields — POST /api/undo takes an empty JSON body. The
-// struct exists so mutation() still enforces a valid JSON body + Content-Type.
-type undoRequest struct{}
-
-func (undoRequest) build() (jj.CommandArgs, error) {
-	return jj.Undo(), nil
-}
-
 // opIdRe validates op-ids: hex, at least 12 chars (jj's short form).
 // Embedded in a jj arg, so charset restriction blocks flag injection.
 var opIdRe = regexp.MustCompile(`^[a-f0-9]{12,64}$`)

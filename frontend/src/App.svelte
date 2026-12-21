@@ -2000,16 +2000,16 @@
     return { kind: 'warning', text: `${successMsg} — ${firstWarn}`, details }
   }
 
-  async function runMutation(
-    fn: () => Promise<MutationResult>,
-    successMsg: string,
+  async function runMutation<R extends MutationResult>(
+    fn: () => Promise<R>,
+    successMsg: string | ((result: R) => string),
     opts?: { before?: () => void, after?: () => void, changedText?: string },
   ) {
     return withMutation(async () => {
       try {
         opts?.before?.()
         const result = await fn()
-        setMessage(mutationMessage(successMsg, result))
+        setMessage(mutationMessage(typeof successMsg === 'string' ? successMsg : successMsg(result), result))
         opts?.after?.()
         await logSync.refresh()
       } catch (e) { showChangedUnderneathError(e, { modeOpen: false, text: opts?.changedText }) }
@@ -2031,8 +2031,10 @@
   const handleEdit = (id: string) =>
     runMutation(() => api.edit(id, false, operandsExpect([id])), `Editing ${id.slice(0, 8)}`)
 
+  // The server refuses an undo that would reverse another workspace's
+  // operation or a snapshot of file edits (409, its message says which).
   const handleUndo = () =>
-    runMutation(() => api.undo(), 'Undo successful')
+    runMutation(() => api.undo(), r => r.undone ? `Undid: ${r.undone.split('\n')[0]}` : 'Undo successful')
 
   // One-click stale-WC recovery. `after` clears optimistically — server also
   // clears its flag, but its state event is a round trip away; without this the success toast auto-clears

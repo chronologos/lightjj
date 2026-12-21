@@ -559,19 +559,6 @@ func TestHandleSquash_InvalidDescriptionMode(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 }
 
-func TestHandleUndo(t *testing.T) {
-	runner := testutil.NewMockRunner(t)
-	runner.Expect(jj.Undo()).SetOutput([]byte(""))
-	defer runner.Verify()
-
-	srv := newTestServer(runner)
-	req := jsonPost("/api/undo", []byte("{}"))
-	w := httptest.NewRecorder()
-	srv.Mux.ServeHTTP(w, req)
-
-	assert.Equal(t, http.StatusOK, w.Code)
-}
-
 func TestHandleSnapshot(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
 	runner.Expect(jj.DebugSnapshot()).SetOutput([]byte(""))
@@ -984,6 +971,7 @@ func (c *ctxRecorder) RunForMutation(ctx context.Context, args []string, stdin s
 // jj mid-checkout, so mutations must not inherit that cancellation.
 func TestMutation_SurvivesClientDisconnect(t *testing.T) {
 	runner := &ctxRecorder{MockRunner: testutil.NewMockRunner(t)}
+	expectUndoChecks(runner.MockRunner)
 	runner.Expect(jj.Undo()).SetOutput([]byte(""))
 	defer runner.Verify()
 	srv := newTestServer(runner.MockRunner)
@@ -3766,11 +3754,6 @@ func TestHandleGetDescription_RunnerError(t *testing.T) {
 
 func TestHandleRemotes_RunnerError(t *testing.T) {
 	runnerErrorTest(t, "GET", "/api/remotes", jj.GitRemoteList(), "remote list failed", nil)
-}
-
-func TestHandleUndo_RunnerError(t *testing.T) {
-	body, _ := json.Marshal(struct{}{})
-	runnerErrorTest(t, "POST", "/api/undo", jj.Undo(), "undo failed", body)
 }
 
 func TestHandleOpLog_RunnerError(t *testing.T) {

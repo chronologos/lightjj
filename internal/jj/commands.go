@@ -680,6 +680,110 @@ func ParseOpLog(output string) []OpEntry {
 	return entries
 }
 
+// OpInfo is one operation as UndoTarget reads it.
+type OpInfo struct {
+	ID          string // full hex id
+	Description string
+	// Workspace is the bare name of the workspace the operation was made in,
+	// "" when it wasn't made from one.
+	Workspace string
+	// Snapshot: the operation only recorded files changed on disk.
+	Snapshot bool
+}
+
+// OpAt reads the newest operation, or with at the operation `at` (a full or
+// short hex id), as one OpInfo record (ParseOpInfo).
+func OpAt(at string) CommandArgs {
+	args := []string{"op", "log", "--no-graph", "--color", "never", "--ignore-working-copy", "--limit", "1"}
+	if at != "" {
+		args = append(args, "--at-op", at)
+	}
+	tmpl := `'{"id":' ++ json(self.id()) ++ ',"description":' ++ json(self.description()) ++ ',"workspace":' ++ json(self.workspace_name()) ++ ',"snapshot":' ++ json(self.snapshot()) ++ '}' ++ "\n"`
+	return append(args, "-T", tmpl)
+}
+
+// ParseOpInfo parses OpAt output; false when it holds no record with an id.
+func ParseOpInfo(output string) (OpInfo, bool) {
+	type opRecord struct {
+		ID          string `json:"id"`
+		Description string `json:"description"`
+		Workspace   string `json:"workspace"`
+		Snapshot    bool   `json:"snapshot"`
+	}
+	for rec := range decodeLines[opRecord](output) {
+		if rec.ID == "" {
+			continue
+		}
+		return OpInfo{ID: rec.ID, Description: rec.Description, Workspace: opWorkspaceName(rec.Workspace), Snapshot: rec.Snapshot}, true
+	}
+	return OpInfo{}, false
+}
+
+// opWorkspaceName turns the template's workspace_name() back into the name.
+// jj renders it as the name's revset symbol plus "@" (0.40 through 0.48): bare
+// when the name is a plain identifier, else a string literal — `"my ws"@` —
+// escaped by jj's escape_string (`\"`, `\\`, `\t`, `\r`, `\n`, `\0`, `\xHH`
+// for other ASCII control characters). An escape it doesn't know is kept as
+// written, so such a name can only fail to match, never match another.
+func opWorkspaceName(s string) string {
+	s = strings.TrimSuffix(s, "@")
+	if len(s) < 2 || s[0] != '"' || s[len(s)-1] != '"' {
+		return s
+	}
+	s = s[1 : len(s)-1]
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' || i+1 == len(s) {
+			b.WriteByte(s[i])
+			continue
+		}
+		i++
+		switch s[i] {
+		case '"', '\\':
+			b.WriteByte(s[i])
+		case 't':
+			b.WriteByte('\t')
+		case 'r':
+			b.WriteByte('\r')
+		case 'n':
+			b.WriteByte('\n')
+		case '0':
+			b.WriteByte(0)
+		case 'x':
+			if i+2 < len(s) {
+				if n, err := strconv.ParseUint(s[i+1:i+3], 16, 8); err == nil {
+					b.WriteByte(byte(n))
+					i += 2
+					continue
+				}
+			}
+			b.WriteString(`\x`)
+		default:
+			b.WriteByte('\\')
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
+// undoDescPrefix begins the description jj gives an undo: "undo: restore to
+// operation <full hex id>" (UNDO_OP_DESC_PREFIX in jj's cli/src/commands/undo.rs,
+// the same from 0.40 through 0.48). jj undo reads it back to grow its stack.
+const undoDescPrefix = "undo: restore to operation "
+
+// UndoStackTarget reports which operation `jj undo` undoes when the newest
+// operation has this description: for an undo, the operation it restored to
+// (so repeated undos walk back); for anything else, the newest one itself
+// (ok false). The id comes from an operation's description, so it is checked
+// to be hex before it can reach a command line.
+func UndoStackTarget(description string) (opId string, ok bool) {
+	id, found := strings.CutPrefix(description, undoDescPrefix)
+	if !found || id == "" || strings.Trim(id, "0123456789abcdef") != "" {
+		return "", false
+	}
+	return id, true
+}
+
 // ConfigGet returns args to read a single jj config key. Exits non-zero if
 // the key is unset — caller treats that as "not configured".
 func ConfigGet(key string) CommandArgs {

@@ -628,6 +628,66 @@ func TestParseOpLog(t *testing.T) {
 	assert.False(t, entries[1].IsCurrent)
 }
 
+func TestOpAt(t *testing.T) {
+	head := OpAt("")
+	assert.Equal(t, []string{"op", "log", "--no-graph", "--color", "never", "--ignore-working-copy", "--limit", "1", "-T"}, head[:len(head)-1])
+	at := OpAt("abc123")
+	assert.Equal(t, []string{"--at-op", "abc123"}, at[8:10])
+	tmpl := at[len(at)-1]
+	for _, f := range []string{`json(self.id())`, `json(self.description())`, `json(self.workspace_name())`, `json(self.snapshot())`} {
+		assert.Contains(t, tmpl, f)
+	}
+	assert.NotContains(t, tmpl, "json(self)")
+}
+
+func TestParseOpInfo(t *testing.T) {
+	op, ok := ParseOpInfo(`{"id":"abc","description":"snapshot working copy","workspace":"\"my \\\"ws\\\"\"@","snapshot":true}` + "\n")
+	require.True(t, ok)
+	assert.Equal(t, OpInfo{ID: "abc", Description: "snapshot working copy", Workspace: `my "ws"`, Snapshot: true}, op)
+
+	op, ok = ParseOpInfo(`{"id":"def","description":"add workspace 'two'","workspace":"","snapshot":false}`)
+	require.True(t, ok)
+	assert.Equal(t, "", op.Workspace)
+
+	_, ok = ParseOpInfo("")
+	assert.False(t, ok)
+	_, ok = ParseOpInfo(`{"description":"no id"}`)
+	assert.False(t, ok)
+}
+
+func TestOpWorkspaceName(t *testing.T) {
+	for in, want := range map[string]string{
+		"default@":          "default",
+		"feat-1.x@":         "feat-1.x",
+		`"my ws"@`:          "my ws",
+		`"x|y"@`:            "x|y",
+		`"a@b"@`:            "a@b",
+		`"q\"\\"@`:          `q"\`,
+		`"t\tr\rn\n0\0"@`:   "t\tr\rn\n0\x00",
+		`"us\x1f bel\x07"@`: "us\x1f bel\x07",
+		`"bad\q \xZZ \x1"@`: `bad\q \xZZ \x1`,
+		"":                  "",
+	} {
+		assert.Equal(t, want, opWorkspaceName(in), in)
+	}
+}
+
+func TestUndoStackTarget(t *testing.T) {
+	id, ok := UndoStackTarget("undo: restore to operation 07e8a59e2b5d0c0a")
+	assert.True(t, ok)
+	assert.Equal(t, "07e8a59e2b5d0c0a", id)
+	for _, desc := range []string{
+		"new empty commit",
+		"undo: restore to operation ",
+		"undo: restore to operation --at-op=x",
+		"undo: restore to operation ABC",
+		"redo: restore to operation 07e8a59e2b5d",
+	} {
+		_, ok := UndoStackTarget(desc)
+		assert.False(t, ok, desc)
+	}
+}
+
 func TestParseOpLog_Empty(t *testing.T) {
 	entries := ParseOpLog("")
 	assert.Empty(t, entries)
