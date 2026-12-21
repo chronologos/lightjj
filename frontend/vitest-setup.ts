@@ -1,4 +1,5 @@
 import '@testing-library/jest-dom/vitest'
+import { afterEach } from 'vitest'
 
 // jsdom doesn't implement scrollIntoView
 Element.prototype.scrollIntoView = () => {}
@@ -21,3 +22,22 @@ globalThis.ResizeObserver = class {
   unobserve() {}
   disconnect() {}
 } as unknown as typeof ResizeObserver
+
+// Svelte's runtime dev warnings (derived_inert, state_proxy_equality_mismatch, …)
+// each point at a real bug, but a passing test's console output is easy to miss
+// (vitest hides it in agent sessions), and two such bugs went unseen that way.
+// The test that raised one fails, naming it.
+const svelteWarnings: string[] = []
+const warn = console.warn.bind(console)
+console.warn = (...args: unknown[]) => {
+  const first = args[0]
+  if (typeof first === 'string' && first.includes('[svelte] ')) {
+    svelteWarnings.push(first.replace(/%c/g, '').split('\n')[0])
+  }
+  warn(...args)
+}
+afterEach(() => {
+  if (svelteWarnings.length === 0) return
+  const raised = svelteWarnings.splice(0)
+  throw new Error(`Svelte warned during this test (run with --silent=false for the text): ${raised.join(', ')}`)
+})

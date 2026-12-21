@@ -1046,7 +1046,29 @@ describe('App write targets', () => {
     await fireEvent.click(item)
     await waitFor(() => writes().length === 1)
     // Bound to the version the list showed as current, not whatever cmid is by now.
-    expect(writes()[0]).toMatchObject({ method: 'restoreFrom', args: ['kmidold', 'cmid', { cmid: 'kmid' }] })
+    // same_parents: a version from before a rebase is refused, not tree-copied.
+    expect(writes()[0]).toMatchObject({ method: 'restoreFrom', args: ['kmidold', 'cmid', { cmid: 'kmid' }, true] })
+  })
+
+  it('evolog restore of a version made on other parents: refused, says why', async () => {
+    // jj restore would copy its whole tree, undoing inside the change what the
+    // parents it was rebased onto brought.
+    const entry = (id: string) => ({ commit_id: id, time: '2026-01-01T00:00:00', operation: 'snapshot', predecessor_ids: ['p'], diff: '' })
+    setEvologHandler(() => Promise.resolve([entry('kmid'), entry('kmidold')]))
+    setMutationError('restoreFrom', new ApiError('version kmidold was made on other parents than cmid has now (it was rebased since), so restoring its whole tree would also undo what changed in them', 409, 'parents_changed'))
+    await mountApp()
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await press('5')
+    await waitFor(() => document.querySelectorAll('.evolog-entry').length === 2)
+    await fireEvent.contextMenu(document.querySelectorAll('.evolog-entry')[1])
+    const item = await vi.waitFor(() => {
+      const el = [...document.querySelectorAll('.ctx-item')].find(b => b.textContent?.includes('Restore this version'))
+      expect(el).toBeTruthy()
+      return el!
+    })
+    await fireEvent.click(item)
+    await waitFor(() => qs('.message-text')?.textContent?.startsWith('Not restored — version kmidold was made on other parents') === true)
   })
 
   it('evolog restore refused as changed: says so and reloads', async () => {
@@ -1092,7 +1114,7 @@ describe('App write targets', () => {
       return el!
     })
     await fireEvent.click(item)
-    expect(writes()[0]).toMatchObject({ method: 'restoreFrom', args: ['kwcold', 'cwc', { cwc: 'kwc' }] })
+    expect(writes()[0]).toMatchObject({ method: 'restoreFrom', args: ['kwcold', 'cwc', { cwc: 'kwc' }, true] })
     await waitFor(() => qs('.message-text')?.textContent?.includes('working copy changed') === true)
     expect(qs('.message-text')?.textContent).toBe('Not restored — the working copy changed since its history was listed. The list now shows it as it is: restore again. If it keeps changing, stop whatever is writing to it first.')
     await waitFor(() => calls.filter(c => c.method === 'log').length > logsBefore)

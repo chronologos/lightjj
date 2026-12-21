@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte'
   import type { LogEntry, EvologEntry } from './api'
   import { parseDiffContent } from './diff-parser'
   import DiffFileView from './DiffFileView.svelte'
@@ -28,6 +29,18 @@
     count: () => entries.length,
     initialIndex: -1,
     container: () => entryListEl,
+    onMove: i => { selectedCommitId = entries[i]?.commit_id },
+  })
+
+  // The selection is the version, not the row: a reload that lists a newer
+  // version on top (a snapshot of @, a restore) moves the row it sits on, and
+  // an index kept as is would show — and highlight — the version below it.
+  let selectedCommitId: string | undefined
+  $effect(() => {
+    const list = entries
+    untrack(() => {
+      if (selectedCommitId !== undefined) cursor.index = list.findIndex(e => e.commit_id === selectedCommitId)
+    })
   })
 
   // Diff arrives inline with each entry (rebase-safe inter_diff from the backend
