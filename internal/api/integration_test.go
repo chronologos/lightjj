@@ -2723,6 +2723,43 @@ func TestIntegrationSplit(t *testing.T) {
 	assert.NotContains(t, paths, "move.txt", "move.txt should be in the new revision")
 }
 
+// The revision that keeps the listed files keeps its change id, so it keeps its
+// description too, as jj's own editor pre-fills it; the split-off commit has
+// the original as well. `-m ""` left the revision that stayed with none.
+func TestIntegrationSplit_KeepsDescription(t *testing.T) {
+	for _, parallel := range []bool{false, true} {
+		t.Run(fmt.Sprintf("parallel=%v", parallel), func(t *testing.T) {
+			r, jjExec := jjTestRepo(t)
+			writeFile(t, r.RepoDir, "keep.txt", "keep me")
+			writeFile(t, r.RepoDir, "move.txt", "move me")
+			jjExec("describe", "--message=- feat: split me\n\nbody")
+
+			srv := NewServer(r, "")
+			rev := findRow(t, getLogRows(t, srv, ""), "- feat: split me")
+			w := apiPost(t, srv, "/api/split", map[string]any{
+				"revision":    rev.Commit.ChangeId,
+				"files":       []string{"keep.txt"},
+				"parallel":    parallel,
+				"description": "- feat: split me\n\nbody\n",
+			})
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+			out := jjExec("log", "--no-graph", "-r", "mutable()", "-T",
+				`change_id ++ "|" ++ json(description) ++ "|" ++ self.diff().files().map(|f| f.path()).join(",") ++ "\n"`)
+			byFiles := map[string][]string{}
+			for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+				p := strings.SplitN(line, "|", 3)
+				byFiles[p[2]] = p[:2]
+			}
+			require.Contains(t, byFiles, "keep.txt", out)
+			require.Contains(t, byFiles, "move.txt", out)
+			assert.True(t, strings.HasPrefix(byFiles["keep.txt"][0], rev.Commit.ChangeId), "the revision that stayed keeps the change id")
+			assert.Equal(t, `"- feat: split me\n\nbody\n"`, byFiles["keep.txt"][1])
+			assert.Equal(t, `"- feat: split me\n\nbody\n"`, byFiles["move.txt"][1])
+		})
+	}
+}
+
 func TestIntegrationSplit_Parallel(t *testing.T) {
 	r, jjExec := jjTestRepo(t)
 	t.Parallel()
