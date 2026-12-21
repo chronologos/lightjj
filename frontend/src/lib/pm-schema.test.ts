@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { DOMSerializer } from 'prosemirror-model'
+import { DOMSerializer, type Node } from 'prosemirror-model'
 import { parseMarkdown, serializeMarkdown, docSchema } from './pm-schema'
 
 const rt = (md: string) => serializeMarkdown(parseMarkdown(md))
@@ -39,6 +39,12 @@ describe('pm-schema XSS guards', () => {
     const frag = renderToDOM('<script>alert(1)</script>')
     expect(frag.querySelector('script')).toBeNull()
     expect(frag.querySelector('.pm-passthrough')?.textContent).toContain('<script>')
+  })
+
+  it('inline HTML renders as TEXT not HTML', () => {
+    const frag = renderToDOM('Text <img src=x onerror="alert(1)"> end')
+    expect(frag.querySelector('img')).toBeNull()
+    expect(frag.querySelector('.pm-raw-html')?.textContent).toBe('<img src=x onerror="alert(1)">')
   })
 
   it.each([
@@ -219,12 +225,22 @@ describe('pm-schema: a save keeps what the document says', () => {
     ['YAML front matter', '---\ntitle: Guide\ntags: [a, b]\n---\n\n# Guide\n\nBody *text*.\n'],
     ['YAML front matter closed by ...', '---\ntitle: x\n...\n\nBody\n'],
     ['empty front matter', '---\n---\n\nBody\n'],
-    ['TOML front matter', '+++\ntitle = "x_y *z*"\n+++\n\nBody\n'],
+    ['TOML front matter', '+++\ntitle = "x_y *z*"\ntags = ["a"]\n[params]\nk = 1\n+++\n\nBody\n'],
+    ['YAML front matter with a list and a comment', '---\ntitle: x\ntags:\n  - a\n  - b\n# comment\nempty:\n---\n\nBody\n'],
+    ['front matter whose opening line ends in a space', '--- \ntitle: x\n---\n\nBody\n'],
     ['front matter after a byte order mark', '\uFEFF---\ntitle: x\n---\n\nBody\n'],
     ['a footnote and its definition', 'Text with a note[^1].\n\n[^1]: The footnote.\n'],
     ['a named footnote', 'See[^my-note] here.\n\n[^my-note]: Body.\n'],
     ['a footnote whose text is one word (a link definition to marked)', 'A[^n].\n\n[^n]: Word.\n'],
     ['a footnote whose text is a URL', 'A[^n].\n\n[^n]: https://example.com\n'],
+    ['two footnotes side by side', 'Claim[^1][^2].\n\n[^1]: Smith, 2020.\n\n[^2]: Jones, 2021.\n'],
+    ['two footnotes side by side, the second a URL', 'Claim[^1][^2].\n\n[^1]: Smith, 2020.\n\n[^2]: https://example.com/paper\n'],
+    ['an ATX heading that starts like a list item', '## 1. Setup\n'],
+    ['table cells that look like block openers', '| # | Cache |\n| --- | --- |\n| - | x |\n'],
+    ['inline HTML with * and _ in it', 'Text <span title="_x*y">z</span> end.\n'],
+    ['inline HTML across a line break', 'Text <abbr title="Section\n2. Overview">S2</abbr> end.\n'],
+    ['an empty fenced code block', '```\n```\n'],
+    ['a fenced code block ending in a blank line', '```\na\n\n```\n'],
   ])('%s: byte for byte', (_, md) => {
     expect(rt(md)).toBe(md)
   })
@@ -238,6 +254,22 @@ describe('pm-schema: a save keeps what the document says', () => {
 
   it('front matter with no blank line after it only gains one', () => {
     expect(rt('---\ntitle: x\n---\n# H\n')).toBe('---\ntitle: x\n---\n\n# H\n')
+  })
+
+  // Read as front matter, the first swallowed a heading into a raw block; the
+  // second ended at the `---` inside the code block, which left its closing
+  // fence to open a block that ran to the end of the file and gained a fence.
+  it.each([
+    ['a rule, then a setext heading', '---\nIntro text\n---\n\nBody\n', ['horizontal_rule', 'heading', 'paragraph']],
+    ['a rule, then prose and a code block holding ---', '---\nIntro.\n\n```yaml\na: 1\n---\nb: 2\n```\n\nTail *text*.\n', ['horizontal_rule', 'paragraph', 'code_block', 'paragraph']],
+    ['YAML opened with --- and closed with +++', '---\ntitle: x\n+++\n\nBody\n', ['horizontal_rule', 'paragraph', 'paragraph']],
+  ])('%s is markdown, not front matter', (_, md, types) => {
+    const doc = parseMarkdown(md)
+    expect(doc.children.map((n) => n.type.name)).toEqual(types)
+    const once = rt(md)
+    expect(json(once)).toBe(json(md))
+    expect(rt(once)).toBe(once)
+    expect(once.split('```').length).toBe(md.split('```').length)
   })
 
   it('a rule followed by a blank line is still a rule', () => {
@@ -264,10 +296,38 @@ describe('pm-schema: a save keeps what the document says', () => {
     ['two lists with different markers', '- a\n- b\n\n* c\n* d\n'],
     ['two ordered lists', '1. a\n2. b\n\n1) c\n2) d\n'],
     ['three bullet lists', '- a\n\n* b\n\n- c\n'],
+    ['a footnote-like reference inside link text', '[see [^1]](u)\n\n[^1]: A note here.\n'],
+    ['an image alt with *', '![a*b](x.png)\n'],
+    ['an image alt with an escaped *', '![a\\*b](x.png)\n'],
+    ['an image alt with brackets', '![a [b] c](x.png)\n'],
+    ['an ATX heading ending in a backslash', '### a\\\nb\n'],
+    ['a setext heading ending in a backslash', 'a\\\n===\n'],
   ])('%s: reads back as the same document, and saving again changes nothing', (_, md) => {
     const once = rt(md)
     expect(json(once)).toBe(json(md))
     expect(rt(once)).toBe(once)
+  })
+
+  // A hard break in a heading: Shift+Enter in a paragraph, then `### `, or
+  // pasted. The ATX form wrote a backslash and a line break into the heading,
+  // so the rest became a paragraph; trailing breaks left `\\` behind.
+  it('a heading holding hard breaks reads back as one heading', () => {
+    const h = (level: number, ...content: Node[]) => docSchema.node('doc', null, [docSchema.node('heading', { level }, content)])
+    const br = () => docSchema.node('hard_break')
+    const t = (x: string) => docSchema.text(x)
+    const cases: [Node, Node][] = []
+    for (const level of [1, 2, 3, 6]) {
+      cases.push([h(level, t('a'), br(), t('b')), level <= 2 ? h(level, t('a'), br(), t('b')) : h(level, t('a b'))])
+      cases.push([h(level, t('a'), br(), t('- b')), level <= 2 ? h(level, t('a'), br(), t('- b')) : h(level, t('a - b'))])
+      cases.push([h(level, t('a'), br()), h(level, t('a'))])
+      cases.push([h(level, t('a'), br(), br()), h(level, t('a'))])
+    }
+    cases.push([h(3, br(), t('a')), h(3, t('a'))])
+    for (const [doc, want] of cases) {
+      const out = serializeMarkdown(doc)
+      expect(json(out), out).toBe(JSON.stringify(want.toJSON()))
+      expect(serializeMarkdown(parseMarkdown(out)), out).toBe(out)
+    }
   })
 
   it('a typed line that looks like a block opener stays text', () => {
