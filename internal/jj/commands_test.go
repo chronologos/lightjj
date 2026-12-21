@@ -160,7 +160,7 @@ func TestSquash_Message(t *testing.T) {
 
 func TestBookmarkSet(t *testing.T) {
 	got := BookmarkSet("abc", "main")
-	assert.Equal(t, []string{"bookmark", "set", "-r", "abc", `"main"`}, got)
+	assert.Equal(t, []string{"bookmark", "set", "-r", "abc", `"main"`, "--allow-backwards"}, got)
 }
 
 func TestBookmarkSetToRemote(t *testing.T) {
@@ -536,8 +536,10 @@ func TestBookmarkAdvance(t *testing.T) {
 }
 
 func TestBookmarkForget(t *testing.T) {
-	got := BookmarkForget("feature")
+	got := BookmarkForget("feature", false)
 	assert.Equal(t, []string{"bookmark", "forget", `exact:"feature"`}, got)
+	got = BookmarkForget("feature", true)
+	assert.Equal(t, []string{"bookmark", "forget", `exact:"feature"`, "--include-remotes"}, got)
 }
 
 func TestBookmarkDelete(t *testing.T) {

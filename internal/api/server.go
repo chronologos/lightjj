@@ -300,7 +300,7 @@ func (s *Server) routes() {
 		return jj.BookmarkMove(rev, name, "--allow-backwards")
 	}))
 	reg("POST /api/bookmark/advance", s.bookmarkRevMutation(jj.BookmarkAdvance))
-	reg("POST /api/bookmark/forget", s.bookmarkMutation(jj.BookmarkForget))
+	reg("POST /api/bookmark/forget", mutation(s, bookmarkForgetRequest.validate, bookmarkForgetRequest.build))
 	reg("POST /api/bookmark/track", s.bookmarkRemoteTargetMutation(jj.BookmarkTrack, false))
 	reg("POST /api/bookmark/untrack", s.bookmarkRemoteMutation(jj.BookmarkUntrack))
 	reg("POST /api/bookmark/set-to-remote", s.bookmarkRemoteTargetMutation(jj.BookmarkSetToRemote, true))
@@ -503,6 +503,12 @@ func (s *Server) trySnapshot(ctx context.Context) (ran bool, err error) {
 // mutationTimeout bounds a detached mutation (see mutationContext). Far above
 // any healthy checkout; it exists so a wedged subprocess can't leak forever.
 const mutationTimeout = 10 * time.Minute
+
+// ShutdownWait bounds how long shutdown waits for the writes still running
+// (TabManager.Drain): mutationTimeout, so it cuts off no detached mutation
+// before that mutation's own bound would. A stream whose client still watches
+// has no bound of its own, so this is the one it gets.
+const ShutdownWait = mutationTimeout
 
 // mutationContext detaches a working-copy-writing command from the HTTP request.
 // exec.CommandContext SIGKILLs on cancel, and r.Context() is cancelled by a page

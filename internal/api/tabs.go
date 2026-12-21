@@ -65,6 +65,10 @@ const RunHeader = "X-Lightjj-Run"
 // and follows its workspace, as for an id that 404s.
 const ErrCodeServerRestarted = "server_restarted"
 
+// ErrCodeShuttingDown refuses a write that arrives while lightjj waits for the
+// running ones before it exits (Drain): it didn't run.
+const ErrCodeShuttingDown = "shutting_down"
+
 // TabFactory constructs a Server for a new repo tab. Path is the resolved
 // workspace root (output of TabResolve); the factory need not re-resolve.
 type TabFactory func(path string) *Server
@@ -140,6 +144,15 @@ type TabManager struct {
 	totalSubs    int
 	shutdownOnce sync.Once
 
+	// Writes in flight: every request but a GET or HEAD that handleDispatch
+	// serves (a mutation, a push or fetch, a file save), each until its handler
+	// returns. Drain waits for them before the process exits; from then on a new
+	// one is refused (ErrCodeShuttingDown).
+	writesMu sync.Mutex
+	writes   map[*http.Request]struct{}
+	draining bool
+	drained  chan struct{} // made by Drain; closed once writes empties
+
 	// tabsRev numbers the state of GET /tabs. It rides on every tab's SSE `state`
 	// event, so a client learns about tabs it has no stream for. Seeded with the start
 	// time: a restarted server's revisions differ from the old one's.
@@ -191,6 +204,7 @@ func NewTabManager(newTab TabFactory, resolve TabResolve) *TabManager {
 	m := &TabManager{
 		Mux:        http.NewServeMux(),
 		tabs:       make(map[string]*Tab),
+		writes:     make(map[*http.Request]struct{}),
 		newTab:     newTab,
 		resolve:    resolve,
 		ShutdownCh: make(chan struct{}),
@@ -358,7 +372,89 @@ func (m *TabManager) handleDispatch(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		done, ok := m.beginWrite(r)
+		if !ok {
+			writeJSONErrorCode(w, http.StatusServiceUnavailable, ErrCodeShuttingDown,
+				"lightjj is shutting down, so this didn't run")
+			return
+		}
+		defer done()
+	}
 	t.handler.ServeHTTP(w, r)
+}
+
+// beginWrite counts r as a write in flight until done is called. It refuses
+// (ok false, nothing counted) once Drain has begun.
+func (m *TabManager) beginWrite(r *http.Request) (done func(), ok bool) {
+	m.writesMu.Lock()
+	defer m.writesMu.Unlock()
+	if m.draining {
+		return nil, false
+	}
+	m.writes[r] = struct{}{}
+	return func() {
+		m.writesMu.Lock()
+		defer m.writesMu.Unlock()
+		delete(m.writes, r)
+		if m.draining && len(m.writes) == 0 {
+			close(m.drained)
+		}
+	}, true
+}
+
+// runningWritesLocked names the writes in flight ("POST /api/git/push"),
+// sorted. Caller holds writesMu.
+func (m *TabManager) runningWritesLocked() []string {
+	out := make([]string, 0, len(m.writes))
+	for r := range m.writes {
+		out = append(out, r.Method+" "+r.URL.Path)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// Drain refuses new writes and waits, up to wait, for the running ones to end,
+// so that shutting down cuts off no jj command and drops no answer: a push or
+// fetch, a rebase, a file save. Exiting under them left jj running on,
+// orphaned, its answer lost to the page; a file saved over SSH, which the
+// remote truncates before it reads the content, kept only the part ssh had
+// sent. Reads aren't waited for. Returns the writes still running when the
+// wait ran out, none when all ended. Called once, by main's shutdown.
+func (m *TabManager) Drain(wait time.Duration) []string {
+	m.writesMu.Lock()
+	m.draining = true
+	m.drained = make(chan struct{})
+	running := m.runningWritesLocked()
+	drained := m.drained
+	m.writesMu.Unlock()
+	if len(running) == 0 {
+		return nil
+	}
+	log.Printf("shutting down: waiting up to %v for %s to finish (%s); signal again to exit now",
+		wait, countOf(len(running), "running request"), strings.Join(running, ", "))
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-drained:
+		log.Printf("shutting down: %s finished", countOf(len(running), "request"))
+		return nil
+	case <-t.C:
+		m.writesMu.Lock()
+		left := m.runningWritesLocked()
+		m.writesMu.Unlock()
+		log.Printf("shutting down: %s still running after %v, exiting without waiting further (%s)",
+			countOf(len(left), "request"), wait, strings.Join(left, ", "))
+		return left
+	}
+}
+
+// countOf is "1 request", "2 requests".
+func countOf(n int, noun string) string {
+	if n == 1 {
+		return "1 " + noun
+	}
+	return strconv.Itoa(n) + " " + noun + "s"
 }
 
 // sortedTabs returns all tabs in numeric ID order (= open order — IDs are

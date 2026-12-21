@@ -2265,6 +2265,36 @@ func TestIntegrationBookmarkMoveBackwards(t *testing.T) {
 		b.CommitId, commitA.Commit.CommitId)
 }
 
+// "Set bookmark here" on an existing bookmark moves it to the revision, as
+// the picker's "move → here" says, backwards and sideways included: jj ≤0.47
+// refused both without --allow-backwards ("Refusing to move bookmark
+// backwards or sideways"), while 0.48 moved it.
+func TestIntegrationBookmarkSetBackwardsAndSideways(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	writeFile(t, r.RepoDir, "a.txt", "a")
+	jjExec("describe", "-m", "commit A")
+	jjExec("new", "-m", "commit B")
+	jjExec("bookmark", "set", "movable", "-r", "@")
+	jjExec("new", "description(substring:\"commit A\")", "-m", "commit C")
+
+	srv := NewServer(r, "")
+	rows := getLogRows(t, srv, "revset=all()")
+	for _, target := range []string{"commit A", "commit C"} { // backwards, then sideways
+		row := findRow(t, rows, target)
+		w := apiPost(t, srv, "/api/bookmark/set", map[string]any{
+			"revision": row.Commit.ChangeId,
+			"name":     "movable",
+		})
+		require.Equal(t, http.StatusOK, w.Code, "%s: %s", target, w.Body.String())
+		b := findBookmark(t, getBookmarks(t, srv), "movable")
+		assert.True(t, strings.HasPrefix(row.Commit.CommitId, b.CommitId) ||
+			strings.HasPrefix(b.CommitId, row.Commit.CommitId),
+			"bookmark should point to %s (got %s, want %s)", target, b.CommitId, row.Commit.CommitId)
+	}
+}
+
 func TestIntegrationBookmarkForget(t *testing.T) {
 	r, jjExec := jjTestRepo(t)
 	t.Parallel()
@@ -2282,6 +2312,42 @@ func TestIntegrationBookmarkForget(t *testing.T) {
 
 	assert.False(t, hasBookmark(getBookmarks(t, srv), "forgettable"),
 		"bookmark should be forgotten")
+}
+
+// The Branches view's Forget on a row with no local bookmark: one only on a
+// remote (untracked), and one deleted locally whose deletion is not pushed
+// yet (tracked). A plain forget leaves the first as it was ("Nothing
+// changed.", exit 0) and only untracks the second; include_remotes forgets
+// both remote bookmarks.
+func TestIntegrationBookmarkForget_RemoteOnly(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+	src := t.TempDir()
+	for _, args := range [][]string{
+		{"init", "-q", "-b", "theirs"},
+		{"commit", "-q", "--allow-empty", "-m", "remote tip"},
+	} {
+		out, err := exec.Command("git", append([]string{"-C", src, "-c", "user.name=T", "-c", "user.email=t@t"}, args...)...).CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
+	jjExec("git", "remote", "add", "origin", src)
+	jjExec("git", "fetch")
+	jjExec("describe", "-m", "mine")
+	jjExec("bookmark", "create", "old", "-r", "@")
+	jjExec("git", "push", "--bookmark", "old")
+	jjExec("bookmark", "delete", "old")
+	srv := NewServer(r, "")
+	for _, name := range []string{"theirs", "old"} {
+		b := findBookmark(t, getBookmarks(t, srv), name)
+		require.Nil(t, b.Local, name)
+		require.Len(t, b.Remotes, 1, name)
+	}
+
+	for _, name := range []string{"theirs", "old"} {
+		w := apiPost(t, srv, "/api/bookmark/forget", bookmarkForgetRequest{Name: name, IncludeRemotes: true})
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.False(t, hasBookmark(getBookmarks(t, srv), name), "%s should be forgotten", name)
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -3798,6 +3864,101 @@ func TestIntegration_MergeResolveBase(t *testing.T) {
 		assert.Contains(t, resp(w)["error"], "stale")
 		assert.Contains(t, fileAt(r, r.merge), "<<<<<<<")
 	})
+}
+
+// merge-resolve's `side` against real jj: the request the diff panel and the
+// merge view send when the result is a whole side that is empty. jj
+// materializes a side that deleted the file and one that emptied it alike (no
+// lines), so the fix rests on jj's `:ours`/`:theirs` keeping each side as it is:
+// a deleted file deleted, an emptied one empty. Not at @ and at @, and in SSH
+// mode (no repo dir, no copy tool), where a written result would 501.
+func TestIntegration_MergeResolveSide(t *testing.T) {
+	ident := func(jjExec func(...string) string, rev string) jj.RevIdentity {
+		id, ok := jj.ParseIdentity(jjExec(jj.SnapshotIdentity(rev)...))
+		require.True(t, ok)
+		return id
+	}
+	type repo struct {
+		r      *runner.LocalRunner
+		jjExec func(...string) string
+		merge  string // change_id of the conflicted merge, @'s parent
+		top    string // change_id of @
+	}
+	// ours (side #1, the first parent) modifies d.txt and e.txt; theirs deletes
+	// d.txt and empties e.txt.
+	setup := func(t *testing.T) repo {
+		r, jjExec := jjTestRepo(t)
+		writeFile(t, r.RepoDir, "d.txt", "base\n")
+		writeFile(t, r.RepoDir, "e.txt", "base\n")
+		jjExec("commit", "-m", "base")
+		base := ident(jjExec, "@-").ChangeId
+		writeFile(t, r.RepoDir, "d.txt", "left\n")
+		writeFile(t, r.RepoDir, "e.txt", "left\n")
+		jjExec("commit", "-m", "left")
+		left := ident(jjExec, "@-").ChangeId
+		jjExec("new", base)
+		require.NoError(t, os.Remove(filepath.Join(r.RepoDir, "d.txt")))
+		writeFile(t, r.RepoDir, "e.txt", "")
+		jjExec("commit", "-m", "right")
+		jjExec("new", left, ident(jjExec, "@-").ChangeId, "-m", "merge")
+		jjExec("new")
+		writeFile(t, r.RepoDir, "top.txt", "x\n")
+		m := ident(jjExec, "@-")
+		conflicted := jjExec("resolve", "--list", "-r", m.CommitId)
+		require.Contains(t, conflicted, "d.txt")
+		require.Contains(t, conflicted, "e.txt")
+		return repo{r, jjExec, m.ChangeId, ident(jjExec, "@").ChangeId}
+	}
+	files := func(r repo, rev string) []string {
+		return strings.Fields(r.jjExec("file", "list", "-r", rev, "--ignore-working-copy"))
+	}
+	fileAt := func(r repo, rev, path string) string {
+		return r.jjExec("file", "show", "-r", rev, path, "--ignore-working-copy")
+	}
+	// As the UI sends it: the merge by change_id, bound to the commit it read.
+	resolve := func(t *testing.T, srv *Server, r repo, path, side string) {
+		t.Helper()
+		base := ident(r.jjExec, r.merge).CommitId
+		w := apiPost(t, srv, "/api/merge-resolve", mergeResolveRequest{Revision: r.merge, Path: path, Side: side, BaseCommitId: base})
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	}
+	for _, mode := range []struct {
+		name string
+		srv  func(r repo) *Server
+	}{
+		{"local", func(r repo) *Server { return NewServer(r.r, r.r.RepoDir) }},
+		{"ssh", func(r repo) *Server { return NewServer(r.r, "") }}, // no repo dir, no SelfBinary
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			t.Run("not at @: theirs deletes the file it deleted, @ stays", func(t *testing.T) {
+				r := setup(t)
+				resolve(t, mode.srv(r), r, "d.txt", "theirs")
+				assert.NotContains(t, files(r, r.merge), "d.txt")
+				assert.NotContains(t, r.jjExec("resolve", "--list", "-r", r.merge), "d.txt")
+				assert.Equal(t, r.top, ident(r.jjExec, "@").ChangeId)
+			})
+			t.Run("not at @: theirs leaves the file it emptied empty", func(t *testing.T) {
+				r := setup(t)
+				resolve(t, mode.srv(r), r, "e.txt", "theirs")
+				assert.Contains(t, files(r, r.merge), "e.txt")
+				assert.Equal(t, "", fileAt(r, r.merge, "e.txt"))
+			})
+			t.Run("not at @: ours keeps the modified file", func(t *testing.T) {
+				r := setup(t)
+				resolve(t, mode.srv(r), r, "d.txt", "ours")
+				assert.Equal(t, "left\n", fileAt(r, r.merge, "d.txt"))
+			})
+			t.Run("at @: theirs deletes the file from the commit and the disk", func(t *testing.T) {
+				r := setup(t)
+				r.jjExec("edit", r.merge)
+				resolve(t, mode.srv(r), r, "d.txt", "theirs")
+				assert.NotContains(t, files(r, "@"), "d.txt")
+				_, err := os.Stat(filepath.Join(r.r.RepoDir, "d.txt"))
+				assert.True(t, os.IsNotExist(err), "d.txt is gone from the working copy: %v", err)
+				assert.Equal(t, r.merge, ident(r.jjExec, "@").ChangeId)
+			})
+		})
+	}
 }
 
 // describe/commit base_commit_id against real jj: a description changed outside

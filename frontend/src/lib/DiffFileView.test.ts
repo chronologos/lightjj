@@ -130,7 +130,7 @@ describe('DiffFileView', () => {
 
     it('shows conflict indicator when conflict=true but markers are context lines', () => {
       // fileStats.conflict is per-FILE (backend conflicted_files.map). Markers
-      // unchanged from parent appear as context → findConflicts finds 0 → the
+      // unchanged from parent appear as context → findFileConflicts finds 0 → the
       // old gate (totalConflicts > 0) hid the indicator despite the file being
       // conflicted. Backend is the source of truth here, not the diff parser.
       const file = makeFile('other.go', [
@@ -144,6 +144,90 @@ describe('DiffFileView', () => {
       const indicator = container.querySelector('.conflict-indicator')
       expect(indicator).toBeInTheDocument()
       expect(indicator?.textContent).toContain('conflicted')
+    })
+  })
+
+  // `jj diff --git` output from jj 0.48 (ids shortened), for files real jj conflicted.
+  describe('conflict regions from real jj output', () => {
+    const lookalikeDiff = [
+      'diff --git a/f.txt b/f.txt',
+      'index 250590c16b..0000000000 100644',
+      '--- a/f.txt',
+      '+++ b/f.txt',
+      '@@ -1,5 +1,12 @@ line 1',
+      ' line 1',
+      '-left 2',
+      '+<<<<<<<<<<<<< conflict 1 of 1',
+      '+%%%%%%%%%%%%% diff from: tzukzloy 116cb046 "base" (parents of rebased revision)',
+      '+\\\\\\\\\\\\\\\\\\\\\\\\\\        to: qnmvpwrz aed27e66 "left" (rebase destination)',
+      '+-line 2',
+      '++left 2',
+      '++++++++++++++ ymxmlmnt a342d22d "right" (rebased revision)',
+      '+right 2',
+      '+>>>>>>>>>>>>> conflict 1 of 1 ends',
+      ' line 3',
+      ' line 4',
+      ' line 5',
+      '@@ -25,6 +32,6 @@ line 25',
+      ' line 25',
+      ' line 26',
+      ' line 27',
+      '-line 28',
+      '+<<<<<<<<< sample text',
+      ' line 29',
+      ' line 30',
+      '',
+    ].join('\n')
+
+    it('a lookalike added in a hunk of its own is drawn as text, not a second conflict', () => {
+      // jj escalated the markers to 13 for the 9-wide lookalike; the second
+      // hunk alone holds only the lookalike.
+      const [file] = parseDiffContent(lookalikeDiff)
+      expect(file.hunks).toHaveLength(2)
+      const { container } = render(DiffFileView, {
+        props: defaultProps({ file, fileStats: makeStats('f.txt', { conflict: true }) }),
+      })
+      expect(container.querySelector('.conflict-indicator')?.textContent).toContain('1 conflict')
+      expect(container.querySelector('.conflict-indicator')?.textContent).not.toContain('2 conflicts')
+      expect(container.querySelectorAll('.conflict-region-start')).toHaveLength(1)
+      const shown = [...container.querySelectorAll('.diff-line')].map(e => e.textContent ?? '')
+      expect(shown.some(t => t.includes('<<<<<<<<< sample text'))).toBe(true)
+    })
+
+    it('finds the conflict in a file with CRLF line endings', () => {
+      const crlfDiff = [
+        'diff --git a/f.txt b/f.txt',
+        'index da2a1adc11..0000000000 100644',
+        '--- a/f.txt',
+        '+++ b/f.txt',
+        '@@ -1,5 +1,12 @@ line 1',
+        ...[
+          ' line 1',
+          '-left 2',
+          '+<<<<<<< conflict 1 of 1',
+          '+%%%%%%% diff from: soqulvls 56304618 "base" (parents of rebased revision)',
+          '+\\\\\\\\\\\\\\        to: mtqoonnk 45b95c13 "left" (rebase destination)',
+          '+-line 2',
+          '++left 2',
+          '++++++++ klusvstn 98b25a01 "right" (rebased revision)',
+          '+right 2',
+          '+>>>>>>> conflict 1 of 1 ends',
+          ' line 3',
+          ' line 4',
+          ' line 5',
+        ].map(l => l + '\r'),
+        '',
+      ].join('\n')
+      const [file] = parseDiffContent(crlfDiff)
+      const { container } = render(DiffFileView, {
+        props: defaultProps({ file, fileStats: makeStats('f.txt', { conflict: true }) }),
+      })
+      expect(container.querySelector('.conflict-indicator')?.textContent).toContain('1 conflict')
+      expect(container.querySelectorAll('.conflict-boundary')).toHaveLength(2)
+      expect([...container.querySelectorAll('.conflict-side-tab')].map(e => e.textContent?.trim())).toEqual([
+        expect.stringContaining('left'),
+        expect.stringContaining('right'),
+      ])
     })
   })
 

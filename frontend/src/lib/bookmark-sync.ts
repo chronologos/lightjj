@@ -295,3 +295,11 @@ export function trackOptions(bm: Bookmark): TrackOption[] {
     remote: r.remote,
   }))
 }
+
+/** The forget for a Branches-view row. A bookmark with no local ref (only on a
+ *  remote, or deleted locally) also forgets its remote bookmarks: a plain
+ *  `jj bookmark forget` changes nothing there ("Nothing changed.") or only
+ *  untracks them, and the row stays. */
+export function forgetOp(bm: Bookmark): { action: 'forget'; bookmark: string; includeRemotes?: true } {
+  return bm.local ? { action: 'forget', bookmark: bm.name } : { action: 'forget', bookmark: bm.name, includeRemotes: true }
+}

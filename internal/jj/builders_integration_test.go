@@ -59,7 +59,7 @@ func TestBuilders_AcceptedByInstalledJJ(t *testing.T) {
 		"BookmarkMove":           {BookmarkMove("@", "b"), BookmarkMove(cmt, "b")},
 		"BookmarkAdvance":        {BookmarkAdvance("@", "b"), BookmarkAdvance(chg, "b")},
 		"BookmarkDelete":         {BookmarkDelete("b")},
-		"BookmarkForget":         {BookmarkForget("b")},
+		"BookmarkForget":         {BookmarkForget("b", false), BookmarkForget("b", true)},
 		"BookmarkTrack":          {BookmarkTrack("b", "origin")},
 		"BookmarkUntrack":        {BookmarkUntrack("b", "origin")},
 		"Squash":                 {Squash(one, "@-", []string{file}, true, true, "m"), Squash(one, "@-", nil, false, false, ""), Squash(one, "@-", nil, false, false, "- m"), Squash(ids, chg, nil, false, false, "m")},

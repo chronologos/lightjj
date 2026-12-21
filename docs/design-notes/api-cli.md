@@ -363,7 +363,9 @@ func doAPIRequest(addr, method, path string, body io.Reader, extraHeaders []stri
     `server_restarted`: lightjj restarted since the session file was read and
     refused before dispatch, so nothing ran, and running the command again
     reads the new session file
-  - `5` — HTTP 5xx (server error, maybe retry), or a streamed (`application/x-ndjson`)
+  - `5` — HTTP 5xx (server error, maybe retry; except 503 `shutting_down`:
+    lightjj is exiting once the writes already running finish, refused this
+    one before dispatch, and nothing ran — `TabManager.Drain`), or a streamed (`application/x-ndjson`)
     200 whose last frame is `{"done":true,"error":…}`: the command failed, as a
     plain mutation's 500 says. The CLI keeps that last line whole (`lastLine`):
     the frame repeats the end of the command's output (up to 1 MiB of it, the

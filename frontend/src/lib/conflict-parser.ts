@@ -34,13 +34,26 @@ export interface ConflictRegion {
   sides: ConflictSide[]
 }
 
-export function findConflicts(lines: DiffLine[]): ConflictRegion[] {
+/** The conflict regions of a diffed file, one array per hunk (indices into
+ *  that hunk's lines). jj's marker width is the file's, so it is taken over
+ *  every hunk, from the lines the file now holds (added and context; a removed
+ *  line is the old file's, whose markers may be longer): a hunk that only adds
+ *  a lookalike would otherwise read it as a conflict of its own. */
+export function findFileConflicts(hunks: readonly { lines: readonly DiffLine[] }[]): ConflictRegion[][] {
+  const markerLen = fileMarkerLen(hunks.flatMap(h => h.lines.filter(l => l.type === 'add' || l.type === 'context').map(l => l.content.slice(1))))
+  return hunks.map(h => regionsIn(h.lines, markerLen))
+}
+
+/** findFileConflicts for a file whose diff is the one hunk `lines`. */
+export function findConflicts(lines: readonly DiffLine[]): ConflictRegion[] {
+  return findFileConflicts([{ lines }])[0]
+}
+
+function regionsIn(lines: readonly DiffLine[], markerLen: number): ConflictRegion[] {
   const regions: ConflictRegion[] = []
   let current: ConflictRegion | null = null
   let currentSide: ConflictSide | null = null
-  // Width from every added line: the markers are all added (the conflicted file
-  // holds them), and a lookalike added outside a region is text.
-  const scanner = createConflictScanner(fileMarkerLen(lines.filter(l => l.type === 'add').map(l => l.content.slice(1))))
+  const scanner = createConflictScanner(markerLen)
 
   // Flush the in-progress region ending at `endIdx` (malformed restart / EOF).
   // Pushes the partial region so the UI at least shows something.

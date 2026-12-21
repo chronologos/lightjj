@@ -123,6 +123,21 @@ describe('DestinationInput', () => {
     expect(onsubmit).toHaveBeenCalledWith('exactly(bookmarks(exact:"feature"), 1)', 'feature')
   })
 
+  it('clicking a row picks that row, even while another is arrow-highlighted', async () => {
+    // The click writes `value` (re-ranking the list) — the pick must be the
+    // clicked row, not whatever then sits at the highlighted index: here the
+    // rebase used to land on `domain` (it fuzzy-matches `main`).
+    const onsubmit = vi.fn()
+    mockBookmarks.mockResolvedValue([makeBookmark('domain'), makeBookmark('main')])
+    const { container } = render(DestinationInput, { props: defaultProps({ onsubmit }) })
+    await waitFor(() => expect(suggestions(container).length).toBe(2))
+    expect(suggestions(container)[0].textContent).toContain('main')
+    await fireEvent.keyDown(input(container), { key: 'ArrowDown' })
+
+    await fireEvent.mouseDown(suggestions(container)[0])
+    expect(onsubmit).toHaveBeenCalledWith('exactly(bookmarks(exact:"main"), 1)', 'main')
+  })
+
   it('mouse hover is a separate dim highlight and never changes what Enter submits', async () => {
     // BookmarkPicker uses the PANEL hover pattern: delegated mousemove over
     // [data-idx] rows sets a JS-tracked .hovered (no :hover CSS rule), while
