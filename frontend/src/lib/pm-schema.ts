@@ -178,15 +178,6 @@ const marks: Record<string, MarkSpec> = {
     parseDOM: [{ tag: 'del' }, { tag: 's' }],
     toDOM: () => ['del', 0],
   },
-  // Inline HTML (`<span title="…">`, `<kbd>`, `<!-- … -->`), kept as the text
-  // it is so a save writes it back byte for byte: escaped like prose, a `_` or
-  // `*` in it grew a backslash on every save. Not inclusive, so text typed
-  // after a tag isn't raw too.
-  raw_html: {
-    inclusive: false,
-    parseDOM: [],
-    toDOM: () => ['span', { class: 'pm-raw-html' }, 0],
-  },
   link: {
     attrs: { href: { default: '' }, title: { default: null } },
     inclusive: false,
@@ -209,6 +200,19 @@ const marks: Record<string, MarkSpec> = {
       const safe = SAFE_LINK_SCHEME.test(href) ? href : '#'
       return ['a', { href: safe, title: m.attrs.title, rel: 'noopener noreferrer nofollow' }, 0]
     },
+  },
+  // Inline HTML (`<span title="…">`, `<kbd>`, `<!-- … -->`), kept as the text
+  // it is so a save writes it back byte for byte: escaped like prose, a `_` or
+  // `*` in it grew a backslash on every save. Not inclusive, so text typed
+  // after a tag isn't raw too. After link: marks sort in this order, and the
+  // serializer keeps a link open only across text whose marks begin alike, so
+  // raw first split `[<sup>1</sup>](u)` into three links. Parsed back from its
+  // own span, so a copy and paste inside the editor keeps it (rendered as
+  // text, never as HTML: the span holds the source).
+  raw_html: {
+    inclusive: false,
+    parseDOM: [{ tag: 'span.pm-raw-html' }],
+    toDOM: () => ['span', { class: 'pm-raw-html' }, 0],
   },
 }
 
@@ -377,23 +381,27 @@ function blockNodes(tokens: Token[]): Node[] {
 // markdown doesn't know. Lexed as markdown, `---` is a rule and the lines up to
 // the closing `---` a setext heading, which the serializer wrote back as
 // `## title: …`. Kept verbatim instead. A first line that is blank means a rule
-// followed by a paragraph, not front matter; so does any line that isn't
-// shaped like YAML or TOML (a key, a list item, a table header, an indented,
-// comment or blank line), so a page opening with a rule and prose stays
-// markdown, and the match can't run on to a `---` further down (a later rule,
-// a line in a code block). The closing line is the opening one's kind.
-const FRONT_MATTER = /^\uFEFF?(---|\+\+\+)[ \t]*\n(?![ \t]*\n)([\s\S]*?\n)?(---|\.\.\.|\+\+\+)[ \t]*(?:\n|$)/
-const YAML_LINE = /^(?:[ \t]|#|-(?:[ \t]|$)|[^\s:#][^:]*:(?:[ \t]|$)|$)/
-const TOML_LINE = /^(?:[ \t]|#|[[\]]|[\w"'.-]+[ \t]*=|$)/
+// followed by a paragraph, not front matter. The closing line is the opening
+// one's kind (a `---` inside a TOML string closes nothing). `+++` opens
+// nothing in markdown, so TOML needs no more; `---` is a rule, so YAML's first
+// line must be a key (`title:`, `og:image: x`), a comment or a list item, and
+// no fence may open at the start of a line before the closing `---`: a page
+// opening with a rule and prose stays markdown, and the match can't end at a
+// `---` inside a code block further down. (Only the first line: YAML's later
+// lines can be anything, a flow list's `]` or a quoted string's continuation
+// at the start of a line.)
+const TOML_FRONT_MATTER = /^\uFEFF?\+\+\+[ \t]*\n(?![ \t]*\n)(?:[\s\S]*?\n)?\+\+\+[ \t]*(?:\n|$)/
+const YAML_FRONT_MATTER = /^\uFEFF?---[ \t]*\n(?![ \t]*\n)([\s\S]*?\n)?(?:---|\.\.\.)[ \t]*(?:\n|$)/
+const YAML_FIRST = /^(?:#|-(?:[ \t]|$)|[^\s#].*?:(?:[ \t]|$))/
+const FENCE_LINE = /^(?:`{3,}|~{3,})/m
 
 function frontMatter(src: string): string | null {
-  const m = FRONT_MATTER.exec(src)
+  const toml = TOML_FRONT_MATTER.exec(src)
+  if (toml) return toml[0]
+  const m = YAML_FRONT_MATTER.exec(src)
   if (!m) return null
-  const [whole, open, body = '', close] = m
-  const toml = open === '+++'
-  if (toml !== (close === '+++')) return null
-  const line = toml ? TOML_LINE : YAML_LINE
-  return body.split('\n').slice(0, -1).every((l) => line.test(l)) ? whole : null
+  const [whole, body = ''] = m
+  return body === '' || (YAML_FIRST.test(body) && !FENCE_LINE.test(body)) ? whole : null
 }
 
 export function parseMarkdown(md: string): Node {
@@ -449,8 +457,9 @@ function fmtTitle(title: unknown): string {
 // footnote reference `[^1]` (markdown-render's, and GitHub's) is left as it is
 // outside a link: escaped, it is no longer one. Not before `(` or a `[` other
 // than another footnote's, which would make it a link. `~~` (GFM strike) only
-// when doubled. lineStarts false: the text is in a table cell, an ATX heading
-// or an image's alt, where no line can open a block.
+// when doubled. `<` only before what would make it a tag, a comment or an
+// autolink. lineStarts false: the text is in a table cell, an ATX heading or an
+// image's alt, where no line can open a block.
 const WORD = /[A-Za-z0-9]/
 const FOOTNOTE = /^\[\^[^\]\s]+\](?!\(|\[(?!\^))/
 function escapeInline(text: string, atLineStart: boolean, inLink = false, lineStarts = true): string {
@@ -466,6 +475,10 @@ function escapeInline(text: string, atLineStart: boolean, inLink = false, lineSt
       t += intraword ? '_' : '\\_'
     } else if (c === '~' && text[i + 1] === '~') {
       t += '\\~'
+    } else if (c === '<' && /[A-Za-z/!?]/.test(text[i + 1] ?? '')) {
+      // Text, not a tag: `\<rev>` (or a typed `<rev>`) written bare is an
+      // HTML tag to the next reader, which GitHub drops with its word.
+      t += '\\<'
     } else {
       t += c
     }
@@ -535,7 +548,10 @@ function serializeInline(parent: Node, lineStarts = true): string {
     out += verbatim ? text : escapeInline(text, out === '' || out.endsWith('\n'), inLink, lineStarts)
   })
   close(0)
-  return out
+  // Hard breaks ending a block (Shift+Enter last, with or without spaces after)
+  // break nothing: written, they leave a literal backslash, which the next save
+  // doubles, or a blank line that ends a setext heading early.
+  return out.replace(/(?:\\\n[ \t]*)+$/, '')
 }
 
 function prefixLines(text: string, first: string, rest: string): string {
@@ -552,14 +568,15 @@ function serializeBlock(node: Node, alt = false): string {
       return serializeInline(node)
     case 'heading': {
       const level = node.attrs.level as number
-      // Hard breaks ending a heading mean nothing, and leave a backslash.
-      const inline = (lineStarts: boolean) => serializeInline(node, lineStarts).replace(/(?:\\\n)+$/, '')
-      const flat = inline(false)
+      const flat = serializeInline(node, false)
       // A setext heading can span lines; an ATX one ends at its line, so the
       // rest would become a paragraph. Levels 1–2 keep setext form, whose
-      // lines are read as a paragraph's; deeper ones (only an edit puts a
-      // newline there) join the lines.
-      if (flat.includes('\n') && level <= 2) return inline(true) + '\n' + (level === 1 ? '===' : '---')
+      // lines are read as a paragraph's, unless a line is blank (it would end
+      // the heading); deeper ones (only an edit puts a newline there) join the
+      // lines.
+      if (flat.includes('\n') && level <= 2 && !/^[ \t]*$/m.test(flat)) {
+        return serializeInline(node) + '\n' + (level === 1 ? '===' : '---')
+      }
       // A trailing run of `#` after a space is the optional closing sequence
       // that a re-read strips from the text: escape it.
       return '#'.repeat(level) + ' ' + flat.replace(/\\?\n/g, ' ').replace(/^[ \t]+|[ \t]+$/g, '').replace(/(^|[ \t])(#+)$/, '$1\\$2')
@@ -585,8 +602,9 @@ function serializeBlock(node: Node, alt = false): string {
         const cells: string[] = []
         row.forEach((cell, _co, ci) => {
           // GFM cells can't contain `|` unescaped; serializeInline doesn't
-          // know it's in a table, so post-escape.
-          cells.push(serializeInline(cell, false).replace(/\|/g, '\\|'))
+          // know it's in a table, so post-escape. A row is one line: a hard
+          // break is written as `<br>` (it split the row in two).
+          cells.push(serializeInline(cell, false).replace(/\\\n/g, '<br>').replace(/\n/g, ' ').replace(/\|/g, '\\|'))
           if (ri === 0) align.push(cell.attrs.align)
         })
         rows.push(cells)

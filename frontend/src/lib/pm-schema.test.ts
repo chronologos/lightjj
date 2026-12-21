@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { DOMSerializer, type Node } from 'prosemirror-model'
+import { DOMParser, DOMSerializer, type Node } from 'prosemirror-model'
 import { parseMarkdown, serializeMarkdown, docSchema } from './pm-schema'
 
 const rt = (md: string) => serializeMarkdown(parseMarkdown(md))
@@ -241,6 +241,12 @@ describe('pm-schema: a save keeps what the document says', () => {
     ['inline HTML across a line break', 'Text <abbr title="Section\n2. Overview">S2</abbr> end.\n'],
     ['an empty fenced code block', '```\n```\n'],
     ['a fenced code block ending in a blank line', '```\na\n\n```\n'],
+    ['a link whose text is inline HTML', 'See note[<sup>1</sup>](#fn1).\n'],
+    ['a link holding a kbd tag', 'Press [<kbd>Ctrl</kbd>](#k) now.\n'],
+    ['an escaped tag in prose', 'Run jj edit \\<rev> to go back.\n'],
+    ['YAML front matter with a flow list closed at the line start', '---\ntags: [\n  "a",\n  "b"\n]\n---\n\nBody\n'],
+    ['YAML front matter whose first key holds a colon', '---\nog:image: /x.png\ntitle: x\n---\n\nBody\n'],
+    ['TOML front matter with a multi-line string', '+++\ndescription = """\nHow to use *this*\n- with [links](x)\n---\n"""\n"my key" = 1\n+++\n\nBody\n'],
   ])('%s: byte for byte', (_, md) => {
     expect(rt(md)).toBe(md)
   })
@@ -328,6 +334,49 @@ describe('pm-schema: a save keeps what the document says', () => {
       expect(json(out), out).toBe(JSON.stringify(want.toJSON()))
       expect(serializeMarkdown(parseMarkdown(out)), out).toBe(out)
     }
+  })
+
+  // Shift+Enter last in a paragraph or a table cell, or a break and then a
+  // space in a heading: written as a hard break, the first left a backslash
+  // that the next save doubled, the second split the row, the third ended a
+  // setext heading early.
+  it("a hard break where a line can't break reads back without it", () => {
+    const p = (...content: Node[]) => docSchema.node('paragraph', null, content)
+    const br = () => docSchema.node('hard_break')
+    const t = (x: string) => docSchema.text(x)
+    const doc = (...blocks: Node[]) => docSchema.node('doc', null, blocks)
+    const cell = (...content: Node[]) => docSchema.node('table_cell', { header: false, align: null }, content)
+    const head = (...content: Node[]) => docSchema.node('table_cell', { header: true, align: null }, content)
+    const table = docSchema.node('table', null, [
+      docSchema.node('table_row', null, [head(t('h'))]),
+      docSchema.node('table_row', null, [cell(t('a'), br(), t('b'))]),
+    ])
+    for (const d of [doc(p(t('a'), br())), doc(p(t('a'), br(), t('  '))), doc(docSchema.node('heading', { level: 1 }, [t('a'), br(), t(' ')])), doc(table)]) {
+      const out = serializeMarkdown(d)
+      expect(serializeMarkdown(parseMarkdown(out)), out).toBe(out)
+      expect(parseMarkdown(out).firstChild!.type.name, out).toBe(d.firstChild!.type.name)
+    }
+    expect(serializeMarkdown(doc(p(t('a'), br())))).toBe('a\n')
+    expect(serializeMarkdown(doc(table))).toBe('| h |\n| --- |\n| a<br>b |\n')
+  })
+
+  it('typed text that looks like a tag stays text', () => {
+    for (const text of ['use <rev> here', '<!-- not a comment', 'a <b>c</b> d', 'x < y']) {
+      const d = docSchema.node('doc', null, [docSchema.node('paragraph', null, [docSchema.text(text)])])
+      const out = serializeMarkdown(d)
+      expect(json(out), `${text} → ${out}`).toBe(JSON.stringify(d.toJSON()))
+    }
+  })
+
+  // ProseMirror's clipboard goes through the DOM: a copy and paste inside the
+  // editor must keep inline HTML as source, or it is escaped like prose.
+  it('inline HTML survives a copy and paste through the DOM', () => {
+    const md = 'Text <a href="/foo_/[1]" title="_x*y">z</a> end.\n'
+    const frag = DOMSerializer.fromSchema(docSchema).serializeFragment(parseMarkdown(md).content)
+    const host = document.createElement('div')
+    host.appendChild(frag)
+    const pasted = DOMParser.fromSchema(docSchema).parse(host)
+    expect(serializeMarkdown(pasted)).toBe(md)
   })
 
   it('a typed line that looks like a block opener stays text', () => {
