@@ -953,4 +953,3 @@ describe('withRenameSources', () => {
     expect(withRenameSources(['new.ts'], both)).toEqual(['new.ts'])
   })
 })
-
