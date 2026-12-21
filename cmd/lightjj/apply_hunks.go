@@ -47,10 +47,11 @@ func applyHunkSpec(specPath, leftDir, rightDir string) error {
 	// the new one's beneath it, listed in path order: `d` (a link) before
 	// `d/g.txt`. Left out whole, that is a revert of `d` and a delete of
 	// `d/g.txt`, and the revert can only put `d` back once the directory is
-	// empty. Run in the other order, a delete never needs anything a revert
-	// or write creates, and a revert or write never needs a path a delete
-	// removes (each names a different path, and a tree can't hold both a
-	// path and one beneath it).
+	// gone (a delete removes the directories it empties, `d/a` too for
+	// `d/a/b.txt`). Run in the other order, a delete never needs anything a
+	// revert or write creates, and a revert or write never needs a path a
+	// delete removes (each names a different path, a tree can't hold both a
+	// path and one beneath it, and both create the directories they need).
 	files := make([]hunkSpecFile, 0, len(spec.Files))
 	for _, f := range spec.Files {
 		if f.Action == "delete" {
@@ -140,6 +141,7 @@ func applyHunkSpec(specPath, leftDir, rightDir string) error {
 			if err := os.Remove(right); err != nil && !os.IsNotExist(err) {
 				return fmt.Errorf("delete %s: %w", f.Path, err)
 			}
+			pruneEmptyParents(rightDir, clean)
 
 		default:
 			return fmt.Errorf("unknown action %q for %s", f.Action, f.Path)
@@ -194,6 +196,24 @@ func parentsAreDirs(root, rel, name string) error {
 	return nil
 }
 
+// pruneEmptyParents removes the directories above rel that are left empty,
+// deepest first, stopping at the first that still holds something and never
+// removing root. A tree holds no empty directory, so jj reads $right the same
+// without them, and one left behind would keep the entry a directory replaced
+// from going back: a link or a file turned into `d/a/b.txt`, left out whole,
+// is a delete of `d/a/b.txt` and a revert of `d`, which os.Remove can't clear
+// while the empty `d/a` is still there. parentsAreDirs has checked that every
+// directory on the way is real, and os.Remove never removes one that holds
+// anything: a failure means the directory still holds something (any other
+// error shows at the revert that needs it gone).
+func pruneEmptyParents(root, rel string) {
+	for dir := filepath.Dir(rel); dir != "."; dir = filepath.Dir(dir) {
+		if os.Remove(filepath.Join(root, dir)) != nil {
+			return
+		}
+	}
+}
+
 // copyPreserve restores $left's entry at src into dst. A symlink is restored
 // AS a symlink: os.Open would follow it and commit the bytes of whatever it
 // points at, even a file outside the repo, as a regular file in its place.
@@ -220,8 +240,9 @@ func copyPreserve(src, dst string) error {
 	// The commit may have turned this file into a symlink: remove the link
 	// (not what it points at), so the file is created in its place rather
 	// than written through it. Or into a directory, which the deletes before
-	// this emptied (applyHunkSpec runs them first): os.Remove refuses one that
-	// still holds anything, so a selection that keeps a file beneath it fails.
+	// this emptied and removed (applyHunkSpec runs them first, and they prune
+	// the directories they empty), so os.Remove only finds one still here when
+	// it holds a file the selection keeps, and refuses it.
 	if fi, err := os.Lstat(dst); err == nil && (fi.Mode()&os.ModeSymlink != 0 || fi.IsDir()) {
 		if err := os.Remove(dst); err != nil {
 			return err
