@@ -355,3 +355,22 @@ func TestParsers_BookmarkDeletedAndMoved(t *testing.T) {
 		assert.Equal(t, "origin", bms[0].Remotes[0].Remote)
 	})
 }
+
+// An operation's workspace comes back as the name jj stores, whatever the name
+// holds: jj renders it as a quoted, escaped symbol (`"my ws"@`), and undo's
+// check compares it with this tab's own name (internal/api/undo.go).
+func TestParsers_OpWorkspaceName(t *testing.T) {
+	_, run := hostileJJ(t)
+	for i, name := range []string{"plain", "my ws", `q"\`, "x|y@z", "tab\there", "nl\nname", "us\x1fname", "日本"} {
+		ws := filepath.Join(t.TempDir(), "ws")
+		run("workspace", "add", "--name", name, ws)
+		require.NoError(t, os.WriteFile(filepath.Join(ws, "f.txt"), []byte{byte('a' + i)}, 0o644))
+		jjIn(t, ws)("util", "snapshot")
+
+		op, ok := jj.ParseOpInfo(run(jj.OpAt("")...))
+		require.True(t, ok, name)
+		assert.Equal(t, name, op.Workspace)
+		assert.True(t, op.Snapshot, name)
+		assert.Len(t, op.ID, 128, "a full id: what --at-op and undo's description take")
+	}
+}

@@ -1,5 +1,5 @@
 import { ApiError } from './api-error'
-import { getActiveBase, setActiveBase, requestBase } from './tab-scope'
+import { getActiveBase, setActiveBase, requestBase, requestRun, adoptRun as adoptTabRun, _resetRuns } from './tab-scope'
 import { revsetQuote } from './remote-visibility'
 
 // API client for lightjj backend
@@ -240,6 +240,23 @@ function tabsMayHaveChanged() {
   for (const cb of tabsChangedCallbacks) cb()
 }
 
+// A request this page sent was refused because lightjj restarted (409
+// server_restarted, see RUN_HEADER). Fired only for actions the user took — not
+// reads, not background writes like the focus heartbeat — so AppShell can say
+// "what you just did didn't run" when the follow that comes next remounts the
+// App, taking the App's own error message with it.
+const restartRefusedCallbacks = new Set<() => void>()
+function notifyRestartRefused() {
+  for (const cb of restartRefusedCallbacks) cb()
+}
+
+/** An action the user took didn't run because lightjj restarted (its error also
+ *  reaches the caller). The tab list check follows. */
+export function onRestartRefused(callback: () => void): () => void {
+  restartRefusedCallbacks.add(callback)
+  return () => { restartRefusedCallbacks.delete(callback) }
+}
+
 function notifyTabsRev(rev: number | undefined) {
   if (rev === undefined || rev === lastTabsRev) return
   lastTabsRev = rev
@@ -396,8 +413,28 @@ function tabScoped(url: string): string {
   return url.startsWith('/api/') ? requestBase() + url : url
 }
 
+// The server's run token (tabs.go RunHeader). GET /tabs carries it; every request
+// sends back the token of the tab list the page holds (tab-scope.ts requestRun),
+// and the server refuses another run's with 409 server_restarted.
+const RUN_HEADER = 'X-Lightjj-Run'
+
+export interface TabList {
+  tabs: TabInfo[]
+  /** The server run the list is from; null from a server without run tokens. */
+  run: string | null
+}
+
 // Tab-management calls hit /tabs (no basePath — they're host-level).
-export const listTabs = () => request<TabInfo[]>('/tabs')
+export async function listTabs(): Promise<TabList> {
+  let run: string | null = null
+  const tabs = await request<TabInfo[]>('/tabs', undefined, { onResponse: res => { run = res.headers.get(RUN_HEADER) } })
+  return { tabs, run }
+}
+
+/** The tab list the page now acts on (AppShell's applyTabs): from here on every
+ *  request carries its run's token. whereById: each tab's tabWhere (tab-groups.ts). */
+export const adoptRun = (run: string | null, whereById: ReadonlyMap<string, string>) =>
+  adoptTabRun(run, whereById)
 export const openTab = (path: string) =>
   request<TabInfo>('/tabs', {
     method: 'POST',
@@ -557,7 +594,8 @@ export function wireAutoRefresh(): () => void {
   const onVisible = () => {
     if (document.visibilityState !== 'visible' || snapshotInFlight) return
     snapshotInFlight = true
-    api.snapshot()
+    // Background: a refusal after a restart is no news to the user.
+    post<MutationResult>('/api/snapshot', {}, undefined, { background: true })
       .then(() => notifyStaleWC(false))
       .catch((e) => {
         // WC lock contention expected; next tick catches up. But stale-WC is
@@ -584,8 +622,33 @@ export function wireAutoRefresh(): () => void {
   }
 }
 
-async function request<T>(url: string, init?: RequestInit): Promise<T> {
+interface RequestOpts {
+  /** Not something the user did (the focus heartbeat, the focus snapshot): a
+   *  refusal after a restart is no news to them. */
+  background?: boolean
+  onResponse?: (res: Response) => void
+}
+
+/** Adds the run token (RUN_HEADER) to a request's headers. Reads tab-scope's
+ *  requestRun, so call it synchronously, beside tabScoped. */
+function withRun(init: RequestInit | undefined): RequestInit | undefined {
+  const run = requestRun()
+  if (run === null) return init
+  return { ...init, headers: { ...(init?.headers as Record<string, string> | undefined), [RUN_HEADER]: run } }
+}
+
+/** lightjj restarted since this page loaded its tab list: the request didn't run.
+ *  Asks for the tab list (the page follows its workspace) and tells AppShell when
+ *  it was something the user did. */
+function restartRefused(code: string | undefined, isRead: boolean, opts?: RequestOpts): void {
+  if (code !== 'server_restarted') return
+  if (!isRead && !opts?.background) notifyRestartRefused()
+  tabsMayHaveChanged()
+}
+
+async function request<T>(url: string, init?: RequestInit, opts?: RequestOpts): Promise<T> {
   const full = tabScoped(url)
+  init = withRun(init)
   // All non-streaming requests get a timeout. Streaming (gitPush/gitFetch)
   // bypasses this function entirely so "push can take minutes" is handled
   // structurally, not by special-casing POST here. DELETE counts as a
@@ -604,11 +667,13 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     const res = await fetch(full, signal ? { ...init, signal } : init)
     if (timeoutId !== undefined) clearTimeout(timeoutId) // disarm after headers arrive
     if (fromActiveTab(full)) trackOpId(res)
+    opts?.onResponse?.(res)
     if (!res.ok) {
       if (res.status === 404 && full.startsWith('/tab/')) tabsMayHaveChanged()
       // Parse error body defensively — non-JSON bodies (Go panic, proxy error)
       // should surface the HTTP status, not a JSON parse error.
       const data = await res.json().catch(() => null) as { error?: string; code?: string } | null
+      if (res.status === 409) restartRefused(data?.code, isRead, opts)
       throw new ApiError(data?.error || `HTTP ${res.status}: ${res.statusText}`, res.status, data?.code)
     }
     // DELETE handlers may return 200 with empty body (e.g., /api/annotations).
@@ -639,7 +704,7 @@ export interface FileWriteGuard { expectChangeId?: string; expectCommitId?: stri
  *  snapshots, checks, and 409s (code revision_changed) before mutating. */
 export type Expect = Record<string, string>
 
-function post<T>(url: string, body: unknown, expect?: Expect): Promise<T> {
+function post<T>(url: string, body: unknown, expect?: Expect, opts?: RequestOpts): Promise<T> {
   const pairs = Object.entries(expect ?? {}).map(([rev, commitId]) => `${rev}=${commitId}`)
   return request<T>(url, {
     method: 'POST',
@@ -648,7 +713,7 @@ function post<T>(url: string, body: unknown, expect?: Expect): Promise<T> {
       ...(pairs.length > 0 ? { 'X-JJ-Expect': pairs.join(',') } : {}),
     },
     body: JSON.stringify(body),
-  })
+  }, opts)
 }
 
 /** Consumes an NDJSON stream from streamMutation: `{"line":...}` progress
@@ -661,15 +726,16 @@ async function streamPost(
   onLine: (line: string) => void,
 ): Promise<MutationResult> {
   const full = tabScoped(url)
-  const res = await fetch(full, {
+  const res = await fetch(full, withRun({
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
-  })
+  }))
   if (!res.ok) {
     // Pre-stream rejection (400 validation) — still JSON, not NDJSON.
-    const data = await res.json().catch(() => null) as { error?: string } | null
-    throw new Error(data?.error || `HTTP ${res.status}`)
+    const data = await res.json().catch(() => null) as { error?: string; code?: string } | null
+    if (res.status === 409) restartRefused(data?.code, false)
+    throw new ApiError(data?.error || `HTTP ${res.status}`, res.status, data?.code)
   }
   if (!res.body) throw new Error('no response body')
 
@@ -1448,7 +1514,8 @@ export const api = {
       description_mode: opts?.descriptionMode,
     }, opts?.expect),
 
-  undo: () => post<MutationResult>('/api/undo', {}),
+  // undone: the description of the operation undone (handleUndo, undo.go).
+  undo: () => post<MutationResult & { undone?: string }>('/api/undo', {}),
 
   opUndo: (id: string) => post<MutationResult>('/api/op/undo', { id }),
 
@@ -1551,7 +1618,7 @@ export const api = {
   // Focus heartbeat — best-effort telemetry for agent steering. Fire-and-forget;
   // a failed POST is invisible to the user (the agent just sees stale focus).
   setFocus: async (state: Partial<FocusState>): Promise<void> => {
-    try { await post<void>('/api/focus', state) } catch { /* best-effort */ }
+    try { await post<void>('/api/focus', state, undefined, { background: true }) } catch { /* best-effort */ }
   },
 
   getFocus: () =>
@@ -1568,7 +1635,7 @@ export const api = {
     request<RecentActionsState>('/api/state/recent-actions'),
 
   saveRecentActions: (data: RecentActionsState) =>
-    post<void>('/api/state/recent-actions', data),
+    post<void>('/api/state/recent-actions', data, undefined, { background: true }),
 }
 
 // Test-only exports for cache inspection/reset
@@ -1584,4 +1651,5 @@ export const _testInternals = {
   get pending() { return pending },
   get basePath() { return getActiveBase() },
   set basePath(v: string) { setActiveBase(v) },
+  resetRuns: _resetRuns,
 }
