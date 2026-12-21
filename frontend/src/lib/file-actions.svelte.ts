@@ -17,6 +17,9 @@
 //   - previewGen barrier: bumped once per bulk clear / identity change to
 //     invalidate ALL in-flight per-file preview fetches. Deliberately NOT a
 //     createLoader (no single `.value` — it guards per-key Map writes).
+//   - gone (deps.isGone): the panel was destroyed while an action was out.
+//     stillOn() is false from then on, so no follow-up step runs, and an
+//     outcome goes to deps.leftBehind instead of the banner (report()).
 //   - mutation lock (deps.getMutationLock): jj mutations route through App's
 //     withMutation when present; an `undefined` result means blocked → bail.
 //     The `&& lock` on the bail checks is load-bearing: without a lock
@@ -30,6 +33,7 @@ import { bindTab } from './tab-scope'
 import { notUtf8Message, withEol } from './eol'
 import { reconstructSides, type MergeSides } from './conflict-extract'
 import { resolveConflictFile } from './conflict-resolve'
+import type { Message } from './MessageBar.svelte'
 
 /** App's withMutation shape (DiffPanel's onjjmutation prop). Returns undefined
  *  when blocked by another in-flight mutation. */
@@ -77,6 +81,14 @@ export interface FileActionsDeps {
    *  the move to another revision clears, would never be seen. Live prop,
    *  read through a closure; undefined (test mounts): the banner shows it. */
   getOnRevisionChanged?: () => ((e: unknown) => void) | undefined
+  /** The panel was destroyed (a tab switch, a view change) while an action it
+   *  started was out: its banner and its target went with it. From then on
+   *  the action runs no further step, and reports through `leftBehind`.
+   *  Undefined (test mounts): never. */
+  isGone?: () => boolean
+  /** Where an action reports once isGone(): DiffPanel's onleftbehind (App's
+   *  setMessage). */
+  leftBehind?: (m: Message) => void
 }
 
 export interface FileActions {
@@ -174,18 +186,31 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
    *  real change_id can be a write precondition. */
   const realChangeId = (t: { changeId: string; commitId: string }) => t.changeId === t.commitId ? undefined : t.changeId
 
+  /** An action's outcome: the banner, or once the panel is gone, its host. */
+  function report(text: string, kind: Message['kind'] = 'error'): void {
+    if (deps.isGone?.()) deps.leftBehind?.({ kind, text })
+    else editError = text
+  }
+
+  /** A failure's prefix ("Discard"), naming the file once the panel that showed
+   *  which one is gone. */
+  const what = (prefix: string, path: string) => deps.isGone?.() ? `${prefix} ${path}` : prefix
+
   /** The banner text for a failed action, or the app-level report when the
-   *  target itself changed underneath (deps.onRevisionChanged). */
-  function failed(prefix: string, e: unknown): void {
+   *  target itself changed underneath (deps.onRevisionChanged). `also`: a fact the failure doesn't undo, said after it, or alone when App reports the failure. */
+  function failed(prefix: string, e: unknown, also = ''): void {
     const onRevisionChanged = deps.getOnRevisionChanged?.()
     if (apiErrorCode(e) === 'revision_changed' && onRevisionChanged) {
       onRevisionChanged(e)
+      if (also) report(also)
       return
     }
-    editError = `${prefix} failed: ${e instanceof Error ? e.message : String(e)}`
+    report(`${prefix} failed: ${e instanceof Error ? e.message : String(e)}` + (also && ` ${also}`))
   }
 
   function stillOn(revId: string): boolean {
+    // Gone: the target is dead with the panel, and nothing after an await is ours to do.
+    if (deps.isGone?.()) return false
     const t = deps.getDiffTarget()
     return t?.kind === 'single' && t.changeId === revId
   }
@@ -277,7 +302,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
       // keeps the deferred auto pass from refreshing a second time.
       await deps.getOnFileSaved()?.()
     } catch (e) {
-      failed('Discard', e)
+      failed(what('Discard', path), e)
     } finally {
       editBusy.delete(path)
     }
@@ -330,12 +355,17 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
           ? await lock(() => api.edit(revId, false, expect))
           : await api.edit(revId, false, expect)
         if (result === undefined && lock) return undefined
+        // @ moved, and the editor it was moved for went with the panel.
+        if (deps.isGone?.()) {
+          report(`Working copy moved to ${revId.slice(0, 8)} to edit ${path}, but its editor closed before it opened.`, 'warning')
+          return undefined
+        }
       }
       // Post-await identity guard — j/k navigation is possible during await.
       if (!stillOn(revId)) return undefined
       return { content: resp.content, readAt: commitId, changeId: realChangeId(target), copy: target.divergent ? commitId : undefined }
     } catch (e) {
-      failed(errorPrefix, e)
+      failed(what(errorPrefix, path), e)
       return undefined
     } finally {
       editBusy.delete(path)
@@ -409,24 +439,26 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
         if (outcome.reason === 'error') {
           const e = outcome.error
           const msg = e instanceof Error ? e.message : String(e)
-          if (apiErrorCode(e) === 'content_changed') {
+          // The SSH fallback's `jj edit` may have run BEFORE the failure —
+          // the working copy moved even though the write failed. Say so too,
+          // so the user isn't left with a silently relocated @.
+          const moved = outcome.movedWorkingCopy
+            ? `Working copy was moved to ${revId.slice(0, 8)} (remote mode); the file there is still conflicted.` : ''
+          if (deps.isGone?.()) {
+            // The panel and its result are gone: no "save again" to offer.
+            failed(what(errorPrefix, path), e, moved)
+          } else if (apiErrorCode(e) === 'content_changed') {
             // Resolved or edited outside since the conflict was read.
-            editError = `Not saved — ${msg}.` + (onChanged ? ' Save again to overwrite it (the other version stays in jj evolog).' : '')
+            report(`Not saved — ${msg}.` + (onChanged ? ' Save again to overwrite it (the other version stays in jj evolog).' : '') + (moved && ` ${moved}`))
             onChanged?.()
           } else if (onChanged && apiErrorCode(e) === 'revision_changed') {
             // The 3-pane merge holds the user's result (onChanged = saveMerge),
             // so the diff is held on this revision and its banner stays: say
             // here that no Save can land, rather than hand off to App, whose
             // reload would only report the edits as kept.
-            editError = `Not saved — ${msg}. Saving again would be refused: copy your result, then close the merge and open the file again.`
+            report(`Not saved — ${msg}. Saving again would be refused: copy your result, then close the merge and open the file again.` + (moved && ` ${moved}`))
           } else {
-            failed(errorPrefix, e)
-          }
-          // The SSH fallback's `jj edit` may have run BEFORE the failure —
-          // the working copy moved even though the write failed. Append the
-          // fact so the user isn't left with a silently relocated @.
-          if (outcome.movedWorkingCopy) {
-            editError += ` Working copy was moved to ${revId.slice(0, 8)} (remote mode); the file there is still conflicted.`
+            failed(errorPrefix, e, moved)
           }
         }
         return false
@@ -435,14 +467,14 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
         // Surface via the existing banner — never silently move @. Survives
         // the post-resolve refresh: the target's change_id is unchanged, so
         // the reset effect takes its sameChange (soft) branch.
-        editError = `Resolved ${path}; working copy moved to ${revId.slice(0, 8)} (remote mode).`
+        report(`Resolved ${path}; working copy moved to ${revId.slice(0, 8)} (remote mode).`, 'warning')
       }
       // Post-await identity guard: nav during the resolve → the write already
       // happened, but don't run post-steps (reload) for the wrong revision.
       if (!stillOn(revId)) return false
       return true
     } catch (e) {
-      editError = `${errorPrefix} failed: ${e instanceof Error ? e.message : String(e)}`
+      report(`${errorPrefix} failed: ${e instanceof Error ? e.message : String(e)}`)
       return false
     } finally {
       editBusy.delete(path)
@@ -598,16 +630,19 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
       await deps.getOnFileSaved()?.()
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
+      // Gone: the editor went with the panel, its text with it, so there is no
+      // "save again" or "your text is still here" to say.
+      if (deps.isGone?.()) return report(`Save ${path} failed: ${msg}`)
       switch (apiErrorCode(e)) {
         case 'content_changed':
           if (base) base.overwrite = true
-          editError = `Not saved — ${msg}. Save again to overwrite it (the other version stays in jj evolog).`
+          report(`Not saved — ${msg}. Save again to overwrite it (the other version stays in jj evolog).`)
           break
         case 'wc_moved':
-          editError = `Not saved — ${msg}. Your text is still here; jj edit back to it to save.`
+          report(`Not saved — ${msg}. Your text is still here; jj edit back to it to save.`)
           break
         default:
-          editError = `Save failed: ${msg}`
+          report(`Save failed: ${msg}`)
       }
     } finally {
       editBusy.delete(path)

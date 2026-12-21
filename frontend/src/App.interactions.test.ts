@@ -3516,3 +3516,64 @@ describe('Git modal: push current change', () => {
     expect(pushes()).toEqual([])
   })
 })
+
+// Update all workspaces sends one update-stale per workspace, one after another
+// (seconds each over SSH). A tab switch meanwhile moves the active tab: every
+// one of them still goes to the tab it was started in, not to the new one.
+describe('App Update all workspaces across a tab change', () => {
+  it('sends every update-stale to the tab it started in', async () => {
+    setFixtures({ workspaces: { current: 'default', workspaces: [
+      { name: 'default', change_id: 'cwc', commit_id: 'kwc', path: '/r' },
+      { name: 'ws2', change_id: 'c2', commit_id: 'k2', path: '/r-ws2' },
+    ] } })
+    let land!: () => void
+    setApiHandler('workspaceUpdateStale', () => new Promise(r => { land = () => r({ output: '' }) }))
+    await mountApp()
+    await fireEvent.keyDown(document.body, { key: 'k', metaKey: true })
+    await waitFor(() => qs('.palette-input') !== null)
+    const input = qs('.palette-input') as HTMLInputElement
+    input.value = 'Update all workspaces'
+    await fireEvent.input(input)
+    await waitFor(() => qs('.palette-item')?.textContent?.includes('Update all workspaces') === true)
+    await fireEvent.keyDown(input, { key: 'Enter' })
+    await waitFor(() => land !== undefined)
+    setActiveBase('/tab/1')
+    try {
+      land()
+      await waitFor(() => calls.some(c => c.method === 'updateStaleWorkspace'))
+    } finally {
+      setActiveBase('/tab/0')
+    }
+    expect(calls.find(c => c.method === 'updateStaleWorkspace')).toMatchObject({ args: ['ws2'], base: '/tab/0' })
+  })
+})
+
+// Hunk review with a partly accepted file reads the parent's version of it,
+// then splits: a tab switch during the read must not send the split to the tab
+// opened meanwhile.
+describe('App hunk review across a tab change', () => {
+  it('sends the split to the tab it started in', async () => {
+    const f = defaultFixtures()
+    setFixtures({
+      diffs: { ...f.diffs, kwc: 'diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n@@ -10,1 +10,1 @@\n-c\n+d\n' },
+      files: { ...f.files, kwc: [mkFileChange({ path: 'x.ts' })] },
+    })
+    let land!: () => void
+    const left = ['a', '2', '3', '4', '5', '6', '7', '8', '9', 'c', ''].join('\n')
+    setApiHandler('fileShow', () => new Promise(r => { land = () => r({ content: left }) }))
+    await mountApp()
+    await waitFor(() => qs('.diff-file') !== null)
+    await press('v')
+    await press(' ') // reject the first hunk: x.ts is now partly accepted
+    await press('Enter')
+    await waitFor(() => land !== undefined)
+    setActiveBase('/tab/1')
+    try {
+      land()
+      await waitFor(() => calls.some(c => c.method === 'splitHunks'))
+    } finally {
+      setActiveBase('/tab/0')
+    }
+    expect(calls.find(c => c.method === 'splitHunks')?.base).toBe('/tab/0')
+  })
+})

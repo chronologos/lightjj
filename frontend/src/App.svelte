@@ -36,7 +36,7 @@
 
   let {
     tabBar, onOpenTab, initialState, initialWsName,
-    tabs = [], onSwitchTab, onOpenWorkspaceMenu, onSshMode,
+    tabs = [], onSwitchTab, onOpenWorkspaceMenu, onSshMode, onLeftBehind,
   }: {
     tabBar?: Snippet
     onOpenTab?: (path: string) => void
@@ -54,6 +54,11 @@
     onOpenWorkspaceMenu?: () => void
     /** Report session SSH mode up to AppShell (gates its Add-workspace item). */
     onSshMode?: (ssh: boolean) => void
+    /** Where this App's messages go once it is destroyed: an operation it started
+     *  can land after a tab switch remounted App ({#key} in AppShell), and its
+     *  outcome would otherwise be set in a bar nobody sees. Read once, at mount:
+     *  AppShell's callback names the tab this App was mounted on. */
+    onLeftBehind?: (m: Message) => void
   } = $props()
 
   /** Whether an inline mode (rebase/squash/split/megamerge) is active. Read by
@@ -194,10 +199,26 @@
   let welcomeFeatures: TutorialFeature[] = $state([])
   let welcomeTitle: string = $state('')
 
+  // Set in onDestroy. An App is destroyed by a tab switch (AppShell's {#key}
+  // remount) while operations it started may still be out; when one lands, its
+  // follow-up code runs on. From then on api.* addresses the new tab and every
+  // $derived here is dead, so that code ends at the gates that read this: its
+  // message goes to the shell (setMessage), and it starts no request or
+  // selection (op-sync's refresh, selectRevision, prefetchNeighbour, and the
+  // steps after an await that check it).
+  let destroyed = false
+  const leftBehind = untrack(() => onLeftBehind)
+
   // --- Message helpers (defined early — loaders need showError) ---
   // Single message at a time; next mutation clears via withMutation.
   // Success auto-clears after 3s unless expanded (user is reading details).
   function setMessage(m: Message | null) {
+    // Gone: this bar went with the App. The outcome goes to the shell's, minus an
+    // action button, whose handler is this dead App's. A clear has nothing to clear.
+    if (destroyed) {
+      if (m) leftBehind?.({ kind: m.kind, text: m.text, details: m.details })
+      return
+    }
     clearTimeout(messageClearTimer)
     message = m
     messageExpanded = false
@@ -221,6 +242,10 @@
     setMessage(msg)
   }
   const dismissMessage = () => setMessage(null)
+  /** A read's failure (the loaders'): once this App is gone, nobody is looking
+   *  at what it read (a closed tab's reads fail as it goes), so it isn't news
+   *  for the shell. An operation's outcome goes through showError/setMessage. */
+  const showReadError = (e: unknown) => { if (!destroyed) showError(e) }
 
   // --- Data loaders ---
   // Each loader owns its value, loading flag, and race-condition-safe generation
@@ -231,13 +256,12 @@
   // render moved, not what moved while the request was out.
   const log = createLoader(async (revset: string | undefined, landed: { focus: Element | null }) => {
     try { return await api.log(revset) } finally { landed.focus = document.activeElement }
-  }, [] as LogEntry[], showError)
+  }, [] as LogEntry[], showReadError)
   // The displayed diff/files/description live in revision-navigator.svelte.ts.
-  const nav = createRevisionNavigator({ onError: showError, onSettled: prefetchNeighbour })
+  const nav = createRevisionNavigator({ onError: showReadError, onSettled: prefetchNeighbour })
   // True while loadLog left the diff on a revision that is no longer in the graph
   // because its editors hold unsaved text; released when the last one closes.
   let heldByEdits = false
-  let destroyed = false
   const unsaved = createUnsaved({ onRelease: () => {
     if (!heldByEdits || unsaved.any('selection')) return
     heldByEdits = false
@@ -263,7 +287,7 @@
   // against what's LOADED, never the cursor (which is ahead during the fetch).
   const evolog = createLoader(
     async (id: string) => ({ id, entries: await api.evolog(id) }),
-    { id: '', entries: [] as EvologEntry[] }, showError)
+    { id: '', entries: [] as EvologEntry[] }, showReadError)
   const bookmarksPanel = createLoader(() => api.bookmarks(), [] as Bookmark[])
 
   // config.remoteVisibility is keyed by repo_path so tab A's toggles don't
@@ -589,8 +613,11 @@
   }
 
   /** A save refused because @ is no longer the change the document was read
-   *  from: the text stays in the editor (FileEditor's wording). */
-  const docMovedMessage = (path: string, changeId: string, divergent: boolean) => divergent
+   *  from: the text stays in the editor (FileEditor's wording) — unless a tab
+   *  switch took the App, and the document with it, while the save was out. */
+  const docMovedMessage = (path: string, changeId: string, divergent: boolean) => destroyed
+    ? `Not saved — the working copy is no longer ${changeId}, the change ${path} was opened in.`
+    : divergent
     // jj refuses `jj edit <change id>` for a divergent change: name no command.
     // The server also refuses when another copy came from the version read
     // (expect.go inLineage), with @ still on this copy: reopening rebinds.
@@ -603,10 +630,13 @@
     const changeId = docSession.boundChangeId
     const divergent = docSession.boundDivergent
     const result = await withMutation(() => docSession!.commitBack()).catch(showError)
-    if (result === 'stale') docStale = true
+    // Refused because the file changed on disk: the banner that offers Reload
+    // and Overwrite went with the App if a tab switch took it meanwhile.
+    if (result === 'stale' && destroyed) setMessage({ kind: 'error', text: `Not saved — ${path} changed on disk since it was opened.` })
+    else if (result === 'stale') docStale = true
     else if (result === 'moved') setMessage({ kind: 'error', text: docMovedMessage(path, changeId, divergent) })
     else if (result === 'ok') {
-      setMessage({ kind: 'success', text: `Saved ${docFilePath}` })
+      setMessage({ kind: 'success', text: `Saved ${path}` })
       // Explicit reload (DiffPanel.onfilesaved precedent) — withMutation doesn't
       // call loadLog, and waiting for the SSE round-trip leaves the diff stale
       // for the moment the user Escapes back to log.
@@ -647,14 +677,15 @@
     // Lazy import keeps prosemirror (~31KB gzip) out of the main bundle —
     // doc-session pulls pm-schema → prosemirror-{model,state}.
     const { createDocSession } = await import('./lib/doc-session.svelte')
-    if (activeView !== 'doc' || docFilePath !== path) return
+    // destroyed: its session would bind the tab opened meanwhile.
+    if (destroyed || activeView !== 'doc' || docFilePath !== path) return
     docEditable = false
     docStale = false
     docAgentPopover = false
     docFocusedComment = null
     docCommentDraft = null
     docSession = createDocSession(path, () => workingCopyEntry?.commit)
-    void docSession.import_().catch(e => setMessage(errorMessage(e)))
+    void docSession.import_().catch(showReadError)
   }
 
   /** Every view change goes through here: asks, then tears down what it leaves. */
@@ -757,7 +788,8 @@
    *  mode) asks this first, so a refused second submit leaves things as they were. */
   function refuseWhileMutating(): boolean {
     if (!mutating) return false
-    setMessage({ kind: 'warning', text: 'Operation in progress — wait for it to finish' })
+    // Gone: nothing ran, and the shell has nothing to say about it.
+    if (!destroyed) setMessage({ kind: 'warning', text: 'Operation in progress — wait for it to finish' })
     return true
   }
 
@@ -1220,6 +1252,7 @@
   async function loadInfo() {
     try {
       const { hostname, repo_path, ssh_mode, default_remote, log_revset, jj_version, jj_too_old, min_jj_version, watchman_snapshot_trigger } = await api.info()
+      if (destroyed) return // its notices are about the tab the user left; the new App reads its own
       pageTitle = formatTitle(hostname, repo_path)
       sshMode = ssh_mode
       onSshMode?.(ssh_mode) // session-wide; AppShell gates its Add-workspace item
@@ -1305,6 +1338,9 @@
       // refresh() resolves only after the new list is applied — openWorkspaceTab
       // reads workspaceList right after this await.
       await workspacesSync.refresh()
+      // A tab switch took this App away meanwhile: the user picked another tab,
+      // so say it was added rather than open it over theirs (the list is dead too).
+      if (destroyed) return setMessage({ kind: 'success', text: `Added workspace '${name}'` })
       openWorkspaceTab(name)
     } catch (e) {
       showChangedUnderneathError(e, { modeOpen: false })
@@ -1635,6 +1671,9 @@
 
   /** False = not selected (no such row, or the user kept their unsaved edits). */
   function selectRevision(index: number): boolean {
+    // An operation that lands after a tab switch still selects (a slide selects
+    // what it moved): nothing here is shown, and its loads would go to the new tab.
+    if (destroyed) return false
     const entry = revisions[index]
     // Callers bounds-check (navKey, '@', jumpToBookmark, RevisionGraph rows),
     // so a missing entry only means an empty list — leave selection unchanged.
@@ -1693,12 +1732,15 @@
   // rapid uncached j/k, prefetches for skipped-past revisions waste bandwidth and
   // contend with the main load.
   function prefetchNeighbour(commitId: string): void {
+    // A diff that lands after a tab switch still settles here.
+    if (destroyed) return
     if (hasChecked() || revisions[selectedIndex]?.commit.commit_id !== commitId) return
     const next = revisions[selectedIndex + navDirection]
     if (next) prefetchRevision(next.commit.commit_id)
   }
 
   function selectByChangeId(changeId: string): boolean {
+    if (destroyed) return false // as selectRevision, before reading the dead list
     const idx = revisions.findIndex(r => effectiveId(r.commit) === changeId)
     return idx >= 0 && selectRevision(idx)
   }
@@ -1708,6 +1750,7 @@
    *  ids the UI itself produced. Returns the matched row (callers stamp its
    *  effectiveId, not the ref) or null. */
   function selectByRef(ref: string): LogEntry | null {
+    if (destroyed) return null // as selectRevision, before reading the dead list
     const idx = findRevisionIndexByRef(revisions, ref)
     if (idx < 0) return null
     selectRevision(idx)
@@ -2105,14 +2148,18 @@
   // signal (no passive staleness detection). Workspaces predating jj's
   // workspace_store index (no path) are skipped and named.
   function updateAllStaleWorkspaces() {
-    const { targets, skipped } = planRecoverAll(workspaceList, currentWorkspace)
+    const current = currentWorkspace
+    const { targets, skipped } = planRecoverAll(workspaceList, current)
     if (targets.length === 0) return
+    // One request per workspace, each seconds long over SSH: all of them go to
+    // this tab, whichever the user switches to meanwhile.
+    const tabApi = bindTab(api)
     return withMutation(async () => {
       let ran = 0
       const failed: string[] = []
       for (const ws of targets) {
         try {
-          await (ws.name === currentWorkspace ? api.workspaceUpdateStale() : api.updateStaleWorkspace(ws.name))
+          await (ws.name === current ? tabApi.workspaceUpdateStale() : tabApi.updateStaleWorkspace(ws.name))
           ran++
         } catch { failed.push(ws.name) }
       }
@@ -2285,7 +2332,9 @@
     if (apiErrorCode(e) !== 'content_changed' || descEdit?.targetId !== targetId) return false
     descEdit.baseCommitId = undefined
     const msg = e instanceof Error ? e.message : String(e)
-    setMessage({ kind: 'warning', text: `${notDone} — ${msg}. Your text is still here; save again to overwrite it (the other version stays in jj evolog).` })
+    // Gone (a tab switch): the editor and its text went with the App.
+    setMessage({ kind: 'warning', text: destroyed ? `${notDone} — ${msg}.`
+      : `${notDone} — ${msg}. Your text is still here; save again to overwrite it (the other version stays in jj evolog).` })
     return true
   }
 
@@ -2342,8 +2391,8 @@
       return
     }
     const prefill = await fetchPrefillDescription(row)
-    // j/k during fetch → bail.
-    if (!selectedRevision || effectiveId(selectedRevision.commit) !== targetId) return
+    // j/k during fetch → bail. A tab switch too: the editor it would focus is the new App's.
+    if (destroyed || !selectedRevision || effectiveId(selectedRevision.commit) !== targetId) return
     if (descEdit && descEdit.targetId !== targetId && descEditDirty()) {
       setMessage({ kind: 'warning', text: `Discarded unsaved description draft for ${descEdit.targetId.slice(0, 8)}`, details: descEdit.draft })
     }
@@ -3103,12 +3152,15 @@
     }
     if (!mayLeaveFrozenMode()) return
 
+    // Reads, then the split: a tab switch during the reads must not send the
+    // split to the tab opened meanwhile.
+    const tabApi = bindTab(api)
     return withMutation(async () => {
       try {
         const lefts = new Map<string, string>()
         await Promise.all(plan.partials
           .filter(p => !p.leftIsEmpty)
-          .map(p => api.fileShow(parentId, p.leftPath)
+          .map(p => tabApi.fileShow(parentId, p.leftPath)
             .then(r => {
               if (r.lossy) throw new Error(notUtf8Message(p.leftPath))
               lefts.set(p.leftPath, r.content)
@@ -3122,7 +3174,7 @@
         // description; the second keeps the original. `-m ""` would wipe the
         // accepted commit's description → user loses their message on the
         // half that matters. Pass what we already have loaded.
-        const result = await api.splitHunks(revision, spec, sourceDesc, splitExpect)
+        const result = await tabApi.splitHunks(revision, spec, sourceDesc, splitExpect)
         cancelInlineModes()
         setMessage(mutationMessage(`Reviewed ${revision.slice(0, 8)} (${accepted}/${total} hunks)`, result))
         clearChecks()
@@ -3756,7 +3808,8 @@
   // Function, not inline expression: the post-await re-gates below would
   // otherwise inherit TS's pre-await narrowing of `activeView` and fail to
   // type-check ("no overlap"). A call reads the live value with its full type.
-  const navigateBlocked = () => inlineMode || mutating || anyModalOpen || !!descEditVisible || unsaved.any('view') || activeView === 'merge' || activeView === 'doc'
+  // destroyed: the re-gates after an await stop a navigate a tab switch overtook.
+  const navigateBlocked = () => destroyed || inlineMode || mutating || anyModalOpen || !!descEditVisible || unsaved.any('view') || activeView === 'merge' || activeView === 'doc'
   $effect(() => onNavigate(async (p: NavigatePayload) => {
     if (navigateBlocked()) {
       setMessage({ kind: 'warning', text: 'Agent navigate ignored — finish or Esc what you have open' })
@@ -4444,6 +4497,7 @@
             onfilesaved={async () => { await logSync.refresh() }}
             onjjmutation={withMutation}
             onrevisionchanged={(e) => showChangedUnderneathError(e, { modeOpen: false })}
+            onleftbehind={setMessage}
             oncontextmenu={showContextMenu}
             onopenfile={editorConfigured ? handleOpenFile : undefined}
             onfilehistory={openFileHistory}

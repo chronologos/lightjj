@@ -25,8 +25,7 @@
     message: Message
     expanded?: boolean
     onDismiss: () => void
-    /** Omit to hide the expand affordance entirely (e.g. shell errors never
-     *  have details, so AppShell passes only onDismiss). */
+    /** Omit to hide the expand affordance entirely. */
     onExpandToggle?: () => void
   }
   let { message, expanded = false, onDismiss, onExpandToggle }: Props = $props()

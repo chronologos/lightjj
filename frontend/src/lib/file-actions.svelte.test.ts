@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { createFileActions, type FileActionsDeps, type JJMutationLock } from './file-actions.svelte'
 import { ApiError } from './api-error'
+import type { Message } from './MessageBar.svelte'
 import { api, type DiffTarget } from './api'
 
 // Mock api before importing — the factory captures api.* at module eval time.
@@ -903,5 +904,68 @@ describe('a divergent target is bound to its commit_id', () => {
     const fa = createFileActions(deps)
     await fa.discardFile('a.go')
     expect(fa.editError).toBe('Discard failed: changed since you opened it')
+  })
+})
+
+// The panel destroyed while an action was out (a tab switch remounts App, and
+// DiffPanel with it): its banner went with it, and its target is a dead prop.
+describe('an action that lands after the panel is gone', () => {
+  let gone = false
+  const left: Message[] = []
+  const goneDeps: FileActionsDeps = { ...deps, isGone: () => gone, leftBehind: m => left.push(m) }
+  beforeEach(() => { gone = false; left.length = 0 })
+
+  it('a failed save reports through leftBehind, naming the file', async () => {
+    const d = deferred<{ output: string }>()
+    mockApi.fileWrite.mockReturnValueOnce(d.p)
+    const fa = createFileActions(goneDeps)
+    const saving = fa.saveFile('a.ts', 'text')
+    gone = true
+    d.reject(new ApiError('wc moved', 409, 'wc_moved'))
+    await saving
+    // No "your text is still here": the editor went with the panel.
+    expect(left).toEqual([{ kind: 'error', text: 'Save a.ts failed: wc moved' }])
+    expect(fa.editError).toBe('')
+  })
+
+  it('a save that lands runs no step for the dead target', async () => {
+    const d = deferred<{ output: string }>()
+    mockApi.fileWrite.mockReturnValueOnce(d.p)
+    onFileSaved = vi.fn()
+    const read = vi.fn(() => liveTarget)
+    const fa = createFileActions({ ...goneDeps, getDiffTarget: read })
+    const saving = fa.saveFile('a.ts', 'text')
+    gone = true
+    const reads = read.mock.calls.length
+    d.resolve({ output: '' })
+    await saving
+    expect(read).toHaveBeenCalledTimes(reads)
+    expect(onFileSaved).not.toHaveBeenCalled()
+    expect(left).toEqual([])
+  })
+
+  // Edit on a revision other than @ moves @ there first, for the editor it opens.
+  it('says @ moved when the editor it was moved for is gone', async () => {
+    const d = deferred<{ output: string }>()
+    mockApi.edit.mockReturnValueOnce(d.p)
+    const fa = createFileActions(goneDeps)
+    const editing = fa.startEdit('a.ts')
+    await flush()
+    gone = true
+    d.resolve({ output: '' })
+    await editing
+    expect(left).toEqual([{ kind: 'warning', text: 'Working copy moved to ch-A to edit a.ts, but its editor closed before it opened.' }])
+    expect(fa.editingFiles.size).toBe(0)
+  })
+
+  it('a failed discard reports through leftBehind', async () => {
+    const d = deferred<{ output: string }>()
+    mockApi.restore.mockReturnValueOnce(d.p)
+    const fa = createFileActions(goneDeps)
+    const discarding = fa.discardFile('a.ts')
+    gone = true
+    d.reject(new Error('boom'))
+    await discarding
+    expect(left).toEqual([{ kind: 'error', text: 'Discard a.ts failed: boom' }])
   })
 })
