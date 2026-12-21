@@ -2723,7 +2723,7 @@ func TestHandleWorkspaces_RunnerError(t *testing.T) {
 func TestHandleSplit(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
 	expectVisible(runner, "abc")
-	runner.Expect(jj.Split("abc", []string{"src/main.go", "README.md"}, false)).SetOutput([]byte(""))
+	runner.Expect(jj.Split("abc", []string{"src/main.go", "README.md"}, false, "")).SetOutput([]byte(""))
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -2738,11 +2738,11 @@ func TestHandleSplit(t *testing.T) {
 func TestHandleSplit_Parallel(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
 	expectVisible(runner, "abc")
-	runner.Expect(jj.Split("abc", []string{"src/main.go"}, true)).SetOutput([]byte(""))
+	runner.Expect(jj.Split("abc", []string{"src/main.go"}, true, "feat: x")).SetOutput([]byte(""))
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
-	body, _ := json.Marshal(splitRequest{Revision: "abc", Files: []string{"src/main.go"}, Parallel: true})
+	body, _ := json.Marshal(splitRequest{Revision: "abc", Files: []string{"src/main.go"}, Parallel: true, Description: "feat: x"})
 	req := jsonPost("/api/split", body)
 	w := httptest.NewRecorder()
 	srv.Mux.ServeHTTP(w, req)
@@ -2753,7 +2753,7 @@ func TestHandleSplit_Parallel(t *testing.T) {
 func TestHandleSplit_RunnerError(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
 	expectVisible(runner, "abc")
-	runner.Expect(jj.Split("abc", []string{"file.go"}, false)).SetError(errors.New("split failed"))
+	runner.Expect(jj.Split("abc", []string{"file.go"}, false, "")).SetError(errors.New("split failed"))
 	defer runner.Verify()
 
 	srv := newTestServer(runner)

@@ -39,7 +39,7 @@ func TestBuilders_AcceptedByInstalledJJ(t *testing.T) {
 		"New":                    {New(one), New(ids)},
 		"CommitWorkingCopy":      {CommitWorkingCopy("m"), CommitWorkingCopy("- m")},
 		"Edit":                   {Edit("@", true), Edit(chg, false)},
-		"Split":                  {Split("@", []string{file}, true), Split(cmt, []string{file}, false)},
+		"Split":                  {Split("@", []string{file}, true, "m"), Split("@", []string{file}, false, "- m"), Split(cmt, []string{file}, false, "")},
 		"SplitWithTool":          {SplitWithTool("@", os.DevNull, "m"), SplitWithTool("@", os.DevNull, "- m"), SplitWithTool(chg, os.DevNull, "m")},
 		"SetDescription":         {describe, describeId},
 		"GetDescription":         {GetDescription("@"), GetDescription(cmt)},

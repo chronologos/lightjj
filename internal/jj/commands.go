@@ -148,15 +148,20 @@ func Edit(changeId string, ignoreImmutable bool) CommandArgs {
 	return args
 }
 
-func Split(revision string, files []string, parallel bool) CommandArgs {
+// Split splits revision by files: the files given stay in it, the rest move to
+// a new commit (its child, or with parallel its sibling). With files,
+// `--message=` suppresses jj's description editor and sets the FIRST commit's
+// description: the one that keeps the change id and the files given. The
+// second keeps the original automatically. Callers pass the original, which is
+// what jj's own editor pre-fills for the first commit; `-m ""` left the
+// revision that stayed with an empty description.
+func Split(revision string, files []string, parallel bool, description string) CommandArgs {
 	args := []string{"split", "-r", PinRevision(revision)}
 	if parallel {
 		args = append(args, "--parallel")
 	}
-	// Suppress the description editor when filesets are provided. The second
-	// commit keeps the original description automatically.
 	if len(files) > 0 {
-		args = append(args, "-m", "")
+		args = append(args, "--message="+description)
 	}
 	args = append(args, escapeFiles(files)...)
 	return args

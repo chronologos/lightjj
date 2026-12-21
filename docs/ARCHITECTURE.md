@@ -95,7 +95,7 @@ flowchart TD
 | POST | `/api/restore-from` | Restore content from one revision into another |
 | POST | `/api/rebase` | Rebase (`-r`/`-s`/`-b` × `-d`/`--insert-after`/`--insert-before`); `destination` (single) or `destinations[]` (megamerge edit-parents — repeated `-d` per parent); a source or destination naming a hidden commit is 409 `hidden_revision` |
 | POST | `/api/squash` | Squash selected files into a target revision; `description_mode` (destination/source/combine) picks which description survives; a source or destination naming a hidden commit is 409 `hidden_revision` |
-| POST | `/api/split` | Split revision by file selection |
+| POST | `/api/split` | Split revision by file selection; `description` goes to the commit that keeps the listed files (and the change id) |
 | POST | `/api/split-hunks` | Hunk-level split via `jj split --tool` re-entry (local-only) |
 | POST | `/api/undo` | Undo the last operation; 409 when it is another workspace's or a working-copy snapshot (undo.go) |
 | POST | `/api/commit` | Commit working copy with a message; optional `base_commit_id` as for describe |
