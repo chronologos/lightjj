@@ -925,13 +925,18 @@ func TestIntegrationMutation_HiddenRemoteTarget(t *testing.T) {
 		jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "k@origin", "-T", "commit_id"),
 		jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "k", "-T", "commit_id"))
 
-	// No such remote bookmark: set-to-remote has nothing to set to (404, where
-	// jj's own refusal was a 500), while track of a local bookmark the remote
-	// doesn't have yet is jj's "not created yet" tracking, and still goes.
+	// No such remote bookmark: set-to-remote has nothing to set to (409
+	// no_remote_bookmark, where jj's own refusal was a 500), while track of a
+	// local bookmark the remote doesn't have yet is jj's "not created yet"
+	// tracking, and still goes.
 	jjExec("bookmark", "create", "n", "-r", "@")
 	w = apiPost(t, srv, "/api/bookmark/set-to-remote", bookmarkRemoteRequest{Name: "n", Remote: "origin"})
-	require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
-	assert.Contains(t, w.Body.String(), "there is no remote bookmark n@origin")
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	var refusal map[string]string
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &refusal))
+	assert.Equal(t, codeNoRemoteBookmark, refusal["code"])
+	assert.Equal(t, "there is no remote bookmark n@origin (fetch to see what origin has now)", refusal["error"])
+	assert.NotEmpty(t, w.Header().Get("X-JJ-Op-Id"))
 	w = apiPost(t, srv, "/api/bookmark/track", bookmarkRemoteRequest{Name: "n", Remote: "origin"})
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.Contains(t, jjExec("bookmark", "list", "--all-remotes", "--ignore-working-copy", "-T", `if(tracked, name ++ "@" ++ remote ++ "\n")`), "n@origin")
