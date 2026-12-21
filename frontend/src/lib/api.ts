@@ -1568,8 +1568,12 @@ export const api = {
       simplify_parents: opts?.simplifyParents,
     }, opts?.expect),
 
-  split: (revision: string, files: string[], parallel?: boolean, expect?: Expect) =>
-    post<MutationResult>('/api/split', { revision, files, parallel }, expect),
+  // `files` stay in the revision, the rest move out. `description` becomes the
+  // description of the commit that stays (jj split --message sets the FIRST
+  // commit's; the second keeps the original): pass the revision's own, or it
+  // is left empty.
+  split: (revision: string, files: string[], parallel?: boolean, expect?: Expect, description = '') =>
+    post<MutationResult>('/api/split', { revision, files, parallel, description }, expect),
 
   // Spec is the output of hunk-apply.ts:resolvePlan — handler is an opaque
   // courier (json.RawMessage), schema is frontend↔apply_hunks.go. 501 in

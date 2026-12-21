@@ -293,15 +293,15 @@ func TestSetDescription(t *testing.T) {
 }
 
 func TestSplit(t *testing.T) {
-	got := Split("abc", []string{"main.go"}, true)
-	assert.Contains(t, got, "--parallel")
-	assert.Contains(t, got, "-m")
-	assert.Contains(t, got, `root-file:"main.go"`)
+	got := Split("abc", []string{"main.go"}, true, "fix: the bug")
+	assert.Equal(t, []string{"split", "-r", "abc", "--parallel", "--message=fix: the bug", `root-file:"main.go"`}, got)
+	// Glued to its flag: a description that begins with "-" is no option.
+	assert.Contains(t, Split("abc", []string{"main.go"}, false, "- fix typo"), "--message=- fix typo")
 }
 
 func TestSplit_NoFilesNoMessage(t *testing.T) {
-	got := Split("abc", nil, false)
-	assert.NotContains(t, got, "-m")
+	got := Split("abc", nil, false, "x")
+	assert.Equal(t, []string{"split", "-r", "abc"}, got)
 }
 
 func TestSplitWithTool(t *testing.T) {
