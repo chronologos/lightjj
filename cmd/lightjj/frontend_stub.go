@@ -39,7 +39,8 @@ cd .. &amp;&amp; go build -tags embed ./cmd/lightjj</code></pre>
 </body></html>
 `
 
-func frontendHandler() http.Handler {
+// frontendHandler ignores run: the help page has no app to carry it.
+func frontendHandler(run string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Asset/favicon requests have no useful stub; return 404 so the
 		// browser doesn't render the help page as a stylesheet or image.

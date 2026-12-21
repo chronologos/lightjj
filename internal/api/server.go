@@ -395,6 +395,9 @@ func writeJSONErrorCode(w http.ResponseWriter, status int, code, msg string) {
 	if code != "" {
 		body["code"] = code
 	}
+	// An error is about this moment (a refusal names this run): never stored, so
+	// a browser going Back can't replay it.
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	if err := json.NewEncoder(w).Encode(body); err != nil {

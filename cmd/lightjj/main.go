@@ -280,7 +280,7 @@ func main() {
 	// "/" (all-methods subtree), not "GET /" — Go 1.22 ServeMux rejects
 	// patterns where neither is strictly more specific, and "GET /" is
 	// method-narrower but path-wider than "/tab/{id}/" → register panic.
-	tm.Mux.Handle("/", frontendHandler())
+	tm.Mux.Handle("/", frontendHandler(tm.Run()))
 
 	listener, err := net.Listen("tcp", *addr)
 	if err != nil {
@@ -321,6 +321,7 @@ func main() {
 		Mode:      tm.Mode,
 		StartedAt: time.Now().UnixMilli(),
 		Version:   resolvedVersion(),
+		Run:       tm.Run(),
 	}, func() []sessionTab { return sessionTabsOf(tm.TabRefs()) })
 	session.Update()
 	tm.OnTabsChange = session.Update

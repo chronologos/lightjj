@@ -817,12 +817,16 @@ func TestTabs_RefuseStaleRun(t *testing.T) {
 	refused := func(t *testing.T, w *httptest.ResponseRecorder) {
 		t.Helper()
 		assert.Equal(t, http.StatusConflict, w.Code)
+		assert.Equal(t, "no-store", w.Header().Get("Cache-Control"))
 		assert.JSONEq(t, `{"error":"lightjj restarted, so this didn't run: try again","code":"`+ErrCodeServerRestarted+`"}`, w.Body.String())
 	}
 
 	run1 := launch("/ws-a")
 	list := serve(run1, httptest.NewRequest("GET", "/tabs", nil), "")
 	require.Equal(t, http.StatusOK, list.Code)
+	// Never stored: on Back, Chrome served a stored list of the run before, whose
+	// token and tab ids the page then took for this run's.
+	assert.Equal(t, "no-store", list.Header().Get("Cache-Control"))
 	token := list.Header().Get(RunHeader)
 	require.Equal(t, run1.Run(), token)
 	run1.Shutdown()

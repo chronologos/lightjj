@@ -8,12 +8,16 @@ import (
 	"log"
 	"mime"
 	"net/http"
+
+	"github.com/chronologos/lightjj/internal/api"
 )
 
 //go:embed all:frontend-dist
 var embeddedFrontend embed.FS
 
-func frontendHandler() http.Handler {
+// frontendHandler serves the embedded build, with this run's token (run) in
+// the page (api.ServeFrontend).
+func frontendHandler(run string) http.Handler {
 	// Go's mime table doesn't know .webmanifest; without this the manifest
 	// is served as text/plain (content-sniffed), which strict PWA validators flag.
 	_ = mime.AddExtensionType(".webmanifest", "application/manifest+json")
@@ -21,5 +25,5 @@ func frontendHandler() http.Handler {
 	if err != nil {
 		log.Fatalf("failed to load frontend: %v", err)
 	}
-	return http.FileServer(http.FS(sub))
+	return api.ServeFrontend(sub, run)
 }

@@ -17,6 +17,8 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
+
+	"github.com/chronologos/lightjj/internal/api"
 )
 
 // CLI subcommands for agent harnesses with curl/wget denylisted in their Bash
@@ -32,6 +34,16 @@ func (h *headerSlice) String() string { return strings.Join(*h, ", ") }
 func (h *headerSlice) Set(v string) error {
 	*h = append(*h, v)
 	return nil
+}
+
+// has reports whether a header named key was given (case-insensitively).
+func (h headerSlice) has(key string) bool {
+	for _, v := range h {
+		if k, _, ok := strings.Cut(v, ":"); ok && strings.EqualFold(strings.TrimSpace(k), key) {
+			return true
+		}
+	}
+	return false
 }
 
 // validateAddr parses and validates a host:port address. The host must be
@@ -421,7 +433,9 @@ exit codes:
   0  HTTP 2xx
   1  no server found, connection error, or a response cut off before its end
   2  usage error
-  4  HTTP 4xx: the request was wrong, don't retry
+  4  HTTP 4xx: the request was wrong, don't retry; except 409 server_restarted:
+     lightjj restarted since the session file was read and nothing ran, so
+     run the command again
   5  HTTP 5xx, or a streamed command whose last line reports an error
 `
 
@@ -511,6 +525,11 @@ func runAPISubcommand(args []string) int {
 			}
 		}
 		path = resolved
+		// The run that wrote the session file must be the one that answers: tab
+		// ids are one run's (api.RunHeader). A -H of the caller's own wins.
+		if sess.Run != "" && !headers.has(api.RunHeader) {
+			headers = append(headers, api.RunHeader+": "+sess.Run)
+		}
 	}
 
 	// Resolve the body source.

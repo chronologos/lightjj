@@ -41,6 +41,13 @@ type sessionInfo struct {
 	// when it differs from its own — the stale-go:embed-binary bug class.
 	// Empty when the file predates the field (no warning).
 	Version string `json:"version,omitempty"`
+	// Run is the writing run's token (api.RunHeader, TabManager.Run). `lightjj
+	// api` sends it back, so a run that took over the address since (this file
+	// read just before a restart, or left by a run that crashed while another
+	// process got its pid) refuses the request instead of serving these tab ids,
+	// which may name other workspaces in it. Empty in files from older binaries:
+	// nothing is sent, as from curl.
+	Run string `json:"run,omitempty"`
 	// Tabs lists every open tab, tab 0 (== RepoDir) included, rewritten on
 	// tab open/close. Empty/absent in files from older binaries — discovery
 	// then falls back to RepoDir and treats the match as tab 0.
