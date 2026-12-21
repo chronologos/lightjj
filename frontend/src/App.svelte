@@ -3041,10 +3041,10 @@
         const lefts = new Map<string, string>()
         await Promise.all(plan.partials
           .filter(p => !p.leftIsEmpty)
-          .map(p => api.fileShow(parentId, p.path)
+          .map(p => api.fileShow(parentId, p.leftPath)
             .then(r => {
-              if (r.lossy) throw new Error(notUtf8Message(p.path))
-              lefts.set(p.path, r.content)
+              if (r.lossy) throw new Error(notUtf8Message(p.leftPath))
+              lefts.set(p.leftPath, r.content)
             })))
         // The accepted lines come from the diff text, which has the same problem.
         const bad = plan.partials.find(p => p.accepted.some(h => h.lines.some(l => l.content.includes('\uFFFD'))))
