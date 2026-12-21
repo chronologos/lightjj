@@ -593,6 +593,41 @@ describe('DiffPanel', () => {
     })
   })
 
+  describe('conflicted file shown from the tree', () => {
+    // `jj file show` of conf.txt in a merge of two edits (jj 0.40/0.48, the
+    // default "diff" conflict style), newline-terminated like every file.
+    const content = [
+      'l1', '<<<<<<< conflict 1 of 1', '%%%%%%% diff from: base', '\\'.repeat(7) + '        to: sideA',
+      '-foo common', '+alpha common', '+++++++ sideB', 'beta common', '>>>>>>> conflict 1 of 1 ends', 'l3', '',
+    ].join('\n')
+    const conflictProps = () => props({
+      diffContent: '',
+      changedFiles: [mkFile('conf.txt', { conflict: true, conflict_sides: 2 })],
+    })
+
+    it('ends at the last line: a final newline adds no empty line', async () => {
+      mockFileShow.mockResolvedValue({ content })
+      const { container } = render(DiffPanel, { props: conflictProps() })
+      await settle()
+      const nums = [...container.querySelectorAll('.diff-line .line-num')].map(n => n.textContent).filter(Boolean)
+      expect(nums.at(-1)).toBe('10')
+      expect([...container.querySelectorAll('.diff-line')].at(-1)!.textContent).toContain('l3')
+    })
+
+    it('search marks the matched text, in its diff section too', async () => {
+      mockFileShow.mockResolvedValue({ content })
+      const { container, component } = render(DiffPanel, { props: conflictProps() })
+      await settle()
+      component.openSearch()
+      await settle()
+      const input = container.querySelector('.search-input') as HTMLInputElement
+      await fireEvent.input(input, { target: { value: 'common' } })
+      await settle()
+      const marks = [...container.querySelectorAll('.diff-line mark.search-match')].map(m => m.textContent)
+      expect(marks).toEqual(['common', 'common', 'common'])
+    })
+  })
+
   describe('auto-collapse by char count', () => {
     // Giant one-liner (minified JS, lockfile): 1 line but 20k+ chars.
     // Line-count triggers miss these; char-count catches them.
