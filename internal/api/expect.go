@@ -448,8 +448,12 @@ func (s *Server) planOwnChanges(ctx context.Context, w http.ResponseWriter, from
 		s.writeError(w, http.StatusInternalServerError, "could not read the parents of "+shortID(from)+" and "+shortID(to))
 		return nil, false
 	}
+	// The restore acts on the commit these reads were of: rewritten since
+	// (a rebase outside after them), it names nothing and fails, 409
+	// not_one_revision, rather than undo what the rewrite brought.
+	into := jj.RevisionAt(to, now.CommitId)
 	if slices.Equal(was.Parents, now.Parents) {
-		return jj.RestoreFromTo(from, to), true
+		return jj.RestoreFromTo(from, into), true
 	}
 	refuse := func(why string) ([]string, bool) {
 		s.refreshOpId() // a snapshot may have advanced it
@@ -490,22 +494,42 @@ func (s *Server) planOwnChanges(ctx context.Context, w http.ResponseWriter, from
 			reads = append(reads, jj.DiffPaths(pair[0], pair[1]))
 		}
 	}
+	// A merge's ChangedPaths can leave out a path it deleted that a parent's
+	// copy record names as a source (ParseCopySources): each parent's own
+	// diff to the version names it. Only those sources count as changed:
+	// every path of those diffs would take in what the other parents brought.
+	nPaths := len(reads)
+	if len(was.Parents) > 1 {
+		for _, p := range was.Parents {
+			reads = append(reads, jj.DiffPaths(p, from))
+		}
+		for _, p := range now.Parents {
+			reads = append(reads, jj.DiffPaths(p, to))
+		}
+	}
 	if outs, ok = s.readAll(ctx, w, reads...); !ok {
 		return nil, false
 	}
 	sets := make([]map[string]bool, len(outs))
 	for i, out := range outs {
-		if sets[i], ok = jj.ParseDiffPaths(out); !ok {
+		parse := jj.ParseDiffPaths
+		if i >= nPaths {
+			parse = jj.ParseCopySources
+		}
+		if sets[i], ok = parse(out); !ok {
 			s.writeError(w, http.StatusInternalServerError, "could not read the paths changed between "+shortID(from)+" and "+shortID(to))
 			return nil, false
 		}
 	}
 	parentsChanged := map[string]bool{}
-	for _, set := range sets[3:] {
+	for _, set := range sets[3:nPaths] {
 		maps.Copy(parentsChanged, set)
 	}
 	changed := sets[0]
 	maps.Copy(changed, sets[1])
+	for _, set := range sets[nPaths:] {
+		maps.Copy(changed, set)
+	}
 	var both, restore []string
 	for path := range changed {
 		if pathTouches(path, parentsChanged) {
@@ -520,7 +544,7 @@ func (s *Server) planOwnChanges(ctx context.Context, w http.ResponseWriter, from
 			quotedList(both, 3), shortID(to), shortID(from), shortID(to)))
 	}
 	slices.Sort(restore)
-	return jj.RestorePathsFromTo(from, to, restore), true
+	return jj.RestorePathsFromTo(from, into, restore), true
 }
 
 // pathTouches reports whether restoring path would touch one of paths: the

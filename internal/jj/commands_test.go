@@ -957,6 +957,19 @@ func TestParseDiffPaths(t *testing.T) {
 	}
 }
 
+func TestParseCopySources(t *testing.T) {
+	got, ok := ParseCopySources(`{"source":"a","target":"a"}` + "\n" + `{"source":"x","target":"y"}` + "\n" + `{"source":"c","target":"c2"}` + "\n")
+	assert.True(t, ok)
+	assert.Equal(t, map[string]bool{"x": true, "c": true}, got, "sources only, of renames and copies")
+	_, ok = ParseCopySources("x\n")
+	assert.False(t, ok)
+}
+
+func TestRevisionAt(t *testing.T) {
+	assert.Equal(t, "exactly(exactly(change_id(kxyzwvutsrqp), 1) & commit_id(0123456789abcdef), 1)", RevisionAt("kxyzwvutsrqp", "0123456789abcdef"))
+	assert.Equal(t, "exactly(@ & commit_id(0123456789ab), 1)", RevisionAt("@", "0123456789ab"))
+}
+
 func TestMergeBase(t *testing.T) {
 	args := MergeBase([]string{"@-", "x"}, "@")
 	assert.Equal(t, "heads(::(@- | x) & ::(@))", args[2])

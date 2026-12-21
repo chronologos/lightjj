@@ -535,9 +535,25 @@ const restoreOwnKey = "own_changes"
 // back as they were in it (f), including what it had deleted (d) or not yet
 // renamed (g) and dropping what only later versions added (h). A plain
 // restore-from (an agent asking for the tree copy) still copies the whole tree.
+// beforeRestore runs `before`, once, just ahead of the next `jj restore`: a
+// change outside between a plan's reads and the command.
+type beforeRestore struct {
+	*runner.LocalRunner
+	before func()
+}
+
+func (b *beforeRestore) RunForMutation(ctx context.Context, args []string, stdin string) ([]byte, []byte, error) {
+	if f := b.before; f != nil && len(args) > 0 && args[0] == "restore" {
+		b.before = nil
+		f()
+	}
+	return b.LocalRunner.RunForMutation(ctx, args, stdin)
+}
+
 func TestIntegrationRestoreFrom_OwnChanges(t *testing.T) {
 	type repo struct {
 		srv    *Server
+		hook   *beforeRestore
 		dir    string
 		jjExec func(args ...string) string
 		logId  func(rev, tmpl string) string
@@ -547,8 +563,9 @@ func TestIntegrationRestoreFrom_OwnChanges(t *testing.T) {
 	}
 	newRepo := func(t *testing.T) repo {
 		r, jjExec := jjTestRepo(t)
-		srv := NewServer(r, "")
-		rp := repo{srv: srv, dir: r.RepoDir, jjExec: jjExec}
+		hook := &beforeRestore{LocalRunner: r}
+		srv := NewServer(hook, "")
+		rp := repo{srv: srv, hook: hook, dir: r.RepoDir, jjExec: jjExec}
 		rp.logId = func(rev, tmpl string) string {
 			return strings.TrimSpace(jjExec("log", "-r", rev, "--no-graph", "--ignore-working-copy", "-T", tmpl))
 		}
@@ -681,7 +698,8 @@ func TestIntegrationRestoreFrom_OwnChanges(t *testing.T) {
 		v1 := rp.logId("@", "commit_id")
 		writeFile(t, rp.dir, "f", "v2\n")
 		rp.jjExec("util", "snapshot")
-		seen := rp.logId(work, "commit_id")
+		// As the evolog lists it: the server compares 12-character ids.
+		seen := rp.logId(work, "commit_id.short(12)")
 		rp.jjExec("new", "-r", "@-", "-m", "upstream")
 		writeFile(t, rp.dir, "a", "up\n")
 		rp.jjExec("util", "snapshot")
@@ -783,6 +801,123 @@ func TestIntegrationRestoreFrom_OwnChanges(t *testing.T) {
 		w = rp.post(v1, merge, "", true)
 		require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
 		assert.Equal(t, codeParentsChanged, codeOf(t, w))
+	})
+
+	// Rewritten outside between the plan's reads and the restore: the
+	// restore names the commit the plan read, so it fails and writes
+	// nothing, rather than undo what the rewrite brought (the parent's new
+	// content). Both ways the plan restores: the whole tree, on the same
+	// parents, and the paths, after a rebase.
+	for _, rebase := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rewritten outside before the restore ran, rebased %v", rebase), func(t *testing.T) {
+			t.Parallel()
+			rp := newRepo(t)
+			writeFile(t, rp.dir, "f", "f\n")
+			writeFile(t, rp.dir, "g", "g\n")
+			rp.jjExec("commit", "-m", "base")
+			writeFile(t, rp.dir, "f", "v1\n")
+			rp.jjExec("describe", "-m", "work")
+			work := rp.logId("@", "change_id")
+			v1 := rp.logId("@", "commit_id")
+			if rebase {
+				rp.jjExec("new", "-r", "@-", "-m", "upstream")
+				writeFile(t, rp.dir, "a", "up\n")
+				rp.jjExec("util", "snapshot")
+				rp.jjExec("rebase", "-r", work, "-d", "@")
+				rp.jjExec("edit", work)
+			}
+			writeFile(t, rp.dir, "f", "v2\n")
+			rp.jjExec("util", "snapshot")
+			parent := rp.logId(work+"-", "change_id")
+			rp.hook.before = func() {
+				rp.jjExec("new", "root()")
+				rp.jjExec("edit", parent)
+				writeFile(t, rp.dir, "g", "outside\n")
+				rp.jjExec("util", "snapshot")
+				rp.jjExec("edit", work)
+			}
+			w := rp.post(v1, work, work+"="+rp.logId(work, "commit_id.short(12)"), true)
+			require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+			assert.Equal(t, codeNotOneRevision, codeOf(t, w))
+			assert.Equal(t, "outside\n", rp.fileAt(work, "g"), "the parent's change kept")
+			assert.Equal(t, "v2\n", rp.fileAt(work, "f"), "nothing restored")
+		})
+	}
+
+	// A merge (of p1, which edited x, and p2, which added y, both on a
+	// commit with a and x) whose parent p2 then gets z, rebasing it. jj diff
+	// -r on a merge leaves out a path it deleted that a parent's copy
+	// record names as its source (jj 0.40 for a rename, 0.40 and 0.48 for a
+	// copy), so the version's own change to it must come from each parent's
+	// diff.
+	const alpha = "alpha line one\nalpha line two\nalpha line three\nalpha line four\n"
+	mergeRepo := func(t *testing.T, p1Copies bool) (rp repo, p2, merge string) {
+		rp = newRepo(t)
+		writeFile(t, rp.dir, "a", alpha)
+		writeFile(t, rp.dir, "x", "x\n")
+		rp.jjExec("commit", "-m", "t0")
+		t0 := rp.logId("@-", "change_id")
+		writeFile(t, rp.dir, "x", "x edited\n")
+		if p1Copies {
+			writeFile(t, rp.dir, "b", alpha)
+		}
+		rp.jjExec("commit", "-m", "p1")
+		p1 := rp.logId("@-", "change_id")
+		rp.jjExec("new", t0, "-m", "p2")
+		writeFile(t, rp.dir, "y", "y\n")
+		p2 = rp.logId("@", "change_id")
+		rp.jjExec("new", p1, p2, "-m", "merge")
+		return rp, p2, rp.logId("@", "change_id")
+	}
+	moveP2 := func(t *testing.T, rp repo, p2, merge string) {
+		rp.jjExec("edit", p2)
+		writeFile(t, rp.dir, "z", "z\n")
+		rp.jjExec("util", "snapshot")
+		rp.jjExec("edit", merge)
+	}
+	rename := func(t *testing.T, rp repo, from, to string) {
+		require.NoError(t, os.Rename(filepath.Join(rp.dir, from), filepath.Join(rp.dir, to)))
+		rp.jjExec("util", "snapshot")
+	}
+
+	t.Run("merge: restore the version from before a rename in it", func(t *testing.T) {
+		t.Parallel()
+		rp, p2, merge := mergeRepo(t, false)
+		rp.jjExec("util", "snapshot")
+		v1 := rp.logId("@", "commit_id")
+		rename(t, rp, "a", "b")
+		moveP2(t, rp, p2, merge)
+		w := rp.post(v1, merge, "", true)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.ElementsMatch(t, []string{"a", "x", "y", "z"}, rp.files(merge))
+		assert.Equal(t, alpha, rp.fileAt(merge, "a"))
+	})
+
+	t.Run("merge: restore a version that renamed a file, renamed back since", func(t *testing.T) {
+		t.Parallel()
+		rp, p2, merge := mergeRepo(t, false)
+		rename(t, rp, "a", "b")
+		v1 := rp.logId("@", "commit_id")
+		rename(t, rp, "b", "a")
+		moveP2(t, rp, p2, merge)
+		w := rp.post(v1, merge, "", true)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.ElementsMatch(t, []string{"b", "x", "y", "z"}, rp.files(merge))
+	})
+
+	t.Run("merge: restore a file deleted since that a parent copied", func(t *testing.T) {
+		t.Parallel()
+		rp, p2, merge := mergeRepo(t, true)
+		writeFile(t, rp.dir, "f", "v1\n")
+		rp.jjExec("util", "snapshot")
+		v1 := rp.logId("@", "commit_id")
+		require.NoError(t, os.Remove(filepath.Join(rp.dir, "a")))
+		rp.jjExec("util", "snapshot")
+		moveP2(t, rp, p2, merge)
+		w := rp.post(v1, merge, "", true)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.ElementsMatch(t, []string{"a", "b", "f", "x", "y", "z"}, rp.files(merge))
+		assert.Equal(t, alpha, rp.fileAt(merge, "a"))
 	})
 }
 

@@ -56,6 +56,13 @@ func ChangeCopiesRevset(id string) string { return "change_id(" + id + ")" }
 // CommitIdRevset names exactly the commit with this id (hidden ones included).
 func CommitIdRevset(hex string) string { return "exactly(commit_id(" + hex + "), 1)" }
 
+// RevisionAt names rev only while it is the commit commitId (a full id read
+// from it): rewritten since, or hidden, it names nothing and a command on it
+// fails (NotOneRevision) instead of acting on what a plan didn't read.
+func RevisionAt(rev, commitId string) string {
+	return "exactly(" + PinRevision(rev) + " & commit_id(" + commitId + "), 1)"
+}
+
 // notOneRevision is jj's refusal of exactly(…, 1) (jj 0.40 through 0.48:
 // "The revset has more than the expected 1 revisions", or "fewer than the
 // expected 1 revisions", which 0.48 follows with "(got 0)").

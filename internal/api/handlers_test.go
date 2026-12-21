@@ -4741,6 +4741,8 @@ func TestHandleRestoreFrom(t *testing.T) {
 // that would take a merge.
 func TestHandleRestoreFrom_OwnChanges(t *testing.T) {
 	const old, cur = "0123456789ab", "abcdefabcdef"
+	// The restore names the commit the plan read (a rewrite since fails it).
+	into := jj.RevisionAt("zzz", cur)
 	parents := func(commit string, ps ...string) []byte {
 		b, _ := json.Marshal(jj.ParentsRow{CommitId: commit, Parents: ps})
 		return append(b, '\n')
@@ -4791,7 +4793,7 @@ func TestHandleRestoreFrom_OwnChanges(t *testing.T) {
 
 	t.Run("same parents: the whole tree", func(t *testing.T) {
 		runner := setup(t, []string{"p1"}, []string{"p1"})
-		runner.Expect(jj.RestoreFromTo(old, "zzz")).SetOutput(nil)
+		runner.Expect(jj.RestoreFromTo(old, into)).SetOutput(nil)
 		defer runner.Verify()
 		assert.Equal(t, http.StatusOK, post(newTestServer(runner), "").Code)
 	})
@@ -4801,7 +4803,7 @@ func TestHandleRestoreFrom_OwnChanges(t *testing.T) {
 		// deleted d, the current one changed f and renamed g; d is gone from
 		// both, so naming it would only make jj warn.
 		diffs(runner, []string{"f", "d"}, []string{"f", "g->g2"}, []string{"a", "f", "g->g2", "r->r2"}, paths("a", "r->r2"))
-		runner.Expect(jj.RestorePathsFromTo(old, "zzz", []string{"f", "g", "g2"})).SetOutput(nil)
+		runner.Expect(jj.RestorePathsFromTo(old, into, []string{"f", "g", "g2"})).SetOutput(nil)
 		defer runner.Verify()
 		w := post(newTestServer(runner), "")
 		assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
@@ -4809,14 +4811,14 @@ func TestHandleRestoreFrom_OwnChanges(t *testing.T) {
 	t.Run("parent only reworded: nothing to leave out", func(t *testing.T) {
 		runner := setup(t, []string{"p1"}, []string{"q1"})
 		diffs(runner, []string{"f"}, []string{"f", "h"}, []string{"f", "h"}, nil)
-		runner.Expect(jj.RestorePathsFromTo(old, "zzz", []string{"f", "h"})).SetOutput(nil)
+		runner.Expect(jj.RestorePathsFromTo(old, into, []string{"f", "h"})).SetOutput(nil)
 		defer runner.Verify()
 		assert.Equal(t, http.StatusOK, post(newTestServer(runner), "").Code)
 	})
 	t.Run("nothing differs: restores none()", func(t *testing.T) {
 		runner := setup(t, []string{"p1"}, []string{"q1"})
 		diffs(runner, nil, nil, []string{"a"}, paths("a"))
-		runner.Expect(jj.RestorePathsFromTo(old, "zzz", nil)).SetOutput(nil)
+		runner.Expect(jj.RestorePathsFromTo(old, into, nil)).SetOutput(nil)
 		defer runner.Verify()
 		assert.Equal(t, http.StatusOK, post(newTestServer(runner), "").Code)
 	})
@@ -4827,15 +4829,61 @@ func TestHandleRestoreFrom_OwnChanges(t *testing.T) {
 		}
 		return b
 	}
+	// Each parent's own diff to each version, for its copy sources.
+	ownDiffs := func(runner *testutil.MockRunner, from, to map[string][]byte) {
+		for p, out := range from {
+			runner.Expect(jj.DiffPaths(p, old)).SetOutput(out)
+		}
+		for p, out := range to {
+			runner.Expect(jj.DiffPaths(p, "zzz")).SetOutput(out)
+		}
+	}
 	t.Run("merge: parent i against parent i, the same ones skipped", func(t *testing.T) {
 		runner := setup(t, []string{"p1", "same"}, []string{"q1", "same"})
 		runner.Expect(jj.MergeBase([]string{"p1"}, "same")).SetOutput(bases("base"))
 		runner.Expect(jj.MergeBase([]string{"q1"}, "same")).SetOutput(bases("base"))
 		diffs(runner, []string{"f"}, nil, []string{"f"}, nil)
-		runner.Expect(jj.RestorePathsFromTo(old, "zzz", []string{"f"})).SetOutput(nil)
+		// Only copy sources count: x, which "same" has and p1 doesn't, isn't
+		// the version's own change.
+		ownDiffs(runner, map[string][]byte{"p1": paths("f", "x"), "same": paths("f")}, map[string][]byte{"q1": paths("x"), "same": nil})
+		runner.Expect(jj.RestorePathsFromTo(old, into, []string{"f"})).SetOutput(nil)
 		defer runner.Verify()
 		assert.Equal(t, http.StatusOK, post(newTestServer(runner), "").Code)
 	})
+	// jj diff -r on a merge drops a deleted path that a copy record from a
+	// parent names as its source, though the record's target isn't in the
+	// diff: a's deletion (renamed to b in one parent's diff) is still the
+	// version's own change, so a is restored, and refused where the parents
+	// changed it.
+	for _, tc := range []struct {
+		name         string
+		fromP1, toQ1 []byte
+		parentsDiff  []byte
+		want         []string
+	}{
+		{"the version's", paths("a->b"), nil, nil, []string{"a"}},
+		{"the current version's", nil, paths("a->b"), nil, []string{"a"}},
+		{"the version's, the parents changed it", paths("a->b"), nil, paths("a"), nil},
+	} {
+		t.Run("merge: a deletion only a parent's copy record names, "+tc.name, func(t *testing.T) {
+			runner := setup(t, []string{"p1", "same"}, []string{"q1", "same"})
+			runner.Expect(jj.MergeBase([]string{"p1"}, "same")).SetOutput(bases("base"))
+			runner.Expect(jj.MergeBase([]string{"q1"}, "same")).SetOutput(bases("base"))
+			diffs(runner, nil, nil, []string{"a"}, tc.parentsDiff)
+			ownDiffs(runner, map[string][]byte{"p1": tc.fromP1, "same": nil}, map[string][]byte{"q1": tc.toQ1, "same": nil})
+			if tc.want != nil {
+				runner.Expect(jj.RestorePathsFromTo(old, into, tc.want)).SetOutput(nil)
+			}
+			defer runner.Verify()
+			w := post(newTestServer(runner), "")
+			if tc.want == nil {
+				assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+				assert.Equal(t, codeParentsChanged, code(w))
+				return
+			}
+			assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		})
+	}
 	// jj merges a merge's parents from their merge base: one that moved (a
 	// parent rebased onto a rewritten trunk, its own content kept) changes
 	// the merged parents where the parents disagree, though each kept it.
@@ -4848,6 +4896,7 @@ func TestHandleRestoreFrom_OwnChanges(t *testing.T) {
 		runner.Expect(jj.DiffPaths(old, "zzz")).SetOutput(paths("f"))
 		runner.Expect(jj.DiffPaths("p1", "q1")).SetOutput(nil)
 		runner.Expect(jj.DiffPaths("b1", "b2")).SetOutput(paths("f"))
+		ownDiffs(runner, map[string][]byte{"p1": nil, "same": nil}, map[string][]byte{"q1": nil, "same": nil})
 		defer runner.Verify()
 		w := post(newTestServer(runner), "")
 		assert.Equal(t, http.StatusConflict, w.Code)
@@ -4880,7 +4929,7 @@ func TestHandleRestoreFrom_OwnChanges(t *testing.T) {
 	t.Run("a path beside a directory the parents changed: restored", func(t *testing.T) {
 		runner := setup(t, []string{"p1"}, []string{"q1"})
 		diffs(runner, []string{"d.txt", "dx"}, nil, []string{"d.txt", "dx", "d/x"}, paths("d/x"))
-		runner.Expect(jj.RestorePathsFromTo(old, "zzz", []string{"d.txt", "dx"})).SetOutput(nil)
+		runner.Expect(jj.RestorePathsFromTo(old, into, []string{"d.txt", "dx"})).SetOutput(nil)
 		defer runner.Verify()
 		assert.Equal(t, http.StatusOK, post(newTestServer(runner), "").Code)
 	})

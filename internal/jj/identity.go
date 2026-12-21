@@ -269,6 +269,34 @@ const diffPathsTemplate = `'{"source":' ++ json(source.path()) ++ ',"target":' +
 // read as unchanged, so the caller can't go on without it.
 func ParseDiffPaths(output string) (map[string]bool, bool) {
 	paths := map[string]bool{}
+	ok := eachDiffPath(output, func(source, target string) {
+		paths[source] = true
+		paths[target] = true
+	})
+	return paths, ok
+}
+
+// ParseCopySources reads DiffPaths output for the paths that are the source
+// of a rename or copy (a record whose source isn't its target). false as for
+// ParseDiffPaths.
+//
+// A merge's ChangedPaths can leave such a path out: jj drops a deleted path
+// that a copy record from any parent names as its source, even when the
+// record's target isn't in the merge's diff (jj 0.40–0.48). DiffPaths from
+// each parent names it.
+func ParseCopySources(output string) (map[string]bool, bool) {
+	sources := map[string]bool{}
+	ok := eachDiffPath(output, func(source, target string) {
+		if source != target {
+			sources[source] = true
+		}
+	})
+	return sources, ok
+}
+
+// eachDiffPath calls fn with each record's source and target path; false on a
+// line that isn't such a record.
+func eachDiffPath(output string, fn func(source, target string)) bool {
 	for line := range strings.SplitSeq(output, "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
@@ -278,10 +306,9 @@ func ParseDiffPaths(output string) (map[string]bool, bool) {
 			Target string `json:"target"`
 		}
 		if json.Unmarshal([]byte(line), &row) != nil || row.Source == "" || row.Target == "" {
-			return nil, false
+			return false
 		}
-		paths[row.Source] = true
-		paths[row.Target] = true
+		fn(row.Source, row.Target)
 	}
-	return paths, true
+	return true
 }
