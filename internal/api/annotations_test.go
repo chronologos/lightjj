@@ -176,6 +176,63 @@ func TestAnnotations_OldFileFoldsIntoTheChange(t *testing.T) {
 	assert.NoError(t, err, "and is left where it is")
 }
 
+// An old file is left where it is when moving it could misattach its comments
+// or make them come back, and a fold never moves a corrupt change file aside:
+// the read reports it, as it does without a fold.
+func TestAnnotations_OldFileLeftAlone(t *testing.T) {
+	const change = "kmzvwtqpslny"
+	srv, runner := newAnnotationsServerRunner(t)
+	byPrefix, _ := jj.IdIdentities("kmzv")
+	runner.Expect(byPrefix).SetOutput([]byte(`{"commit_id":"0123456789ab","change_id":"` + change + `","hidden":false}` + "\n"))
+	seed := func(key string, anns ...Annotation) string {
+		t.Helper()
+		path := must(annotationsPath(key))
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, atomicWriteJSON(path, anns))
+		return path
+	}
+	get := func(id string) (int, []Annotation) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		srv.Mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/annotations?changeId="+id, nil))
+		var anns []Annotation
+		if w.Code == http.StatusOK {
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &anns))
+		}
+		return w.Code, anns
+	}
+	exists := func(path string) bool { _, err := os.Stat(path); return err == nil }
+
+	// A prefix shorter than 12: it names this change now, but may have named
+	// one since abandoned when the file was written.
+	short := seed("kmzv", Annotation{ID: "old", ChangeId: "kmzv", Comment: "whose?"})
+	code, anns := get("kmzv")
+	assert.Equal(t, http.StatusOK, code)
+	assert.Empty(t, anns)
+	assert.True(t, exists(short))
+
+	// A write-protected old file: nothing moves, so a Delete of the change's
+	// copy can't be undone by the next fold.
+	const full = change + "xwvutsrqponmlkzyxwvu"
+	locked := seed(full, Annotation{ID: "agent", ChangeId: full, Comment: "agent's"})
+	require.NoError(t, os.Chmod(locked, 0o444))
+	code, anns = get(full)
+	assert.Equal(t, http.StatusOK, code)
+	assert.Empty(t, anns)
+	assert.True(t, exists(locked))
+	require.NoError(t, os.Chmod(locked, 0o644))
+
+	// A corrupt change file: reported, not moved aside by the fold.
+	keyPath := must(annotationsPath(change))
+	require.NoError(t, os.WriteFile(keyPath, []byte("{not json"), 0o644))
+	code, _ = get(full)
+	assert.Equal(t, http.StatusInternalServerError, code)
+	code, _ = get(change)
+	assert.Equal(t, http.StatusInternalServerError, code, "still reported by its own id")
+	assert.True(t, exists(keyPath), "not moved aside")
+	assert.True(t, exists(locked), "the old file waits for a readable change file")
+}
+
 func must[T any](v T, err error) T {
 	if err != nil {
 		panic(err)

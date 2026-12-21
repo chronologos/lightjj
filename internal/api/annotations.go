@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"path/filepath"
 	"regexp"
@@ -122,8 +123,8 @@ func annotationsPath(changeId string) (string, error) {
 // agent's comments never showed beside the user's, and a change's comments
 // disappeared while it was divergent, with the ones written meanwhile lost once
 // it was resolved. Comments a file of that kind holds move to the change's file
-// the first time a request names the change by the same id
-// (annotationStore.Fold).
+// the first time a request names the change by the same id, if it is 12 or
+// more characters long (annotationStore.Fold).
 //
 // A change id of 12 or more characters is cut to 12 without asking jj: every
 // request the UI makes for a change that isn't divergent. A shorter change id
@@ -159,9 +160,14 @@ func (s *Server) annotationKey(ctx context.Context, id string) (string, int, err
 		}
 		key = rows[0].ChangeId
 	}
-	if id != key {
+	// Only an id of 12 or more characters: a shorter change id prefix can come
+	// to name another change than the one it named when its file was written
+	// (change_id() sees visible commits only, so abandoning that change frees
+	// the prefix), and its file stays where it is. A fold that fails is logged,
+	// and the request goes on with the change's own file.
+	if id != key && len(id) >= 12 {
 		if err := annotationStore.Fold(id, key, func(a *Annotation) { a.ChangeId = key }); err != nil {
-			return "", storeErrStatus(err), err
+			log.Printf("annotations: moving %s.json into %s.json: %v", id, key, err)
 		}
 	}
 	return key, 0, nil

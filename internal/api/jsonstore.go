@@ -213,14 +213,17 @@ func (c *jsonCollection[T]) DeleteAll(key string) error {
 // file: records a key once held that now belong to another. An item whose ID
 // to already holds stays as to has it (an earlier Fold that wrote to but
 // couldn't remove from leaves both, and to's may have been edited since). fix
-// runs on each item moved. A missing from file is nothing to do, and an
-// unparseable one is left where it is, unread.
+// runs on each item moved. A from file that is missing, write-protected,
+// unreadable or unparseable is left where it is, and nothing moves: items
+// moved out of a file that stays would come back after each Delete. A to file
+// that can't be read is an error, and is left as it is: a corrupt one is moved
+// aside only by a write a client asked for, never by a read that folds.
 func (c *jsonCollection[T]) Fold(from, to string, fix func(*T)) error {
 	fromPath, err := c.path(from)
 	if err != nil {
 		return err
 	}
-	if _, err := os.Stat(fromPath); os.IsNotExist(err) {
+	if _, err := os.Stat(fromPath); err != nil {
 		return nil
 	}
 	toPath, unlock, err := c.lock(to)
@@ -228,14 +231,14 @@ func (c *jsonCollection[T]) Fold(from, to string, fix func(*T)) error {
 		return err
 	}
 	defer unlock()
-	moved, err := readJSONStore[T](fromPath)
-	if errors.Is(err, errCorruptStore) {
+	if writeProtected(fromPath) != nil {
 		return nil
 	}
+	moved, err := readJSONStore[T](fromPath)
 	if err != nil {
-		return err
+		return nil
 	}
-	items, err := readForWrite[T](toPath)
+	items, err := readJSONStore[T](toPath)
 	if err != nil {
 		return err
 	}

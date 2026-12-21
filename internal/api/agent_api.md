@@ -304,7 +304,9 @@ stored under, and read back with, the 12-character id, the one the UI uses,
 so the user sees them on that change — on every copy of it, if it is
 divergent. An id that names no change, or a prefix too short to name one
 (jj calls it ambiguous), is a `400`: give more of it. A change id of 12 or
-more characters is taken as given, without a lookup.
+more characters is taken as given, without a lookup. Comments an earlier
+lightjj stored under a full id or a commit id join the change's the next time
+you read by that id; ones stored under a shorter prefix stay in their old file.
 
 `severity` is a closed vocabulary — values outside the list above store fine
 but render with no color and are filtered out of the per-severity chip bar.
