@@ -3291,7 +3291,12 @@
     return handleRevsetSubmit()
   }
 
+  // With no filter applied there is nothing to clear: Escape (or `/` then
+  // Escape, to leave the input) only drops the draft. Submitting '' again
+  // would reload as a new revset does — cursor to @, checks cleared, message
+  // dismissed — for the same log.
   function clearRevsetFilter() {
+    if (revsetFilter === '') { revsetDraft = ''; return }
     userRevsetSubmit('')
   }
 
