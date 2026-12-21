@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { Text, ChangeSet } from '@codemirror/state'
 import {
   planTake, planTakeBoth, remapBlock, shiftBlock, normalizeBlocks, blockCharRange, initialTrackPos,
@@ -582,10 +582,10 @@ describe('remapBlock — hand-edits map through CM6 changes and re-round to whol
       expect(remap('A\nB\nC\nD', T(2, 4), 5, 6, '')).toEqual(T(2, 3))  // multi-line: keeps B, lets go of the "CD" line
     })
 
-    it('PROPERTY: deleting exactly one whole line (+ its separator) anywhere changes only the block that owned it', () => {
+    it('PROPERTY: deleting exactly one whole line (+ its separator) anywhere changes only the block that owned it', async () => {
       const line = fc.constantFrom('A', 'B', 'C', 'X', '')
       const lines = fc.array(line, { minLength: 1, maxLength: 7 })
-      fc.assert(fc.property(lines, lines, fc.nat({ max: 20 }), fc.boolean(), (ours, theirs, pick, leading) => {
+      await fc.assert(fc.property(lines, lines, fc.nat({ max: 20 }), fc.boolean(), (ours, theirs, pick, leading) => {
         const blocks = diffBlocks(ours, theirs)
         const s0 = seed(theirs, blocks)
         const d0 = doc(s0.docStr)
@@ -926,15 +926,15 @@ describe('merge-surgery — property sweep (fast-check)', () => {
   // Arbitrary interleaved clicking before the final sweep: (block, side) pairs.
   const clicks = fc.array(fc.tuple(fc.nat({ max: 7 }), fc.constantFrom('ours' as const, 'theirs' as const)), { maxLength: 12 })
 
-  it('take-all-ours on theirs-seed produces EXACTLY ours (diffBlocks blocks, blanks included)', () => {
-    fc.assert(fc.property(lines, lines, (ours, theirs) => {
+  it('take-all-ours on theirs-seed produces EXACTLY ours (diffBlocks blocks, blanks included)', async () => {
+    await fc.assert(fc.property(lines, lines, (ours, theirs) => {
       const blocks = diffBlocks(ours, theirs)
       expect(takeAll(seed(theirs, blocks), 'ours', ours, blocks).docStr).toBe(ours.join('\n'))
     }), { numRuns: 500 })
   })
 
-  it('ours→theirs round-trip is identity — no data loss across a full toggle', () => {
-    fc.assert(fc.property(lines, lines, (ours, theirs) => {
+  it('ours→theirs round-trip is identity — no data loss across a full toggle', async () => {
+    await fc.assert(fc.property(lines, lines, (ours, theirs) => {
       const blocks = diffBlocks(ours, theirs)
       const r1 = takeAll(seed(theirs, blocks), 'ours', ours, blocks)
       expect(r1.docStr).toBe(ours.join('\n'))                                // midpoint = ours
@@ -942,14 +942,14 @@ describe('merge-surgery — property sweep (fast-check)', () => {
     }), { numRuns: 500 })
   })
 
-  it('ANY click sequence, then every block taken in ANY order → exactly that side (block 1, then 3, then 2…)', () => {
+  it('ANY click sequence, then every block taken in ANY order → exactly that side (block 1, then 3, then 2…)', async () => {
     // The multi-block tangle: under the char model, blank/empty centers
     // collapsed distinct insert points to one offset and after the first take
     // remap could not separate them. Here: random prior clicks (both sides,
     // repeats, any block), then take-ours over a random PERMUTATION of blocks
     // must give ours; then take-theirs over another permutation gives theirs.
     // Every tracked range must stay a valid line range throughout.
-    fc.assert(fc.property(lines, lines, clicks, orderKeys, orderKeys, (ours, theirs, pre, k1, k2) => {
+    await fc.assert(fc.property(lines, lines, clicks, orderKeys, orderKeys, (ours, theirs, pre, k1, k2) => {
       const blocks = diffBlocks(ours, theirs)
       const n = blocks.length
       let s = seed(theirs, blocks)
@@ -976,10 +976,10 @@ describe('merge-surgery — property sweep (fast-check)', () => {
     }), { numRuns: 500 })
   })
 
-  it('tracked ranges always slice back to exactly the lines they claim to own', () => {
+  it('tracked ranges always slice back to exactly the lines they claim to own', async () => {
     // After any click sequence, each block's center text == the source lines
     // its tag says it holds — the highlight/counter can't lie about content.
-    fc.assert(fc.property(lines, lines, clicks, (ours, theirs, pre) => {
+    await fc.assert(fc.property(lines, lines, clicks, (ours, theirs, pre) => {
       const blocks = diffBlocks(ours, theirs)
       const n = blocks.length
       let s = seed(theirs, blocks)
@@ -995,9 +995,9 @@ describe('merge-surgery — property sweep (fast-check)', () => {
 
   // planTakeBoth inserts a LITERAL '\n' between sides — no positional
   // separator inference at all.
-  it('planTakeBoth concatenates ours\\ntheirs for any two non-empty blocks', () => {
+  it('planTakeBoth concatenates ours\\ntheirs for any two non-empty blocks', async () => {
     const blkArb = fc.array(line, { minLength: 1, maxLength: 5 })
-    fc.assert(fc.property(blkArb, blkArb, (oursBlk, theirsBlk) => {
+    await fc.assert(fc.property(blkArb, blkArb, (oursBlk, theirsBlk) => {
       const theirsStr = theirsBlk.join('\n')
       const block = blk(1, oursBlk.length + 1, 1, theirsBlk.length + 1)
       const plan = planTakeBoth(doc(theirsStr), T(1, theirsBlk.length + 1), oursBlk, theirsBlk, block)!
@@ -1043,8 +1043,8 @@ describe('reconstructSides — serialize→parse round-trip (fast-check)', () =>
     ...post,
   ].join('\n')
 
-  it('recovers exact ours/theirs/base and one block for any side shapes', () => {
-    fc.assert(fc.property(
+  it('recovers exact ours/theirs/base and one block for any side shapes', async () => {
+    await fc.assert(fc.property(
       seqArb(3), seqArb(4), seqArb(4), seqArb(4), seqArb(3),
       (pre, ours, base, theirs, post) => {
         const sides = reconstructSides(serialize(pre, ours, base, theirs, post))
@@ -1068,9 +1068,9 @@ describe('reconstructSides — serialize→parse round-trip (fast-check)', () =>
     ), { numRuns: 300 })
   })
 
-  it('end-to-end: serialize → reconstruct → take-all-ours = ours → take-all-theirs = theirs (MergePanel pipeline, blanks + empty regions)', () => {
+  it('end-to-end: serialize → reconstruct → take-all-ours = ours → take-all-theirs = theirs (MergePanel pipeline, blanks + empty regions)', async () => {
     const eq = (a: string[], b: string[]) => JSON.stringify(a) === JSON.stringify(b)
-    fc.assert(fc.property(
+    await fc.assert(fc.property(
       seqArb(3), seqArb(4), seqArb(4), seqArb(4), seqArb(3),
       (pre, ours, base, theirs, post) => {
         // jj only emits a conflict region when both sides diverge from base AND
