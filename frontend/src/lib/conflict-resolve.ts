@@ -34,6 +34,10 @@ export interface ResolveConflictApi {
   mergeResolve: (revision: string, path: string, content: string, guard?: { baseCommitId?: string }, expect?: Record<string, string>) => Promise<{ commit_id?: string } | undefined>
   /** `jj edit <revision>` — moves @. Only used by the SSH fallback. */
   edit: (revision: string, ignoreImmutable?: boolean, expect?: Record<string, string>) => Promise<unknown>
+  /** `jj resolve -r <revision> --tool :ours|:theirs` — jj's own whole-side
+   *  resolution, at any revision, @ included, in either mode; deletes the file
+   *  when that side deleted it (api.resolveSide). */
+  resolveSide: (revision: string, path: string, side: 'ours' | 'theirs', guard?: { baseCommitId?: string }, expect?: Record<string, string>) => Promise<{ commit_id?: string } | undefined>
 }
 
 export interface ResolveConflictDeps {
@@ -87,6 +91,20 @@ export interface ResolveTarget {
    *  editing a hidden commit brings it back as one more copy of the change.
    *  The server refuses (409 revision_changed) instead. */
   expect?: Record<string, string>
+  /** The sides the resolution was built from (reconstructSides). An empty
+   *  result that IS a whole empty side — jj materializes a side that deleted
+   *  the file and one that emptied it alike, as no lines — is resolved with
+   *  jj's own `:ours`/`:theirs` (deps.api.resolveSide), which deletes the file
+   *  when that side deleted it. Writing '' would leave a zero-byte file there
+   *  (or "\n" through merge-resolve). */
+  sides?: { ours: string; theirs: string }
+}
+
+/** The side an empty result takes whole: the one that is itself empty (deleted
+ *  or emptied there). Undefined for any other result. */
+export function emptySideTaken(sides: { ours: string; theirs: string } | undefined, content: string): 'ours' | 'theirs' | undefined {
+  if (!sides || content !== '' || sides.ours === sides.theirs) return undefined
+  return sides.ours === '' ? 'ours' : sides.theirs === '' ? 'theirs' : undefined
 }
 
 export type ResolveOutcome =
@@ -134,6 +152,14 @@ export async function resolveConflictFile(
   if (target.expectCommitId) guard.expectCommitId = target.expectCommitId
   if (target.baseCommitId) guard.baseCommitId = target.baseCommitId
   try {
+    // A whole empty side: jj resolves it the way that side has it (deleted or
+    // empty). `jj resolve -r` works at @ too and in either mode, so this needs
+    // neither the working-copy write nor the SSH fallback.
+    const side = emptySideTaken(target.sides, content)
+    if (side) {
+      const res = await deps.api.resolveSide(target.revision, path, side, { baseCommitId: target.baseCommitId }, target.expect)
+      return { ok: true, commitId: res?.commit_id, movedWorkingCopy: false }
+    }
     if (isWorkingCopy) {
       // @ → plain working-copy write. SSH-compatible, handles empty content
       // natively (no "\n" normalization needed).

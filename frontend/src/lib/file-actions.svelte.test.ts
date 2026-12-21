@@ -14,6 +14,7 @@ vi.mock('./api', async (orig) => {
       fileShow: vi.fn(),
       fileWrite: vi.fn(),
       mergeResolve: vi.fn(),
+      resolveSide: vi.fn(),
       restore: vi.fn(),
     },
   }
@@ -67,6 +68,7 @@ beforeEach(() => {
   mockApi.fileShow.mockReset().mockResolvedValue({ content: 'body' })
   mockApi.fileWrite.mockReset().mockResolvedValue({ output: '' })
   mockApi.mergeResolve.mockReset().mockResolvedValue({ output: '' })
+  mockApi.resolveSide.mockReset().mockResolvedValue({ output: '' })
   mockApi.restore.mockReset().mockResolvedValue({ output: '' })
 })
 
@@ -413,6 +415,22 @@ describe('quickResolve — conflict resolution strategy', () => {
     expect(onFileSaved).toHaveBeenCalled()
   })
 
+  it('the side that deleted the file → jj resolve :ours, @ or not', async () => {
+    // Snapshot-free diff style: side #1's section has only '-' lines → ours ''.
+    mockApi.fileShow.mockResolvedValue({ content: [
+      '<<<<<<< conflict 1 of 1', '%%%%%%% diff from base', '\\\\\\\\        to: side #1', '-BASE', '+++++++ side #2', 'THEIRS', '>>>>>>> conflict 1 of 1 ends', '',
+    ].join('\n') })
+    for (const isWorkingCopy of [true, false]) {
+      mockApi.resolveSide.mockClear()
+      liveTarget = target('co-A', 'ch-A', { isWorkingCopy })
+      const fa = createFileActions(deps)
+      await fa.quickResolve('a.go', 'ours')
+      expect(mockApi.resolveSide).toHaveBeenCalledWith('ch-A', 'a.go', 'ours', { baseCommitId: 'co-A' }, {})
+    }
+    expect(mockApi.fileWrite).not.toHaveBeenCalled()
+    expect(mockApi.mergeResolve).not.toHaveBeenCalled()
+  })
+
   it('non-@ target → mergeResolve by change_id, @ does NOT move', async () => {
     onFileSaved = vi.fn()
     const fa = createFileActions(deps)
@@ -450,7 +468,7 @@ describe('quickResolve — conflict resolution strategy', () => {
     expect(mockApi.edit).not.toHaveBeenCalled() // point of no return never crossed
   })
 
-  it('empty chosen side (modify/delete conflict) → refused with explanation, no write', async () => {
+  it('empty chosen side (modify/delete conflict) → jj resolve :theirs, no zero-byte write', async () => {
     const deleteConflict = [
       '<<<<<<< Conflict 1 of 1',
       '+++++++ Contents of side #1',
@@ -465,7 +483,8 @@ describe('quickResolve — conflict resolution strategy', () => {
     await fa.quickResolve('a.go', 'theirs')
 
     expect(mockApi.fileWrite).not.toHaveBeenCalled()
-    expect(fa.editError).toContain('empty')
+    expect(mockApi.resolveSide).toHaveBeenCalledWith('ch-A', 'a.go', 'theirs', { baseCommitId: 'co-A' }, {})
+    expect(fa.editError).toBe('')
   })
 
   it('unparseable conflict (git-style) → editor fallback, no blind write', async () => {
