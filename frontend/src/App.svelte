@@ -2531,7 +2531,7 @@
 
   /** Whether a destination typed into the `/` picker names one of the mode's
    *  sources. The text is a revset — a change_id or commit_id prefix, a full
-   *  id, a quoted bookmark, `@` — so matching it as text against the sources'
+   *  id, a picked bookmark's exactly(bookmarks(…), 1), `@` — so matching it as text against the sources'
    *  effectiveIds caught only the exact spelling: any other let a squash into
    *  its own source run (jj answers "Nothing changed.") and report success.
    *  Resolve it to the revision it names and compare identities. Text that

@@ -2121,7 +2121,7 @@ func TestRunMutation_NotOneRevision(t *testing.T) {
 		var m map[string]string
 		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &m))
 		assert.Equal(t, codeNotOneRevision, m["code"], msg)
-		assert.Contains(t, m["error"], "divergent, or gone", msg)
+		assert.Contains(t, m["error"], "divergent or gone, or a conflicted bookmark", msg)
 	}
 }
 

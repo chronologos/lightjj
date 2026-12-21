@@ -631,7 +631,7 @@ func TestIntegrationMutation_TypedDestinationNotOneRevision(t *testing.T) {
 			var body map[string]string
 			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
 			assert.Equal(t, codeNotOneRevision, body["code"], "%s → %s", req.path, dest)
-			assert.Contains(t, body["error"], "divergent, or gone")
+			assert.Contains(t, body["error"], "divergent or gone, or a conflicted bookmark")
 		}
 	}
 	// Nothing moved.
@@ -891,7 +891,9 @@ func TestIntegrationBookmarkRemoteTarget_SameNamedTag(t *testing.T) {
 	jjExec("bookmark", "create", "vist", "-r", "@")
 	jjExec("git", "push", "--bookmark", "rel", "--bookmark", "relt", "--bookmark", "vis", "--bookmark", "vist")
 	for _, name := range []string{"rel", "vis"} {
-		out, err := exec.Command("git", "--git-dir", remote, "tag", name, commit(name+"t")).CombinedOutput()
+		tag := exec.Command("git", "--git-dir", remote, "tag", name, commit(name+"t"))
+		tag.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1") // no tag.gpgSign
+		out, err := tag.CombinedOutput()
 		require.NoError(t, err, string(out))
 	}
 	jjExec("new", "root()", "-m", "w")
@@ -922,12 +924,14 @@ func TestIntegrationBookmarkRemoteTarget_SameNamedTag(t *testing.T) {
 	assert.Equal(t, before, visible())
 	assert.Empty(t, strings.TrimSpace(jjExec("log", "--no-graph", "-r", "divergent()", "-T", "commit_id")))
 
-	// vis@origin's target is visible: set-to-remote puts vis there, not on the tag.
-	visTarget := commit("vis")
+	// vis@origin's target is visible: set-to-remote puts vis there, not on the
+	// tag. Read by function: after the fetch, the symbol vis is the tag.
+	visTarget := commit(`remote_bookmarks(exact:"vis", exact:"origin")`)
+	require.NotEqual(t, commit(`tags(exact:"vis")`), visTarget)
 	jjExec("bookmark", "set", "vis", "-r", "@", "--allow-backwards")
 	w = apiPost(t, srv, "/api/bookmark/set-to-remote", bookmarkRemoteRequest{Name: "vis", Remote: "origin"})
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-	assert.Equal(t, visTarget, commit("vis"))
+	assert.Equal(t, visTarget, commit(`bookmarks(exact:"vis")`))
 }
 
 // A conflicted remote bookmark (two fetches at one operation, each seeing the
@@ -943,7 +947,8 @@ func TestIntegrationBookmarkRemoteTarget_Conflicted(t *testing.T) {
 		cmd := exec.Command(name, args...)
 		cmd.Dir = cwd
 		cmd.Env = append(os.Environ(), "JJ_CONFIG=", "NO_COLOR=1", "JJ_USER=Test User", "JJ_EMAIL=test@test",
-			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
+			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t",
+			"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1") // no commit.gpgsign or hooks from the developer's config
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
 		out, err := cmd.Output()

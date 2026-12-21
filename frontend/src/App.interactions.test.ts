@@ -1195,7 +1195,7 @@ describe('App write targets', () => {
   // mode and its file selection stay for a retry, and the message is the
   // server's, not "changed underneath" (review of #164).
   it('a squash refused as not_one_revision keeps the mode and says why', async () => {
-    setMutationError('squash', new ApiError("an id it names doesn't name exactly one revision: that change is divergent, or gone", 409, 'not_one_revision'))
+    setMutationError('squash', new ApiError("a revision it names isn't exactly one commit: a change that is divergent or gone, or a conflicted bookmark", 409, 'not_one_revision'))
     await mountApp()
     await fireEvent.click(row(1))
     await waitFor(() => selectedEntry() === '1')
@@ -1203,7 +1203,7 @@ describe('App write targets', () => {
     await press('S')
     await waitFor(() => qs('.statusbar.squash-active') !== null)
     await press('Enter')
-    await waitFor(() => qs('.message-text')?.textContent?.includes('divergent, or gone') === true)
+    await waitFor(() => qs('.message-text')?.textContent?.includes('divergent or gone, or a conflicted bookmark') === true)
     expect(qs('.message-text')?.textContent).not.toContain('changed underneath')
     expect(qs('.statusbar.squash-active')).not.toBeNull()
   })
@@ -1565,7 +1565,7 @@ describe('App write targets', () => {
   // says why.
   it.each([
     ['revision_changed', 'kmid2000 changed since you opened it'],
-    ['not_one_revision', "an id it names doesn't name exactly one revision: that change is divergent, or gone"],
+    ['not_one_revision', "a revision it names isn't exactly one commit: a change that is divergent or gone, or a conflicted bookmark"],
   ])('a divergence-panel action refused as changed (%s) closes the panel and says so', async (code, serverText) => {
     setApiHandler('divergence', async () => [{
       change_id: 'cmid', commit_id: 'kmid2'.padEnd(40, '0'), divergent: true, parent_commit_ids: ['ktrunk'.padEnd(40, '0')],
@@ -1587,10 +1587,10 @@ describe('App write targets', () => {
   // the repo, so it closes, and the message says what was done and what wasn't.
   // A change id it names (for a commit its own earlier step rewrote) made
   // divergent outside is refused as not_one_revision: a change outside too,
-  // not the server's "divergent, or gone" (changedOutside, divergence-actions.ts).
+  // not the server's "divergent or gone" (changedOutside, divergence-actions.ts).
   it.each([
     ['revision_changed', 'kmid2000 changed since you opened it'],
-    ['not_one_revision', "an id it names doesn't name exactly one revision: that change is divergent, or gone"],
+    ['not_one_revision', "a revision it names isn't exactly one commit: a change that is divergent or gone, or a conflicted bookmark"],
   ])('a Keep stopped partway (%s) closes the panel and says what was done', async (code, serverText) => {
     const version = (commit: string, bookmarks: string[]) => ({
       change_id: 'cmid', commit_id: commit.padEnd(40, '0'), divergent: true, parent_commit_ids: ['ktrunk'.padEnd(40, '0')],
