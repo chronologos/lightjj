@@ -5,7 +5,7 @@
   import MessageBar, { errorMessage, SUCCESS_CLEAR_MS, type Message } from './lib/MessageBar.svelte'
   import ContextMenu, { type ContextMenuItem } from './lib/ContextMenu.svelte'
   import {
-    setActiveTab, listTabs, openTab, closeTab, onTabsChanged,
+    setActiveTab, listTabs, openTab, closeTab, onTabsChanged, adoptRun, onRestartRefused,
     workspacesForTab, workspaceAddForTab, workspaceUpdateStaleForTab, updateStaleWorkspaceForTab,
     type TabInfo, type WorkspacesResponse,
   } from './lib/api'
@@ -66,7 +66,7 @@
   let tabsGen = 0
   function refetchTabs() {
     const gen = ++tabsGen
-    listTabs().then(t => { if (gen === tabsGen) applyTabs(t) }).catch(() => {})
+    listTabs().then(l => { if (gen === tabsGen) applyTabs(l.tabs, l.run) }).catch(() => {})
   }
   refetchTabs()
 
@@ -75,12 +75,25 @@
   // tab while the App, and the work, stays mounted.
   let mountGen = $state(0)
 
+  // An action the user took was refused because lightjj restarted (api.ts): the
+  // follow that the refusal brings says so, since a remount takes the App's own
+  // error message with it. Cleared by the next list applied.
+  let actionRefused = false
+  $effect(() => onRestartRefused(() => { actionRefused = true }))
+
   // A server list can disagree with the last one about where a workspace is. A
   // lightjj restarted on the same address gives every tab but the launch tab a new
-  // id (the old ones 404, which brings this list) and may have been launched on
-  // another repo; a tab closed from another window is gone. Saved views follow
-  // their workspace to its new id, and so does the page.
-  function applyTabs(next: TabInfo[]) {
+  // id and may have been launched on another workspace, so the launch tab's id
+  // names that one now; the page's requests carry the run of the list it holds,
+  // and the server refuses them (api.ts), which brings this list. A tab closed
+  // from another window is gone. Saved views follow their workspace to its new id,
+  // and so does the page.
+  function applyTabs(next: TabInfo[], run: string | null) {
+    // With the list, synchronously: from here on requests carry this run, and the
+    // follow below moves the page before any of them can be sent.
+    adoptRun(run, new Map(next.map(t => [t.id, tabWhere(t)])))
+    const refused = actionRefused
+    actionRefused = false
     const moved = renumberedTabs(tabs, next)
     const path = tabs.find(t => t.id === activeTabId)?.path
     tabs = next
@@ -89,14 +102,16 @@
     for (const from of moved.keys()) tabState.delete(from)
     for (const [to, view] of views) if (to !== null && view) tabState.set(to, view)
     const to = moved.get(activeTabId)
-    if (to !== undefined && path !== undefined) followActiveTab(path, to)
+    if (to !== undefined && path !== undefined) followActiveTab(path, to, refused)
   }
 
   // Nowhere: a base no server has, so a page that kept unsaved work through a
   // follow sends nothing anywhere until the user picks a tab.
   const NO_TAB = 'none'
 
-  function followActiveTab(path: string, to: string | null) {
+  /** refused: an action the user just took didn't run (lightjj restarted). */
+  function followActiveTab(path: string, to: string | null, refused: boolean) {
+    const didntRun = refused ? "what you just did didn't run and " : ''
     // The remount destroys every buffer in the App: as for a switch, the user may
     // keep them. Nothing on the page can save then — a request to the old id is
     // refused, and the launch tab's id may name another repo now — so it acts on
@@ -105,12 +120,18 @@
       setActiveTab(NO_TAB)
       activeTabId = NO_TAB
       setShellMessage({ kind: 'warning', text: (to === null ? `lightjj no longer has ${path} open` : `lightjj restarted and ${path} has a new tab`)
-        + `, so your unsaved work here can't be saved: copy it, then pick a tab.` })
+        + `, so ${didntRun}your unsaved work here can't be saved: copy it, then pick a tab.` })
       return
     }
     if (to !== null && appRef) tabState.set(to, appRef.getState())
     mount(to ?? LAUNCH_TAB_ID)
-    if (to === null) setShellMessage({ kind: 'warning', text: `lightjj no longer has ${path} open; open it again with +` })
+    if (to === null) {
+      setShellMessage({ kind: 'warning', text: refused
+        ? `lightjj restarted without ${path}, so what you just did didn't run: open it again with +, then do it again`
+        : `lightjj no longer has ${path} open; open it again with +` })
+    } else if (refused) {
+      setShellMessage({ kind: 'warning', text: "lightjj restarted, so what you just did didn't run: do it again" })
+    }
   }
 
   function mount(id: string) {

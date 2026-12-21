@@ -2,6 +2,8 @@ package api
 
 import (
 	"cmp"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"log"
 	"net/http"
@@ -50,6 +52,19 @@ type Tab struct {
 // on (-R): /tab/0/ in every run. It can't be closed.
 const LaunchTabID = "0"
 
+// RunHeader carries the run token: a random value fixed for one server run. GET
+// /tabs answers with it, and a page sends back the token of the run whose tab list
+// it holds. Ids alone can't tell a page left open over a restart that its tab is
+// gone: the launch tab is "0" in every run, and a relaunch from another workspace of
+// the same repo (-R defaults to the current directory) puts that workspace there.
+// A request carrying another run's token is refused (refuseStaleRun); one carrying
+// none (the agent CLI, curl, a page that hasn't loaded the list yet) is served.
+const RunHeader = "X-Lightjj-Run"
+
+// ErrCodeServerRestarted is the code of the refusal: the page fetches the tab list
+// and follows its workspace, as for an id that 404s.
+const ErrCodeServerRestarted = "server_restarted"
+
 // TabFactory constructs a Server for a new repo tab. Path is the resolved
 // workspace root (output of TabResolve); the factory need not re-resolve.
 type TabFactory func(path string) *Server
@@ -83,6 +98,9 @@ type TabManager struct {
 	// holds while the clock doesn't step back, since a run spends far more than a
 	// microsecond on each tab it opens.
 	next int64
+	// run is this run's token (RunHeader). Random, not the start time: two runs
+	// must never share it, whatever the clock does.
+	run string
 
 	newTab  TabFactory
 	resolve TabResolve
@@ -177,6 +195,7 @@ func NewTabManager(newTab TabFactory, resolve TabResolve) *TabManager {
 		resolve:    resolve,
 		ShutdownCh: make(chan struct{}),
 		next:       time.Now().UnixMicro(),
+		run:        newRunToken(),
 	}
 	m.tabsRev.Store(time.Now().UnixMilli())
 	m.Mux.HandleFunc("GET /tabs", m.handleList)
@@ -195,6 +214,30 @@ func NewTabManager(newTab TabFactory, resolve TabResolve) *TabManager {
 	m.Mux.HandleFunc("GET /api/state/recent-actions", handleStateRecentActionsGet)
 	m.Mux.HandleFunc("POST /api/state/recent-actions", handleStateRecentActionsSet)
 	return m
+}
+
+func newRunToken() string {
+	var b [8]byte
+	rand.Read(b[:]) // never fails (crypto/rand panics rather than return an error)
+	return hex.EncodeToString(b[:])
+}
+
+// Run returns this run's token (RunHeader).
+func (m *TabManager) Run() string { return m.run }
+
+// refuseStaleRun answers 409 server_restarted, and reports true, when the request
+// carries another run's token. The page that sent it holds tab ids from before a
+// restart, and in this run its tab id may name another workspace (tab 0 always
+// exists), so nothing it sends may run. Every route that takes a tab id from the
+// page checks it; GET /tabs doesn't, since that is how the page catches up.
+func (m *TabManager) refuseStaleRun(w http.ResponseWriter, r *http.Request) bool {
+	got := r.Header.Get(RunHeader)
+	if got == "" || got == m.run {
+		return false
+	}
+	writeJSONErrorCode(w, http.StatusConflict, ErrCodeServerRestarted,
+		"lightjj restarted, so this didn't run: try again")
+	return true
 }
 
 // AddTab mounts a pre-constructed Server. Used by main.go for the startup
@@ -304,6 +347,9 @@ func (m *TabManager) Shutdown() {
 }
 
 func (m *TabManager) handleDispatch(w http.ResponseWriter, r *http.Request) {
+	if m.refuseStaleRun(w, r) {
+		return
+	}
 	id := r.PathValue("id")
 	m.mu.RLock()
 	t := m.tabs[id]
@@ -355,6 +401,7 @@ func (m *TabManager) handleList(w http.ResponseWriter, r *http.Request) {
 		}
 		out[i] = v
 	}
+	w.Header().Set(RunHeader, m.run)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(out)
 }
@@ -364,6 +411,11 @@ type createTabRequest struct {
 }
 
 func (m *TabManager) handleCreate(w http.ResponseWriter, r *http.Request) {
+	// The answer is an id of this run; a page on an earlier run's list would mount
+	// it beside ids that no longer mean what it thinks.
+	if m.refuseStaleRun(w, r) {
+		return
+	}
 	if m.newTab == nil || m.resolve == nil {
 		writeJSONError(w, http.StatusNotImplemented,
 			"tab opening unavailable in this mode; use port-forward (see README) or a second 'lightjj --remote host:/other/path' instance")
@@ -520,6 +572,9 @@ func (m *TabManager) writeTab(w http.ResponseWriter, t *Tab) {
 }
 
 func (m *TabManager) handleClose(w http.ResponseWriter, r *http.Request) {
+	if m.refuseStaleRun(w, r) {
+		return
+	}
 	id := r.PathValue("id")
 	// Tab 0 is the -R startup tab — always present, never closeable.
 	// persistTab() excludes it from state; closing it would break the
