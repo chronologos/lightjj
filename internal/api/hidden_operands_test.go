@@ -19,8 +19,7 @@ import (
 // look at — or that sends one on purpose, with the reason.
 var routeTakesNoOperand = map[string]string{
 	// On purpose.
-	"POST /api/abandon":  "jj skips a hidden revision and says so, which is what was asked (TestCheckHidden)",
-	"POST /api/git/push": "a --change <id> in its flags isn't looked at; the UI offers no push for a hidden row (GitModal)",
+	"POST /api/abandon": "jj skips a hidden revision and says so, which is what was asked (TestCheckHidden)",
 
 	// Act on @, which is never hidden.
 	"POST /api/commit":     "@",
@@ -90,6 +89,8 @@ func TestMutationRoutes_RefuseHiddenOperands(t *testing.T) {
 		{"POST /api/bookmark/set", bookmarkRevisionRequest{Revision: hidden, Name: "b"}, []string{hidden}},
 		{"POST /api/bookmark/move", bookmarkRevisionRequest{Revision: hidden, Name: "b"}, []string{hidden}},
 		{"POST /api/bookmark/advance", bookmarkRevisionRequest{Revision: hidden, Name: "b"}, []string{hidden}},
+		// The revision a --change puts its push bookmark on.
+		{"POST /api/git/push", gitFlagsRequest{Flags: []string{"--change", hidden, "--remote", "origin"}}, []string{hidden}},
 		// The remote bookmark's target, where the local one lands.
 		{"POST /api/bookmark/track", bookmarkRemoteRequest{Name: "b", Remote: "origin"}, []string{`"b"@"origin"`}},
 		{"POST /api/bookmark/set-to-remote", bookmarkRemoteRequest{Name: "b", Remote: "origin"}, []string{`"b"@"origin"`}},

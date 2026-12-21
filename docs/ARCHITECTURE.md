@@ -102,7 +102,7 @@ flowchart TD
 | POST | `/api/snapshot` | On-demand working-copy snapshot (tab focus) |
 | POST | `/api/unlock-repo` | Remove stale `.git/index.lock` |
 
-A revision a mutation rewrites, builds on or lands on that names a hidden commit (rewritten or abandoned) is 409 `hidden_revision`: jj would bring it back, as one more copy of its change when it was rewritten. That covers new, edit, describe, metaedit-change-id, restore, restore-from's `to`, split, split-hunks, resolve, merge-resolve (without `base_commit_id`, which refuses it as `revision_changed`), rebase and squash (sources and destinations), workspace add's `revision`, bookmark set/move/advance, and bookmark track and set-to-remote, whose operand is the remote bookmark's target `"name"@"remote"` — after a pushed commit is rewritten locally it names the old, hidden version (`checkHidden`, expect.go). Not abandon (jj skips a hidden revision and says so), not restore-from's `from` (the evolog restores old versions, which are hidden), and not untrack, which moves no bookmark.
+A revision a mutation rewrites, builds on or lands on that names a hidden commit (rewritten or abandoned) is 409 `hidden_revision`: jj would bring it back, as one more copy of its change when it was rewritten. That covers new, edit, describe, metaedit-change-id, restore, restore-from's `to`, split, split-hunks, resolve, merge-resolve (without `base_commit_id`, which refuses it as `revision_changed`), rebase and squash (sources and destinations), workspace add's `revision`, bookmark set/move/advance, and bookmark track and set-to-remote, whose operand is the remote bookmark's target `"name"@"remote"` — after a pushed commit is rewritten locally it names the old, hidden version, and git push's `--change` values (`streamMutationOn`, before the stream starts) (`checkHidden`, expect.go). Not abandon (jj skips a hidden revision and says so), not restore-from's `from` (the evolog restores old versions, which are hidden), and not untrack, which moves no bookmark.
 
 **Bookmarks**
 
@@ -123,7 +123,7 @@ A revision a mutation rewrites, builds on or lands on that names a hidden commit
 | Method | Path | Purpose |
 |--------|------|---------|
 | GET | `/api/remotes` | Git remotes + the forge (`github`/`gitlab`) and web URL of the repo (empty if none) for PR/MR-compare URLs |
-| POST | `/api/git/push` | `jj git push` (streamed; flag-whitelisted) |
+| POST | `/api/git/push` | `jj git push` (streamed; flag-whitelisted); a `--change` naming a hidden commit is 409 `hidden_revision`, before the stream starts |
 | POST | `/api/git/fetch` | `jj git fetch` (streamed; flag-whitelisted) |
 
 **Conflicts & merge**

@@ -1587,7 +1587,8 @@ func (s *Server) handleGitPush(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.streamMutation(w, r, jj.GitPush(req.Flags...))
+	// A --change on a hidden commit would bring it back (jj.GitPushChanges).
+	s.streamMutationOn(w, r, jj.GitPush(req.Flags...), jj.GitPushChanges(req.Flags))
 }
 
 // validatePushRemotes refuses a push to a remote whose name isn't a plain
