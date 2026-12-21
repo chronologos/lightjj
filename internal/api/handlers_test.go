@@ -2904,8 +2904,51 @@ func TestHandleMergeResolve_SSHMode501(t *testing.T) {
 	defer runner.Verify()
 	srv := newTestServer(runner)
 	w := httptest.NewRecorder()
-	srv.Mux.ServeHTTP(w, jsonPost("/api/merge-resolve", []byte(`garbage`)))
+	srv.Mux.ServeHTTP(w, jsonPost("/api/merge-resolve", []byte(`{"revision":"abc","path":"f.go","content":"x"}`)))
 	assert.Equal(t, http.StatusNotImplemented, w.Code)
+}
+
+// side: jj's own :ours/:theirs, which deletes the file where that side deleted
+// it (an empty result can't say whether the side deleted or emptied it). No
+// tempfile, so SSH mode runs it too.
+func TestHandleMergeResolve_Side(t *testing.T) {
+	for _, local := range []bool{true, false} {
+		t.Run(fmt.Sprintf("local=%v", local), func(t *testing.T) {
+			runner := testutil.NewMockRunner(t)
+			runner.Allow(jj.CurrentOpId()).SetOutput([]byte("op2"))
+			runner.Expect(jj.DebugSnapshot()).SetOutput(nil)
+			runner.Expect(jj.Identity("abc")).SetOutput([]byte(`{"commit_id":"c1","change_id":"abc","hidden":false}`))
+			runner.Expect([]string{"resolve", "--tool", ":theirs", "-r", "abc", `root-file:"d.txt"`}).SetOutput(nil)
+			runner.Expect(jj.SnapshotIdentity("abc")).SetOutput([]byte(`{"commit_id":"c2","change_id":"abc","hidden":false}`))
+			defer runner.Verify()
+			srv := newTestServer(runner)
+			if local {
+				srv.RepoDir = "/some/repo"
+				srv.SelfBinary = "/opt/lightjj"
+			}
+			body, _ := json.Marshal(mergeResolveRequest{Revision: "abc", Path: "d.txt", Side: "theirs", BaseCommitId: "c1"})
+			w := httptest.NewRecorder()
+			srv.Mux.ServeHTTP(w, jsonPost("/api/merge-resolve", body))
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			var resp map[string]string
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+			assert.Equal(t, "c2", resp["commit_id"])
+		})
+	}
+	for name, body := range map[string]string{
+		"unknown side":      `{"revision":"abc","path":"f.go","side":"base"}`,
+		"side with content": `{"revision":"abc","path":"f.go","side":"ours","content":"x"}`,
+		"side, no revision": `{"path":"f.go","side":"ours"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			runner := testutil.NewMockRunner(t)
+			defer runner.Verify() // nothing runs
+			srv := newTestServer(runner)
+			w := httptest.NewRecorder()
+			srv.Mux.ServeHTTP(w, jsonPost("/api/merge-resolve", []byte(body)))
+			assert.Equal(t, http.StatusBadRequest, w.Code)
+		})
+	}
 }
 
 func TestHandleMergeResolve_Validation(t *testing.T) {
