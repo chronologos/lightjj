@@ -18,7 +18,7 @@ vi.mock('./lib/doc-session.svelte', () => ({
     doc.sessions++
     return {
       doc: null, comments: [], openComments: [], orphanedComments: [], saving: false, error: '', busy: false,
-      normalizationDiff: null, baseCommitId: '', get dirty() { return doc.dirty },
+      normalizationDiff: null, baseCommitId: '', boundChangeId: 'kwcchangeidx', get dirty() { return doc.dirty },
       import_: async () => {}, refreshComments: async () => {}, commitBack: async () => doc.commit, overwrite: async () => doc.overwrite,
       reload: async () => { doc.reloads++ },
       // Not reactive, so a fixed range: the real session maps it through edits.
@@ -309,7 +309,8 @@ describe('the working copy moved since the document was opened', () => {
     doc.commit = 'moved'
     await fireEvent.click(button('.doc-mode-header', 'Save')!)
     await waitFor(() => messageText().includes('Not saved'))
-    expect(messageText()).toContain('no longer the change d.md was opened in')
+    expect(messageText()).toContain('no longer kwcchangeidx, the change d.md was opened in')
+    expect(messageText()).toContain('jj edit kwcchangeidx')
     expect(button('.doc-banner', 'Overwrite anyway')).toBeUndefined()
     expect(inDoc()).toBe(true)
   })
@@ -326,21 +327,10 @@ describe('the working copy moved since the document was opened', () => {
   })
 })
 
-// Doc mode reads and saves the working copy's file. Offered on another
-// revision's file, it showed @'s version under that revision's diff, and saved
-// edits made to it into @.
-it('Doc is offered on the working copy only', async () => {
-  const f = defaultFixtures()
-  const md = 'diff --git a/d.md b/d.md\n--- a/d.md\n+++ b/d.md\n@@ -1 +1 @@\n-a\n+b\n'
-  setFixtures({
-    diffs: { ...f.diffs, kwc: md, kmid: md },
-    files: { ...f.files, kwc: [mkFileChange({ path: 'd.md' })], kmid: [mkFileChange({ path: 'd.md' })] },
-  })
-  render(App)
-  await waitFor(() => button('.diff-file', 'Doc') !== undefined)
-  if (qs('.welcome-modal')) await fireEvent.keyDown(qs('.welcome-modal')!, { key: 'Escape' })
-  await press('j')
-  await waitFor(() => qs('.diff-file') !== null && button('.diff-file', 'Preview') !== undefined && button('.diff-file', 'Doc') === undefined)
-  await press('k')
-  await waitFor(() => button('.diff-file', 'Doc') !== undefined)
+// Doc mode reads and saves the working copy's file, whichever revision's Doc
+// button opened it; the header names the change, which is the only one a save
+// goes into.
+it('the header names the change the document was read from', async () => {
+  await openDoc()
+  expect(qs('.doc-mode-change')?.textContent).toBe('@ kwcchangeidx')
 })

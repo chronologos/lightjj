@@ -347,8 +347,10 @@ describe('createDocSession', () => {
     expect(await s.overwrite()).toBe('moved')
     expect(vi.mocked(api.fileWrite).mock.lastCall![2]).toEqual({ expectChangeId: 'wcchange' })
     expect(s.dirty).toBe(true)
+    expect(s.boundChangeId).toBe('wcchange')
     // Reload from disk reads the new @, and binds to it.
     await s.reload()
+    expect(s.boundChangeId).toBe('otherchange')
     applyEdit(s, tr => tr.insertText('Y', 1, 1))
     expect(await s.commitBack()).toBe('ok')
     expect(vi.mocked(api.fileWrite).mock.lastCall![2]).toEqual({ expectChangeId: 'otherchange', baseCommitId: 'other' })
@@ -361,10 +363,13 @@ describe('createDocSession', () => {
     applyEdit(s, tr => tr.insertText('X', 1, 1))
     expect(await s.commitBack()).toBe('ok')
     expect(vi.mocked(api.fileWrite).mock.lastCall![2]).toEqual({ expectCommitId: 'copy1', baseCommitId: 'copy1' })
-    // The save made a later version of the copy; the binding stays on the copy.
+    // The save made a later version of the copy (cid2), and the binding follows
+    // it: copy1 is hidden now, and another copy revived from it (`jj edit
+    // copy1`'s successor) lists it in its evolog, which the server would accept.
     applyEdit(s, tr => tr.insertText('Y', 1, 1))
     expect(await s.overwrite()).toBe('ok')
-    expect(vi.mocked(api.fileWrite).mock.lastCall![2]).toEqual({ expectCommitId: 'copy1' })
+    expect(vi.mocked(api.fileWrite).mock.lastCall![2]).toEqual({ expectCommitId: 'cid2' })
+    expect(s.boundChangeId).toBe('wcchange')
   })
 
   it('reload re-imports and resets dirty', async () => {

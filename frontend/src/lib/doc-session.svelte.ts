@@ -114,6 +114,8 @@ export function createDocSession(
   // rather than writing the text into whatever @ has become (`jj edit`, `jj new`
   // outside), where the file can even hold the same bytes.
   let writeTarget: WriteTarget = {}
+  // That change's id, for the header and the "Not saved" message.
+  let boundChangeId = $state('')
   let eol: '\n' | '\r\n' = '\n'
   let version = $state(0)
   let committedVersion = $state(0)
@@ -158,19 +160,20 @@ export function createDocSession(
       const hit = refind(c.anchor, tm.text)
       return [c.id, hit ? { ...tm.place(hit), orphaned: false } : { orphaned: true }]
     }))
-    return { commitId, target, content, doc, wire, placed }
+    return { commitId, changeId: wc.change_id, target, content, doc, wire, placed }
   }, null)
 
   async function import_(): Promise<void> {
     const g = mutations.bump()
     const ok = await importLoader.load()
     if (!ok || !mutations.current(g) || !importLoader.value) return
-    const { commitId, target, content, doc: parsed, wire, placed } = importLoader.value
+    const { commitId, changeId, target, content, doc: parsed, wire, placed } = importLoader.value
     doc = parsed
     stored = wire
     placement = placed
     baseCommitId = commitId
     writeTarget = target
+    boundChangeId = changeId
     version = 0
     committedVersion = 0
     commentRange = null
@@ -248,7 +251,14 @@ export function createDocSession(
     // `version` here would mark a keystroke that landed during the await as
     // committed, silently dropping it on close.
     committedVersion = atVersion
-    if (commit_id) baseCommitId = commit_id
+    if (commit_id) {
+      baseCommitId = commit_id
+      // A copy of a divergent change is bound to the commit the write made, not
+      // the one it was read from: that one is hidden now, and another copy
+      // revived from it (`jj edit`) lists it in its evolog, which the server
+      // would take as this copy.
+      if (writeTarget.expectCommitId) writeTarget = { expectCommitId: commit_id }
+    }
     normalizationDiff = null
   }
 
@@ -374,6 +384,8 @@ export function createDocSession(
     get error() { return importLoader.error || mutations.error },
     get busy() { return importLoader.loading },
     get baseCommitId() { return baseCommitId },
+    /** The change the document was read from, and the only one it saves into. */
+    get boundChangeId() { return boundChangeId },
     get normalizationDiff() { return normalizationDiff },
     get commentRange() { return commentRange },
     setCommentRange(from: number, to: number) { commentRange = { from, to } },

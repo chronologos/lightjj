@@ -586,15 +586,16 @@
 
   /** A save refused because @ is no longer the change the document was read
    *  from: the text stays in the editor (FileEditor's wording). */
-  const docMovedMessage = (path: string) =>
-    `Not saved — the working copy is no longer the change ${path} was opened in. Your text is still here; jj edit back to it to save.`
+  const docMovedMessage = (path: string, changeId: string) =>
+    `Not saved — the working copy is no longer ${changeId}, the change ${path} was opened in. Your text is still here; jj edit ${changeId} to save it.`
 
   async function handleDocCommit() {
     if (!docSession) return
     const path = docFilePath ?? docSession.filePath
+    const changeId = docSession.boundChangeId
     const result = await withMutation(() => docSession!.commitBack()).catch(showError)
     if (result === 'stale') docStale = true
-    else if (result === 'moved') setMessage({ kind: 'error', text: docMovedMessage(path) })
+    else if (result === 'moved') setMessage({ kind: 'error', text: docMovedMessage(path, changeId) })
     else if (result === 'ok') {
       setMessage({ kind: 'success', text: `Saved ${docFilePath}` })
       // Explicit reload (DiffPanel.onfilesaved precedent) — withMutation doesn't
@@ -607,10 +608,11 @@
   async function handleDocOverwrite() {
     if (!docSession) return
     const path = docFilePath ?? docSession.filePath
+    const changeId = docSession.boundChangeId
     // undefined = blocked by another mutation (already reported) or failed: the
     // file was NOT written, so keep the banner. So does 'moved'.
     const result = await withMutation(() => docSession!.overwrite()).catch(showError)
-    if (result === 'moved') setMessage({ kind: 'error', text: docMovedMessage(path) })
+    if (result === 'moved') setMessage({ kind: 'error', text: docMovedMessage(path, changeId) })
     if (result !== 'ok') return
     docStale = false
     setMessage({ kind: 'success', text: `Saved ${docFilePath} (overwrote external change)` })
@@ -4240,6 +4242,11 @@
           <div class="doc-mode-layout">
             <div class="doc-mode-header panel-header">
               <span class="doc-mode-path truncate" title={docFilePath}>{docFilePath}{#if docSession.dirty}<span class="doc-dirty"> ●</span>{/if}</span>
+              {#if docSession.boundChangeId}
+                <!-- Doc mode reads and saves the working copy, whichever revision's Doc
+                     button opened it: say which change that is. -->
+                <span class="doc-mode-change" title="The working copy's version of this file, read from change {docSession.boundChangeId}. Saves go into that change only.">@ {docSession.boundChangeId}</span>
+              {/if}
               <div class="seg">
                 <button class="seg-btn" class:active={!docEditable} onclick={() => docEditable = false}>View</button>
                 <button class="seg-btn" class:active={docEditable} onclick={() => docEditable = true}>Edit</button>
@@ -4931,6 +4938,12 @@
     font-size: var(--fs-sm);
     color: var(--subtext1);
     min-width: 0;
+  }
+  .doc-mode-change {
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    color: var(--text-faint);
+    white-space: nowrap;
   }
   .doc-mode-actions {
     margin-left: auto;
