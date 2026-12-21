@@ -67,12 +67,12 @@ func HiddenAmong(revs []string, snapshot bool) CommandArgs {
 
 // RemoteBookmarkTargets lists the commits the remote bookmark name@remote
 // points to, as identity rows (ParseIdentities reads them): none when there is
-// no such remote bookmark (present()), more than one when it is conflicted. A
+// no such remote bookmark, more than one when it is conflicted (RemoteBookmark). A
 // target can be hidden — a pushed commit rewritten or abandoned here — which a
 // command landing a local bookmark on it would bring back (checkRemoteTarget,
 // internal/api). snapshot false adds --ignore-working-copy, as HiddenAmong.
 func RemoteBookmarkTargets(name, remote string, snapshot bool) CommandArgs {
-	args := []string{"log", "-r", "present(" + RemoteBookmark(name, remote) + ")",
+	args := []string{"log", "-r", RemoteBookmark(name, remote),
 		"--no-graph", "--color", "never", "-T", identityTemplate}
 	if !snapshot {
 		args = append(args, "--ignore-working-copy")

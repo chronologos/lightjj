@@ -2391,6 +2391,28 @@ describe('App unsaved edits', () => {
       await waitFor(() => writes().length === 1)
       expect(writes()[0].args.slice(0, 2)).toEqual([['cmid'], 'ctr'])
     })
+
+    // A picked bookmark goes as the bookmark, not its name: jj resolves a
+    // symbol tag first, so `"feat"` would mean a tag named feat if there is
+    // one. The message names the bookmark.
+    it('rebase onto a picked bookmark sends the bookmark revset and names it', async () => {
+      const dest = 'exactly(bookmarks(exact:"feat"), 1)'
+      setFixtures({ bookmarks: [{ name: 'feat', conflict: false, synced: false, commit_id: 'ktr' }] })
+      setLogHandler(async (revset) => revset === dest ? [trunk] : resolveLike(revset))
+      await mountApp()
+      await press('j')
+      await waitFor(() => selectedEntry() === '1')
+      await press('R')
+      await waitFor(() => modeBadge() !== null)
+      await press('/')
+      await waitFor(() => picker() !== null && document.querySelectorAll('.bm-set-suggestion').length === 1)
+      picker()!.value = 'feat'
+      await fireEvent.input(picker()!)
+      await fireEvent.keyDown(picker()!, { key: 'Enter' })
+      await waitFor(() => writes().length === 1)
+      expect(writes()[0].args.slice(0, 2)).toEqual([['cmid'], dest])
+      await waitFor(() => qs('.message-text')?.textContent?.includes('Rebased cmid onto feat') === true)
+    })
   })
 
   // The divergence panel takes the diff's place, so opening it unmounts every

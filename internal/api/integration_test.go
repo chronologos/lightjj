@@ -864,6 +864,122 @@ func TestIntegrationMutation_HiddenRemoteTarget(t *testing.T) {
 	assert.Contains(t, jjExec("bookmark", "list", "--all-remotes", "--ignore-working-copy", "-T", `if(tracked, name ++ "@" ++ remote ++ "\n")`), "n@origin")
 }
 
+// A remote tag with a remote bookmark's name: from jj 0.48, which imports
+// remote tags, the symbol `"rel"@"origin"` resolves the tag first, so a look
+// or a command that named the remote bookmark that way acted on the tag's
+// commit — track's hidden-target look let a hidden target come back as a
+// divergent copy, and set-to-remote moved the local bookmark to the tag.
+// Both go by the remote bookmark (jj.RemoteBookmark), on 0.40 and 0.48.
+func TestIntegrationBookmarkRemoteTarget_SameNamedTag(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+	remote := t.TempDir()
+	out, err := exec.Command("git", "init", "--bare", remote).CombinedOutput()
+	require.NoError(t, err, string(out))
+	jjExec("git", "remote", "add", "origin", remote)
+	commit := func(rev string) string {
+		return strings.TrimSpace(jjExec("log", "--no-graph", "--ignore-working-copy", "-r", rev, "-T", "commit_id"))
+	}
+	// rel and vis are remote bookmarks; a tag of each name is on another commit.
+	jjExec("new", "root()", "-m", "rel bookmark")
+	jjExec("bookmark", "create", "rel", "-r", "@")
+	jjExec("new", "root()", "-m", "rel tag")
+	jjExec("bookmark", "create", "relt", "-r", "@")
+	jjExec("new", "root()", "-m", "vis bookmark")
+	jjExec("bookmark", "create", "vis", "-r", "@")
+	jjExec("new", "root()", "-m", "vis tag")
+	jjExec("bookmark", "create", "vist", "-r", "@")
+	jjExec("git", "push", "--bookmark", "rel", "--bookmark", "relt", "--bookmark", "vis", "--bookmark", "vist")
+	for _, name := range []string{"rel", "vis"} {
+		out, err := exec.Command("git", "--git-dir", remote, "tag", name, commit(name+"t")).CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
+	jjExec("new", "root()", "-m", "w")
+	relOld := commit("rel")
+	jjExec("describe", "-r", "rel", "-m", "rel bookmark two", "--ignore-immutable") // rel@origin's target is hidden now
+	jjExec("git", "fetch")
+	require.Equal(t, commit("relt"), commit(`tags(exact:"rel")`), "the fetch brought the tag")
+	srv := NewServer(r, "")
+	visible := func() string {
+		return jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "all()", "-T", `commit_id ++ "\n"`)
+	}
+	before := visible()
+
+	refused := func(path string) {
+		t.Helper()
+		w := apiPost(t, srv, path, bookmarkRemoteRequest{Name: "rel", Remote: "origin"})
+		require.Equal(t, http.StatusConflict, w.Code, "%s: %s", path, w.Body.String())
+		var resp map[string]string
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		assert.Equal(t, codeHiddenRevision, resp["code"], path)
+		assert.Equal(t, "rel@origin is at "+relOld[:12]+", a hidden commit (rewritten or abandoned), and jj would bring it back", resp["error"], path)
+	}
+	refused("/api/bookmark/set-to-remote")
+	w := apiPost(t, srv, "/api/bookmark/untrack", bookmarkRemoteRequest{Name: "rel", Remote: "origin"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	jjExec("bookmark", "delete", "rel")
+	refused("/api/bookmark/track")
+	assert.Equal(t, before, visible())
+	assert.Empty(t, strings.TrimSpace(jjExec("log", "--no-graph", "-r", "divergent()", "-T", "commit_id")))
+
+	// vis@origin's target is visible: set-to-remote puts vis there, not on the tag.
+	visTarget := commit("vis")
+	jjExec("bookmark", "set", "vis", "-r", "@", "--allow-backwards")
+	w = apiPost(t, srv, "/api/bookmark/set-to-remote", bookmarkRemoteRequest{Name: "vis", Remote: "origin"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, visTarget, commit("vis"))
+}
+
+// A conflicted remote bookmark (two fetches at one operation, each seeing the
+// branch elsewhere) has two targets: set-to-remote needs one, and refuses it
+// by name (409) where jj's own failure was a 500; track still goes, and the
+// local bookmark takes on the conflict. Not colocated: in a colocated repo
+// jj 0.40's import of the git refs settles the conflict itself.
+func TestIntegrationBookmarkRemoteTarget_Conflicted(t *testing.T) {
+	t.Parallel()
+	dir, remote := t.TempDir(), t.TempDir()
+	run := func(cwd, name string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command(name, args...)
+		cmd.Dir = cwd
+		cmd.Env = append(os.Environ(), "JJ_CONFIG=", "NO_COLOR=1", "JJ_USER=Test User", "JJ_EMAIL=test@test",
+			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		require.NoError(t, err, "%s %v: %s%s", name, args, out, stderr.Bytes())
+		return string(out)
+	}
+	run(remote, "git", "init", "-q", "-b", "main")
+	run(remote, "git", "commit", "-q", "--allow-empty", "-m", "base")
+	branchAt := func(msg string) { // cb on a new commit off main, each time
+		run(remote, "git", "checkout", "-q", "-B", "cb", "main")
+		run(remote, "git", "commit", "-q", "--allow-empty", "-m", msg)
+	}
+	branchAt("c1")
+	run(dir, "jj", "git", "init", "--no-colocate")
+	run(dir, "jj", "git", "remote", "add", "origin", remote)
+	run(dir, "jj", "git", "fetch")
+	op := strings.TrimSpace(run(dir, "jj", "op", "log", "--no-graph", "-n1", "-T", "id", "--ignore-working-copy"))
+	branchAt("c2")
+	run(dir, "jj", "git", "fetch")
+	branchAt("c3")
+	run(dir, "jj", "git", "fetch", "--at-op", op)
+	targets := strings.Fields(run(dir, "jj", "log", "--no-graph", "-r", `remote_bookmarks(exact:"cb", exact:"origin")`, "-T", `commit_id ++ "\n"`))
+	require.Len(t, targets, 2, "cb@origin is conflicted")
+
+	srv := NewServer(runner.NewLocalRunner(dir), "")
+	w := apiPost(t, srv, "/api/bookmark/set-to-remote", bookmarkRemoteRequest{Name: "cb", Remote: "origin"})
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	var resp map[string]string
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, codeNotOneRevision, resp["code"])
+	assert.Equal(t, "cb@origin is conflicted: it points to 2 commits, and the bookmark can be set to one only (a fetch from origin usually settles it)", resp["error"])
+	w = apiPost(t, srv, "/api/bookmark/track", bookmarkRemoteRequest{Name: "cb", Remote: "origin"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Contains(t, run(dir, "jj", "bookmark", "list", "cb", "--ignore-working-copy"), "conflicted")
+}
+
 // git push --change creates a push bookmark on the revision it names, and on a
 // hidden commit that brings it back as one more copy of its change (jj 0.40,
 // 0.48). The server refuses it before the push starts, for a commit id, a

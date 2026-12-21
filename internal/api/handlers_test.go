@@ -1896,11 +1896,16 @@ func TestHandleBookmarkSetToRemote_Missing(t *testing.T) {
 	assert.Equal(t, "there is no remote bookmark gone@origin (fetch to see what origin has now)", resp["error"])
 }
 
-// A conflicted remote bookmark has several targets: one hidden among them is
-// refused, and the refusal names the remote bookmark.
+// A conflicted remote bookmark has several targets. Track refuses one hidden
+// among them, naming the remote bookmark; set-to-remote, which needs one
+// target (jj fails "resolved to more than one revision", a 500), refuses the
+// conflicted bookmark itself first.
 func TestHandleBookmarkRemoteTarget_HiddenAmongTargets(t *testing.T) {
-	for _, path := range []string{"/api/bookmark/track", "/api/bookmark/set-to-remote"} {
-		t.Run(path, func(t *testing.T) {
+	for _, tc := range []struct{ path, code, msg string }{
+		{"/api/bookmark/track", codeHiddenRevision, "b@up is at fedcba987654, a hidden commit (rewritten or abandoned), and jj would bring it back"},
+		{"/api/bookmark/set-to-remote", codeNotOneRevision, "b@up is conflicted: it points to 2 commits, and the bookmark can be set to one only (a fetch from up usually settles it)"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
 			runner := testutil.NewMockRunner(t)
 			runner.Allow(jj.CurrentOpId()).SetOutput([]byte("abc123"))
 			runner.Expect(jj.RemoteBookmarkTargets("b", "up", true)).SetOutput([]byte(
@@ -1910,14 +1915,30 @@ func TestHandleBookmarkRemoteTarget_HiddenAmongTargets(t *testing.T) {
 			srv := newTestServer(runner)
 			body, _ := json.Marshal(bookmarkRemoteRequest{Name: "b", Remote: "up"})
 			w := httptest.NewRecorder()
-			srv.Mux.ServeHTTP(w, jsonPost(path, body))
+			srv.Mux.ServeHTTP(w, jsonPost(tc.path, body))
 			require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
 			var resp map[string]string
 			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
-			assert.Equal(t, codeHiddenRevision, resp["code"])
-			assert.Equal(t, "b@up is at fedcba987654, a hidden commit (rewritten or abandoned), and jj would bring it back", resp["error"])
+			assert.Equal(t, tc.code, resp["code"])
+			assert.Equal(t, tc.msg, resp["error"])
 		})
 	}
+}
+
+// Track of a conflicted remote bookmark whose targets are all visible goes
+// ahead: jj tracks it, and the local bookmark takes on the conflict.
+func TestHandleBookmarkTrack_Conflicted(t *testing.T) {
+	runner := testutil.NewMockRunner(t)
+	runner.Expect(jj.RemoteBookmarkTargets("b", "up", true)).SetOutput([]byte(
+		`{"commit_id":"0123456789ab","change_id":"kxyzwvutsrqp","hidden":false}` + "\n" +
+			`{"commit_id":"fedcba987654","change_id":"kmnopqrstuvw","hidden":false}` + "\n"))
+	runner.Expect(jj.BookmarkTrack("b", "up")).SetOutput([]byte(""))
+	defer runner.Verify()
+	srv := newTestServer(runner)
+	body, _ := json.Marshal(bookmarkRemoteRequest{Name: "b", Remote: "up"})
+	w := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(w, jsonPost("/api/bookmark/track", body))
+	assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
 }
 
 func TestHandleBookmarkSetToRemote_NoRemote(t *testing.T) {

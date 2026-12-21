@@ -36,7 +36,7 @@ func TestHiddenAmong(t *testing.T) {
 
 func TestRemoteBookmarkTargets(t *testing.T) {
 	args := RemoteBookmarkTargets("x|y", "origin", true)
-	assert.Equal(t, []string{"log", "-r", `present("x|y"@"origin")`, "--no-graph"}, args[:4])
+	assert.Equal(t, []string{"log", "-r", `remote_bookmarks(exact:"x|y", exact:"origin")`, "--no-graph"}, args[:4])
 	assert.NotContains(t, args, "--limit") // every target of a conflicted one
 	assert.NotContains(t, args, "--ignore-working-copy")
 	assert.Contains(t, RemoteBookmarkTargets("b", "origin", false), "--ignore-working-copy")
