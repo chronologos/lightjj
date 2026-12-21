@@ -332,7 +332,11 @@ func doAPIRequest(addr, method, path string, body io.Reader, extraHeaders []stri
   override `req.Host = "localhost"` to "fix" wildcards — there is no
   legitimate wildcard, and the override would let the CLI lie to a server
   about its destination.
-- `http.Client{Timeout: 30 * time.Second}`.
+- 30 s to connect and to receive the response's headers (`apiHeaderTimeout`); the
+  body has no deadline. A streamed command (git fetch and its sibling) sends
+  progress for as long as it runs, and the server stops the command when the
+  client goes: a deadline on the whole exchange cut those off at 30 s, and the
+  CLI then exited 0 with the first lines.
 
 ## Output contract
 
@@ -346,7 +350,14 @@ func doAPIRequest(addr, method, path string, body io.Reader, extraHeaders []stri
   - `1` — discovery or connection error (retry / start lightjj)
   - `2` — usage error (bad flags, no args, too many positionals)
   - `4` — HTTP 4xx (request was wrong, don't retry)
-  - `5` — HTTP 5xx (server error, maybe retry)
+  - `5` — HTTP 5xx (server error, maybe retry), or a streamed (`application/x-ndjson`)
+    200 whose last frame is `{"done":true,"error":…}`: the command failed, as a
+    plain mutation's 500 says. The CLI keeps that last line whole (`lastLine`):
+    on failure the frame holds the command's entire output, so it has no size
+    cap, unlike the 1 MiB `{"line":…}` frames
+  - a body cut off before its end (the connection dropped) → `1`, whatever the status;
+    so does a streamed 200 whose last line isn't a done frame (the server
+    writes one unless the client has gone)
 
   Any status not covered above → `0` if `< 400`, else `1` (catches
   non-standard codes; 3xx shouldn't happen — the server doesn't redirect).
