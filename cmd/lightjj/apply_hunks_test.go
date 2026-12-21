@@ -461,6 +461,10 @@ func TestApplyHunkSpec_SymlinkInRightLeftOut(t *testing.T) {
 			// directory) that must survive with its content and mode.
 			victim := filepath.Join(t.TempDir(), "victim")
 			os.WriteFile(victim, []byte("original"), 0644)
+			before, err := os.Stat(victim) // Windows reports 0666, not 0644
+			if err != nil {
+				t.Fatal(err)
+			}
 			target := victim
 			if c.toDir {
 				target = filepath.Dir(victim)
@@ -476,8 +480,8 @@ func TestApplyHunkSpec_SymlinkInRightLeftOut(t *testing.T) {
 			if got := readFile(t, victim); got != "original" {
 				t.Errorf("link target modified: %q", got)
 			}
-			if fi, err := os.Stat(victim); err != nil || fi.Mode().Perm() != 0644 {
-				t.Errorf("link target's mode changed: %v %v", fi.Mode(), err)
+			if fi, err := os.Stat(victim); err != nil || fi.Mode() != before.Mode() {
+				t.Errorf("link target's mode changed: %v → %v (%v)", before.Mode(), fi.Mode(), err)
 			}
 		})
 	}
