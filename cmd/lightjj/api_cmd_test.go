@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/chronologos/lightjj/internal/api"
+	"github.com/chronologos/lightjj/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -897,4 +899,61 @@ func TestSessionDirReadOnly(t *testing.T) {
 		require.Error(t, err)
 		assert.False(t, errors.Is(err, os.ErrNotExist), "perms error should not be ENOENT-class")
 	})
+}
+
+// A session file carries the run token of the lightjj that wrote it, and
+// `lightjj api` sends it: a lightjj that took over the address since (the file
+// read just before a restart, or left by a run whose pid another process got)
+// refuses the request instead of serving tab ids that may name other workspaces.
+func TestRunAPISubcommandSendsSessionRun(t *testing.T) {
+	skipWithoutSessionFiles(t)
+	// The live run on the address. Its runner fails the test on any jj command.
+	tm := api.NewTabManager(nil, nil)
+	tm.AddTab(api.NewServer(testutil.NewMockRunner(t), ""), "/ws-b")
+	defer tm.Shutdown()
+	var gotRun []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRun = r.Header.Values(api.RunHeader)
+		tm.Mux.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+
+	base := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", base)
+	dir := filepath.Join(base, "lightjj", "sessions")
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	repo := t.TempDir()
+	stubPidAlive(t, 10)
+	write := func(run string) {
+		writeFakeSession(t, dir, sessionInfo{PID: 10, Addr: addr, RepoDir: repo, Mode: "local", Run: run,
+			Tabs: []sessionTab{{ID: "0", Path: repo}}})
+	}
+	call := func(args ...string) int {
+		var code int
+		captureStderr(t, func() { code = runAPISubcommand(args) })
+		return code
+	}
+
+	// Written by an earlier run: refused (409 → exit 4), and nothing reached tab 0.
+	write("0123456789abcdef")
+	assert.Equal(t, 4, call("--repo", repo, "GET", "/api/focus"))
+	assert.Equal(t, []string{"0123456789abcdef"}, gotRun)
+
+	// Written by this run: served.
+	write(tm.Run())
+	assert.Equal(t, 0, call("--repo", repo, "GET", "/api/focus"))
+	assert.Equal(t, []string{tm.Run()}, gotRun)
+
+	// An older binary's file has no token: none is sent, and it is served as from curl.
+	write("")
+	assert.Equal(t, 0, call("--repo", repo, "GET", "/api/focus"))
+	assert.Empty(t, gotRun)
+
+	// The caller's own header wins; --addr skips discovery, so sends none.
+	write("0123456789abcdef")
+	assert.Equal(t, 0, call("--repo", repo, "-H", "x-lightjj-run: "+tm.Run(), "GET", "/api/focus"))
+	assert.Equal(t, []string{tm.Run()}, gotRun)
+	assert.Equal(t, 0, call("--addr", addr, "GET", "/tab/0/api/focus"))
+	assert.Empty(t, gotRun)
 }

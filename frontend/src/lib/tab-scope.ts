@@ -36,19 +36,21 @@ export const setActiveBase = (base: string) => { activeBase = base }
 export const requestBase = () => pinned?.base ?? activeBase
 
 /** The server run a tab list came from, with where each of its tabs points
- *  (id → where). A list from a new run starts a new epoch; null (a server without
- *  run tokens) changes nothing. */
-export function adoptRun(run: string | null, whereById: ReadonlyMap<string, string>) {
-  if (run === null) return
+ *  (id → where; empty for the run the page itself was served by, before its first
+ *  list). A list from a new run starts a new epoch, and adoptRun says so (true);
+ *  null (a server without run tokens, Vite's dev server) changes nothing. */
+export function adoptRun(run: string | null, whereById: ReadonlyMap<string, string>): boolean {
+  if (run === null) return false
   const bases = new Map([...whereById].map(([id, where]) => ['/tab/' + id, where]))
   const now = epoch()
   if (runs[now] === null || runs[now] === run) {
     runs[now] = run
     wheres[now] = bases
-  } else {
-    runs.push(run)
-    wheres.push(bases)
+    return false
   }
+  runs.push(run)
+  wheres.push(bases)
+  return true
 }
 
 /** Run token for a request being issued right now (null: send none). Must be read

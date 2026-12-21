@@ -73,7 +73,7 @@ lightjj api --addr localhost:8080 GET /tab/0/api/log
 
 If the `lightjj` binary isn't available in your sandbox, discover the server
 address from the session file directly. A running lightjj writes
-`{pid, addr, port, repo_dir, mode, started_at, version, tabs: [{id, path}]}` to
+`{pid, addr, port, repo_dir, mode, started_at, version, run, tabs: [{id, path}]}` to
 `$XDG_RUNTIME_DIR/lightjj/sessions/<pid>.json` (or
 `$TMPDIR/lightjj-<uid>/sessions/<pid>.json` where `$XDG_RUNTIME_DIR` is unset
 — macOS, most servers). To find the instance for the repo you're working in:
@@ -93,7 +93,10 @@ otherwise redirect your traffic. Unix only; on Windows fall back to the
 `Agent hint` button in the doc-mode UI which shows the URL directly.
 
 When `curl`-ing, set `Content-Type: application/json` explicitly on POSTs;
-the server rejects bodies without it. The doc-mode UI's **Agent hint** button
+the server rejects bodies without it. Send the session file's `run`, when it
+has one, as an `X-Lightjj-Run` header: a lightjj restarted on the same address
+since the file was written then answers 409 `server_restarted` instead of
+acting on whatever workspace its tab ids name now. The doc-mode UI's **Agent hint** button
 still shows the `<base>` URL for the open file if you prefer the manual route.
 
 ## Read the document

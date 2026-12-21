@@ -377,13 +377,17 @@ Session file schema (`sessions/<pid>.json`, 0600):
 ```json
 {"pid":12345,"addr":"127.0.0.1:54321","port":54321,
  "repo_dir":"/home/alice/src/lightjj","mode":"local","started_at":1760000000000,
- "version":"1.36.1",
+ "version":"1.36.1","run":"5f0c2a9be1d34e7a",
  "tabs":[{"id":"0","path":"/home/alice/src/lightjj"},
          {"id":"2","path":"/home/alice/src/other-repo"}]}
 ```
 
-`version` is `omitempty`; `tabs` is always present from a v2 writer. Readers
-must tolerate both fields being absent (v1 writers).
+`version` and `run` are `omitempty`; `tabs` is always present from a v2 writer.
+Readers must tolerate all three being absent (older writers). `run` is the
+writing run's token (`X-Lightjj-Run`): `lightjj api` sends it back, so a
+lightjj that has taken over the address since the file was written refuses the
+request (409 `server_restarted`) instead of serving tab ids that may name other
+workspaces in it.
 
 Same hardening as `lightjj api` discovery: resolves the dir via
 `sessionDirReadOnly()` (`verifyOwnedDir` hard-error, no `MkdirAll`), reads via

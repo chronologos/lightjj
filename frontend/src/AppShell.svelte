@@ -5,7 +5,7 @@
   import MessageBar, { errorMessage, SUCCESS_CLEAR_MS, type Message } from './lib/MessageBar.svelte'
   import ContextMenu, { type ContextMenuItem } from './lib/ContextMenu.svelte'
   import {
-    setActiveTab, listTabs, openTab, closeTab, onTabsChanged, adoptRun, onRestartRefused,
+    setActiveTab, listTabs, openTab, closeTab, onTabsChanged, adoptRun, onRestartRefused, servedRun, trackUserInput,
     workspacesForTab, workspaceAddForTab, workspaceUpdateStaleForTab, updateStaleWorkspaceForTab,
     type TabInfo, type WorkspacesResponse,
   } from './lib/api'
@@ -63,6 +63,10 @@
   // Generation-guarded: GET /tabs runs subprocesses on first call per tab, so
   // an early refetch can land after a later handleOpen's local append and
   // clobber it with a snapshot taken before the new tab existed backend-side.
+  // The page's requests carry the run that served it from the first one (the
+  // server writes its token into the page), so a page whose first list never
+  // arrives is still refused by a later run.
+  adoptRun(servedRun(), new Map())
   let tabsGen = 0
   function refetchTabs() {
     const gen = ++tabsGen
@@ -77,9 +81,13 @@
 
   // An action the user took was refused because lightjj restarted (api.ts): the
   // follow that the refusal brings says so, since a remount takes the App's own
-  // error message with it. Cleared by the next list applied.
-  let actionRefused = false
-  $effect(() => onRestartRefused(() => { actionRefused = true }))
+  // error message with it — that it didn't run, or, when an earlier step of it
+  // went through, that it stopped partway. Cleared by the next list applied.
+  let actionRefused: Refused = null
+  $effect(() => onRestartRefused(partway => {
+    actionRefused = partway || actionRefused === 'partway' ? 'partway' : 'didntRun'
+  }))
+  $effect(trackUserInput)
 
   // A server list can disagree with the last one about where a workspace is. A
   // lightjj restarted on the same address gives every tab but the launch tab a new
@@ -91,9 +99,18 @@
   function applyTabs(next: TabInfo[], run: string | null) {
     // With the list, synchronously: from here on requests carry this run, and the
     // follow below moves the page before any of them can be sent.
-    adoptRun(run, new Map(next.map(t => [t.id, tabWhere(t)])))
+    const restarted = adoptRun(run, new Map(next.map(t => [t.id, tabWhere(t)])))
     const refused = actionRefused
-    actionRefused = false
+    actionRefused = null
+    // The page's first list, from another run than the one that served the page
+    // (its earlier fetch failed, or lightjj restarted before it arrived): there is
+    // no list to say which workspace the App on the launch tab has been showing,
+    // and the launch tab may be another one now. Start it over there.
+    if (restarted && tabs.length === 0 && activeTabId === LAUNCH_TAB_ID) {
+      tabs = next
+      followActiveTab(undefined, LAUNCH_TAB_ID, refused)
+      return
+    }
     const moved = renumberedTabs(tabs, next)
     const path = tabs.find(t => t.id === activeTabId)?.path
     tabs = next
@@ -109,9 +126,14 @@
   // follow sends nothing anywhere until the user picks a tab.
   const NO_TAB = 'none'
 
-  /** refused: an action the user just took didn't run (lightjj restarted). */
-  function followActiveTab(path: string, to: string | null, refused: boolean) {
-    const didntRun = refused ? "what you just did didn't run and " : ''
+  /** An action the user took that lightjj's restart refused: none, all of it, or
+   *  the rest of it after earlier steps went through. */
+  type Refused = null | 'didntRun' | 'partway'
+
+  /** path: where the active tab was, undefined when the page never had a list to
+   *  say. refused: an action the user just took didn't run, or stopped partway,
+   *  because lightjj restarted. */
+  function followActiveTab(path: string | undefined, to: string | null, refused: Refused) {
     // The remount destroys every buffer in the App: as for a switch, the user may
     // keep them. Nothing on the page can save then — a request to the old id is
     // refused, and the launch tab's id may name another repo now — so it acts on
@@ -119,19 +141,42 @@
     if (appRef && !appRef.confirmLeaveTab()) {
       setActiveTab(NO_TAB)
       activeTabId = NO_TAB
-      setShellMessage({ kind: 'warning', text: (to === null ? `lightjj no longer has ${path} open` : `lightjj restarted and ${path} has a new tab`)
-        + `, so ${didntRun}your unsaved work here can't be saved: copy it, then pick a tab.` })
+      const what = refused === 'partway' ? 'what you just did stopped partway and '
+        : refused ? "what you just did didn't run and " : ''
+      setShellMessage({ kind: 'warning', text: (path === undefined ? 'lightjj restarted'
+        : to === null ? `lightjj no longer has ${path} open` : `lightjj restarted and ${path} has a new tab`)
+        + `, so ${what}your unsaved work here can't be saved: copy it, then pick a tab.` })
       return
     }
-    if (to !== null && appRef) tabState.set(to, appRef.getState())
+    if (to !== null && path !== undefined && appRef) tabState.set(to, appRef.getState())
     mount(to ?? LAUNCH_TAB_ID)
-    if (to === null) {
-      setShellMessage({ kind: 'warning', text: refused
-        ? `lightjj restarted without ${path}, so what you just did didn't run: open it again with +, then do it again`
-        : `lightjj no longer has ${path} open; open it again with +` })
-    } else if (refused) {
-      setShellMessage({ kind: 'warning', text: "lightjj restarted, so what you just did didn't run: do it again" })
+    const text = followMessage(path, to, refused)
+    if (text) setShellMessage({ kind: 'warning', text })
+  }
+
+  /** The warning after a follow remounted the App on `to` (null: the launch tab,
+   *  as path isn't open any more; path undefined: the page had no list to say
+   *  where it was). */
+  function followMessage(path: string | undefined, to: string | null, refused: Refused): string | null {
+    // Some of it ran: what ran is in the repo, and doing it all again could do
+    // that part twice.
+    const partway = 'while what you just did was running: part of it ran and the rest didn\'t'
+    const finish = 'check what it did before you finish it'
+    if (path === undefined) {
+      const where = tabs.find(t => t.id === LAUNCH_TAB_ID)?.path
+      const showing = where === undefined ? '' : ` This page now shows ${where}.`
+      return refused === 'partway' ? `lightjj restarted ${partway}, so ${finish}.${showing}`
+        : refused ? `lightjj restarted, so what you just did didn't run.${showing}`
+        : `lightjj restarted.${showing}`
     }
+    if (to === null) {
+      return refused === 'partway' ? `lightjj restarted without ${path} ${partway}: open it again with +, then ${finish}`
+        : refused ? `lightjj restarted without ${path}, so what you just did didn't run: open it again with +, then do it again`
+        : `lightjj no longer has ${path} open; open it again with +`
+    }
+    return refused === 'partway' ? `lightjj restarted ${partway}, so ${finish}`
+      : refused ? "lightjj restarted, so what you just did didn't run: do it again"
+      : null
   }
 
   function mount(id: string) {

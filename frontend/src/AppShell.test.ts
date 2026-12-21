@@ -12,8 +12,11 @@ const shell = vi.hoisted(() => ({
   tabs: null as TabInfo[] | null,
   tabsChanged: null as (() => void) | null,
   run: 'run1' as string | null, // GET /tabs's run token
+  served: null as string | null, // the run token written into the page
+  listFails: false, // GET /tabs fails
   adopted: [] as (string | null)[],
-  restartRefused: null as (() => void) | null, // api.ts: an action was refused after a restart
+  // api.ts: an action was refused after a restart (partway: an earlier step of it ran)
+  restartRefused: null as ((partway: boolean) => void) | null,
   activeBase: [] as string[],
   keepUnsaved: false, // the user answers "keep my unsaved work" to every leave prompt
   opened: null as TabInfo | null, // POST /tabs's answer
@@ -44,10 +47,18 @@ vi.mock('./lib/api', async (orig) => {
   const ok = { output: '' }
   return {
     ...real, ...m.netStubs,
-    listTabs: async () => ({ tabs: shell.tabs ?? tabs, run: shell.run }),
-    adoptRun: (run: string | null) => { shell.adopted.push(run) },
+    listTabs: async () => {
+      if (shell.listFails) throw new Error('offline')
+      return { tabs: shell.tabs ?? tabs, run: shell.run }
+    },
+    servedRun: () => shell.served,
+    // The real one, recorded: AppShell acts on whether a list is from a new run.
+    adoptRun: (run: string | null, whereById: ReadonlyMap<string, string>) => {
+      shell.adopted.push(run)
+      return real.adoptRun(run, whereById)
+    },
     onTabsChanged: (cb: () => void) => { shell.tabsChanged = cb; return () => { shell.tabsChanged = null } },
-    onRestartRefused: (cb: () => void) => { shell.restartRefused = cb; return () => { shell.restartRefused = null } },
+    onRestartRefused: (cb: (partway: boolean) => void) => { shell.restartRefused = cb; return () => { shell.restartRefused = null } },
     setActiveTab: (id: string) => { shell.activeBase.push(id) },
     openTab: async () => shell.opened!,
     workspacesForTab: async () => ws,
@@ -68,6 +79,7 @@ import { resetMockApi } from './testutil/mock-api'
 import { waitFor } from './testutil/wait-for'
 import { config } from './lib/config.svelte'
 import { APP_VERSION } from './lib/version'
+import { _testInternals } from './lib/api'
 
 const qs = (sel: string) => document.querySelector(sel)
 
@@ -89,7 +101,10 @@ beforeEach(() => {
   shell.updateStaleFails = false
   shell.tabs = null
   shell.run = 'run1'
+  shell.served = null
+  shell.listFails = false
   shell.adopted = []
+  _testInternals.resetRuns()
   shell.activeBase = []
   shell.keepUnsaved = false
   shell.opened = null
@@ -241,7 +256,7 @@ describe('AppShell after the server renumbers its tabs', () => {
   // whose own error message goes with it, so the shell says what happened.
   it('says an action didn\'t run when the follow after its refusal remounts the App', async () => {
     await onB()
-    shell.restartRefused!()
+    shell.restartRefused!(false)
     restart(tab('2001', '/r-b'))
     await waitFor(() => shell.activeBase.at(-1) === '2001')
     expect(qs('.message-bar.kind-warning')?.textContent).toContain("lightjj restarted, so what you just did didn't run: do it again")
@@ -253,7 +268,7 @@ describe('AppShell after the server renumbers its tabs', () => {
     shell.tabs = [tab('0', '/r')]
     render(AppShell)
     await waitFor(() => active() === '/r')
-    shell.restartRefused!()
+    shell.restartRefused!(false)
     shell.run = 'run2'
     shell.tabs = [tab('0', '/r-x')]
     shell.tabsChanged!()
@@ -266,7 +281,7 @@ describe('AppShell after the server renumbers its tabs', () => {
   // shows the refused action's own error. A refusal is reported once.
   it('says nothing more when nothing moves', async () => {
     await onB()
-    shell.restartRefused!()
+    shell.restartRefused!(false)
     shell.run = 'run2'
     restart(tab('1001', '/r-b'), tab('1002', '/r-c'))
     await waitFor(() => shell.adopted.at(-1) === 'run2')
@@ -276,11 +291,76 @@ describe('AppShell after the server renumbers its tabs', () => {
     expect(qs('.message-bar')).toBeNull()
   })
 
+  // An action whose earlier steps ran before the refused one (a Keep's rebase
+  // before its abandon): "didn't run" would be wrong, and doing it all again
+  // could do those steps twice.
+  it('says an action stopped partway when an earlier step of it ran', async () => {
+    await onB()
+    shell.restartRefused!(true)
+    shell.restartRefused!(false) // a later refused step of it doesn't undo that
+    restart(tab('2001', '/r-b'))
+    await waitFor(() => shell.activeBase.at(-1) === '2001')
+    const text = qs('.message-bar.kind-warning')?.textContent
+    expect(text).toContain("lightjj restarted while what you just did was running: part of it ran and the rest didn't, so check what it did before you finish it")
+    expect(text).not.toContain("didn't run")
+  })
+
+  it('says so too when the workspace is gone', async () => {
+    await onB()
+    shell.restartRefused!(true)
+    restart(tab('2002', '/r-c'))
+    await waitFor(() => active() === '/r')
+    expect(qs('.message-bar.kind-warning')?.textContent).toContain(
+      "lightjj restarted without /r-b while what you just did was running: part of it ran and the rest didn't: open it again with +, then check what it did")
+  })
+
   it('goes to the launch tab, and says so, when its workspace is no longer open', async () => {
     await onB()
     restart(tab('2001', '/r-c'))
     await waitFor(() => active() === '/r')
     expect(shell.activeBase.at(-1)).toBe('0')
     expect(qs('.message-bar.kind-warning')?.textContent).toContain('no longer has /r-b open')
+  })
+})
+
+// The server writes its run token into the page, so the page has one before its
+// first tab list arrives, or if that list never does.
+describe('AppShell and the run that served the page', () => {
+  const tab = (id: string, path: string): TabInfo =>
+    ({ id, kind: 'local', name: path.slice(1), path, repoRoot: '/r', wsName: 'default' })
+  const revsetInput = () => qs('.revset-input') as HTMLInputElement
+
+  it('adopts the served run before any list', async () => {
+    shell.served = 'run1'
+    render(AppShell)
+    expect(shell.adopted[0]).toBe('run1')
+    await waitFor(() => shell.adopted.length === 2)
+    expect(shell.adopted[1]).toBe('run1')
+    expect(shell.activeBase).toEqual([]) // its own run's list: nothing to follow
+    expect(qs('.message-bar')).toBeNull()
+  })
+
+  // The review's case: the first list failed, so the page had nothing to say
+  // which workspace the launch tab was. lightjj restarted on another one, and the
+  // user's action was refused (it carried the served run). The App, still showing
+  // the old workspace, must not go on as if it were on the new one.
+  it('starts over on the launch tab when its first list is from a later run', async () => {
+    shell.served = 'run1'
+    shell.listFails = true
+    render(AppShell)
+    await waitFor(() => revsetInput() !== null)
+    revsetInput().value = 'mine()'
+    await fireEvent.input(revsetInput())
+    const before = revsetInput()
+    shell.restartRefused!(false)
+    shell.listFails = false
+    shell.run = 'run2'
+    shell.tabs = [tab('0', '/r-x')]
+    shell.tabsChanged!()
+    await waitFor(() => shell.activeBase.at(-1) === '0')
+    await waitFor(() => revsetInput() !== before) // remounted
+    expect(revsetInput().value).toBe('')
+    expect(qs('.message-bar.kind-warning')?.textContent).toContain(
+      "lightjj restarted, so what you just did didn't run. This page now shows /r-x.")
   })
 })

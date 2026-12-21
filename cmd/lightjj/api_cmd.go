@@ -16,6 +16,8 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
+
+	"github.com/chronologos/lightjj/internal/api"
 )
 
 // CLI subcommands for agent harnesses with curl/wget denylisted in their Bash
@@ -31,6 +33,16 @@ func (h *headerSlice) String() string { return strings.Join(*h, ", ") }
 func (h *headerSlice) Set(v string) error {
 	*h = append(*h, v)
 	return nil
+}
+
+// has reports whether a header named key was given (case-insensitively).
+func (h headerSlice) has(key string) bool {
+	for _, v := range h {
+		if k, _, ok := strings.Cut(v, ":"); ok && strings.EqualFold(strings.TrimSpace(k), key) {
+			return true
+		}
+	}
+	return false
 }
 
 // validateAddr parses and validates a host:port address. The host must be
@@ -458,6 +470,11 @@ func runAPISubcommand(args []string) int {
 			}
 		}
 		path = resolved
+		// The run that wrote the session file must be the one that answers: tab
+		// ids are one run's (api.RunHeader). A -H of the caller's own wins.
+		if sess.Run != "" && !headers.has(api.RunHeader) {
+			headers = append(headers, api.RunHeader+": "+sess.Run)
+		}
 	}
 
 	// Resolve the body source.

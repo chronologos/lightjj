@@ -244,17 +244,41 @@ function tabsMayHaveChanged() {
 // server_restarted, see RUN_HEADER). Fired only for actions the user took — not
 // reads, not background writes like the focus heartbeat — so AppShell can say
 // "what you just did didn't run" when the follow that comes next remounts the
-// App, taking the App's own error message with it.
-const restartRefusedCallbacks = new Set<() => void>()
-function notifyRestartRefused() {
-  for (const cb of restartRefusedCallbacks) cb()
+// App, taking the App's own error message with it. partway: an earlier write of
+// the same action went through (a Keep's rebase before its abandon was refused),
+// so some of it did run.
+const restartRefusedCallbacks = new Set<(partway: boolean) => void>()
+function notifyRestartRefused(partway: boolean) {
+  for (const cb of restartRefusedCallbacks) cb(partway)
 }
 
-/** An action the user took didn't run because lightjj restarted (its error also
- *  reaches the caller). The tab list check follows. */
-export function onRestartRefused(callback: () => void): () => void {
+/** An action the user took didn't run, or (partway) didn't finish, because
+ *  lightjj restarted (its error also reaches the caller). The tab list check
+ *  follows. */
+export function onRestartRefused(callback: (partway: boolean) => void): () => void {
   restartRefusedCallbacks.add(callback)
   return () => { restartRefusedCallbacks.delete(callback) }
+}
+
+// Which user action a request belongs to: how many keydowns and pointerdowns the
+// page had seen when the request was sent (trackUserInput). The steps of one flow
+// (a Keep plan, the SSH conflict fallback's edit and write, update-all's loop) go
+// out with no input between them, so they share a number. actionWrote is the
+// latest number a write the user made has gone through for: a refusal sent under
+// that number interrupted an action that had already done something.
+let userInputs = 0
+let actionWrote = -1
+
+/** Counts the user's keydowns and pointerdowns (capture phase, before any handler
+ *  acts on them), which tell one action's requests from the next one's. */
+export function trackUserInput(): () => void {
+  const input = () => { userInputs++ }
+  window.addEventListener('keydown', input, true)
+  window.addEventListener('pointerdown', input, true)
+  return () => {
+    window.removeEventListener('keydown', input, true)
+    window.removeEventListener('pointerdown', input, true)
+  }
 }
 
 function notifyTabsRev(rev: number | undefined) {
@@ -432,9 +456,17 @@ export async function listTabs(): Promise<TabList> {
 }
 
 /** The tab list the page now acts on (AppShell's applyTabs): from here on every
- *  request carries its run's token. whereById: each tab's tabWhere (tab-groups.ts). */
-export const adoptRun = (run: string | null, whereById: ReadonlyMap<string, string>) =>
+ *  request carries its run's token. whereById: each tab's tabWhere (tab-groups.ts).
+ *  True when the list is from another run than the one the page held. */
+export const adoptRun = (run: string | null, whereById: ReadonlyMap<string, string>): boolean =>
   adoptTabRun(run, whereById)
+
+/** The run token the server wrote into the page (internal/api/frontend.go), so the
+ *  page sends one from its first request, list or no list. Null in Vite's dev
+ *  server and from a server that doesn't write it. */
+export function servedRun(): string | null {
+  return document.querySelector<HTMLMetaElement>('meta[name="lightjj-run"]')?.content || null
+}
 export const openTab = (path: string) =>
   request<TabInfo>('/tabs', {
     method: 'POST',
@@ -639,16 +671,23 @@ function withRun(init: RequestInit | undefined): RequestInit | undefined {
 
 /** lightjj restarted since this page loaded its tab list: the request didn't run.
  *  Asks for the tab list (the page follows its workspace) and tells AppShell when
- *  it was something the user did. */
-function restartRefused(code: string | undefined, isRead: boolean, opts?: RequestOpts): void {
+ *  it was something the user did, and whether that action had already written
+ *  something (action: userInputs when the request was sent). */
+function restartRefused(code: string | undefined, isRead: boolean, action: number, opts?: RequestOpts): void {
   if (code !== 'server_restarted') return
-  if (!isRead && !opts?.background) notifyRestartRefused()
+  if (!isRead && !opts?.background) notifyRestartRefused(actionWrote === action)
   tabsMayHaveChanged()
+}
+
+/** A write the user made went through (sent under `action`). */
+function wrote(isRead: boolean, action: number, opts?: RequestOpts): void {
+  if (!isRead && !opts?.background) actionWrote = Math.max(actionWrote, action)
 }
 
 async function request<T>(url: string, init?: RequestInit, opts?: RequestOpts): Promise<T> {
   const full = tabScoped(url)
   init = withRun(init)
+  const action = userInputs
   // All non-streaming requests get a timeout. Streaming (gitPush/gitFetch)
   // bypasses this function entirely so "push can take minutes" is handled
   // structurally, not by special-casing POST here. DELETE counts as a
@@ -673,9 +712,10 @@ async function request<T>(url: string, init?: RequestInit, opts?: RequestOpts): 
       // Parse error body defensively — non-JSON bodies (Go panic, proxy error)
       // should surface the HTTP status, not a JSON parse error.
       const data = await res.json().catch(() => null) as { error?: string; code?: string } | null
-      if (res.status === 409) restartRefused(data?.code, isRead, opts)
+      if (res.status === 409) restartRefused(data?.code, isRead, action, opts)
       throw new ApiError(data?.error || `HTTP ${res.status}: ${res.statusText}`, res.status, data?.code)
     }
+    wrote(isRead, action, opts)
     // DELETE handlers may return 200 with empty body (e.g., /api/annotations).
     // res.json() on a 0-byte body throws SyntaxError → every request<void>()
     // silently failed. Check Content-Length first (Go's WriteHeader sets it
@@ -726,6 +766,7 @@ async function streamPost(
   onLine: (line: string) => void,
 ): Promise<MutationResult> {
   const full = tabScoped(url)
+  const action = userInputs
   const res = await fetch(full, withRun({
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -734,9 +775,10 @@ async function streamPost(
   if (!res.ok) {
     // Pre-stream rejection (400 validation) — still JSON, not NDJSON.
     const data = await res.json().catch(() => null) as { error?: string; code?: string } | null
-    if (res.status === 409) restartRefused(data?.code, false)
+    if (res.status === 409) restartRefused(data?.code, false, action)
     throw new ApiError(data?.error || `HTTP ${res.status}`, res.status, data?.code)
   }
+  wrote(false, action) // the server runs it once the stream starts
   if (!res.body) throw new Error('no response body')
 
   const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
@@ -1652,4 +1694,5 @@ export const _testInternals = {
   get basePath() { return getActiveBase() },
   set basePath(v: string) { setActiveBase(v) },
   resetRuns: _resetRuns,
+  resetActions: () => { userInputs = 0; actionWrote = -1 },
 }
