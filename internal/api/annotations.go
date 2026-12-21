@@ -1,17 +1,23 @@
 package api
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"log"
 	"net/http"
 	"path/filepath"
 	"regexp"
 	"time"
+
+	"github.com/chronologos/lightjj/internal/jj"
 )
 
 // Annotations are per-change_id review comments for agent-iteration workflows.
 // Stored at $XDG_CONFIG_HOME/lightjj/annotations/{changeId}.json so spawned
 // workspace instances on different ports share one store — localStorage would
-// isolate by origin.
+// isolate by origin. Every handler keys the file by the change's 12-character
+// id, whatever form of id the request names it by (annotationKey).
 //
 // The backend is a dumb CRUD store. Re-anchoring (line number drift across
 // agent iterations) is computed client-side via /api/diff-range — the server
@@ -56,6 +62,7 @@ var annotationStore = &jsonCollection[Annotation]{
 	pathFor: annotationsPath,
 	merge:   mergeAnnotation,
 	stamp:   stampAnnotation,
+	setID:   func(a *Annotation, id string) { a.ID = id },
 }
 
 // mergeAnnotation preserves an existing record's status/resolution/
@@ -109,11 +116,75 @@ func annotationsPath(changeId string) (string, error) {
 	return filepath.Join(dir, "lightjj", "annotations", changeId+".json"), nil
 }
 
+// annotationKey is the store key for the change a request names: the change's
+// id as the log shows it (jj's .short(), 12 characters). The UI names a change
+// by that id, or by its commit id when the change is divergent or the row is
+// hidden (effectiveId); agents name it by what jj, /api/log or the docs gave
+// them: the full id, or a prefix. Each form used to be a file of its own, so an
+// agent's comments never showed beside the user's, and a change's comments
+// disappeared while it was divergent, with the ones written meanwhile lost once
+// it was resolved. Comments a file of that kind holds move to the change's file
+// the first time a request names the change by the same id, if it is 12 or
+// more characters long (annotationStore.Fold).
+//
+// A change id of 12 or more characters is cut to 12 without asking jj: every
+// request the UI makes for a change that isn't divergent. A shorter change id
+// prefix, or a commit id or prefix of one (hidden commits too), is looked up,
+// and refused when it names no change or begins more than one id. write says
+// the request writes (POST, DELETE): its fold moves a corrupt change file
+// aside, as the write would, and a fold that fails fails the request. 0 status
+// on success.
+func (s *Server) annotationKey(ctx context.Context, id string, write bool) (string, int, error) {
+	if id == "" {
+		return "", http.StatusBadRequest, errors.New("changeId required")
+	}
+	if len(id) > 64 {
+		return "", http.StatusBadRequest, errors.New("invalid changeId: give a change id or a commit id")
+	}
+	key := ""
+	if jj.IsChangeId(id) {
+		key = id[:12]
+	} else {
+		args, ok := jj.IdIdentities(id)
+		if !ok {
+			return "", http.StatusBadRequest, errors.New("invalid changeId: give a change id or a commit id")
+		}
+		out, err := s.Runner.Run(ctx, args)
+		if err != nil {
+			if jj.AmbiguousIdPrefix(err.Error()) {
+				return "", http.StatusBadRequest, fmt.Errorf("changeId %s begins more than one id: give more of it", id)
+			}
+			return "", http.StatusInternalServerError, err
+		}
+		// One change's commits: every copy of a divergent change, or one commit.
+		rows := jj.ParseIdentities(string(out))
+		if len(rows) == 0 {
+			return "", http.StatusBadRequest, fmt.Errorf("changeId %s names no change or commit in this repository", id)
+		}
+		key = rows[0].ChangeId
+	}
+	// Only an id of 12 or more characters: a shorter change id prefix can come
+	// to name another change than the one it named when its file was written
+	// (change_id() sees visible commits only, so abandoning that change frees
+	// the prefix), and its file stays where it is. A read whose fold fails is
+	// logged and goes on with the change's own file; a write fails with it, so
+	// it can't clear or amend comments the fold didn't bring in.
+	if id != key && len(id) >= 12 {
+		if err := annotationStore.Fold(id, key, func(a *Annotation) { a.ChangeId = key }, write); err != nil {
+			if write {
+				return "", storeErrStatus(err), err
+			}
+			log.Printf("annotations: moving %s.json into %s.json: %v", id, key, err)
+		}
+	}
+	return key, 0, nil
+}
+
 // GET /api/annotations?changeId=X
 func (s *Server) handleAnnotationsGet(w http.ResponseWriter, r *http.Request) {
-	changeId := r.URL.Query().Get("changeId")
-	if changeId == "" {
-		s.writeError(w, http.StatusBadRequest, "changeId required")
+	changeId, status, err := s.annotationKey(r.Context(), r.URL.Query().Get("changeId"), false)
+	if err != nil {
+		s.writeError(w, status, err.Error())
 		return
 	}
 	anns, err := annotationStore.List(changeId)
@@ -136,7 +207,13 @@ func (s *Server) handleAnnotationsPost(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "changeId and id required")
 		return
 	}
-	stored, err := annotationStore.Upsert(ann.ChangeId, ann)
+	changeId, status, err := s.annotationKey(r.Context(), ann.ChangeId, true)
+	if err != nil {
+		s.writeError(w, status, err.Error())
+		return
+	}
+	ann.ChangeId = changeId
+	stored, err := annotationStore.Upsert(changeId, ann)
 	if err != nil {
 		s.writeError(w, storeErrStatus(err), err.Error())
 		return
@@ -147,13 +224,12 @@ func (s *Server) handleAnnotationsPost(w http.ResponseWriter, r *http.Request) {
 // DELETE /api/annotations?changeId=X&id=Y — remove by ID. If id is omitted,
 // the entire file is deleted (clear all for this change).
 func (s *Server) handleAnnotationsDelete(w http.ResponseWriter, r *http.Request) {
-	changeId := r.URL.Query().Get("changeId")
-	id := r.URL.Query().Get("id")
-	if changeId == "" {
-		s.writeError(w, http.StatusBadRequest, "changeId required")
+	changeId, status, err := s.annotationKey(r.Context(), r.URL.Query().Get("changeId"), true)
+	if err != nil {
+		s.writeError(w, status, err.Error())
 		return
 	}
-	var err error
+	id := r.URL.Query().Get("id")
 	if id == "" {
 		err = annotationStore.DeleteAll(changeId)
 	} else {

@@ -31,6 +31,7 @@ func TestBuilders_AcceptedByInstalledJJ(t *testing.T) {
 	const chg, cmt = "kkkkkkkkkkkk", "aaaaaaaaaaaa"
 	ids := FromIDs([]string{chg, cmt})
 	describeId, _ := SetDescription(chg, "msg")
+	idIdents := func(id string) CommandArgs { args, _ := IdIdentities(id); return args }
 
 	cases := map[string][]CommandArgs{
 		"Version":                {Version()},
@@ -104,6 +105,7 @@ func TestBuilders_AcceptedByInstalledJJ(t *testing.T) {
 		"ResolveCommitId":        {ResolveCommitId("@"), ResolveCommitId(chg)},
 		"SnapshotIdentity":       {SnapshotIdentity("@"), SnapshotIdentity(chg)},
 		"Identity":               {Identity("@"), Identity(chg)},
+		"IdIdentities":           {idIdents(chg), idIdents("kkk"), idIdents(cmt), idIdents("0")},
 		"Lineage":                {Lineage("@"), Lineage(cmt)},
 		"ExpectedIdentities":     {ExpectedIdentities([]Expectation{{"@", cmt}, {chg, cmt}, {cmt, cmt}})},
 		"HiddenAmong":            {HiddenAmong([]string{"@", cmt, chg}, true), HiddenAmong([]string{"@-"}, false)},

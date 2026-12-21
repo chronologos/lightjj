@@ -72,22 +72,24 @@ lightjj api POST /tab/0/api/doc-comments @comment.json
 
 # Steer the user's view to a file/line, or to a comment by id
 lightjj api POST /tab/0/api/navigate '{"file_path":"src/main.go","line":42}'
-lightjj api POST /tab/0/api/navigate '{"change_id":"xyzabc","comment_id":"a1b2c3"}'
+lightjj api POST /tab/0/api/navigate '{"change_id":"wqnwkozp","comment_id":"a1b2c3"}'
 
 # Set the visible revset filter. A revset-only payload changes the graph
 # without selecting a revision; combine revset + change_id when the target
 # may not be visible under the user's current filter.
 lightjj api POST /tab/0/api/navigate '{"revset":"trunk()..@"}'
-lightjj api POST /tab/0/api/navigate '{"revset":"mutable()","change_id":"xyzabc"}'
+lightjj api POST /tab/0/api/navigate '{"revset":"mutable()","change_id":"wqnwkozp"}'
 
 # Read inline review comments (annotations) on a change. Note: camelCase param.
-lightjj api GET '/tab/0/api/annotations?changeId=xyzabc'
+# changeId: any id of the change (full, the 12 characters /api/log shows, a
+# unique prefix, or a commit id of it); comments come back under the 12.
+lightjj api GET '/tab/0/api/annotations?changeId=wqnwkozp'
 
 # Post a diff-line review comment. Same store the user's Alt+click writes to.
 # severity: must-fix | suggestion | question | nitpick | reviewed
 # createdAtCommitId: the commit_id you read lineNum from — the comment follows its
 # line from there. Without it the line number is taken as-is.
-lightjj api POST /tab/0/api/annotations '{"id":"a1","changeId":"xyzabc",
+lightjj api POST /tab/0/api/annotations '{"id":"a1","changeId":"wqnwkozp",
   "createdAtCommitId":"0123456789ab",
   "filePath":"src/main.go","lineNum":42,"lineContent":"func main() {",
   "comment":"missing error check","severity":"suggestion","author":"agent-name"}'
