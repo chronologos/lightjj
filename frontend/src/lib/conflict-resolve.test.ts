@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { resolveConflictFile, isLocalOnlyError, type ResolveConflictDeps } from './conflict-resolve'
+import { resolveConflictFile, isLocalOnlyError, emptySideTaken, type ResolveConflictDeps } from './conflict-resolve'
 
 // Pure DI — no api.ts / network mocking needed. These tests are the spec for
 // the strategy table both resolution surfaces (merge-controller save,
@@ -10,11 +10,12 @@ const localModeError = () => new Error('merge-resolve requires local mode')
 const fileWrite = vi.fn()
 const mergeResolve = vi.fn()
 const edit = vi.fn()
+const resolveSide = vi.fn()
 let wcChangeId: string | undefined
 
 function deps(over: Partial<ResolveConflictDeps> = {}): ResolveConflictDeps {
   return {
-    api: { fileWrite, mergeResolve, edit },
+    api: { fileWrite, mergeResolve, edit, resolveSide },
     getWorkingCopyChangeId: () => wcChangeId,
     ...over,
   }
@@ -27,6 +28,7 @@ beforeEach(() => {
   fileWrite.mockReset().mockResolvedValue({ ok: true })
   mergeResolve.mockReset().mockResolvedValue({ output: '' })
   edit.mockReset().mockResolvedValue({ output: '' })
+  resolveSide.mockReset().mockResolvedValue({ output: '', commit_id: 'c2' })
 })
 
 describe('resolveConflictFile — strategy table', () => {
@@ -215,5 +217,45 @@ describe('isLocalOnlyError', () => {
     [undefined, false],
   ])('%s → %s', (e, expected) => {
     expect(isLocalOnlyError(e)).toBe(expected)
+  })
+})
+
+describe('an empty result that is a whole empty side (modify/delete)', () => {
+  // jj materializes a side that deleted the file, and one that emptied it, as
+  // no lines: the result '' is that side, and jj's own :ours/:theirs keeps it as
+  // that side has it — deleted, or a zero-byte file. A plain write of '' left a
+  // zero-byte file at @ and "\n" through merge-resolve where the side deleted it.
+  const sides = { ours: 'x\nLEFT\n', theirs: '' }
+
+  it.each([true, false])('goes to jj resolve :theirs, @ or not (working copy: %s)', async (atWC) => {
+    wcChangeId = atWC ? target.changeId : 'zzzzzzzz'
+    const out = await resolveConflictFile(deps(), { ...target, baseCommitId: 'c1', expect: { cafe1234: 'cafe1234' }, sides }, 'd.txt', '')
+    expect(out).toEqual({ ok: true, commitId: 'c2', movedWorkingCopy: false })
+    expect(resolveSide).toHaveBeenCalledWith('cafe1234', 'd.txt', 'theirs', { baseCommitId: 'c1' }, { cafe1234: 'cafe1234' })
+    expect(fileWrite).not.toHaveBeenCalled()
+    expect(mergeResolve).not.toHaveBeenCalled()
+    expect(edit).not.toHaveBeenCalled()
+  })
+
+  it('a refusal comes back as an error outcome', async () => {
+    const refused = new Error('d.txt changed since you opened it')
+    resolveSide.mockRejectedValueOnce(refused)
+    const out = await resolveConflictFile(deps(), { ...target, sides }, 'd.txt', '')
+    expect(out).toEqual({ ok: false, reason: 'error', error: refused })
+  })
+
+  it('any other result is written as before', async () => {
+    wcChangeId = target.changeId
+    await resolveConflictFile(deps(), { ...target, sides }, 'd.txt', 'x\nLEFT\n')
+    expect(fileWrite).toHaveBeenCalledWith('d.txt', 'x\nLEFT\n', { expectChangeId: undefined })
+    expect(resolveSide).not.toHaveBeenCalled()
+  })
+
+  it('emptySideTaken: only an empty result, only a side that is itself empty', () => {
+    expect(emptySideTaken({ ours: '', theirs: 'T' }, '')).toBe('ours')
+    expect(emptySideTaken({ ours: 'O', theirs: '' }, '')).toBe('theirs')
+    expect(emptySideTaken({ ours: 'O', theirs: '' }, 'O')).toBeUndefined()
+    expect(emptySideTaken({ ours: 'O', theirs: 'T' }, '')).toBeUndefined() // emptied by hand: written as ''
+    expect(emptySideTaken(undefined, '')).toBeUndefined()
   })
 })

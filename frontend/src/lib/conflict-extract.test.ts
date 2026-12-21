@@ -422,6 +422,37 @@ describe('reconstructSides', () => {
     expect(r.theirs).toBe('theirs')
   })
 
+  it('a `<<<<<<<` lookalike ABOVE an escalated region is content', () => {
+    // Real jj 0.40/0.48 output for a file that holds conflict-marker text (a
+    // test fixture, docs about merging): jj escalated to 11, so the 7-char
+    // `<<<<<<<` / `>>>>>>>` lines outside the region are the file's own text.
+    // Discovering the width from the first `<` run opened a region at 7 there,
+    // took the real start marker for a nested one → null → "unsupported".
+    const raw = [
+      'top',
+      '<<<<<<< not a marker',
+      '<<<<<<<<<<< conflict 1 of 1',
+      '%%%%%%%%%%% diff from: pknzpvss 5acc9fb1 "base"',
+      '\\'.repeat(11) + '        to: wzmnsywl b6977f82 "left"',
+      '-mid',
+      '+LEFT',
+      '+++++++++++ pvrzqkkw ef3dc593 "right"',
+      'RIGHT',
+      '>>>>>>>>>>> conflict 1 of 1 ends',
+      '>>>>>>> nor this',
+      'end',
+      '',
+    ].join('\n')
+    const r = reconstructSides(raw)!
+    expect(r).not.toBeNull()
+    expect(r.base).toBe('top\n<<<<<<< not a marker\nmid\n>>>>>>> nor this\nend\n')
+    expect(r.ours).toBe('top\n<<<<<<< not a marker\nLEFT\n>>>>>>> nor this\nend\n')
+    expect(r.theirs).toBe('top\n<<<<<<< not a marker\nRIGHT\n>>>>>>> nor this\nend\n')
+    expect(r.oursLabel).toBe('left')
+    expect(r.theirsLabel).toBe('right')
+    expect(r.blocks).toEqual([{ aFrom: 3, aTo: 4, bFrom: 3, bTo: 4 }])
+  })
+
   it('marker-lookalike content OUTSIDE regions is treated as content', () => {
     // `-------` markdown rule, `+++++++` ASCII art, etc. in normal file content
     // should NOT trigger the !inRegion → return null path.

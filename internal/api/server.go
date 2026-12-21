@@ -3,6 +3,7 @@ package api
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -280,7 +281,7 @@ func (s *Server) routes() {
 	reg("POST /api/undo", s.handleUndo)                  // refuses another workspace's operation or a snapshot (undo.go)
 	reg("POST /api/op/undo", s.opMutation(jj.OpRevert))
 	reg("POST /api/op/restore", s.opMutation(jj.OpRestore))
-	reg("POST /api/restore-from", mutation(s, restoreFromRequest.validate, restoreFromRequest.build))
+	reg("POST /api/restore-from", s.handleRestoreFrom)
 	reg("POST /api/snapshot", s.handleSnapshot)          // snapshot-pause check + clearStale
 	reg("POST /api/workspace/add", s.handleWorkspaceAdd) // build needs Server state (repoStorePath)
 	// forget carries the cross-tab guard (409 when the workspace is open as a
@@ -527,9 +528,10 @@ var streamGrace = mutationTimeout
 // streamContext is mutationContext for a streamed command (git push and fetch,
 // an alias, the path index: streamMutation). A client that goes away — a tab
 // closed or reloaded, `lightjj api` interrupted — no longer kills jj: killed on
-// disconnect, jj's git push left its git child to finish the push while jj
-// itself recorded nothing, so the remote had the commit and jj still showed the
-// bookmark ahead of it; a fetch, which can rebase and check out @, stopped
+// disconnect, jj's git push left its git child, which could finish the push or
+// die with jj, and jj itself recorded nothing either way: when the push got
+// through, the remote had the commit and jj still showed the bookmark ahead of
+// it; a fetch, which can rebase and check out @, stopped
 // partway the same way (jj 0.40, 0.48, local and SSH). While the client is
 // there the command has no bound, as a push over a slow link needs; once it has
 // gone, the command gets streamGrace to finish, so a wedged one can't hold the
@@ -795,7 +797,8 @@ func hasLine(stderr, line string) bool {
 // jj git push writes everything to stderr (stdout is 0 bytes) — that's why
 // StreamCombined not Stream. The exit code surfaces via rc.Close() = cmd.Wait(),
 // but by then the stream already carried jj's error text as lines, so closeErr
-// is effectively a boolean; the accumulated output becomes the error message.
+// is effectively a boolean; the accumulated output becomes the error message
+// (its end only, past doneOutputMax: outputTail).
 //
 // Status 200 is committed before the process runs; errors surface in-band only.
 // op_id rides the terminal frame (header slot already flushed) so the frontend
@@ -844,7 +847,7 @@ func (s *Server) streamMutationOn(w http.ResponseWriter, r *http.Request, args [
 		}
 	}
 
-	var output strings.Builder
+	var output outputTail
 	enc := json.NewEncoder(w)
 	sc := bufio.NewScanner(rc)
 	// Remote git hooks can dump arbitrary stderr; default 64KB token limit
@@ -852,8 +855,7 @@ func (s *Server) streamMutationOn(w http.ResponseWriter, r *http.Request, args [
 	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
 	for sc.Scan() {
 		line := sc.Text()
-		output.WriteString(line)
-		output.WriteByte('\n')
+		output.add(line)
 		if line == "" || r.Context().Err() != nil {
 			continue // no empty frames (the frontend would filter them), and none once the client has gone
 		}
@@ -874,7 +876,7 @@ func (s *Server) streamMutationOn(w http.ResponseWriter, r *http.Request, args [
 	opId := s.refreshOpId()
 
 	done := map[string]any{"done": true, "op_id": opId}
-	out := strings.TrimRight(output.String(), "\n")
+	out := output.String()
 	if err := errors.Join(closeErr, scanErr); err != nil {
 		msg := out
 		if msg == "" {
@@ -883,7 +885,8 @@ func (s *Server) streamMutationOn(w http.ResponseWriter, r *http.Request, args [
 		done["error"] = msg
 	} else {
 		// StreamCombined merges stdout+stderr (jj git push writes everything
-		// to stderr). Post-process the full output so mutationMessage() on the
+		// to stderr). Post-process the output (outputTail keeps the first
+		// warning when the rest scrolls out) so mutationMessage() on the
 		// frontend shows amber instead of green when jj warned. Don't ALSO set
 		// output — frontend concatenates both for the details expand and they're
 		// the same string here (stdout+stderr combined).
@@ -895,6 +898,74 @@ func (s *Server) streamMutationOn(w http.ResponseWriter, r *http.Request, args [
 	}
 	_ = enc.Encode(done)
 	flush()
+}
+
+// doneOutputMax bounds the output a stream's done frame repeats. Every line
+// has already gone out in a frame of its own; the done frame's copy is the
+// message (the UI's details, the error an agent reads from the last line):
+// jj's error is at its end, and a warning's first line is the toast. Without
+// a bound, the server, the browser and `lightjj api` each held a command's
+// whole output to the end, however long: 20 million lines (150 MB) of an
+// alias's output took the server to 1.2 GB and the CLI to 615 MB.
+const doneOutputMax = 1 << 20
+
+// outputTail is a stream's output for its done frame: whole lines, the last
+// doneOutputMax bytes of them (or the last line alone, when that is longer:
+// up to the scanner's 1 MiB), after a line saying how much came before. The
+// first Warning: line is kept ahead of that when it scrolled out, so the
+// frame still reports the warning (hasWarningLine) and the toast still shows
+// it.
+type outputTail struct {
+	buf     []byte
+	dropped int // bytes of output before buf
+	warning string
+	warnAt  int // offset of warning's line in the whole output
+}
+
+func (o *outputTail) add(line string) {
+	if o.warning == "" && strings.HasPrefix(line, "Warning:") {
+		o.warning, o.warnAt = line, o.dropped+len(o.buf)
+	}
+	o.buf = append(append(o.buf, line...), '\n')
+	if len(o.buf) > 2*doneOutputMax {
+		o.trim()
+	}
+}
+
+// trim drops the lines before the last doneOutputMax bytes, keeping the line
+// that straddles that point only when it is the last one.
+func (o *outputTail) trim() {
+	cut := len(o.buf) - doneOutputMax
+	if cut <= 0 || o.buf[cut-1] == '\n' {
+		if cut > 0 {
+			o.drop(cut)
+		}
+		return
+	}
+	if i := bytes.IndexByte(o.buf[cut:len(o.buf)-1], '\n'); i >= 0 {
+		o.drop(cut + i + 1)
+	} else {
+		o.drop(bytes.LastIndexByte(o.buf[:len(o.buf)-1], '\n') + 1)
+	}
+}
+
+func (o *outputTail) drop(n int) {
+	o.dropped += n
+	o.buf = append(o.buf[:0], o.buf[n:]...)
+}
+
+// String is the output as the done frame carries it, trailing newlines trimmed.
+func (o *outputTail) String() string {
+	o.trim()
+	out := strings.TrimRight(string(o.buf), "\n")
+	if o.dropped == 0 {
+		return out
+	}
+	head := fmt.Sprintf("[%d bytes of earlier output not repeated here]", o.dropped)
+	if o.warning != "" && o.warnAt < o.dropped {
+		head = o.warning + "\n" + head
+	}
+	return head + "\n" + out
 }
 
 // getOpId returns the cached op-id (may be empty on first call).

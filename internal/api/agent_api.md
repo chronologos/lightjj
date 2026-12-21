@@ -45,6 +45,9 @@ exiting once the commands already running finish, and this one didn't run)
 or a streamed command whose last line reports an error. A
 response cut off before its end exits `1`, and so does a streamed command
 whose last line isn't its `{"done":true,…}` frame: its outcome is unknown.
+That frame's `error`, `output` or `warnings` repeats the command's output, at
+most its last 1 MiB (after a `[N bytes of earlier output not repeated here]`
+line); every line came before it in a `{"line":…}` frame of its own.
 
 Streamed commands (git push and fetch, alias runs) run to their end on the
 server even when `lightjj api` stops waiting: interrupting it, or a shell

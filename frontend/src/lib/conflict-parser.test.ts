@@ -19,6 +19,25 @@ describe('findConflicts', () => {
     expect(findConflicts(lines)).toEqual([])
   })
 
+  it('an added `<<<<<<<` lookalike above an escalated region is content', () => {
+    // The file gained marker text of its own in this change, so jj escalated
+    // its markers to 8: the 7-char run is text, not a second region.
+    const lines: DiffLine[] = [
+      addLine('+<<<<<<< sample text'),
+      addLine('+<<<<<<<< conflict 1 of 1'),
+      addLine('+++++++++ s1'),
+      addLine('+ours'),
+      addLine('+++++++++ s2'),
+      addLine('+theirs'),
+      addLine('+>>>>>>>> conflict 1 of 1 ends'),
+    ]
+    const regions = findConflicts(lines)
+    expect(regions).toHaveLength(1)
+    expect(regions[0].startIdx).toBe(1)
+    expect(regions[0].endIdx).toBe(6)
+    expect(regions[0].sides.map(s => s.label)).toEqual(['s1', 's2'])
+  })
+
   it('detects a single conflict', () => {
     const lines: DiffLine[] = [
       ctxLine(' before'),

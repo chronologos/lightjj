@@ -195,7 +195,7 @@ export function createMergeController(deps: MergeControllerDeps): MergeControlle
         // commit_id, decides the @ branch) is enforced inside it.
         const outcome = await resolveConflictFile(
           {
-            api: { fileWrite: api.fileWrite, mergeResolve: api.mergeResolve, edit: api.edit },
+            api: { fileWrite: api.fileWrite, mergeResolve: api.mergeResolve, edit: api.edit, resolveSide: api.resolveSide },
             // A divergent item shares its change_id with the other copies, one
             // of which may be `@`: it is `@` only as the working copy's own
             // commit. One a snapshot has rewritten since the list loaded goes
@@ -221,6 +221,9 @@ export function createMergeController(deps: MergeControllerDeps): MergeControlle
             expectCommitId: copy,
             baseCommitId: base,
             expect: copy ? { [copy]: copy } : undefined,
+            // An empty result taking a whole empty side goes to jj's :ours /
+            // :theirs, which deletes a file that side deleted.
+            sides: sides ?? undefined,
           },
           cur.path, content,
         )
