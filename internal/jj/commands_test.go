@@ -215,9 +215,10 @@ func TestGitPush_PinsRevisions(t *testing.T) {
 		"--change"}, got)
 
 	// Every spelling GitPush reads, with id-shaped values.
-	got = GitPush("-c", "0123456789ab", "--revisions", "kxyzwvutsrqp", "--revisions=0123456789ab", "-r", "kxyzwvutsrqp", "--change=kxyzwvutsrqp", "-c=0123456789ab")
+	got = GitPush("-c", "0123456789ab", "--revision", "kxyzwvutsrqp", "--revisions", "kxyzwvutsrqp", "--revisions=0123456789ab", "-r", "kxyzwvutsrqp", "--change=kxyzwvutsrqp", "-c=0123456789ab")
 	assert.Equal(t, []string{"git", "push",
 		"-c", "exactly(commit_id(0123456789ab), 1)",
+		"--revision", "exactly(change_id(kxyzwvutsrqp), 1)",
 		"--revisions", "exactly(change_id(kxyzwvutsrqp), 1)",
 		"--revisions=exactly(commit_id(0123456789ab), 1)",
 		"-r", "exactly(change_id(kxyzwvutsrqp), 1)",
@@ -225,12 +226,13 @@ func TestGitPush_PinsRevisions(t *testing.T) {
 		"-c=exactly(commit_id(0123456789ab), 1)"}, got)
 }
 
-// The revisions --change/-c name, as GitPush reads the flags: not --revisions/-r
-// (a hidden commit has no bookmark to push), not a bookmark named like an id,
-// not a trailing --change with no value.
+// The revisions --change/-c name, as GitPush reads the flags: not
+// --revision/--revisions/-r (they push only local bookmarks and tags, which
+// never sit on a hidden commit), not a bookmark named like an id, not a
+// trailing --change with no value.
 func TestGitPushChanges(t *testing.T) {
 	assert.Equal(t, []string{"kxyzwvutsrqp", "0123456789ab", "@", "abc|def"}, GitPushChanges([]string{
-		"--change", "kxyzwvutsrqp", "-r", "0123456789ab", "--change=0123456789ab", "--bookmark", "0123456789ab",
+		"--change", "kxyzwvutsrqp", "-r", "0123456789ab", "--revision", "0123456789ab", "--change=0123456789ab", "--bookmark", "0123456789ab",
 		"-c", "@", "--revisions=kxyzwvutsrqp", "-c=abc|def", "--remote", "origin", "--change",
 	}))
 	assert.Equal(t, []string{}, GitPushChanges([]string{"--all"}))

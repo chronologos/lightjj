@@ -477,9 +477,9 @@ func GitFetch(flags ...string) CommandArgs {
 }
 
 // GitPush passes flags through, except that a revision a flag names (`--change
-// x`, `--change=x`, `-c x`, and the same for --revisions/-r) goes through
-// PinRevision: a bare change id would push whatever tag or bookmark carries
-// that name instead of the revision the user picked.
+// x`, `--change=x`, `-c x`, and the same for --revision/--revisions/-r) goes
+// through PinRevision: a bare change id would push whatever tag or bookmark
+// carries that name instead of the revision the user picked.
 func GitPush(flags ...string) CommandArgs {
 	return append([]string{"git", "push"}, mapGitPushRevisions(flags, func(_, rev string) string { return PinRevision(rev) })...)
 }
@@ -487,8 +487,9 @@ func GitPush(flags ...string) CommandArgs {
 // GitPushChanges returns the revisions git push's --change/-c flags name, read
 // as GitPush reads them. jj creates a push bookmark on each, and on a hidden
 // commit that brings it back as one more copy of its change (jj 0.40, 0.48), so
-// the server refuses a hidden one (checkHidden). --revisions/-r is not one: it
-// pushes the bookmarks already on a revision, and a hidden commit has none.
+// the server refuses a hidden one (checkHidden). --revision/-r is not one: it
+// pushes only the local bookmarks (and, in 0.48, tags) already on a revision,
+// which never sit on a hidden commit.
 func GitPushChanges(flags []string) []string {
 	revs := []string{}
 	mapGitPushRevisions(flags, func(flag, rev string) string {
@@ -501,8 +502,8 @@ func GitPushChanges(flags []string) []string {
 }
 
 // mapGitPushRevisions returns flags with each value a revision flag names
-// (`--change x`, `--change=x`, `-c x`, and the same for --revisions/-r)
-// replaced by fn(flag, value).
+// (`--change x`, `--change=x`, `-c x`, and the same for
+// --revision/--revisions/-r) replaced by fn(flag, value).
 func mapGitPushRevisions(flags []string, fn func(flag, rev string) string) []string {
 	out := make([]string, 0, len(flags))
 	for i := 0; i < len(flags); i++ {
@@ -520,7 +521,13 @@ func mapGitPushRevisions(flags []string, fn func(flag, rev string) string) []str
 	return out
 }
 
-var gitPushRevisionFlags = map[string]bool{"--change": true, "-c": true, "--revisions": true, "-r": true}
+// gitPushRevisionFlags is every spelling of a git push flag whose value is a
+// revision, in jj 0.40 through 0.48: --change/-c, and --revision with its alias
+// --revisions and its short -r. Not --named NAME=REVISION, whose value isn't a
+// bare revision, so GitPush doesn't pin it. The server admits only some of
+// these (allowedGitPushFlags, internal/api), and must admit no flag naming a
+// revision that GitPush doesn't pin (TestAllowedGitPushFlags_RevisionsPinned).
+var gitPushRevisionFlags = map[string]bool{"--change": true, "-c": true, "--revision": true, "--revisions": true, "-r": true}
 
 func GitRemoteList() CommandArgs {
 	return []string{"git", "remote", "list", "--color", "never", "--ignore-working-copy"}
