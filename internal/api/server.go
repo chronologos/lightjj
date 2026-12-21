@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -630,22 +631,93 @@ func hasWarningLine(s string) bool {
 
 // unmatchedPaths reads jj's warning that a path argument matched no file in
 // the trees the command looks at (`Warning: No matching entries for paths: a,
-// b`, jj 0.40 through 0.48), and returns the paths as jj lists them. Only for
-// restore and split, which look in the revision's tree and its parent's, so
-// the warning means the path is in neither. Squash looks only in what it
-// takes from each source, which lacks a path the source deleted: it warns
-// about a deletion (or a rename's source) it did move.
+// b`, jj 0.40 through 0.48), and returns the paths it lists. Only for restore
+// and split, which look in the revision's tree and its parent's, so the
+// warning means the path is in neither. Squash looks only in what it takes
+// from each source, which lacks a path the source deleted: it warns about a
+// deletion (or a rename's source) it did move.
+//
+// jj prints each path raw, so one holding a newline runs onto the next lines:
+// the paths are read back as the ones requested (listedPaths) and shown
+// escaped when they hold a character that doesn't print. A listing that
+// can't be read that way (SSH mode, say) is shown as its first line.
 func unmatchedPaths(args []string, stderr string) (string, bool) {
 	if len(args) == 0 || (args[0] != "restore" && args[0] != "split") {
 		return "", false
 	}
 	const warning = "Warning: No matching entries for paths: "
-	for line := range strings.Lines(stderr) {
-		if rest, ok := strings.CutPrefix(line, warning); ok {
-			return strings.TrimRight(rest, "\r\n"), true
+	i := 0
+	if !strings.HasPrefix(stderr, warning) {
+		if i = strings.Index(stderr, "\n"+warning); i < 0 {
+			return "", false
+		}
+		i++
+	}
+	rest := stderr[i+len(warning):]
+	if paths := listedPaths(rest, requestedPaths(args)); paths != nil {
+		for i, p := range paths {
+			if strings.ContainsFunc(p, func(r rune) bool { return !strconv.IsPrint(r) }) {
+				paths[i] = strconv.Quote(p)
+			}
+		}
+		return strings.Join(paths, ", "), true
+	}
+	line, _, _ := strings.Cut(rest, "\n")
+	return strings.TrimRight(line, "\r"), true
+}
+
+// requestedPaths returns the paths args names as root-file:"…" patterns
+// (jj.EscapeFileName), unescaped, in order.
+func requestedPaths(args []string) []string {
+	var paths []string
+	for _, a := range args {
+		if q, ok := strings.CutPrefix(a, "root-file:"); ok && len(q) >= 2 && q[0] == '"' && q[len(q)-1] == '"' {
+			var b strings.Builder
+			for i := 1; i < len(q)-1; i++ {
+				if q[i] == '\\' && i+1 < len(q)-1 {
+					i++
+				}
+				b.WriteByte(q[i])
+			}
+			paths = append(paths, b.String())
 		}
 	}
-	return "", false
+	return paths
+}
+
+// listedPaths reads jj's list of unmatched paths at the start of rest: a
+// subsequence of the requested paths, in their order, joined by ", " and
+// ending the line. Where two requested paths could come next (`nl` and
+// `nl\nnone`), the longer is taken. nil when the list isn't made of requested
+// paths: jj shows each path relative to its working directory, the workspace
+// root locally, but not in SSH mode (`repo/p`), nor with Windows separators.
+func listedPaths(rest string, requested []string) []string {
+	var out []string
+	for next := 0; ; {
+		best := -1
+		for i := next; i < len(requested); i++ {
+			if p := requested[i]; p != "" && strings.HasPrefix(rest, p) && endsItem(rest[len(p):]) &&
+				(best < 0 || len(p) > len(requested[best])) {
+				best = i
+			}
+		}
+		if best < 0 {
+			return nil
+		}
+		out = append(out, requested[best])
+		rest, next = rest[len(requested[best]):], best+1
+		if r, ok := strings.CutPrefix(rest, ", "); ok {
+			rest = r
+			continue
+		}
+		return out
+	}
+}
+
+// endsItem reports whether s, what follows a path in jj's list, ends it: the
+// next item, or the end of the line.
+func endsItem(s string) bool {
+	return s == "" || strings.HasPrefix(s, ", ") || s[0] == '\n' || strings.HasPrefix(s, "\r\n")
 }
 
 // hasLine reports whether stderr holds line as a whole line.

@@ -393,6 +393,45 @@ func TestHandleRestore_UnmatchedPath(t *testing.T) {
 	}
 }
 
+// jj prints each unmatched path raw, so one holding a newline runs onto the
+// next lines: the message reads the paths back as the ones requested, whole,
+// and escapes a path holding a control character.
+func TestUnmatchedPaths(t *testing.T) {
+	const w = "Warning: No matching entries for paths: "
+	for _, c := range []struct {
+		name   string
+		files  []string
+		stderr string
+		want   string
+	}{
+		{"one path", []string{"a.go", "nomatch"}, w + "nomatch\nNothing changed.\n", "nomatch"},
+		{"after another warning", []string{"nomatch"}, "Warning: other\n" + w + "nomatch\n", "nomatch"},
+		{"a newline in the path", []string{"nl\nnone"}, w + "nl\nnone\nNothing changed.\n", `"nl\nnone"`},
+		{"a newline, among others", []string{"a, b", "keep", "nl\nnone", "x"}, w + "a, b, nl\nnone, x\nNothing changed.", `a, b, "nl\nnone", x`},
+		// The longer of two that could come next.
+		{"a path that begins another", []string{"nl", "nl\nnone"}, w + "nl\nnone\nNothing changed.", `"nl\nnone"`},
+		{"quote and backslash", []string{`q"\b`}, w + `q"\b` + "\n", `q"\b`},
+		{"CRLF", []string{"nomatch"}, w + "nomatch\r\nNothing changed.", "nomatch"},
+		// A requested path that ends another is no match for it.
+		{"a path that ends another", []string{"a.txt", "sub/a.txt"}, w + "sub/a.txt\nNothing changed.", "sub/a.txt"},
+		{"a character that doesn't print", []string{"rtl\u202ex"}, w + "rtl\u202ex\n", `"rtl\u202ex"`},
+		// Not the requested paths, as jj shows them in SSH mode (relative to
+		// its working directory) or on Windows: the first line, as jj wrote it.
+		{"relative to another directory", []string{"nl\nnone", "b"}, w + "repo/nl\nnone, repo/b\nNothing changed.", "repo/nl"},
+		{"a Windows separator", []string{"a.txt", "sub/a.txt"}, w + "sub\\a.txt\nNothing changed.", `sub\a.txt`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got, ok := unmatchedPaths(jj.Restore("abc", c.files), c.stderr)
+			assert.True(t, ok)
+			assert.Equal(t, c.want, got)
+		})
+	}
+	_, ok := unmatchedPaths(jj.Restore("abc", []string{"a"}), "Working copy now at: x\n")
+	assert.False(t, ok, "no warning")
+	_, ok = unmatchedPaths([]string{"squash", `root-file:"a"`}, w+"a\n")
+	assert.False(t, ok, "squash")
+}
+
 func TestHandleRestore_NoRevision(t *testing.T) {
 	srv := newTestServer(testutil.NewMockRunner(t))
 	body, _ := json.Marshal(restoreRequest{Files: []string{"main.go"}})

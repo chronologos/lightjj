@@ -426,6 +426,28 @@ func TestApplyHunkSpec_KindChangeLeftOut(t *testing.T) {
 					t.Errorf("f = %q", got)
 				}
 			}},
+		// The new directory holds a subdirectory: the deletes remove the
+		// directories they empty, so the old entry can go back.
+		{"link turned into a directory with a subdirectory", func(t *testing.T, l, r string) {
+			if err := os.Symlink("target", filepath.Join(l, "d")); err != nil {
+				t.Skip("symlinks unavailable:", err)
+			}
+			mkTree(t, r, tree{"d/a/b/g.txt": "new\n", "d/h.txt": "new\n"})
+		}, []hunkSpecFile{{Path: "d", Action: "revert"}, {Path: "d/a/b/g.txt", Action: "delete"}, {Path: "d/h.txt", Action: "delete"}},
+			func(t *testing.T, r string) {
+				if got, err := os.Readlink(filepath.Join(r, "d")); err != nil || got != "target" {
+					t.Errorf("d → %q (%v), want the link back", got, err)
+				}
+			}},
+		{"file turned into a directory with a subdirectory", func(t *testing.T, l, r string) {
+			mkTree(t, l, tree{"f": "a file\n"})
+			mkTree(t, r, tree{"f/a/x": "new\n"})
+		}, []hunkSpecFile{{Path: "f", Action: "revert"}, {Path: "f/a/x", Action: "delete"}},
+			func(t *testing.T, r string) {
+				if got := readFile(t, filepath.Join(r, "f")); got != "a file\n" {
+					t.Errorf("f = %q", got)
+				}
+			}},
 		// A rename up into a directory's place, and one down beneath a file's.
 		{"rename of a/b to a, left out", func(t *testing.T, l, r string) {
 			mkTree(t, l, tree{"a/b": "old\n"})
@@ -474,6 +496,22 @@ func TestApplyHunkSpec_KindChangeLeftOut(t *testing.T) {
 		}
 	})
 
+	// Pruning stops at a directory that still holds something: a file kept
+	// deeper down still refuses the revert, and stays.
+	t.Run("file left out, a file of a subdirectory kept", func(t *testing.T) {
+		dir := t.TempDir()
+		leftDir, rightDir := filepath.Join(dir, "left"), filepath.Join(dir, "right")
+		mkTree(t, leftDir, tree{"f": "a file\n"})
+		mkTree(t, rightDir, tree{"f/a/x": "new\n", "f/a/y": "kept\n"})
+		spec := []hunkSpecFile{{Path: "f", Action: "revert"}, {Path: "f/a/x", Action: "delete"}}
+		if err := applyHunkSpec(writeSpec(t, spec), leftDir, rightDir); err == nil {
+			t.Fatal("expected the revert to be refused")
+		}
+		if got := readFile(t, filepath.Join(rightDir, "f", "a", "y")); got != "kept\n" {
+			t.Errorf("f/a/y = %q", got)
+		}
+	})
+
 	// Leaving out the old entry but keeping a file of the new directory is a
 	// selection no tree can hold: refused, and the kept file stays.
 	t.Run("link left out, a file of the directory kept", func(t *testing.T) {
@@ -491,6 +529,30 @@ func TestApplyHunkSpec_KindChangeLeftOut(t *testing.T) {
 			t.Errorf("d/g.txt = %q", got)
 		}
 	})
+}
+
+// A delete removes the directories it leaves empty, deepest first, and stops
+// at one that still holds something. $right itself stays, even emptied.
+func TestApplyHunkSpec_DeletePrunesEmptyDirs(t *testing.T) {
+	dir := t.TempDir()
+	leftDir, rightDir := filepath.Join(dir, "left"), filepath.Join(dir, "right")
+	mkTree(t, leftDir, tree{})
+	mkTree(t, rightDir, tree{"top.txt": "x\n", "a/b/c/gone.txt": "x\n", "a/keep.txt": "x\n"})
+	spec := []hunkSpecFile{{Path: "a/b/c/gone.txt", Action: "delete"}, {Path: "top.txt", Action: "delete"}}
+	if err := applyHunkSpec(writeSpec(t, spec), leftDir, rightDir); err != nil {
+		t.Fatal(err)
+	}
+	assertAbsent(t, filepath.Join(rightDir, "a", "b"))
+	if got := readFile(t, filepath.Join(rightDir, "a", "keep.txt")); got != "x\n" {
+		t.Errorf("a/keep.txt = %q", got)
+	}
+	entries, err := os.ReadDir(rightDir)
+	if err != nil {
+		t.Fatal("$right:", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "a" {
+		t.Errorf("$right holds %v, want only a", entries)
+	}
 }
 
 func TestApplyHunkSpec_RevertSymlink(t *testing.T) {
