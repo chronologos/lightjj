@@ -33,9 +33,7 @@ var routeTakesNoOperand = map[string]string{
 	"POST /api/op/restore":                   "an operation id",
 	"POST /api/bookmark/delete":              "a bookmark name",
 	"POST /api/bookmark/forget":              "a bookmark name",
-	"POST /api/bookmark/track":               "a bookmark and remote name",
-	"POST /api/bookmark/untrack":             "a bookmark and remote name",
-	"POST /api/bookmark/set-to-remote":       "a bookmark and remote name: the remote bookmark's target, which jj keeps visible",
+	"POST /api/bookmark/untrack":             "a bookmark and remote name: moves no bookmark",
 	"POST /api/workspace/forget":             "a workspace name",
 	"POST /api/workspace/rename":             "a workspace name",
 	"POST /api/workspace/update-stale":       "the current workspace",
@@ -65,7 +63,8 @@ var routeTakesNoOperand = map[string]string{
 // until it is one or the other, so a request type with revisions but no
 // operands(), or a hand-rolled handler that doesn't pass them to
 // runMutationOn, can't skip checkHidden unnoticed. A route with several
-// operands gets a row for each.
+// operands gets a row for each, by hand: the test enforces one per route, and
+// can't see a revision field added to a request that already has a row.
 func TestMutationRoutes_RefuseHiddenOperands(t *testing.T) {
 	const hidden = "0123456789ab"
 	const src = "kqrstuvwxyzk" // a change id: never looked at
@@ -91,6 +90,9 @@ func TestMutationRoutes_RefuseHiddenOperands(t *testing.T) {
 		{"POST /api/bookmark/set", bookmarkRevisionRequest{Revision: hidden, Name: "b"}, []string{hidden}},
 		{"POST /api/bookmark/move", bookmarkRevisionRequest{Revision: hidden, Name: "b"}, []string{hidden}},
 		{"POST /api/bookmark/advance", bookmarkRevisionRequest{Revision: hidden, Name: "b"}, []string{hidden}},
+		// The remote bookmark's target, where the local one lands.
+		{"POST /api/bookmark/track", bookmarkRemoteRequest{Name: "b", Remote: "origin"}, []string{`"b"@"origin"`}},
+		{"POST /api/bookmark/set-to-remote", bookmarkRemoteRequest{Name: "b", Remote: "origin"}, []string{`"b"@"origin"`}},
 		// Sources, a destination, several destinations.
 		{"POST /api/rebase", rebaseRequest{Revisions: []string{"01234567", src}, Destination: "kmnopqrstuvw", SourceMode: "-s"}, []string{"01234567"}},
 		{"POST /api/rebase", rebaseRequest{Revisions: []string{src}, Destination: hidden}, []string{hidden}},

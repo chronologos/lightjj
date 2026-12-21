@@ -1837,6 +1837,7 @@ func TestHandleRebase_InvalidModes(t *testing.T) {
 
 func TestHandleBookmarkTrack(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	runner.Expect(jj.HiddenAmong([]string{`"feature"@"origin"`}, true)).SetOutput(nil)
 	runner.Expect(jj.BookmarkTrack("feature", "origin")).SetOutput([]byte(""))
 	defer runner.Verify()
 
@@ -1862,6 +1863,7 @@ func TestHandleBookmarkTrack_NoRemote(t *testing.T) {
 
 func TestHandleBookmarkSetToRemote(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
+	runner.Expect(jj.HiddenAmong([]string{`"master"@"origin"`}, true)).SetOutput(nil)
 	runner.Expect(jj.BookmarkSetToRemote("master", "origin")).SetOutput([]byte("Moved bookmark master from div +abc... to +def..."))
 	defer runner.Verify()
 
@@ -3764,8 +3766,16 @@ func TestHandleBookmarkForget_RunnerError(t *testing.T) {
 }
 
 func TestHandleBookmarkTrack_RunnerError(t *testing.T) {
+	runner := testutil.NewMockRunner(t)
+	runner.Expect(jj.HiddenAmong([]string{`"main"@"origin"`}, true)).SetOutput(nil)
+	runner.Expect(jj.BookmarkTrack("main", "origin")).SetError(errors.New("track failed"))
+	defer runner.Verify()
+	srv := newTestServer(runner)
 	body, _ := json.Marshal(bookmarkRemoteRequest{Name: "main", Remote: "origin"})
-	runnerErrorTest(t, "POST", "/api/bookmark/track", jj.BookmarkTrack("main", "origin"), "track failed", body)
+	w := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(w, jsonPost("/api/bookmark/track", body))
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
+	assert.Contains(t, w.Body.String(), "track failed")
 }
 
 func TestHandleBookmarkUntrack_RunnerError(t *testing.T) {
