@@ -1046,16 +1046,16 @@ describe('App write targets', () => {
     await fireEvent.click(item)
     await waitFor(() => writes().length === 1)
     // Bound to the version the list showed as current, not whatever cmid is by now.
-    // same_parents: a version from before a rebase is refused, not tree-copied.
+    // own_changes: the version's own changes, on the parents cmid has now.
     expect(writes()[0]).toMatchObject({ method: 'restoreFrom', args: ['kmidold', 'cmid', { cmid: 'kmid' }, true] })
   })
 
-  it('evolog restore of a version made on other parents: refused, says why', async () => {
-    // jj restore would copy its whole tree, undoing inside the change what the
-    // parents it was rebased onto brought.
+  it('evolog restore that needs a merge with the new parents: refused, says why', async () => {
+    // A file both the version and the parents it was rebased onto changed:
+    // only a merge gives its content, and the message names jj's way to it.
     const entry = (id: string) => ({ commit_id: id, time: '2026-01-01T00:00:00', operation: 'snapshot', predecessor_ids: ['p'], diff: '' })
     setEvologHandler(() => Promise.resolve([entry('kmid'), entry('kmidold')]))
-    setMutationError('restoreFrom', new ApiError('version kmidold was made on other parents than cmid has now (it was rebased since), so restoring its whole tree would also undo what changed in them', 409, 'parents_changed'))
+    setMutationError('restoreFrom', new ApiError('"a" changed in the parents cmid has now (rebased since version kmidold), and in cmid\'s own changes too (in that version or since), so bringing the version back on them needs a merge, which a restore can\'t do. To merge it with jj: jj duplicate kmidold --onto cmid-', 409, 'parents_changed'))
     await mountApp()
     await fireEvent.click(row(1))
     await waitFor(() => selectedEntry() === '1')
@@ -1068,7 +1068,7 @@ describe('App write targets', () => {
       return el!
     })
     await fireEvent.click(item)
-    await waitFor(() => qs('.message-text')?.textContent?.startsWith('Not restored — version kmidold was made on other parents') === true)
+    await waitFor(() => qs('.message-text')?.textContent?.startsWith('Not restored — "a" changed in the parents cmid has now') === true)
   })
 
   it('evolog restore refused as changed: says so and reloads', async () => {

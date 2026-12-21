@@ -1598,11 +1598,11 @@ export const api = {
   opRestore: (id: string) => post<MutationResult>('/api/op/restore', { id }),
 
   // expect: `to` must still be the version the evolog showed as current.
-  // sameParents: refused (409 parents_changed) unless `from` was made on parents
-  // holding what `to`'s hold now — jj restore copies the whole tree, so a
-  // version from before a rebase would also undo what the new parents brought.
-  restoreFrom: (from: string, to: string, expect?: Expect, sameParents?: boolean) =>
-    post<MutationResult>('/api/restore-from', sameParents ? { from, to, same_parents: true } : { from, to }, expect),
+  // ownChanges: `from`'s own changes on the parents `to` has now, not its whole
+  // tree (which, for a version from before a rebase, would also undo what the
+  // new parents brought); 409 parents_changed where that needs a merge.
+  restoreFrom: (from: string, to: string, expect?: Expect, ownChanges?: boolean) =>
+    post<MutationResult>('/api/restore-from', ownChanges ? { from, to, own_changes: true } : { from, to }, expect),
 
   openFile: (path: string, line?: number) =>
     post<MutationResult>('/api/open-file', { path, line }),

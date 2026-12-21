@@ -933,3 +933,33 @@ func TestParseConflictList_EmptyAndMalformed(t *testing.T) {
 	require.Len(t, got, 1)
 	assert.Equal(t, []*ConflictFile{}, got[0].Files)
 }
+
+func TestRestorePathsFromTo(t *testing.T) {
+	assert.Equal(t, []string{"restore", "--from", "abc", "--to", "def", `root-file:"a b"`, `root-file:"q\"x"`},
+		RestorePathsFromTo("abc", "def", []string{"a b", `q"x`}))
+	// No paths restores nothing, never the whole tree.
+	assert.Equal(t, []string{"restore", "--from", "abc", "--to", "def", "none()"}, RestorePathsFromTo("abc", "def", nil))
+}
+
+func TestParseDiffPaths(t *testing.T) {
+	got, ok := ParseDiffPaths(`{"source":"a","target":"a"}` + "\n" + `{"source":"x","target":"y"}` + "\n" + `{"source":"we\"ird\nname","target":"we\"ird\nname"}` + "\n\n")
+	assert.True(t, ok)
+	assert.Equal(t, map[string]bool{"a": true, "x": true, "y": true, "we\"ird\nname": true}, got)
+
+	got, ok = ParseDiffPaths("")
+	assert.True(t, ok)
+	assert.Empty(t, got)
+
+	// A line that isn't a record would leave its path out: refused.
+	for _, bad := range []string{"a\n", `{"source":"a"}` + "\n", `{"source":"a","target":"a"}` + "\nWarning: x\n"} {
+		_, ok = ParseDiffPaths(bad)
+		assert.False(t, ok, bad)
+	}
+}
+
+func TestMergeBase(t *testing.T) {
+	args := MergeBase([]string{"@-", "x"}, "@")
+	assert.Equal(t, "heads(::(@- | x) & ::(@))", args[2])
+	assert.Equal(t, []string{"a1", "b2"}, ParseMergeBase(`"a1"`+"\n"+`"b2"`+"\n"))
+	assert.Equal(t, []string{}, ParseMergeBase(""))
+}
