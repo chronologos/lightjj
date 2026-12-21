@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { findConflicts } from './conflict-parser'
+import { findConflicts, findFileConflicts } from './conflict-parser'
 import type { DiffLine } from './diff-parser'
 
 function addLine(content: string): DiffLine {
@@ -416,5 +416,108 @@ describe('findConflicts', () => {
     expect(regions[1].label).toBe('Conflict 2 of 2')
     expect(regions[0].sides).toHaveLength(2)
     expect(regions[1].sides).toHaveLength(2)
+  })
+})
+
+// jj 0.48 output shapes: a file whose right side added `<<<<<<<<< sample text`
+// far from the conflict, so jj escalated the markers to 9 + 4 = 13 and the
+// lookalike sits in a hunk of its own.
+describe('findFileConflicts', () => {
+  const m = (ch: string) => ch.repeat(13)
+  const conflictHunk = [
+    ctxLine(' line 1'),
+    { type: 'remove', content: '-left 2' } as DiffLine,
+    addLine(`+${m('<')} conflict 1 of 1`),
+    addLine(`+${m('%')} diff from: base`),
+    addLine(`+${m('\\')}        to: left`),
+    addLine('+-line 2'),
+    addLine('++left 2'),
+    addLine(`++${m('+')} right`),
+    addLine('+right 2'),
+    addLine(`+${m('>')} conflict 1 of 1 ends`),
+    ctxLine(' line 3'),
+  ]
+  const lookalikeHunk = [
+    ctxLine(' line 27'),
+    { type: 'remove', content: '-line 28' } as DiffLine,
+    addLine('+<<<<<<<<< sample text'),
+    ctxLine(' line 29'),
+  ]
+
+  it('a lookalike added in a hunk of its own is text: the width is the file\'s', () => {
+    const [first, second] = findFileConflicts([{ lines: conflictHunk }, { lines: lookalikeHunk }])
+    expect(first.map(r => r.label)).toEqual(['conflict 1 of 1'])
+    expect(second).toEqual([])
+  })
+
+  it('the hunk order does not matter', () => {
+    const [first, second] = findFileConflicts([{ lines: lookalikeHunk }, { lines: conflictHunk }])
+    expect(first).toEqual([])
+    expect(second).toHaveLength(1)
+  })
+
+  it('markers the file still holds as context set the width too', () => {
+    // A descendant of a conflicted commit that adds a shorter lookalike: the
+    // markers are unchanged (context), the lookalike is the only added `<` run.
+    const ctxMarkers = conflictHunk.filter(l => l.type !== 'remove').map(l => ({ ...l, type: 'context' as const, content: ' ' + l.content.slice(1) }))
+    expect(findFileConflicts([{ lines: ctxMarkers }, { lines: lookalikeHunk }])).toEqual([[], []])
+  })
+
+  it('a removed line is the old file\'s: its longer markers do not set the width', () => {
+    const oldMarker = { type: 'remove', content: `-${'<'.repeat(20)} conflict 1 of 1` } as DiffLine
+    const [regions] = findFileConflicts([{ lines: [oldMarker, ...conflictHunk] }])
+    expect(regions).toHaveLength(1)
+  })
+})
+
+describe('findConflicts — CRLF and whitespace', () => {
+  it('finds the regions of a CRLF file (each diff line keeps its \\r)', () => {
+    const lines = [
+      ctxLine(' line 1\r'),
+      addLine('+<<<<<<< conflict 1 of 1\r'),
+      addLine('+%%%%%%% diff from: soqulvls 56304618 "base" (parents of rebased revision)\r'),
+      addLine('+\\\\\\\\\\\\\\        to: mtqoonnk 45b95c13 "left" (rebase destination)\r'),
+      addLine('+-line 2\r'),
+      addLine('++left 2\r'),
+      addLine('++++++++ klusvstn 98b25a01 "right" (rebased revision)\r'),
+      addLine('+right 2\r'),
+      addLine('+>>>>>>> conflict 1 of 1 ends\r'),
+      ctxLine(' line 3\r'),
+    ]
+    const regions = findConflicts(lines)
+    expect(regions).toHaveLength(1)
+    expect(regions[0]).toMatchObject({ startIdx: 1, endIdx: 8, label: 'conflict 1 of 1' })
+    expect(regions[0].sides.map(s => [s.type, s.label, s.startIdx, s.endIdx])).toEqual([
+      ['diff', 'left', 2, 5],
+      ['snapshot', 'right', 6, 7],
+    ])
+  })
+
+  it('a `<` run followed by a non-ASCII space (NBSP) is text, as it is to jj', () => {
+    // jj 0.48 left its markers at 7 for this file: `<<<<<<<<<<\u00a0z` is no
+    // lookalike to jj (Rust's is_ascii_whitespace).
+    const lines = [
+      addLine('+<<<<<<<<<<\u00a0z'),
+      addLine('+<<<<<<< conflict 1 of 1'),
+      addLine('++++++++ s1'),
+      addLine('+a'),
+      addLine('++++++++ s2'),
+      addLine('+b'),
+      addLine('+>>>>>>> conflict 1 of 1 ends'),
+    ]
+    const regions = findConflicts(lines)
+    expect(regions.map(r => [r.startIdx, r.endIdx])).toEqual([[1, 6]])
+  })
+
+  it('a vertical tab is no marker whitespace either', () => {
+    const lines = [
+      addLine('+<<<<<<< conflict 1 of 1'),
+      addLine('++++++++ s1'),
+      addLine('+>>>>>>>\vnot the end'),
+      addLine('++++++++ s2'),
+      addLine('+b'),
+      addLine('+>>>>>>> conflict 1 of 1 ends'),
+    ]
+    expect(findConflicts(lines).map(r => [r.startIdx, r.endIdx])).toEqual([[0, 5]])
   })
 })

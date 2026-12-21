@@ -3245,6 +3245,101 @@ func TestIntegration_MergeResolveBase(t *testing.T) {
 	})
 }
 
+// merge-resolve's `side` against real jj: the request the diff panel and the
+// merge view send when the result is a whole side that is empty. jj
+// materializes a side that deleted the file and one that emptied it alike (no
+// lines), so the fix rests on jj's `:ours`/`:theirs` keeping each side as it is:
+// a deleted file deleted, an emptied one empty. Not at @ and at @, and in SSH
+// mode (no repo dir, no copy tool), where a written result would 501.
+func TestIntegration_MergeResolveSide(t *testing.T) {
+	ident := func(jjExec func(...string) string, rev string) jj.RevIdentity {
+		id, ok := jj.ParseIdentity(jjExec(jj.SnapshotIdentity(rev)...))
+		require.True(t, ok)
+		return id
+	}
+	type repo struct {
+		r      *runner.LocalRunner
+		jjExec func(...string) string
+		merge  string // change_id of the conflicted merge, @'s parent
+		top    string // change_id of @
+	}
+	// ours (side #1, the first parent) modifies d.txt and e.txt; theirs deletes
+	// d.txt and empties e.txt.
+	setup := func(t *testing.T) repo {
+		r, jjExec := jjTestRepo(t)
+		writeFile(t, r.RepoDir, "d.txt", "base\n")
+		writeFile(t, r.RepoDir, "e.txt", "base\n")
+		jjExec("commit", "-m", "base")
+		base := ident(jjExec, "@-").ChangeId
+		writeFile(t, r.RepoDir, "d.txt", "left\n")
+		writeFile(t, r.RepoDir, "e.txt", "left\n")
+		jjExec("commit", "-m", "left")
+		left := ident(jjExec, "@-").ChangeId
+		jjExec("new", base)
+		require.NoError(t, os.Remove(filepath.Join(r.RepoDir, "d.txt")))
+		writeFile(t, r.RepoDir, "e.txt", "")
+		jjExec("commit", "-m", "right")
+		jjExec("new", left, ident(jjExec, "@-").ChangeId, "-m", "merge")
+		jjExec("new")
+		writeFile(t, r.RepoDir, "top.txt", "x\n")
+		m := ident(jjExec, "@-")
+		conflicted := jjExec("resolve", "--list", "-r", m.CommitId)
+		require.Contains(t, conflicted, "d.txt")
+		require.Contains(t, conflicted, "e.txt")
+		return repo{r, jjExec, m.ChangeId, ident(jjExec, "@").ChangeId}
+	}
+	files := func(r repo, rev string) []string {
+		return strings.Fields(r.jjExec("file", "list", "-r", rev, "--ignore-working-copy"))
+	}
+	fileAt := func(r repo, rev, path string) string {
+		return r.jjExec("file", "show", "-r", rev, path, "--ignore-working-copy")
+	}
+	// As the UI sends it: the merge by change_id, bound to the commit it read.
+	resolve := func(t *testing.T, srv *Server, r repo, path, side string) {
+		t.Helper()
+		base := ident(r.jjExec, r.merge).CommitId
+		w := apiPost(t, srv, "/api/merge-resolve", mergeResolveRequest{Revision: r.merge, Path: path, Side: side, BaseCommitId: base})
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	}
+	for _, mode := range []struct {
+		name string
+		srv  func(r repo) *Server
+	}{
+		{"local", func(r repo) *Server { return NewServer(r.r, r.r.RepoDir) }},
+		{"ssh", func(r repo) *Server { return NewServer(r.r, "") }}, // no repo dir, no SelfBinary
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			t.Run("not at @: theirs deletes the file it deleted, @ stays", func(t *testing.T) {
+				r := setup(t)
+				resolve(t, mode.srv(r), r, "d.txt", "theirs")
+				assert.NotContains(t, files(r, r.merge), "d.txt")
+				assert.NotContains(t, r.jjExec("resolve", "--list", "-r", r.merge), "d.txt")
+				assert.Equal(t, r.top, ident(r.jjExec, "@").ChangeId)
+			})
+			t.Run("not at @: theirs leaves the file it emptied empty", func(t *testing.T) {
+				r := setup(t)
+				resolve(t, mode.srv(r), r, "e.txt", "theirs")
+				assert.Contains(t, files(r, r.merge), "e.txt")
+				assert.Equal(t, "", fileAt(r, r.merge, "e.txt"))
+			})
+			t.Run("not at @: ours keeps the modified file", func(t *testing.T) {
+				r := setup(t)
+				resolve(t, mode.srv(r), r, "d.txt", "ours")
+				assert.Equal(t, "left\n", fileAt(r, r.merge, "d.txt"))
+			})
+			t.Run("at @: theirs deletes the file from the commit and the disk", func(t *testing.T) {
+				r := setup(t)
+				r.jjExec("edit", r.merge)
+				resolve(t, mode.srv(r), r, "d.txt", "theirs")
+				assert.NotContains(t, files(r, "@"), "d.txt")
+				_, err := os.Stat(filepath.Join(r.r.RepoDir, "d.txt"))
+				assert.True(t, os.IsNotExist(err), "d.txt is gone from the working copy: %v", err)
+				assert.Equal(t, r.merge, ident(r.jjExec, "@").ChangeId)
+			})
+		})
+	}
+}
+
 // describe/commit base_commit_id against real jj: a description changed outside
 // while the editor was open is refused; a rewrite that kept it is not.
 func TestIntegration_DescriptionBase(t *testing.T) {
