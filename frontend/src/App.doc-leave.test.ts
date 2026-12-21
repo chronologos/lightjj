@@ -18,7 +18,8 @@ vi.mock('./lib/doc-session.svelte', () => ({
     doc.sessions++
     return {
       doc: null, comments: [], openComments: [], orphanedComments: [], saving: false, error: '', busy: false,
-      normalizationDiff: null, baseCommitId: '', boundChangeId: 'kwcchangeidx', get boundDivergent() { return doc.divergent }, get dirty() { return doc.dirty },
+      normalizationDiff: null, baseCommitId: '', boundChangeId: 'kwcchangeidx', get boundDivergent() { return doc.divergent },
+      get boundCommitId() { return doc.divergent ? '0123456789abcdef0123456789abcdef01234567' : '' }, get dirty() { return doc.dirty },
       import_: async () => {}, refreshComments: async () => {}, commitBack: async () => doc.commit, overwrite: async () => doc.overwrite,
       reload: async () => { doc.reloads++ },
       // Not reactive, so a fixed range: the real session maps it through edits.
@@ -316,8 +317,8 @@ describe('the working copy moved since the document was opened', () => {
   })
 
   // jj refuses `jj edit <change id>` when the change is divergent: the message
-  // must not tell the user to run it.
-  it('for a copy of a divergent change, names no command jj would refuse', async () => {
+  // names the copy by its newest version's commit instead.
+  it('for a copy of a divergent change, names the copy, not a command jj would refuse', async () => {
     doc.divergent = true
     await openDoc()
     doc.commit = 'moved'
@@ -325,6 +326,7 @@ describe('the working copy moved since the document was opened', () => {
     await waitFor(() => messageText().includes('Not saved'))
     expect(messageText()).toContain('no longer the copy of kwcchangeidx (a divergent change) that d.md was opened in')
     expect(messageText()).not.toContain('jj edit kwcchangeidx')
+    expect(messageText()).toContain('jj edit 0123456789ab to save it')
   })
 
   it('Overwrite anyway says so and keeps the banner', async () => {

@@ -586,19 +586,20 @@
 
   /** A save refused because @ is no longer the change the document was read
    *  from: the text stays in the editor (FileEditor's wording). */
-  const docMovedMessage = (path: string, changeId: string, divergent: boolean) => divergent
-    // jj refuses `jj edit <change id>` for a divergent change: name no command.
-    ? `Not saved — the working copy is no longer the copy of ${changeId} (a divergent change) that ${path} was opened in. Your text is still here; jj edit that copy to save it.`
+  const docMovedMessage = (path: string, changeId: string, commitId: string) => commitId
+    // jj refuses `jj edit <change id>` for a divergent change: name the copy's
+    // newest version this session knows, by commit.
+    ? `Not saved — the working copy is no longer the copy of ${changeId} (a divergent change) that ${path} was opened in. Your text is still here; jj edit ${commitId.slice(0, 12)} to save it.`
     : `Not saved — the working copy is no longer ${changeId}, the change ${path} was opened in. Your text is still here; jj edit ${changeId} to save it.`
 
   async function handleDocCommit() {
     if (!docSession) return
     const path = docFilePath ?? docSession.filePath
     const changeId = docSession.boundChangeId
-    const divergent = docSession.boundDivergent
+    const commitId = docSession.boundCommitId
     const result = await withMutation(() => docSession!.commitBack()).catch(showError)
     if (result === 'stale') docStale = true
-    else if (result === 'moved') setMessage({ kind: 'error', text: docMovedMessage(path, changeId, divergent) })
+    else if (result === 'moved') setMessage({ kind: 'error', text: docMovedMessage(path, changeId, commitId) })
     else if (result === 'ok') {
       setMessage({ kind: 'success', text: `Saved ${docFilePath}` })
       // Explicit reload (DiffPanel.onfilesaved precedent) — withMutation doesn't
@@ -612,11 +613,11 @@
     if (!docSession) return
     const path = docFilePath ?? docSession.filePath
     const changeId = docSession.boundChangeId
-    const divergent = docSession.boundDivergent
+    const commitId = docSession.boundCommitId
     // undefined = blocked by another mutation (already reported) or failed: the
     // file was NOT written, so keep the banner. So does 'moved'.
     const result = await withMutation(() => docSession!.overwrite()).catch(showError)
-    if (result === 'moved') setMessage({ kind: 'error', text: docMovedMessage(path, changeId, divergent) })
+    if (result === 'moved') setMessage({ kind: 'error', text: docMovedMessage(path, changeId, commitId) })
     if (result !== 'ok') return
     docStale = false
     setMessage({ kind: 'success', text: `Saved ${docFilePath} (overwrote external change)` })
@@ -4249,7 +4250,7 @@
               {#if docSession.boundChangeId}
                 <!-- Doc mode reads and saves the working copy, whichever revision's Doc
                      button opened it: say which change that is. -->
-                <span class="doc-mode-change" title="The working copy's version of this file, read from change {docSession.boundChangeId}{docSession.boundDivergent ? ' (one copy of it: the change is divergent)' : ''}. Saves go into that change only.">saves to {docSession.boundChangeId}</span>
+                <span class="doc-mode-change" title="The working copy's version of this file, read from change {docSession.boundChangeId}{docSession.boundDivergent ? ' (one copy of it: the change is divergent). Saves go into that copy only.' : '. Saves go into that change only.'}">saves to {docSession.boundChangeId}</span>
               {/if}
               <div class="seg">
                 <button class="seg-btn" class:active={!docEditable} onclick={() => docEditable = false}>View</button>
