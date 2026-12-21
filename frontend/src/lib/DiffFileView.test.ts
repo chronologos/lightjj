@@ -1028,31 +1028,12 @@ describe('DiffFileView', () => {
   })
 })
 
-describe('DiffFileView — CRLF lines and mode changes', () => {
+describe('DiffFileView — mode changes and symlinks', () => {
   // jj 0.40/0.48 `diff --git` of a CRLF file: every line ends in "\r".
   const crlf = parseDiffContent([
     'diff --git a/crlf.txt b/crlf.txt', 'index 1..2 100644', '--- a/crlf.txt', '+++ b/crlf.txt',
     '@@ -1,3 +1,3 @@', ' one\r', '-two\r', '+TWO\r', ' three\r', '',
   ].join('\n'))[0]
-
-  it('Copy reference of CRLF lines: one line each, no line ending', async () => {
-    const onlinecontext = vi.fn()
-    const { container } = render(DiffFileView, { props: defaultProps({ file: crlf, onlinecontext }) })
-    const rows = container.querySelectorAll('.diff-line')
-    const range = document.createRange()
-    range.setStart(rows[0], 0)
-    range.setEnd(rows[3], rows[3].childNodes.length)
-    const sel = window.getSelection()!
-    sel.removeAllRanges()
-    sel.addRange(range)
-    await fireEvent.contextMenu(rows[0])
-    sel.removeAllRanges()
-    expect(onlinecontext.mock.calls[0][1].lines.map((l: { content: string }) => l.content)).toEqual(['one', 'two', 'TWO', 'three'])
-
-    // No selection: the right-clicked line alone.
-    await fireEvent.contextMenu(rows[2])
-    expect(onlinecontext.mock.calls[1][1].lines).toEqual([{ lineNum: 2, content: 'TWO', side: 'new' }])
-  })
 
   it('says what a mode change did, with or without hunks', () => {
     const [modeOnly, toLink] = parseDiffContent([

@@ -422,10 +422,6 @@
   const MODE_NAMES: Record<string, string> = { '100644': 'file', '100755': 'executable file', '120000': 'symlink', '160000': 'submodule' }
   const modeText = (mode: string) => `${MODE_NAMES[mode] ?? 'mode'} ${mode}`
 
-  // A CRLF file's lines end in "\r" (jj passes it through), which the browser
-  // makes "\n" in rendered HTML. Either would double the newlines of a copy.
-  const withoutLineEnd = (s: string) => s.replace(/[\r\n]+$/, '')
-
   function extractLineFromDom(el: Element, isOldSide: boolean): { lineNum: number | null, content: string, side: DiffSide } {
     const spans = el.querySelectorAll('.line-num')
     // Unified [old, new] → spans[1] (new); split-left [old] → spans[0] (old);
@@ -442,7 +438,7 @@
       if (child instanceof Element && (child.classList.contains('line-num') || child.classList.contains('diff-prefix') || child.classList.contains('review-bubble'))) continue
       content += child.textContent ?? ''
     }
-    return { lineNum, content: withoutLineEnd(content), side: isOldSide ? 'old' : 'new' }
+    return { lineNum, content, side: isOldSide ? 'old' : 'new' }
   }
 
   /** Side-resolution shared by every per-line interaction (Alt+click,
@@ -503,7 +499,7 @@
     // uniform across both per-line gestures.
     if (lines.length === 0) {
       const [lineNum, side] = pickAnnotationSide(annOld, annNew)
-      lines = [{ lineNum, content: withoutLineEnd(line.content.replace(/^[-+ ]/, '')), side }]
+      lines = [{ lineNum, content: line.content.replace(/^[-+ ]/, ''), side }]
     }
 
     onlinecontext(e, { filePath, lines })
