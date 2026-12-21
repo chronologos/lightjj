@@ -387,7 +387,8 @@ Readers must tolerate all three being absent (older writers). `run` is the
 writing run's token (`X-Lightjj-Run`): `lightjj api` sends it back, so a
 lightjj that has taken over the address since the file was written refuses the
 request (409 `server_restarted`) instead of serving tab ids that may name other
-workspaces in it.
+workspaces in it. A `-H 'X-Lightjj-Run: …'` of the caller's own replaces it (an
+empty value sends none).
 
 Same hardening as `lightjj api` discovery: resolves the dir via
 `sessionDirReadOnly()` (`verifyOwnedDir` hard-error, no `MkdirAll`), reads via

@@ -347,10 +347,11 @@ describe('AppShell and the run that served the page', () => {
   it('starts over on the launch tab when its first list is from a later run', async () => {
     shell.served = 'run1'
     shell.listFails = true
+    // Loaded from a link: its revset was for the workspace the page loaded on.
+    history.replaceState(null, '', '/?revset=mine()')
     render(AppShell)
     await waitFor(() => revsetInput() !== null)
-    revsetInput().value = 'mine()'
-    await fireEvent.input(revsetInput())
+    expect(revsetInput().value).toBe('mine()')
     const before = revsetInput()
     shell.restartRefused!(false)
     shell.listFails = false
@@ -362,5 +363,23 @@ describe('AppShell and the run that served the page', () => {
     expect(revsetInput().value).toBe('')
     expect(qs('.message-bar.kind-warning')?.textContent).toContain(
       "lightjj restarted, so what you just did didn't run. This page now shows /r-x.")
+  })
+
+  it('keeps unsaved work, acting on no tab, if the user says so', async () => {
+    shell.served = 'run1'
+    shell.listFails = true
+    render(AppShell)
+    await waitFor(() => revsetInput() !== null)
+    const kept = revsetInput()
+    shell.keepUnsaved = true
+    shell.restartRefused!(true)
+    shell.listFails = false
+    shell.run = 'run2'
+    shell.tabs = [tab('0', '/r-x')]
+    shell.tabsChanged!()
+    await waitFor(() => shell.activeBase.at(-1) === 'none')
+    expect(revsetInput()).toBe(kept)
+    expect(qs('.message-bar.kind-warning')?.textContent).toContain(
+      "lightjj restarted, so what you just did stopped partway and your unsaved work here can't be saved")
   })
 })

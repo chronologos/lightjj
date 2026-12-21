@@ -58,7 +58,7 @@ func TestServeFrontend_RunOfTheManager(t *testing.T) {
 	assert.Equal(t, `<meta name="lightjj-run" content="`+list.Header().Get(RunHeader)+`">`, w.Body.String())
 }
 
-// The placeholder build govulncheck runs embeds no index.html: serve what is there.
+// Without an index.html there is no page to fill in: serve what is there.
 func TestServeFrontend_NoIndex(t *testing.T) {
 	h := ServeFrontend(fstest.MapFS{"a.txt": {Data: []byte("a")}}, "abc")
 	w := httptest.NewRecorder()

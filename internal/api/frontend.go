@@ -19,9 +19,10 @@ const RunMetaPlaceholder = `<meta name="lightjj-run" content="">`
 // (TabManager.Run) in the page at "/". The page is a per-run document, so it is
 // sent no-store: a cached copy would carry an earlier run's token. That copy
 // would only be refused, never act on another workspace, but each refusal costs
-// the user a retry. Everything else (hashed assets, icons, the manifest) is
-// served from files as is. A files without index.html (the govulncheck
-// placeholder build) serves files unchanged.
+// the user a retry. (no-store also keeps the page out of the back/forward cache:
+// going back to it loads it afresh rather than restoring an earlier run's page.)
+// Everything else (hashed assets, icons, the manifest) is served from files as
+// is, and so is everything when files has no index.html.
 func ServeFrontend(files fs.FS, run string) http.Handler {
 	static := http.FileServer(http.FS(files))
 	index, err := fs.ReadFile(files, "index.html")

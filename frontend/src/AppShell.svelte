@@ -108,6 +108,9 @@
     // and the launch tab may be another one now. Start it over there.
     if (restarted && tabs.length === 0 && activeTabId === LAUNCH_TAB_ID) {
       tabs = next
+      // Not the boot URL's intent again: it was for the workspace the page loaded
+      // on, which the launch tab may not be any more.
+      tabState.delete(LAUNCH_TAB_ID)
       followActiveTab(undefined, LAUNCH_TAB_ID, refused)
       return
     }

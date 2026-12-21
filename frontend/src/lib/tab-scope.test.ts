@@ -203,16 +203,22 @@ describe('run token', () => {
   })
 
   // Whether a refused write cut an action short: an earlier write of the same
-  // action (no keydown or pointerdown between) went through.
+  // action (no keydown or pointerdown between, other than while a step was in
+  // flight or a modifier alone) went through.
   it('a refusal says partway when the same action already wrote', async () => {
     adoptRun('r1', where(['0', '/a']))
     const refused = vi.fn()
     const off = [onRestartRefused(refused), trackUserInput()]
     let restarted = false
-    vi.stubGlobal('fetch', vi.fn(async () => restarted
-      ? json({ error: "lightjj restarted, so this didn't run: try again", code: 'server_restarted' }, 409)
-      : json({ output: '' })))
-    const key = () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'n' }))
+    let hold: Promise<void> | null = null
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      if (hold) await hold
+      return restarted
+        ? json({ error: "lightjj restarted, so this didn't run: try again", code: 'server_restarted' }, 409)
+        : json({ output: '' })
+    }))
+    const key = (k = 'n') => window.dispatchEvent(new KeyboardEvent('keydown', { key: k }))
+    const click = () => window.dispatchEvent(new PointerEvent('pointerdown'))
     try {
       // One action: a rebase went through, then the restart refused the abandon.
       key()
@@ -221,12 +227,26 @@ describe('run token', () => {
       await expect(api.abandon(['c'])).rejects.toMatchObject({ code: 'server_restarted' })
       expect(refused.mock.calls).toEqual([[true]])
       // A new action, whatever the earlier one did: nothing of it ran.
-      key()
+      click()
       await expect(api.newRevision(['@'])).rejects.toMatchObject({ code: 'server_restarted' })
-      expect(refused.mock.calls).toEqual([[true], [false]])
+      expect(refused.mock.calls.at(-1)).toEqual([false])
+      // Keys pressed while a step is on its way, and a modifier alone between
+      // steps (Cmd+Tab to the terminal that relaunches lightjj), are part of it.
+      restarted = false
+      key()
+      let release!: () => void
+      hold = new Promise(r => { release = r })
+      const first = api.rebase(['a'], 'b', '-s', '-d')
+      key('j'); click()
+      release(); await first
+      hold = null
+      key('Meta'); key('Alt')
+      restarted = true
+      await expect(api.abandon(['c'])).rejects.toMatchObject({ code: 'server_restarted' })
+      expect(refused.mock.calls.at(-1)).toEqual([true])
       // A write the page made by itself doesn't count as the user's action.
       restarted = false
-      window.dispatchEvent(new PointerEvent('pointerdown'))
+      key()
       await api.saveRecentActions({})
       restarted = true
       await expect(api.newRevision(['@'])).rejects.toMatchObject({ code: 'server_restarted' })

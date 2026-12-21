@@ -262,17 +262,27 @@ export function onRestartRefused(callback: (partway: boolean) => void): () => vo
 
 // Which user action a request belongs to: how many keydowns and pointerdowns the
 // page had seen when the request was sent (trackUserInput). The steps of one flow
-// (a Keep plan, the SSH conflict fallback's edit and write, update-all's loop) go
-// out with no input between them, so they share a number. actionWrote is the
-// latest number a write the user made has gone through for: a refusal sent under
-// that number interrupted an action that had already done something.
+// (a Keep plan, the SSH conflict fallback's edit and write, update-all's loop)
+// share a number: one step is sent in the same task as the previous one's answer
+// lands, so an input can arrive only while a step is in flight, and input then
+// doesn't count. Nor does a modifier pressed alone (Cmd+Tab to the terminal that
+// relaunches lightjj). actionWrote is the latest number a write the user made has
+// gone through for: a refusal sent under that number interrupted an action that
+// had already done something.
 let userInputs = 0
 let actionWrote = -1
+let userWritesInFlight = 0
+
+const MODIFIERS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'AltGraph', 'CapsLock', 'Fn', 'OS'])
 
 /** Counts the user's keydowns and pointerdowns (capture phase, before any handler
  *  acts on them), which tell one action's requests from the next one's. */
 export function trackUserInput(): () => void {
-  const input = () => { userInputs++ }
+  const input = (e: Event) => {
+    if (userWritesInFlight > 0) return
+    if (e instanceof KeyboardEvent && MODIFIERS.has(e.key)) return
+    userInputs++
+  }
   window.addEventListener('keydown', input, true)
   window.addEventListener('pointerdown', input, true)
   return () => {
@@ -684,6 +694,15 @@ function wrote(isRead: boolean, action: number, opts?: RequestOpts): void {
   if (!isRead && !opts?.background) actionWrote = Math.max(actionWrote, action)
 }
 
+/** A write the user made is on its way (until `done`): input meanwhile belongs to
+ *  the action it is a step of (userInputs). */
+function userWriteSent(isRead: boolean, opts?: RequestOpts): () => void {
+  if (isRead || opts?.background) return () => {}
+  userWritesInFlight++
+  let done = false
+  return () => { if (!done) { done = true; userWritesInFlight-- } }
+}
+
 async function request<T>(url: string, init?: RequestInit, opts?: RequestOpts): Promise<T> {
   const full = tabScoped(url)
   init = withRun(init)
@@ -701,6 +720,7 @@ async function request<T>(url: string, init?: RequestInit, opts?: RequestOpts): 
     signal = controller.signal
     timeoutId = setTimeout(() => controller.abort(), isRead ? READ_TIMEOUT_MS : MUTATION_TIMEOUT_MS)
   }
+  const settled = userWriteSent(isRead, opts)
 
   try {
     const res = await fetch(full, signal ? { ...init, signal } : init)
@@ -735,6 +755,8 @@ async function request<T>(url: string, init?: RequestInit, opts?: RequestOpts): 
         : 'Request timed out — the operation may have completed (check the log)')
     }
     throw e
+  } finally {
+    settled()
   }
 }
 
@@ -767,11 +789,14 @@ async function streamPost(
 ): Promise<MutationResult> {
   const full = tabScoped(url)
   const action = userInputs
+  // In flight until the stream starts: a push can take minutes, and what the user
+  // does meanwhile is another action.
+  const settled = userWriteSent(false)
   const res = await fetch(full, withRun({
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
-  }))
+  })).finally(settled)
   if (!res.ok) {
     // Pre-stream rejection (400 validation) — still JSON, not NDJSON.
     const data = await res.json().catch(() => null) as { error?: string; code?: string } | null
@@ -1694,5 +1719,5 @@ export const _testInternals = {
   get basePath() { return getActiveBase() },
   set basePath(v: string) { setActiveBase(v) },
   resetRuns: _resetRuns,
-  resetActions: () => { userInputs = 0; actionWrote = -1 },
+  resetActions: () => { userInputs = 0; actionWrote = -1; userWritesInFlight = 0 },
 }
