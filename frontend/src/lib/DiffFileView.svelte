@@ -536,15 +536,20 @@
     oncontextmenu(items, e.clientX, e.clientY)
   }
 
-  function highlightSearchInText(text: string, matches: LineMatch[], currentIdx: number): string {
+  /** `skip`: characters of the searched text (the line after its diff marker)
+   *  that `text` leaves out — the inner +/-/space of a line in a conflict's
+   *  diff section, which the row shows as its prefix. */
+  function highlightSearchInText(text: string, matches: LineMatch[], currentIdx: number, skip = 0): string {
     const sorted = [...matches].sort((a, b) => a.startCol - b.startCol)
     let result = ''
     let pos = 0
     for (const m of sorted) {
-      result += escapeHtml(text.slice(pos, m.startCol))
+      const start = Math.max(pos, m.startCol - skip), end = m.endCol - skip
+      if (end <= start) continue
+      result += escapeHtml(text.slice(pos, start))
       const cls = m.globalIndex === currentIdx ? 'search-match search-match-current' : 'search-match'
-      result += `<mark class="${cls}">${escapeHtml(text.slice(m.startCol, m.endCol))}</mark>`
-      pos = m.endCol
+      result += `<mark class="${cls}">${escapeHtml(text.slice(start, end))}</mark>`
+      pos = end
     }
     result += escapeHtml(text.slice(pos))
     return result
@@ -671,7 +676,7 @@
       data-search-match-current={hasCurrent ? 'true' : undefined}
       onclick={(e) => handleAltClick(e, annOld, annNew, rawContent)}
       oncontextmenu={(e) => handleLineContextMenu(e, line, annOld, annNew)}
-    >{@render gutter(lineNumbers, rawContent, annOld, annNew)}<span class="diff-prefix">{displayPrefix}</span>{@html highlightSearchInText(displayContent, lm, currentMatchIdx)}</div>
+    >{@render gutter(lineNumbers, rawContent, annOld, annNew)}<span class="diff-prefix">{displayPrefix}</span>{@html highlightSearchInText(displayContent, lm, currentMatchIdx, rawContent.length - displayContent.length)}</div>
   {:else if highlightedLines.has(hlKey)}
     <div
       class="diff-line highlighted {cellClass}"

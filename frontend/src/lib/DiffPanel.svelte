@@ -830,7 +830,8 @@
 
   // Pure: `jj file show` content → DiffFile with all-add lines.
   function conflictContentToDiffFile(path: string, content: string): DiffFile {
-    const lines: DiffLine[] = content.split('\n').map(line => ({
+    // A final newline ends the last line; it doesn't start an empty one.
+    const lines: DiffLine[] = content.replace(/\n$/, '').split('\n').map(line => ({
       type: 'add' as const,
       content: '+' + line,
     }))
