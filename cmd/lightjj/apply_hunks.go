@@ -18,6 +18,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/chronologos/lightjj/internal/runner"
 )
 
 type hunkSpecFile struct {
@@ -69,9 +71,12 @@ func applyHunkSpec(specPath, leftDir, rightDir string) error {
 		// a rooted (`\x`) or drive-relative (`C:x`) one too, which IsAbs
 		// lets through.
 		// "." (also "./" and "a/..", which IsLocal accepts) names $right
-		// itself, which no action may replace.
+		// itself, which no action may replace. CheckLocalName (IsLocal, plus
+		// on Windows the names it would read as another: "..." or ". " is
+		// $right too, once Windows trims the trailing periods and spaces)
+		// refuses the rest, as it does for the server's file writes.
 		clean := filepath.Clean(f.Path)
-		if !filepath.IsLocal(f.Path) || clean == "." {
+		if err := runner.CheckLocalName(f.Path); err != nil || clean == "." {
 			return fmt.Errorf("path escape: %q", f.Path)
 		}
 

@@ -686,7 +686,9 @@ func TestApplyHunkSpec_PathEscape(t *testing.T) {
 		".", "./", "a/..",
 	}
 	if runtime.GOOS == "windows" {
-		cases = append(cases, `\etc\passwd`, `C:\x`, "C:x", `\\srv\share\x`)
+		// Windows trims a name's trailing periods and spaces: "..." and ". "
+		// are $right itself.
+		cases = append(cases, `\etc\passwd`, `C:\x`, "C:x", `\\srv\share\x`, "...", ". ", `a\...`)
 	}
 	for _, bad := range cases {
 		t.Run(bad, func(t *testing.T) {
