@@ -114,8 +114,10 @@ export function createDocSession(
   // rather than writing the text into whatever @ has become (`jj edit`, `jj new`
   // outside), where the file can even hold the same bytes.
   let writeTarget: WriteTarget = {}
-  // That change's id, for the header and the "Not saved" message.
+  // That change's id, for the header and the "Not saved" message, and whether
+  // it was divergent (then one copy of it is bound, by commit).
   let boundChangeId = $state('')
+  let boundDivergent = $state(false)
   let eol: '\n' | '\r\n' = '\n'
   let version = $state(0)
   let committedVersion = $state(0)
@@ -174,6 +176,7 @@ export function createDocSession(
     baseCommitId = commitId
     writeTarget = target
     boundChangeId = changeId
+    boundDivergent = !!target.expectCommitId
     version = 0
     committedVersion = 0
     commentRange = null
@@ -251,14 +254,13 @@ export function createDocSession(
     // `version` here would mark a keystroke that landed during the await as
     // committed, silently dropping it on close.
     committedVersion = atVersion
-    if (commit_id) {
-      baseCommitId = commit_id
-      // A copy of a divergent change is bound to the commit the write made, not
-      // the one it was read from: that one is hidden now, and another copy
-      // revived from it (`jj edit`) lists it in its evolog, which the server
-      // would take as this copy.
-      if (writeTarget.expectCommitId) writeTarget = { expectCommitId: commit_id }
-    }
+    // The binding stays on the commit the document was read from. The server
+    // takes any later version of it (the evolog lists it), so later saves pass;
+    // an undo of this save brings @ back to it; and commit_id is whatever @ was
+    // just after the write, which an outside `jj edit` can have changed. A copy
+    // revived from it, or rewritten outside, also passes; the content check
+    // (baseCommitId) then refuses unless the file holds what this save wrote.
+    if (commit_id) baseCommitId = commit_id
     normalizationDiff = null
   }
 
@@ -386,6 +388,7 @@ export function createDocSession(
     get baseCommitId() { return baseCommitId },
     /** The change the document was read from, and the only one it saves into. */
     get boundChangeId() { return boundChangeId },
+    get boundDivergent() { return boundDivergent },
     get normalizationDiff() { return normalizationDiff },
     get commentRange() { return commentRange },
     setCommentRange(from: number, to: number) { commentRange = { from, to } },

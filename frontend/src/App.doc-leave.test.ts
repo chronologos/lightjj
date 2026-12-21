@@ -5,7 +5,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, fireEvent, cleanup } from '@testing-library/svelte'
 
 const doc = vi.hoisted(() => ({
-  dirty: true, sessions: 0, commit: 'ok' as 'ok' | 'stale' | 'moved', overwrite: 'ok' as 'ok' | 'moved', reloads: 0,
+  dirty: true, sessions: 0, commit: 'ok' as 'ok' | 'stale' | 'moved', overwrite: 'ok' as 'ok' | 'moved', reloads: 0, divergent: false,
   ranges: [] as [number, number][], added: [] as [number, number, string][],
 }))
 vi.mock('./lib/api', async (orig) => {
@@ -18,7 +18,7 @@ vi.mock('./lib/doc-session.svelte', () => ({
     doc.sessions++
     return {
       doc: null, comments: [], openComments: [], orphanedComments: [], saving: false, error: '', busy: false,
-      normalizationDiff: null, baseCommitId: '', boundChangeId: 'kwcchangeidx', get dirty() { return doc.dirty },
+      normalizationDiff: null, baseCommitId: '', boundChangeId: 'kwcchangeidx', get boundDivergent() { return doc.divergent }, get dirty() { return doc.dirty },
       import_: async () => {}, refreshComments: async () => {}, commitBack: async () => doc.commit, overwrite: async () => doc.overwrite,
       reload: async () => { doc.reloads++ },
       // Not reactive, so a fixed range: the real session maps it through edits.
@@ -45,7 +45,7 @@ const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 let confirmSpy: ReturnType<typeof vi.spyOn>
 beforeEach(async () => {
   resetMockApi(); cleanup()
-  doc.dirty = true; doc.sessions = 0; doc.commit = 'ok'; doc.overwrite = 'ok'; doc.reloads = 0; doc.ranges = []; doc.added = []
+  doc.dirty = true; doc.sessions = 0; doc.commit = 'ok'; doc.overwrite = 'ok'; doc.reloads = 0; doc.ranges = []; doc.added = []; doc.divergent = false
   confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false) as never
 })
 afterEach(() => confirmSpy.mockRestore())
@@ -315,6 +315,18 @@ describe('the working copy moved since the document was opened', () => {
     expect(inDoc()).toBe(true)
   })
 
+  // jj refuses `jj edit <change id>` when the change is divergent: the message
+  // must not tell the user to run it.
+  it('for a copy of a divergent change, names no command jj would refuse', async () => {
+    doc.divergent = true
+    await openDoc()
+    doc.commit = 'moved'
+    await fireEvent.click(button('.doc-mode-header', 'Save')!)
+    await waitFor(() => messageText().includes('Not saved'))
+    expect(messageText()).toContain('no longer the copy of kwcchangeidx (a divergent change) that d.md was opened in')
+    expect(messageText()).not.toContain('jj edit kwcchangeidx')
+  })
+
   it('Overwrite anyway says so and keeps the banner', async () => {
     await openDoc()
     doc.commit = 'stale'
@@ -329,8 +341,8 @@ describe('the working copy moved since the document was opened', () => {
 
 // Doc mode reads and saves the working copy's file, whichever revision's Doc
 // button opened it; the header names the change, which is the only one a save
-// goes into.
+// goes into (and stays true once @ has moved, which "@ <change>" didn't).
 it('the header names the change the document was read from', async () => {
   await openDoc()
-  expect(qs('.doc-mode-change')?.textContent).toBe('@ kwcchangeidx')
+  expect(qs('.doc-mode-change')?.textContent).toBe('saves to kwcchangeidx')
 })

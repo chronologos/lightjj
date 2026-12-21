@@ -363,13 +363,18 @@ describe('createDocSession', () => {
     applyEdit(s, tr => tr.insertText('X', 1, 1))
     expect(await s.commitBack()).toBe('ok')
     expect(vi.mocked(api.fileWrite).mock.lastCall![2]).toEqual({ expectCommitId: 'copy1', baseCommitId: 'copy1' })
-    // The save made a later version of the copy (cid2), and the binding follows
-    // it: copy1 is hidden now, and another copy revived from it (`jj edit
-    // copy1`'s successor) lists it in its evolog, which the server would accept.
+    // The save made a later version of the copy (cid2), which the server takes
+    // as this copy (copy1 is in its evolog). The binding stays on copy1: an
+    // undo of the save brings @ back to it, and cid2 is only what @ was just
+    // after the write, which an outside `jj edit` can have changed.
     applyEdit(s, tr => tr.insertText('Y', 1, 1))
+    expect(await s.commitBack()).toBe('ok')
+    expect(vi.mocked(api.fileWrite).mock.lastCall![2]).toEqual({ expectCommitId: 'copy1', baseCommitId: 'cid2' })
+    applyEdit(s, tr => tr.insertText('Z', 1, 1))
     expect(await s.overwrite()).toBe('ok')
-    expect(vi.mocked(api.fileWrite).mock.lastCall![2]).toEqual({ expectCommitId: 'cid2' })
+    expect(vi.mocked(api.fileWrite).mock.lastCall![2]).toEqual({ expectCommitId: 'copy1' })
     expect(s.boundChangeId).toBe('wcchange')
+    expect(s.boundDivergent).toBe(true)
   })
 
   it('reload re-imports and resets dirty', async () => {
