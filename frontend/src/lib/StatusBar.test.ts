@@ -1,5 +1,5 @@
-import { describe, it, expect } from 'vitest'
-import { render } from '@testing-library/svelte'
+import { describe, it, expect, vi } from 'vitest'
+import { render, fireEvent } from '@testing-library/svelte'
 import StatusBar from './StatusBar.svelte'
 import { createRebaseMode, createSquashMode, createSplitMode, createMegamergeMode } from './modes.svelte'
 
@@ -51,6 +51,18 @@ describe('StatusBar', () => {
       const { container } = render(StatusBar, { props: defaultProps({ statusText: 'All good' }) })
       const item = container.querySelector('.status-item')
       expect(item?.textContent).toBe('All good')
+    })
+
+    it('offers Cancel only for a command that can be stopped, once', async () => {
+      const button = () => document.querySelector('.cancel-btn') as HTMLButtonElement | null
+      const { rerender } = render(StatusBar, { props: defaultProps() })
+      expect(button()).toBeNull()
+      const onCancel = vi.fn()
+      await rerender(defaultProps({ onCancel }))
+      await fireEvent.click(button()!)
+      expect(onCancel).toHaveBeenCalledTimes(1)
+      await rerender(defaultProps({ onCancel, cancelling: true }))
+      expect(button()!.disabled).toBe(true)
     })
 
     it('shows key hints when no statusText', () => {

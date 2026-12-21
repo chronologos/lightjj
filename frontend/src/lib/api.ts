@@ -1,4 +1,4 @@
-import { ApiError } from './api-error'
+import { ApiError, StreamError } from './api-error'
 import { getActiveBase, setActiveBase, requestBase, requestRun, adoptRun as adoptTabRun, _resetRuns } from './tab-scope'
 import { revsetQuote } from './remote-visibility'
 
@@ -783,11 +783,15 @@ function post<T>(url: string, body: unknown, expect?: Expect, opts?: RequestOpts
 /** Consumes an NDJSON stream from streamMutation: `{"line":...}` progress
  *  lines until `{"done":true, output|error}`. onLine fires per progress line
  *  as it arrives (live status-bar update). Resolves/rejects on the terminal
- *  message — same `{output}` shape as runMutation so callers stay unchanged. */
+ *  message — same `{output}` shape as runMutation so callers stay unchanged.
+ *  what names the command in the error (StreamError). onStart gets the id of
+ *  a command that can be cancelled (`{"run":id}`, before any line). */
 async function streamPost(
+  what: string,
   url: string,
   body: unknown,
   onLine: (line: string) => void,
+  onStart?: (run: string) => void,
 ): Promise<MutationResult> {
   const full = tabScoped(url)
   const action = userInputs
@@ -825,9 +829,10 @@ async function streamPost(
           // dedup parity with runMutation so the watcher's broadcast doesn't
           // fire a redundant loadLog().
           if (msg.op_id && fromActiveTab(full)) notifyOpId(msg.op_id)
-          if (msg.error) throw new Error(msg.error)
+          if (msg.error) throw new StreamError(what, msg.error, msg.code)
           return { output: msg.output ?? '', warnings: msg.warnings }
         }
+        if (msg.run !== undefined) onStart?.(msg.run)
         if (msg.line !== undefined) onLine(msg.line)
       }
     }
@@ -1513,7 +1518,7 @@ export const api = {
   // buys timeout-freedom, not live feedback; callers should show their own
   // indeterminate indicator.
   indexPaths: (onLine: (line: string) => void) =>
-    streamPost('/api/index-paths', {}, onLine),
+    streamPost('Building the path index', '/api/index-paths', {}, onLine),
 
   staleImmutable: () => request<StaleImmutableGroup[]>('/api/stale-immutable'),
 
@@ -1667,10 +1672,10 @@ export const api = {
     post<MutationResult>('/api/bookmark/untrack', { name, remote }),
 
   gitPush: (flags: string[] | undefined, onLine: (line: string) => void) =>
-    streamPost('/api/git/push', { flags }, onLine),
+    streamPost('git push', '/api/git/push', { flags }, onLine),
 
   gitFetch: (flags: string[] | undefined, onLine: (line: string) => void) =>
-    streamPost('/api/git/fetch', { flags }, onLine),
+    streamPost('git fetch', '/api/git/fetch', { flags }, onLine),
 
   revsetSymbols: () => request<RevsetSymbols>('/api/revset-symbols'),
 
@@ -1680,8 +1685,15 @@ export const api = {
 
   // Streaming (like gitPush/gitFetch): aliases are user-defined and can wrap
   // slow network ops that outlive the buffered path's write timeout.
-  runAlias: (name: string, onLine: (line: string) => void) =>
-    streamPost('/api/alias', { name }, onLine),
+  // onStart gets the run's id, for cancelAlias. A failure's code says when it
+  // was cancelled ('alias_cancelled', or 'alias_not_stopped' when some of it
+  // may still run) or wanted an editor ('needs_editor').
+  runAlias: (name: string, onLine: (line: string) => void, onStart: (run: string) => void) =>
+    streamPost(`Alias ${name}`, '/api/alias', { name }, onLine, onStart),
+
+  /** Stops an alias run and all it started; its runAlias then rejects. 404
+   *  'not_running' when it has ended by itself. */
+  cancelAlias: (run: string) => post<object>('/api/alias/cancel', { run }),
 
   // Annotation client — see annotationsClient above. Namespaced
   // (api.annotations.list/save/remove/clear), mirroring api.docComments.

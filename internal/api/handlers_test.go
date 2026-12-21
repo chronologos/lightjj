@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -2376,7 +2377,7 @@ func TestStreamContext_OutlivesTheClient(t *testing.T) {
 	t.Cleanup(func() { streamGrace = old })
 
 	reqCtx, leave := context.WithCancel(context.Background())
-	ctx, cancel := streamContext(httptest.NewRequest("POST", "/api/git/push", nil).WithContext(reqCtx))
+	ctx, cancel := streamContext(httptest.NewRequest("POST", "/api/git/push", nil).WithContext(reqCtx), nil)
 	defer cancel()
 	leave()
 	assert.NoError(t, ctx.Err(), "the client leaving doesn't stop the command")
@@ -2388,7 +2389,7 @@ func TestStreamContext_OutlivesTheClient(t *testing.T) {
 
 	staying, stay := context.WithCancel(context.Background())
 	defer stay()
-	ctx, cancel = streamContext(httptest.NewRequest("POST", "/api/git/push", nil).WithContext(staying))
+	ctx, cancel = streamContext(httptest.NewRequest("POST", "/api/git/push", nil).WithContext(staying), nil)
 	time.Sleep(4 * streamGrace)
 	assert.NoError(t, ctx.Err(), "no bound while the client is there")
 	cancel()
@@ -2420,8 +2421,8 @@ type readerFunc func([]byte) (int, error)
 
 func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
-// A line longer than the scanner takes stops the scan, but the rest of jj's
-// output is still read: closing the pipe early would kill jj partway, as a
+// A line longer than lineMax is cut, and the rest of jj's output is still
+// read: closing the pipe early would kill jj partway, as a
 // client leaving used to.
 func TestStreamMutation_ReadsPastAnOverlongLine(t *testing.T) {
 	mock := testutil.NewMockRunner(t)
@@ -3576,13 +3577,29 @@ func TestHandleRevsetSymbols(t *testing.T) {
 	}))
 }
 
+// expectAlias expects a run of the alias name (jj.RunAlias), whatever id the
+// handler gives it.
+func expectAlias(t *testing.T, runner *testutil.MockRunner, name string) *testutil.ExpectedCommand {
+	t.Helper()
+	args := jj.RunAlias(name, "")
+	n := len(args) - 2 // the id, then the name
+	e := runner.ExpectPrefix(args[:n])
+	t.Cleanup(func() {
+		if got := e.GotArgs(); assert.Len(t, got, len(args), "alias %s didn't run", name) {
+			assert.Regexp(t, "^"+regexp.QuoteMeta(args[n])+"r[0-9a-f]{32}$", got[n])
+			assert.Equal(t, name, got[n+1])
+		}
+	})
+	return e
+}
+
 func TestHandleRunAlias(t *testing.T) {
 	// Aliases stream like git push/fetch (they can wrap slow network ops):
 	// NDJSON `{"line":...}` frames terminated by `{"done":true,...}`.
 	runner := testutil.NewMockRunner(t)
 	aliasOutput := `{"key":"aliases.sync","value":["git","fetch"]}` + "\n"
 	runner.Expect(jj.ConfigListAliases()).SetOutput([]byte(aliasOutput))
-	runner.Expect([]string{"sync"}).SetOutput([]byte("fetching from origin\nfetched from origin\n"))
+	expectAlias(t, runner, "sync").SetOutput([]byte("fetching from origin\nfetched from origin\n"))
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -3595,7 +3612,9 @@ func TestHandleRunAlias(t *testing.T) {
 	assert.Equal(t, "application/x-ndjson", w.Header().Get("Content-Type"))
 
 	lines := strings.Split(strings.TrimRight(w.Body.String(), "\n"), "\n")
-	require.Len(t, lines, 3)
+	require.Len(t, lines, 4)
+	assert.Regexp(t, `^{"run":"r[0-9a-f]{32}"}$`, lines[0], "what cancels it comes first")
+	lines = lines[1:]
 
 	var l0, l1 map[string]string
 	require.NoError(t, json.Unmarshal([]byte(lines[0]), &l0))
@@ -3617,7 +3636,7 @@ func TestHandleRunAlias_RunnerError(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
 	aliasOutput := `{"key":"aliases.sync","value":["git","fetch"]}` + "\n"
 	runner.Expect(jj.ConfigListAliases()).SetOutput([]byte(aliasOutput))
-	runner.Expect([]string{"sync"}).
+	expectAlias(t, runner, "sync").
 		SetOutput([]byte("Error: no remote configured\n")).
 		SetError(errors.New("exit status 1"))
 	defer runner.Verify()
@@ -3657,7 +3676,7 @@ func TestStreamMutation_DoneFrameBounded(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			runner := testutil.NewMockRunner(t)
 			runner.Expect(jj.ConfigListAliases()).SetOutput([]byte(`{"key":"aliases.noisy","value":["util","exec"]}` + "\n"))
-			runner.Expect([]string{"noisy"}).SetOutput([]byte(big.String() + tc.last + "\n")).SetError(tc.err)
+			expectAlias(t, runner, "noisy").SetOutput([]byte(big.String() + tc.last + "\n")).SetError(tc.err)
 			defer runner.Verify()
 			srv := newTestServer(runner)
 			body, _ := json.Marshal(runAliasRequest{Name: "noisy"})
