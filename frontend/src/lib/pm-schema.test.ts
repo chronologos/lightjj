@@ -443,9 +443,15 @@ describe('pm-schema: a save keeps what the document says', () => {
     ['an escaped footnote definition on a wrapped line', 'Text\n\\[^1]: not a note\n'],
     ['an escaped footnote reference', 'See \\[^1] here.\n\n[^1]: A note.\n'],
     ['an escaped footnote reference in a table cell', '| a |\n| --- |\n| \\[^1] |\n\n[^1]: A note.\n'],
+    ['a footnote definition with its caret escaped', '[\\^1]: not a note, but text\n'],
+    ['a footnote reference with its caret escaped', 'See [\\^1] here.\n\n[^1]: A note.\n'],
   ])('%s keeps its backslash', (_, md) => {
     expect(rt(md)).toBe(md)
     expect(rt(md + 'edit\n')).toBe(md + 'edit\n')
+  })
+
+  it('a footnote definition with both escaped keeps the first backslash', () => {
+    expect(rt('\\[\\^1]: not a note, but text\n')).toBe('\\[^1]: not a note, but text\n')
   })
 
   it('a footnote definition and reference still save bare', () => {
@@ -522,6 +528,46 @@ describe('pm-schema: a save keeps what the document says', () => {
     }
     expect(shape(back)).toEqual(shape(doc.firstChild!))
     expect(rt(out)).toBe(out)
+  })
+
+  // Whitespace-only runs at the edge of emphasis, and a hard break inside it:
+  // a delimiter written next to the whitespace was literal, or `* b` at the
+  // start of a line a list item.
+  it.each<[string, ([string, string[]] | ['br', string[]])[], string]>([
+    ['emphasis holding a hard break and a space', [['a', ['em']], ['br', ['em']], [' ', ['em']], ['b', []]], '*a*\\\nb\n'],
+    ['emphasis ending in a hard break and a space', [['a', ['em']], ['br', ['em']], [' ', ['em']]], '*a*\n'],
+    ['bold that is only a space inside emphasis', [['a', ['em']], [' ', ['em', 'strong']], ['b', []]], '*a* b\n'],
+    ['struck text that is only a space inside bold', [['a', ['strong']], [' ', ['strong', 'del']], ['b', []]], '**a** b\n'],
+    ['emphasis and bold that are only spaces', [['x', []], [' ', ['em']], [' ', ['em', 'strong']], ['y', []]], 'x  y\n'],
+    ['emphasis that begins with spaces before bold', [['x', []], [' ', ['em']], [' b', ['em', 'strong']]], 'x  ***b***\n'],
+    ['a no-break space starting emphasis', [['\u00a0x', ['em']]], '\u00a0*x*\n'],
+  ])('%s', (_, runs, want) => {
+    const doc = docSchema.node('doc', null, [docSchema.node('paragraph', null, runs.map(([text, marks]) => {
+      const ms = marks.map((name) => docSchema.mark(name))
+      return text === 'br' ? docSchema.node('hard_break', null, [], ms) : docSchema.text(text, ms)
+    }))])
+    const out = serializeMarkdown(doc)
+    expect(out).toBe(want)
+    const shape = (p: Node) => {
+      const chars: string[] = []
+      p.forEach((n) => { for (const c of n.text ?? '') if (/[^ \t\n]/.test(c)) chars.push(c + n.marks.map((m) => m.type.name).join('+')) })
+      return chars
+    }
+    const back = parseMarkdown(out)
+    expect(back.childCount).toBe(1)
+    expect(shape(back.firstChild!)).toEqual(shape(doc.firstChild!).map((c) => c.startsWith('\u00a0') ? '\u00a0' : c))
+    expect(rt(out)).toBe(out)
+  })
+
+  // An escaped backslash before a `!` leaves the `!` bare: a link after it
+  // made it an image.
+  it('a backslash and a ! before a link stay text', () => {
+    const doc = docSchema.node('doc', null, [docSchema.node('paragraph', null, [
+      docSchema.text('x\\!'), docSchema.text('a', [docSchema.mark('link', { href: 'u' })]),
+    ])])
+    const out = serializeMarkdown(doc)
+    expect(out).toBe('x\\\\\\![a](u)\n')
+    expect(json(out)).toBe(JSON.stringify(doc.toJSON()))
   })
 
   // Serializing read the end of the string it was building once per inline
