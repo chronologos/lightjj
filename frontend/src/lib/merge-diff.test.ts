@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { diffBlocks, blocksToLineSets, type ChangeBlock } from './merge-diff'
 
 // Replace each block's b-range with its a-range, right-to-left so earlier
@@ -90,16 +90,16 @@ describe('diffBlocks — property sweep (fast-check)', () => {
   // base cases (diffBlocks has dedicated m===0 / n===0 branches).
   const linesArb = fc.array(fc.constantFrom('A', 'B', 'C', 'D', 'X', 'Y', ''), { maxLength: 8 })
 
-  it('reconstruction: applyBlocks(a, b, diffBlocks(a,b)) === a', () => {
+  it('reconstruction: applyBlocks(a, b, diffBlocks(a,b)) === a', async () => {
     // The keystone invariant — transitively proves blocks cover exactly the
     // non-LCS regions (a stray differing line outside a block would survive).
-    fc.assert(fc.property(linesArb, linesArb, (a, b) => {
+    await fc.assert(fc.property(linesArb, linesArb, (a, b) => {
       expect(applyBlocks(a, b, diffBlocks(a, b))).toEqual(a)
     }), { numRuns: 500 })
   })
 
-  it('blocks are ordered and non-overlapping in BOTH coordinate spaces', () => {
-    fc.assert(fc.property(linesArb, linesArb, (a, b) => {
+  it('blocks are ordered and non-overlapping in BOTH coordinate spaces', async () => {
+    await fc.assert(fc.property(linesArb, linesArb, (a, b) => {
       const blocks = diffBlocks(a, b)
       for (let i = 1; i < blocks.length; i++) {
         // Strictly after the previous block ends (LCS line between them, so
@@ -110,8 +110,8 @@ describe('diffBlocks — property sweep (fast-check)', () => {
     }), { numRuns: 300 })
   })
 
-  it('every block is well-formed: in-bounds, non-inverted, ≥1 non-empty side', () => {
-    fc.assert(fc.property(linesArb, linesArb, (a, b) => {
+  it('every block is well-formed: in-bounds, non-inverted, ≥1 non-empty side', async () => {
+    await fc.assert(fc.property(linesArb, linesArb, (a, b) => {
       for (const blk of diffBlocks(a, b)) {
         expect(blk.aFrom).toBeGreaterThanOrEqual(1)
         expect(blk.aTo).toBeLessThanOrEqual(a.length + 1)
@@ -126,8 +126,8 @@ describe('diffBlocks — property sweep (fast-check)', () => {
     }), { numRuns: 300 })
   })
 
-  it('blocksToLineSets = union of the block ranges', () => {
-    fc.assert(fc.property(linesArb, linesArb, (a, b) => {
+  it('blocksToLineSets = union of the block ranges', async () => {
+    await fc.assert(fc.property(linesArb, linesArb, (a, b) => {
       const blocks = diffBlocks(a, b)
       const { aOnly, bOnly } = blocksToLineSets(blocks)
       const expA = new Set<number>()
@@ -141,12 +141,12 @@ describe('diffBlocks — property sweep (fast-check)', () => {
     }), { numRuns: 300 })
   })
 
-  it('reconstruction holds in the reverse direction too (b from a)', () => {
+  it('reconstruction holds in the reverse direction too (b from a)', async () => {
     // NOT block-count symmetry: when multiple equal-length common subsequences
     // exist, LCS tie-breaking can split the regions differently each way (e.g.
     // a=['D','','Y'], b=['A','D','Y','D',''] → 2 blocks one way, 3 the other).
     // Reconstruction is the direction-independent invariant.
-    fc.assert(fc.property(linesArb, linesArb, (a, b) => {
+    await fc.assert(fc.property(linesArb, linesArb, (a, b) => {
       expect(applyBlocks(b, a, diffBlocks(b, a))).toEqual(b)
     }), { numRuns: 300 })
   })

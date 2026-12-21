@@ -3,6 +3,7 @@
 package api
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/chronologos/lightjj/internal/jj"
 	"github.com/chronologos/lightjj/internal/parser"
@@ -197,6 +199,113 @@ func TestIntegrationLog(t *testing.T) {
 	for _, row := range rows {
 		require.NotEmpty(t, row.GraphLines, "every row needs at least one graph line")
 		assert.True(t, row.GraphLines[0].IsNode, "first graph line should be a node")
+	}
+}
+
+// A path that matches nothing: jj warns and exits 0. Restore then changes
+// nothing, and split makes an empty commit; neither is a success (409
+// paths_unmatched). Squash's same warning about a deletion it moved is. A
+// path that holds a newline matches, raw in root-file:"…".
+func TestIntegrationMutation_UnmatchedPath(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	writeFile(t, r.RepoDir, "a.txt", "a\n")
+	writeFile(t, r.RepoDir, "x\ny", "x\n")
+	jjExec("commit", "-m", "base")
+	writeFile(t, r.RepoDir, "a.txt", "A\n")
+	writeFile(t, r.RepoDir, "x\ny", "X\n")
+	jjExec("describe", "-m", "target")
+	srv := NewServer(r, "")
+	opLog := func() string { return jjExec("op", "log", "--no-graph", "-T", "id ++ \"\\n\"") }
+	tree := func(rev string) string { return jjExec("diff", "--summary", "-r", rev) }
+
+	code := func(w *httptest.ResponseRecorder) string {
+		t.Helper()
+		var resp map[string]string
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp), w.Body.String())
+		return resp["code"]
+	}
+
+	ops, before := opLog(), tree("@")
+	w := apiPost(t, srv, "/api/restore", restoreRequest{Revision: "@", Files: []string{"nomatch"}})
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.Equal(t, codePathsUnmatched, code(w))
+	assert.Contains(t, w.Body.String(), "nothing changed")
+	assert.Equal(t, ops, opLog(), "restore of nothing ran no operation")
+	assert.Equal(t, before, tree("@"))
+
+	// One path matches, one doesn't: jj restores the one, and says so.
+	w = apiPost(t, srv, "/api/restore", restoreRequest{Revision: "@", Files: []string{"a.txt", "nomatch"}})
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.Equal(t, codePathsUnmatched, code(w))
+	assert.Contains(t, w.Body.String(), "undo reverts that")
+	assert.NotContains(t, tree("@"), "a.txt")
+	jjExec("undo")
+
+	// Split by a path that matches nothing would leave an empty first commit.
+	w = apiPost(t, srv, "/api/split", splitRequest{Revision: "@", Files: []string{"nomatch"}})
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.Equal(t, codePathsUnmatched, code(w))
+	jjExec("undo")
+	assert.Equal(t, before, tree("@"))
+
+	// A newline in a path is no obstacle to matching it.
+	w = apiPost(t, srv, "/api/restore", restoreRequest{Revision: "@", Files: []string{"x\ny"}})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, "M a.txt\n", tree("@"))
+
+	// One that matches nothing is named whole, escaped: jj prints it raw,
+	// across two lines.
+	w = apiPost(t, srv, "/api/restore", restoreRequest{Revision: "@", Files: []string{"a.txt", "x\nnone"}})
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	var resp map[string]string
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, `no file matches "x\nnone"; jj ran the command without it (undo reverts that)`, resp["error"])
+	jjExec("undo")
+	assert.Equal(t, "M a.txt\n", tree("@"))
+
+	// Squash warns about a deletion it moves (it looks only in what it takes
+	// from the source): that stays a success.
+	require.NoError(t, os.Remove(filepath.Join(r.RepoDir, "a.txt")))
+	jjExec("status")
+	w = apiPost(t, srv, "/api/squash", squashRequest{Revisions: []string{"@"}, Destination: "@-", Files: []string{"a.txt"}})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "No matching entries for paths: a.txt")
+	assert.NotContains(t, jjExec("file", "list", "-r", "@-"), "a.txt", "the deletion moved into the parent")
+}
+
+// A restore into a revision with no descendants prints jj's warning as its
+// last line, so a path that ends the list ends stderr too. A trailing space
+// is part of the path, and a path that is a space is still one that matches
+// nothing.
+func TestIntegrationMutation_UnmatchedPathEndsStderr(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct{ path, want string }{
+		{"z ", `no file matches "z "; jj ran the command without it (undo reverts that)`},
+		{" ", `no file matches " "; jj ran the command without it (undo reverts that)`},
+	} {
+		t.Run(fmt.Sprintf("%q", c.path), func(t *testing.T) {
+			r, jjExec := jjTestRepo(t)
+			t.Parallel()
+
+			writeFile(t, r.RepoDir, "a.txt", "a\n")
+			jjExec("commit", "-m", "base")
+			writeFile(t, r.RepoDir, "a.txt", "A\n")
+			jjExec("describe", "-m", "side")
+			side := jjExec("log", "--no-graph", "-r", "@", "-T", "change_id")
+			jjExec("new", "@-") // side is now a leaf beside @
+			srv := NewServer(r, "")
+			tree := func() string { return jjExec("diff", "--summary", "-r", side) }
+
+			w := apiPost(t, srv, "/api/restore", restoreRequest{Revision: side, Files: []string{"a.txt", c.path}})
+			require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+			var resp map[string]string
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+			assert.Equal(t, codePathsUnmatched, resp["code"])
+			assert.Equal(t, c.want, resp["error"])
+			assert.Empty(t, tree(), "jj restored a.txt")
+		})
 	}
 }
 
@@ -852,13 +961,18 @@ func TestIntegrationMutation_HiddenRemoteTarget(t *testing.T) {
 		jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "k@origin", "-T", "commit_id"),
 		jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "k", "-T", "commit_id"))
 
-	// No such remote bookmark: set-to-remote has nothing to set to (404, where
-	// jj's own refusal was a 500), while track of a local bookmark the remote
-	// doesn't have yet is jj's "not created yet" tracking, and still goes.
+	// No such remote bookmark: set-to-remote has nothing to set to (409
+	// no_remote_bookmark, where jj's own refusal was a 500), while track of a
+	// local bookmark the remote doesn't have yet is jj's "not created yet"
+	// tracking, and still goes.
 	jjExec("bookmark", "create", "n", "-r", "@")
 	w = apiPost(t, srv, "/api/bookmark/set-to-remote", bookmarkRemoteRequest{Name: "n", Remote: "origin"})
-	require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
-	assert.Contains(t, w.Body.String(), "there is no remote bookmark n@origin")
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	var refusal map[string]string
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &refusal))
+	assert.Equal(t, codeNoRemoteBookmark, refusal["code"])
+	assert.Equal(t, "there is no remote bookmark n@origin (fetch to see what origin has now)", refusal["error"])
+	assert.NotEmpty(t, w.Header().Get("X-JJ-Op-Id"))
 	w = apiPost(t, srv, "/api/bookmark/track", bookmarkRemoteRequest{Name: "n", Remote: "origin"})
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.Contains(t, jjExec("bookmark", "list", "--all-remotes", "--ignore-working-copy", "-T", `if(tracked, name ++ "@" ++ remote ++ "\n")`), "n@origin")
@@ -1031,6 +1145,70 @@ func TestIntegrationGitPush_HiddenChange(t *testing.T) {
 	assert.NotContains(t, w.Body.String(), `"error"`)
 	assert.Contains(t, bookmarks(), "push-"+cur.ChangeId+"@origin")
 	assert.Empty(t, strings.TrimSpace(jjExec("log", "--no-graph", "-r", "divergent()", "-T", "commit_id")))
+}
+
+// A push whose client goes away (a tab closed or reloaded, `lightjj api`
+// interrupted) runs to its end, and jj records it: the remote bookmark is
+// where the push put it. Killed on the disconnect, jj left its git child to
+// finish the push and recorded nothing, so the bookmark showed as not pushed
+// (jj 0.40, 0.48). The remote's pre-receive hook holds the push until the
+// server has seen the client go.
+func TestIntegrationGitPush_ClientGone(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	remote := t.TempDir()
+	out, err := exec.Command("git", "init", "-q", "--bare", remote).CombinedOutput()
+	require.NoError(t, err, string(out))
+	gone := filepath.Join(t.TempDir(), "gone")
+	hook := "#!/bin/sh\ni=0\nwhile [ ! -e '" + gone + "' ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done\n"
+	require.NoError(t, os.WriteFile(filepath.Join(remote, "hooks", "pre-receive"), []byte(hook), 0o755))
+	jjExec("git", "remote", "add", "origin", remote)
+	writeFile(t, r.RepoDir, "a.txt", "a\n")
+	jjExec("describe", "-m", "c")
+	srv := NewServer(r, r.RepoDir)
+	c := findRow(t, getLogRows(t, srv, ""), "c").Commit
+
+	disconnected, served := make(chan struct{}), make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		defer close(served)
+		stop := context.AfterFunc(req.Context(), func() { close(disconnected) })
+		defer stop()
+		srv.Mux.ServeHTTP(w, req)
+	}))
+	defer ts.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	body, err := json.Marshal(gitFlagsRequest{Flags: []string{"--change", c.ChangeId, "--remote", "origin"}})
+	require.NoError(t, err)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/git/push", bytes.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	// jj's first line comes before git's push, which the hook holds.
+	first, err := bufio.NewReader(resp.Body).ReadString('\n')
+	require.NoError(t, err, first)
+	require.Contains(t, first, `"line"`)
+	cancel()
+	resp.Body.Close()
+	select {
+	case <-disconnected:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the server never saw the client go")
+	}
+	require.NoError(t, os.WriteFile(gone, nil, 0o644)) // let the push through
+	select {
+	case <-served:
+	case <-time.After(60 * time.Second):
+		t.Fatal("the push never finished")
+	}
+
+	pushed := strings.TrimSpace(jjExec("log", "--no-graph", "--ignore-working-copy",
+		"-r", `remote_bookmarks(exact:"push-`+c.ChangeId+`", exact:"origin")`, "-T", "commit_id"))
+	assert.True(t, pushed != "" && strings.HasPrefix(pushed, c.CommitId), "jj recorded the push: %q, want %s", pushed, c.CommitId)
+	assert.Contains(t, jjExec("op", "log", "--no-graph", "--ignore-working-copy", "-n", "1", "-T", "description"), "push")
 }
 
 // The app's own way to the hidden-commit refusal: it pushes a divergent row
@@ -2893,6 +3071,29 @@ func TestIntegration_FileWriteRevivedCopy(t *testing.T) {
 		assert.Contains(t, show(jjExec, "X"), "<<<<<<<")
 		assert.Contains(t, show(jjExec, "X1"), "<<<<<<<")
 	})
+	// Once a snapshot (or a save) rewrites the revived X, X is hidden, and X1's
+	// evolog lists it as the new version's does: neither is told from the
+	// other as what X became, so the write is refused on both. Before, X1
+	// passed, and the write landed in it.
+	t.Run("opened the earlier version, rewritten since, @ moved outside to the later one: refused", func(t *testing.T) {
+		srv, jjExec, x, x1 := setup(t)
+		writeFile(t, srv.RepoDir, "other.txt", "x\n")
+		jjExec("util", "snapshot")
+		require.NotEqual(t, x.CommitId, copyOf(t, jjExec, "X").CommitId, "the snapshot hid X")
+		jjExec("edit", jj.PinRevision(x1.CommitId))
+		w := write(t, srv, x)
+		assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+		assert.Contains(t, w.Body.String(), codeWCMoved)
+		assert.Contains(t, show(jjExec, "X1"), "<<<<<<<", "X1 is untouched")
+	})
+	t.Run("opened the earlier version, rewritten since, @ still on it: refused too", func(t *testing.T) {
+		srv, jjExec, x, _ := setup(t)
+		writeFile(t, srv.RepoDir, "other.txt", "x\n")
+		jjExec("util", "snapshot")
+		w := write(t, srv, x)
+		assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+		assert.Contains(t, show(jjExec, "X"), "<<<<<<<")
+	})
 }
 
 // copyOf is the one visible commit described desc. The last line: jj's first
@@ -4030,4 +4231,79 @@ func TestIntegration_KeepAbandonAnyway(t *testing.T) {
 		assert.Equal(t, []string{"b.txt", "m.txt", "one.txt", "t.txt"}, files(sh, `description(exact:"M\n")`), "B's content is still below M, through the kept version")
 		noDivergence(t, sh)
 	})
+}
+
+// Review comments on real jj: an id names a change's one file whatever its form,
+// and a prefix that begins more than one id is the caller's mistake (400), not
+// the server's (500). jj refuses such a prefix rather than listing every match.
+func TestIntegrationAnnotations_IdForms(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	withConfigDir(t)
+	srv := NewServer(r, "")
+	// 18 commits besides the root: two of them share a first character of
+	// change id, and two of commit id (16 characters each alphabet).
+	for i := range 17 {
+		jjExec("commit", "-m", fmt.Sprintf("c%d", i))
+	}
+	firstChars := func(field string) string {
+		seen := map[string]bool{}
+		for _, line := range strings.Fields(jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "all() ~ root()", "-T", field+".short(1) ++ \"\\n\"")) {
+			if seen[line] {
+				return line
+			}
+			seen[line] = true
+		}
+		t.Fatalf("no shared first character of %s", field)
+		return ""
+	}
+	post := func(changeId string) *httptest.ResponseRecorder {
+		return apiPost(t, srv, "/api/annotations", Annotation{ID: "a-" + changeId, ChangeId: changeId, FilePath: "f", Comment: "x"})
+	}
+	for _, prefix := range []string{firstChars("change_id"), firstChars("commit_id")} {
+		w := post(prefix)
+		assert.Equal(t, http.StatusBadRequest, w.Code, prefix)
+		assert.Contains(t, w.Body.String(), "begins more than one id", prefix)
+	}
+
+	ids := strings.Fields(jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "description(exact:\"c3\n\")", "-T", `change_id.short() ++ " " ++ change_id ++ " " ++ commit_id`))
+	require.Len(t, ids, 3)
+	change, fullChange, fullCommit := ids[0], ids[1], ids[2]
+	for _, id := range []string{fullChange, fullCommit, fullCommit[:8], change} {
+		w := post(id)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	}
+	var anns []Annotation
+	require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/annotations?changeId="+fullCommit[:10]).Body.Bytes(), &anns))
+	assert.Len(t, anns, 4)
+	for _, a := range anns {
+		assert.Equal(t, change, a.ChangeId, a.ID)
+	}
+}
+
+// A commit id's old file and the change's file each hold an "a1", for two
+// different comments: the fold, through jj's lookup of the commit id, keeps
+// both.
+func TestIntegrationAnnotations_FoldKeepsATakenId(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	withConfigDir(t)
+	srv := NewServer(r, "")
+	jjExec("commit", "-m", "c")
+	ids := strings.Fields(jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "description(exact:\"c\n\")", "-T", `change_id.short() ++ " " ++ commit_id`))
+	require.Len(t, ids, 2)
+	change, commit := ids[0], ids[1]
+	seed := func(key string, ann Annotation) {
+		path := must(annotationsPath(key))
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, atomicWriteJSON(path, []Annotation{ann}))
+	}
+	seed(change, Annotation{ID: "a1", ChangeId: change, FilePath: "f", Comment: "run 2"})
+	seed(commit, Annotation{ID: "a1", ChangeId: commit, FilePath: "f", Comment: "run 1"})
+
+	var anns []Annotation
+	require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/annotations?changeId="+commit).Body.Bytes(), &anns))
+	got := map[string]string{}
+	for _, a := range anns {
+		got[a.ID] = a.Comment
+	}
+	assert.Equal(t, map[string]string{"a1": "run 2", "a1-" + commit: "run 1"}, got)
 }

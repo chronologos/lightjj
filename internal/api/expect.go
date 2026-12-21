@@ -38,9 +38,15 @@ const (
 	// A pinned id names no visible revision, or more than one (runMutation);
 	// or set-to-remote's remote bookmark is conflicted (checkRemoteTarget).
 	codeNotOneRevision = "not_one_revision"
+	// Set-to-remote's remote bookmark doesn't exist (checkRemoteTarget): a
+	// fetch deleted it since the client loaded the log, or it never existed.
+	codeNoRemoteBookmark = "no_remote_bookmark"
 	// A revision a mutation acts on, builds on or lands on names a hidden
 	// commit (checkHidden).
 	codeHiddenRevision = "hidden_revision"
+	// A path a mutation names matches no file in the trees jj looked at
+	// (runMutation): jj only warns, and exits 0.
+	codePathsUnmatched = "paths_unmatched"
 )
 
 // expectIdRe admits change/commit ids only — never revset syntax.
@@ -153,9 +159,12 @@ func (s *Server) checkHidden(ctx context.Context, w http.ResponseWriter, revs []
 // bookmark exists (jj.RemoteBookmarkTargets). Its refusals name the remote
 // bookmark, since the user picked that, not the commit: 409 hidden_revision
 // when a target is hidden. With mustExist (set-to-remote, which needs exactly
-// one target, or jj fails the revset), also 404 when there is no such remote
-// bookmark (a fetch deleted it since the log was loaded is the usual case),
-// and 409 not_one_revision when it is conflicted (more than one target).
+// one target, or jj fails the revset), also 409 no_remote_bookmark when there
+// is no such remote bookmark (a fetch deleted it since the log was loaded is
+// the usual case), and 409 not_one_revision when it is conflicted (more than
+// one target). Each is a 409 with a code, as every refusal of a view gone
+// stale: it carries X-JJ-Op-Id, so the client reloads what it acted on (a
+// 404 carried none, and under /tab/ reads as the tab being gone).
 // Snapshots as checkHidden does, unless checkExpect has. A look jj fails goes
 // on to the command, as there. On failure it has written the response.
 func (s *Server) checkRemoteTarget(ctx context.Context, w http.ResponseWriter, name, remote string, mustExist bool, expected []jj.Expectation) bool {
@@ -167,7 +176,7 @@ func (s *Server) checkRemoteTarget(ctx context.Context, w http.ResponseWriter, n
 	ref := name + "@" + remote
 	if len(targets) == 0 && mustExist {
 		s.refreshOpId() // the snapshot may have advanced it
-		s.writeError(w, http.StatusNotFound, fmt.Sprintf("there is no remote bookmark %s (fetch to see what %s has now)", ref, remote))
+		s.writeConflict(w, codeNoRemoteBookmark, fmt.Sprintf("there is no remote bookmark %s (fetch to see what %s has now)", ref, remote))
 		return false
 	}
 	if len(targets) > 1 && mustExist {
@@ -264,22 +273,47 @@ func (s *Server) checkFileWrite(ctx context.Context, w http.ResponseWriter, req 
 // earlier version still visible is another copy (`jj edit` of a rewritten
 // commit revives it, divergent with what it became, whose evolog lists it),
 // and one of another change was split off (`jj split` of @ leaves @ on a new
-// change whose evolog lists the commit it split). The evolog is read only
-// when at isn't commit itself.
+// change whose evolog lists the commit it split). Nor is at a version of
+// commit when another visible copy of the change lists commit too: a copy made
+// from commit before commit was revived goes on listing it once a snapshot or
+// a save rewrites the revived one, and which of the two commit became can't be
+// told. The evolog is read only when at isn't commit itself, and the other
+// copies' only when it lists commit. Any of these that jj can't read refuses.
 func (s *Server) inLineage(ctx context.Context, at jj.RevIdentity, commit string) bool {
 	if at.CommitId == commit {
 		return true
 	}
-	out, err := s.Runner.Run(ctx, jj.Lineage(at.CommitId))
+	if listed, err := s.lists(ctx, at, commit); err != nil || !listed {
+		return false
+	}
+	out, err := s.Runner.Run(ctx, jj.Identity(jj.ChangeCopiesRevset(at.ChangeId)))
 	if err != nil {
 		return false
 	}
-	for _, id := range jj.ParseIdentities(string(out)) {
-		if id.CommitId == commit {
-			return id.Hidden && id.ChangeId == at.ChangeId
+	for _, copy := range jj.ParseIdentities(string(out)) {
+		if copy.CommitId == at.CommitId {
+			continue
+		}
+		if listed, err := s.lists(ctx, copy, commit); err != nil || listed {
+			return false
 		}
 	}
-	return false
+	return true
+}
+
+// lists reports whether at's evolog holds commit as a version of at's change
+// that at replaced: hidden, and of at's change.
+func (s *Server) lists(ctx context.Context, at jj.RevIdentity, commit string) (bool, error) {
+	out, err := s.Runner.Run(ctx, jj.Lineage(at.CommitId))
+	if err != nil {
+		return false, err
+	}
+	for _, id := range jj.ParseIdentities(string(out)) {
+		if id.CommitId == commit {
+			return id.Hidden && id.ChangeId == at.ChangeId, nil
+		}
+	}
+	return false, nil
 }
 
 // fileUnchanged reports whether path holds the same bytes at rev as at base.

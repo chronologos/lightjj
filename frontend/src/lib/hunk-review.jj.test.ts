@@ -14,7 +14,10 @@
 //     contents, executable bits and link targets the shape says;
 //   - the change as a whole is untouched: the second commit's tree is the
 //     original commit's, file for file and mode for mode;
-//   - the file outside the repo that the symlink shapes point at is unchanged.
+//   - the file and the directory outside the repo that the symlink shapes
+//     point at are unchanged.
+// A shape whose selection no tree can hold is refused instead: the commit is
+// left as it was, and nothing outside the repo changes.
 //
 // Skipped unless LIGHTJJ_BIN names a lightjj binary (`go build ./cmd/lightjj`),
 // with `jj` on PATH the version under test. CI runs it beside
@@ -23,7 +26,7 @@ import { describe, test, expect, afterAll } from 'vitest'
 // @ts-ignore — @types/node not installed (see bundle.test.ts); vitest runs in Node
 import { execFileSync, spawn } from 'node:child_process'
 // @ts-ignore
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 // @ts-ignore
 import { tmpdir } from 'node:os'
 // @ts-ignore
@@ -43,6 +46,23 @@ afterAll(() => { if (tmpRoot) rmSync(tmpRoot, { recursive: true, force: true }) 
 // write through a link to it.
 const outside = tmpRoot && join(tmpRoot, 'outside.txt')
 if (outside) writeFileSync(outside, 'outside the repo\n')
+// A directory outside every repo, that the shapes with a directory link point
+// at: no split may write, delete or chmod anything in it.
+const outsideDir = tmpRoot && join(tmpRoot, 'outside-dir')
+if (outsideDir) {
+  mkdirSync(join(outsideDir, 'sub'), { recursive: true })
+  writeFileSync(join(outsideDir, 'g.txt'), 'outside g\n')
+  writeFileSync(join(outsideDir, 'sub', 'deep.txt'), 'deep\n')
+  chmodSync(join(outsideDir, 'g.txt'), 0o640)
+}
+/** Every entry under p, with its mode and content or link target. */
+function snapshot(p: string): string[] {
+  const st = lstatSync(p)
+  if (st.isSymbolicLink()) return [`${p} → ${readlinkSync(p)}`]
+  if (!st.isDirectory()) return [`${p} ${st.mode.toString(8)} ${readFileSync(p, 'utf8')}`]
+  return [`${p}/ ${st.mode.toString(8)}`, ...readdirSync(p).sort().flatMap((e: string) => snapshot(join(p, e)))]
+}
+const outsideBefore = outsideDir ? snapshot(outsideDir) : []
 
 const jj = (dir: string, ...args: string[]): string =>
   execFileSync('jj', args, { cwd: dir, env: JJ_ENV, maxBuffer: 64 << 20, stdio: ['ignore', 'pipe', 'pipe'] }).toString()
@@ -50,7 +70,8 @@ const jj = (dir: string, ...args: string[]): string =>
 /** path → content (and the executable bit) of every file in rev's tree. */
 function tree(dir: string, rev: string): Record<string, string> {
   const out: Record<string, string> = {}
-  for (const p of jj(dir, 'file', 'list', '-r', rev).split('\n').filter(Boolean)) {
+  // json(): a path may hold a newline.
+  for (const p of jj(dir, 'file', 'list', '-r', rev, '-T', 'json(path) ++ "\\n"').split('\n').filter(Boolean).map(l => JSON.parse(l) as string)) {
     const content = execFileSync('jj', ['file', 'show', '-r', rev, `root-file:${JSON.stringify(p)}`], { cwd: dir, env: JJ_ENV, stdio: ['ignore', 'pipe', 'pipe'] }).toString('latin1')
     out[p] = content
   }
@@ -91,7 +112,8 @@ type Files = Record<string, Entry>
 function put(dir: string, files: Files) {
   for (const [p, e] of Object.entries(files)) {
     const f = join(dir, p)
-    try { unlinkSync(f) } catch { /* absent */ }
+    // A file or link, or the empty directory a shape's earlier entry left.
+    try { unlinkSync(f) } catch { try { rmdirSync(f) } catch { /* absent */ } }
     if (e === null) continue
     mkdirSync(dirname(f), { recursive: true })
     if (typeof e === 'string') writeFileSync(f, e)
@@ -112,7 +134,9 @@ interface Shape {
   /** Whether hunk idx of the file at path (the destination of a rename) is selected. */
   pick: (path: string, idx: number) => boolean
   /** The selected half's tree, as tree() renders it. */
-  first: Record<string, string>
+  first?: Record<string, string>
+  /** The split is refused, with an error matching this, and changes nothing. */
+  refused?: RegExp
 }
 
 let n = 0
@@ -149,9 +173,17 @@ async function review(s: Shape) {
     expect(plan.partials.length + plan.resolved.length, 'the selection leaves something out').toBeGreaterThan(0)
     const lefts = new Map<string, string>()
     for (const p of plan.partials.filter(p => !p.leftIsEmpty)) lefts.set(p.leftPath, (await c.fileShow(parentId, p.leftPath)).content)
-    await c.splitHunks(changeId, resolvePlan(plan, lefts), 'target', { [changeId]: commitId })
+    const split = c.splitHunks(changeId, resolvePlan(plan, lefts), 'target', { [changeId]: commitId })
+    if (s.refused) await expect(split, 'the split').rejects.toThrow(s.refused)
+    else await split
   } finally {
     server.proc.kill()
+  }
+  expect(readFileSync(outside, 'utf8'), 'the file a link points at').toBe('outside the repo\n')
+  expect(snapshot(outsideDir), 'the directory a link points at').toEqual(outsideBefore)
+  if (s.refused) {
+    expect(jj(dir, 'log', '--no-graph', '-r', changeId, '-T', 'commit_id.short()').trim(), 'the commit').toBe(commitId)
+    return
   }
 
   // The selected half keeps the change id; the rest is its one child.
@@ -159,7 +191,6 @@ async function review(s: Shape) {
   expect(jj(dir, 'log', '--no-graph', '-r', changeId, '-T', 'description').trim(), 'the selected half').toBe('target')
   expect(tree(dir, changeId), 'the selected half').toEqual(s.first)
   expect(tree(dir, rest), 'the whole change, after the split').toEqual(whole)
-  expect(readFileSync(outside, 'utf8'), 'the file a link points at').toBe('outside the repo\n')
 }
 
 const lines = (k: number, f = (i: number) => `line ${i}`) => Array.from({ length: k }, (_, i) => f(i)).join('\n') + '\n'
@@ -169,6 +200,7 @@ const base = lines(30)
 const both = edit(base, { 1: 'CHANGED 1', 25: 'CHANGED 25' })
 const firstEdit = edit(base, { 1: 'CHANGED 1' })
 const first = (_p: string, i: number) => i === 0
+const f0 = (p: string, i: number) => p === 'f.txt' && i === 0
 const crlf = (s: string) => s.replace(/\n/g, '\r\n')
 const tabbed = lines(30, i => `\tx${i}\t= ${i}`)
 const dashes = lines(30, i => `-- c${i}`)
@@ -233,6 +265,44 @@ const shapes: Shape[] = [
     pick: (p, i) => p === 'f.txt' && i === 0, first: { 'f.txt': firstEdit } },
   { name: 'a file turned into a symlink, left out', before: { l: 'a file\n', 'f.txt': base }, after: { l: { link: outside }, 'f.txt': both },
     pick: (p, i) => p === 'f.txt' && i === 0, first: { 'f.txt': firstEdit, l: 'a file\n' } },
+  // A path that changes kind, with a path beneath it: jj lists the old entry
+  // and the new one, the shallower first, and leaving both out puts the old
+  // one back only once the new directory is emptied.
+  { name: 'a symlink turned into a directory, left out', before: { d: { link: outsideDir }, 'f.txt': base },
+    after: { d: null, 'd/g.txt': 'new\n', 'f.txt': both }, pick: f0, first: { 'f.txt': firstEdit, d: `[120000] → ${outsideDir}` } },
+  { name: 'a file turned into a directory, left out', before: { d: 'a file\n', 'f.txt': base },
+    after: { d: null, 'd/g.txt': 'new\n', 'f.txt': both }, pick: f0, first: { 'f.txt': firstEdit, d: 'a file\n' } },
+  // The new directory holds a subdirectory, which the deletes must remove too.
+  { name: 'a symlink turned into a directory with a subdirectory, left out', before: { d: { link: outsideDir }, 'f.txt': base },
+    after: { d: null, 'd/a/b.txt': 'new\n', 'd/c.txt': 'new\n', 'f.txt': both }, pick: f0,
+    first: { 'f.txt': firstEdit, d: `[120000] → ${outsideDir}` } },
+  { name: 'a file turned into a directory with a subdirectory, left out', before: { d: 'a file\n', 'f.txt': base },
+    after: { d: null, 'd/a/b.txt': 'new\n', 'f.txt': both }, pick: f0, first: { 'f.txt': firstEdit, d: 'a file\n' } },
+  // Leaving the file out but keeping a file of the subdirectory is a selection
+  // no tree can hold (d a file, and d/a/b.txt beneath it): refused.
+  { name: 'a file turned into a directory with a subdirectory, a file beneath kept', before: { d: 'a file\n', 'f.txt': base },
+    after: { d: null, 'd/a/b.txt': 'new\n', 'd/a/c.txt': 'new\n', 'f.txt': both }, pick: (p, i) => f0(p, i) || p === 'd/a/b.txt',
+    refused: /directory not empty/ },
+  { name: 'a directory turned into a symlink, left out', before: { 'd/g.txt': 'old\n', 'f.txt': base },
+    after: { 'd/g.txt': null, d: { link: outsideDir }, 'f.txt': both }, pick: f0, first: { 'f.txt': firstEdit, 'd/g.txt': 'old\n' } },
+  // Keeping the link but leaving out a deletion beneath it is a selection no
+  // tree can hold (d is a link, and d/g.txt a file): refused, whether the link
+  // points out of the repo or at a directory of it, which would otherwise
+  // take the old d/g.txt's content as x/g.txt's.
+  { name: 'a directory turned into a symlink out of the repo, link kept, a deletion beneath left out',
+    before: { 'd/g.txt': 'old\n', 'f.txt': base }, after: { 'd/g.txt': null, d: { link: outsideDir }, 'f.txt': both },
+    pick: (p, i) => f0(p, i) || p === 'd', refused: /a parent directory is a symlink/ },
+  { name: 'a directory turned into a symlink in the repo, link kept, a deletion beneath left out',
+    before: { 'd/g.txt': 'old d/g\n', 'x/g.txt': 'x g\n', 'f.txt': base },
+    after: { 'd/g.txt': null, d: { link: 'x' }, 'x/g.txt': 'x g NEW\n', 'f.txt': both },
+    pick: (p, i) => f0(p, i) || p === 'd' || p === 'x/g.txt', refused: /a parent directory is a symlink/ },
+  // jj writes a path raw in the diff, a newline included.
+  { name: 'a path holding a newline, partly selected', before: { 'x\ny': base }, after: { 'x\ny': both }, pick: first,
+    first: { 'x\ny': firstEdit } },
+  { name: 'a renamed path holding a newline, partly selected', before: { 'r\nold': base }, renames: [['r\nold', 'r\nnew']],
+    after: { 'r\nnew': both }, pick: first, first: { 'r\nnew': firstEdit } },
+  { name: 'an added path holding a newline, left out', before: { 'f.txt': base }, after: { 'f.txt': both, 'n\nindex 1': 'hello\n' },
+    pick: f0, first: { 'f.txt': firstEdit } },
 ]
 
 describe.skipIf(!BIN)(`Hunk review on real jj (${JJ_VERSION})`, () => {

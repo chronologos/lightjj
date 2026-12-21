@@ -398,9 +398,10 @@ func doAPIRequest(addr, method, path string, body io.Reader, extraHeaders []stri
 		req.Header.Set("Content-Type", "application/json")
 	}
 	// The wait for the response's headers is bounded, its body isn't: git
-	// push and fetch stream their progress for as long as they run, and the
-	// server stops the command when the client goes. A deadline on the whole
-	// exchange cut every push or fetch off at 30 s.
+	// push and fetch stream their progress for as long as they run. A
+	// deadline on the whole exchange cut every push or fetch off at 30 s:
+	// the server now lets the command finish when the client goes, but the
+	// output, and with it the outcome, would be lost.
 	client := &http.Client{Transport: &http.Transport{
 		DialContext:           (&net.Dialer{Timeout: apiHeaderTimeout}).DialContext,
 		ResponseHeaderTimeout: apiHeaderTimeout,

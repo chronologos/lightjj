@@ -35,6 +35,7 @@ import { createUnsaved, UNSAVED_KEY } from './unsaved'
 import { api, diffTargetKey, type DiffTarget, type FileChange } from './api'
 import { clearDiffCaches, derivedCache } from './diff-cache'
 import { createCommentVisibility } from './comment-visibility.svelte'
+import { waitFor } from '../testutil/wait-for'
 
 const mockEdit = api.edit as Mock
 const mockFileShow = api.fileShow as Mock
@@ -1482,7 +1483,12 @@ describe('DiffPanel', () => {
       const { container, rerender } = render(DiffPanel, { props: p(), context: new Map([[UNSAVED_KEY, createUnsaved()]]) })
       await settle()
       await fireEvent.click(editBtn(container)!)
-      await settle()
+      // The editor is lazy-loaded ({#await import('./FileEditor.svelte')} in
+      // DiffFileView): a cold import takes longer than settle()'s two
+      // macrotasks, so wait for it rather than rely on an earlier test having
+      // loaded the module (run alone, or after a reorder, the editor wasn't
+      // there yet).
+      await waitFor(() => container.querySelector('.cm-editor') !== null)
       const el = container.querySelector('.cm-editor') as HTMLElement
       EditorView.findFromDOM(el)!.dispatch({ changes: { from: 0, insert: 'MINE' } })
       const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false)

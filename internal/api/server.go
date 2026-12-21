@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -505,10 +507,50 @@ const mutationTimeout = 10 * time.Minute
 // exec.CommandContext SIGKILLs on cancel, and r.Context() is cancelled by a page
 // reload, a tab close, or the frontend's own 60s abort — killing jj mid-checkout
 // leaves a half-updated working copy on an already-committed operation. Reads
-// keep r.Context() (abandoned reads should die); streamMutation does too, where
-// disconnect-cancels is the documented behaviour.
+// keep r.Context() (abandoned reads should die); streamMutation uses
+// streamContext.
 func mutationContext(r *http.Request) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(r.Context()), mutationTimeout)
+}
+
+// streamGrace is how long a streamed command runs on after its client has gone
+// (streamContext): mutationTimeout, the bound every detached mutation gets. A
+// var so tests can shorten it.
+var streamGrace = mutationTimeout
+
+// streamContext is mutationContext for a streamed command (git push and fetch,
+// an alias, the path index: streamMutation). A client that goes away — a tab
+// closed or reloaded, `lightjj api` interrupted — no longer kills jj: killed on
+// disconnect, jj's git push left its git child to finish the push while jj
+// itself recorded nothing, so the remote had the commit and jj still showed the
+// bookmark ahead of it; a fetch, which can rebase and check out @, stopped
+// partway the same way (jj 0.40, 0.48, local and SSH). While the client is
+// there the command has no bound, as a push over a slow link needs; once it has
+// gone, the command gets streamGrace to finish, so a wedged one can't hold the
+// snapshot pause for good.
+func streamContext(r *http.Request) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
+	grace := streamGrace
+	finished := make(chan struct{})
+	go func() {
+		select {
+		case <-finished:
+			return
+		case <-r.Context().Done():
+		}
+		t := time.NewTimer(grace)
+		defer t.Stop()
+		select {
+		case <-finished:
+		case <-t.C:
+			cancel()
+		}
+	}()
+	var once sync.Once
+	return ctx, func() {
+		once.Do(func() { close(finished) })
+		cancel()
+	}
 }
 
 // runMutation executes a jj command, synchronously refreshes the op-id, and
@@ -600,6 +642,24 @@ func (s *Server) runMutationReporting(w http.ResponseWriter, r *http.Request, ar
 	s.refreshOpId()
 	out := strings.TrimSpace(string(stdout))
 	errOut := strings.TrimSpace(string(stderr))
+	// A path the client named that matches nothing is a client bug (a
+	// misread diff header, a stale file list), never what it asked for, and
+	// jj only warns: restore then changes nothing, split makes an empty
+	// commit. Exit 0 must not read as success. Read from stderr as jj wrote
+	// it: the warning can be its last line (a restore into a revision with
+	// no descendants), and trimming would take a trailing space off the last
+	// path, or the whole of a path that is only spaces, and with it the
+	// warning's own ": ".
+	if paths, ok := unmatchedPaths(args, string(stderr)); ok {
+		msg := "no file matches " + paths
+		if hasLine(string(stderr), "Nothing changed.") {
+			msg += "; nothing changed"
+		} else {
+			msg += "; jj ran the command without it (undo reverts that)"
+		}
+		s.writeConflict(w, codePathsUnmatched, msg)
+		return false
+	}
 	if hasWarningLine(errOut) {
 		resp["output"] = out
 		resp["warnings"] = errOut
@@ -614,9 +674,117 @@ func hasWarningLine(s string) bool {
 	return strings.HasPrefix(s, "Warning:") || strings.Contains(s, "\nWarning:")
 }
 
+// unmatchedPaths reads jj's warning that a path argument matched no file in
+// the trees the command looks at (`Warning: No matching entries for paths: a,
+// b`, jj 0.40 through 0.48), and returns the paths it lists. Only for restore
+// and split, which look in the revision's tree and its parent's, so the
+// warning means the path is in neither. Squash looks only in what it takes
+// from each source, which lacks a path the source deleted: it warns about a
+// deletion (or a rename's source) it did move.
+//
+// jj prints each path raw, so one holding a newline runs onto the next lines:
+// the paths are read back as the ones requested (listedPaths) and shown
+// escaped when they hold a character that doesn't print, or begin or end
+// with a space (a reader can't see one at the edge of a list item). A
+// listing that can't be read that way (SSH mode, say) is shown as its first
+// line. stderr must be untrimmed: the list can end with a space.
+func unmatchedPaths(args []string, stderr string) (string, bool) {
+	if len(args) == 0 || (args[0] != "restore" && args[0] != "split") {
+		return "", false
+	}
+	const warning = "Warning: No matching entries for paths: "
+	i := 0
+	if !strings.HasPrefix(stderr, warning) {
+		if i = strings.Index(stderr, "\n"+warning); i < 0 {
+			return "", false
+		}
+		i++
+	}
+	rest := stderr[i+len(warning):]
+	if paths := listedPaths(rest, requestedPaths(args)); paths != nil {
+		for i, p := range paths {
+			if strings.ContainsFunc(p, func(r rune) bool { return !strconv.IsPrint(r) }) ||
+				strings.TrimSpace(p) != p {
+				paths[i] = strconv.Quote(p)
+			}
+		}
+		return strings.Join(paths, ", "), true
+	}
+	line, _, _ := strings.Cut(rest, "\n")
+	return strings.TrimRight(line, "\r"), true
+}
+
+// requestedPaths returns the paths args names as root-file:"…" patterns
+// (jj.EscapeFileName), unescaped, in order.
+func requestedPaths(args []string) []string {
+	var paths []string
+	for _, a := range args {
+		if q, ok := strings.CutPrefix(a, "root-file:"); ok && len(q) >= 2 && q[0] == '"' && q[len(q)-1] == '"' {
+			var b strings.Builder
+			for i := 1; i < len(q)-1; i++ {
+				if q[i] == '\\' && i+1 < len(q)-1 {
+					i++
+				}
+				b.WriteByte(q[i])
+			}
+			paths = append(paths, b.String())
+		}
+	}
+	return paths
+}
+
+// listedPaths reads jj's list of unmatched paths at the start of rest: a
+// subsequence of the requested paths, in their order, joined by ", " and
+// ending the line. Where two requested paths could come next (`nl` and
+// `nl\nnone`), the longer is taken. nil when the list isn't made of requested
+// paths: jj shows each path relative to its working directory, the workspace
+// root locally, but not in SSH mode (`repo/p`), nor with Windows separators.
+func listedPaths(rest string, requested []string) []string {
+	var out []string
+	for next := 0; ; {
+		best := -1
+		for i := next; i < len(requested); i++ {
+			if p := requested[i]; p != "" && strings.HasPrefix(rest, p) && endsItem(rest[len(p):]) &&
+				(best < 0 || len(p) > len(requested[best])) {
+				best = i
+			}
+		}
+		if best < 0 {
+			return nil
+		}
+		out = append(out, requested[best])
+		rest, next = rest[len(requested[best]):], best+1
+		if r, ok := strings.CutPrefix(rest, ", "); ok {
+			rest = r
+			continue
+		}
+		return out
+	}
+}
+
+// endsItem reports whether s, what follows a path in jj's list, ends it: the
+// next item, or the end of the line.
+func endsItem(s string) bool {
+	return s == "" || strings.HasPrefix(s, ", ") || s[0] == '\n' || strings.HasPrefix(s, "\r\n")
+}
+
+// hasLine reports whether stderr holds line as a whole line.
+func hasLine(stderr, line string) bool {
+	for l := range strings.Lines(stderr) {
+		if strings.TrimRight(l, "\r\n") == line {
+			return true
+		}
+	}
+	return false
+}
+
 // streamMutation is runMutation for slow network ops (git push/fetch). Streams
 // combined stdout+stderr line-by-line as NDJSON: `{"line":"..."}` per progress
 // line, terminated by `{"done":true,"output"|"error":...,"op_id":...}`.
+//
+// The command runs detached from the request (streamContext): when the client
+// goes away it runs on to its end, with nobody to write to, and its output is
+// still read to the end, since jj blocks on a full pipe and dies on a closed one.
 //
 // jj git push writes everything to stderr (stdout is 0 bytes) — that's why
 // StreamCombined not Stream. The exit code surfaces via rc.Close() = cmd.Wait(),
@@ -646,7 +814,9 @@ func (s *Server) streamMutationOn(w http.ResponseWriter, r *http.Request, args [
 			return
 		}
 	}
-	rc, err := s.Runner.StreamCombined(r.Context(), args)
+	ctx, cancel := streamContext(r)
+	defer cancel()
+	rc, err := s.Runner.StreamCombined(ctx, args)
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -678,17 +848,22 @@ func (s *Server) streamMutationOn(w http.ResponseWriter, r *http.Request, args [
 		line := sc.Text()
 		output.WriteString(line)
 		output.WriteByte('\n')
-		if line == "" {
-			continue // don't ship empty frames; frontend would just filter them
+		if line == "" || r.Context().Err() != nil {
+			continue // no empty frames (the frontend would filter them), and none once the client has gone
 		}
 		_ = enc.Encode(map[string]string{"line": line})
 		flush()
 	}
 	scanErr := sc.Err()
+	// A line past the buffer stops the scanner: read the rest anyway, so jj
+	// runs to its end instead of dying on the pipe Close shuts.
+	_, _ = io.Copy(io.Discard, rc)
 
 	closeErr := rc.Close()
 	if r.Context().Err() != nil {
-		return // client gone — skip refreshOpId (~440ms in SSH mode) + dead write
+		// Client gone: jj ran to its end all the same. Skip refreshOpId (~440ms
+		// in SSH mode) and the dead write; the watcher reports the new op.
+		return
 	}
 	opId := s.refreshOpId()
 
