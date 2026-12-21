@@ -400,7 +400,9 @@ exit codes:
   0  HTTP 2xx
   1  no server found, connection error, or a response cut off before its end
   2  usage error
-  4  HTTP 4xx: the request was wrong, don't retry
+  4  HTTP 4xx: the request was wrong, don't retry; except 409 server_restarted:
+     lightjj restarted since the session file was read and nothing ran, so
+     run the command again
   5  HTTP 5xx, or a streamed command whose last line reports an error
 `
 

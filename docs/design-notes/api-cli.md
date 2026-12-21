@@ -349,7 +349,10 @@ func doAPIRequest(addr, method, path string, body io.Reader, extraHeaders []stri
   - `0` — HTTP 2xx
   - `1` — discovery or connection error (retry / start lightjj)
   - `2` — usage error (bad flags, no args, too many positionals)
-  - `4` — HTTP 4xx (request was wrong, don't retry)
+  - `4` — HTTP 4xx (request was wrong, don't retry). The one exception is 409
+    `server_restarted`: lightjj restarted since the session file was read and
+    refused before dispatch, so nothing ran, and running the command again
+    reads the new session file
   - `5` — HTTP 5xx (server error, maybe retry), or a streamed (`application/x-ndjson`)
     200 whose last frame is `{"done":true,"error":…}`: the command failed, as a
     plain mutation's 500 says. The CLI keeps that last line whole (`lastLine`):

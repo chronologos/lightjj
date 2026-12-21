@@ -402,6 +402,11 @@ func (m *TabManager) handleList(w http.ResponseWriter, r *http.Request) {
 		out[i] = v
 	}
 	w.Header().Set(RunHeader, m.run)
+	// Never from a cache: a browser going Back reuses a stored response without
+	// asking, and a list stored by an earlier run would hand the page that run's
+	// token and tab ids. The page would then say it now shows a workspace this
+	// run doesn't have, and every request it sends would be refused.
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(out)
 }
