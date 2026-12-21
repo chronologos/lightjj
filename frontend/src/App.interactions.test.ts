@@ -2748,6 +2748,24 @@ describe('App Escape closes one layer', () => {
     expect(qs('.graph-row[data-entry="0"].checked')).not.toBeNull()
   })
 
+  it('Escape in the revset input with no filter applied keeps the cursor, the checks and the log', async () => {
+    await mountApp()
+    await press('j')
+    await waitFor(() => selectedEntry() === '1')
+    await press(' ')
+    await waitFor(() => qs('.graph-row[data-entry="1"].checked') !== null)
+    const logs = calls.filter(c => c.method === 'log').length
+    const input = qs('.revset-input') as HTMLInputElement
+    input.focus()
+    await fireEvent.input(input, { target: { value: 'mine(' } }) // a draft, never submitted
+    await fireEvent.keyDown(input, { key: 'Escape' })
+    await sleep(20)
+    expect(input.value).toBe('')
+    expect(selectedEntry()).toBe('1')
+    expect(qs('.graph-row[data-entry="1"].checked')).not.toBeNull()
+    expect(calls.filter(c => c.method === 'log').length).toBe(logs)
+  })
+
   it('Escape closes the revset help popover and keeps the checked revisions', async () => {
     await mountApp()
     await checkWorkingCopy()
