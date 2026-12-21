@@ -57,6 +57,15 @@ func CommitIdRevset(hex string) string { return "exactly(commit_id(" + hex + "),
 // expected 1 revisions", which 0.48 follows with "(got 0)").
 var notOneRevision = regexp.MustCompile(`The revset has (?:more|fewer) than the expected 1 revisions`)
 
+// ambiguousIdPrefix is jj's refusal of change_id(x) or commit_id(x) when x
+// begins more than one id (jj 0.40 through 0.48: "Change ID prefix `k` is
+// ambiguous", "Commit ID prefix `0` is ambiguous").
+var ambiguousIdPrefix = regexp.MustCompile("(?:Change|Commit) ID prefix `[^`]*` is ambiguous")
+
+// AmbiguousIdPrefix reports whether jj's error text is that refusal: the id
+// someone gave is too short to name one change or commit.
+func AmbiguousIdPrefix(errText string) bool { return ambiguousIdPrefix.MatchString(errText) }
+
 // NotOneRevision reports whether jj's error text is that refusal: a revision
 // pinned by PinRevision (or ChangeIdRevset/CommitIdRevset) no longer names one
 // revision — the change became divergent since the client read it, or is gone.

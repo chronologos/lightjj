@@ -61,7 +61,7 @@ If delta-adjusted line's content doesn't match the snapshot and no spanning hunk
 
 ## Storage
 
-`$XDG_CONFIG_HOME/lightjj/annotations/{changeId}.json`, where `changeId` is the change's 12-character id (jj's `.short()`, as the log shows it). The server keys every request by it (`annotationKey`, annotations.go), whatever id names the change: the full change id, a unique prefix, or a commit id of the change — the UI sends a divergent or hidden row's commit id (`effectiveId`), so a divergent change's comments show on every copy and outlive the divergence.
+`$XDG_CONFIG_HOME/lightjj/annotations/{changeId}.json`, where `changeId` is the change's 12-character id (jj's `.short()`, as the log shows it). The server keys every request by it (`annotationKey`, annotations.go), whatever id names the change: the full change id, a unique prefix, or a commit id of the change — the UI sends a divergent or hidden row's commit id (`effectiveId`), so a divergent change's comments show on every copy and outlive the divergence. Earlier builds kept a file per id form (`{fullId}.json`, `{commitId}.json`); such a file moves into the change's the first time a request names the change by that same id.
 
 **Why server-side, not localStorage:** originally because workspace spawning ran child processes on different ports (isolated localStorage per origin). Workspaces are now in-process tabs (single origin), but server-side storage is still right — survives `localStorage.clear()`, works across browsers. SSH mode stores annotations on the **local** machine (`os.UserConfigDir()` — same as config) — only jj commands are proxied over SSH.
 
@@ -89,7 +89,7 @@ If delta-adjusted line's content doesn't match the snapshot and no spanning hunk
 
 | Method | Endpoint | |
 |---|---|---|
-| `GET` | `/api/annotations?changeId=X` | → `Annotation[]` (empty if missing; 500 if unreadable or corrupt). `X` (here and below): any id of the change, or a commit id of it; 400 if it names no change or several |
+| `GET` | `/api/annotations?changeId=X` | → `Annotation[]` (empty if missing; 500 if unreadable or corrupt). `X` (here and below): any id of the change, or a commit id of it; 400 if it names no change or is a prefix jj calls ambiguous (a change id of 12+ characters is taken as given) |
 | `POST` | `/api/annotations` | Upsert by `id` within `changeId` file. A corrupt file is moved to `<file>.corrupt-<ts>` first, never overwritten |
 | `DELETE` | `/api/annotations?changeId=X&id=Y` | Remove by id; file deleted if last |
 | `DELETE` | `/api/annotations?changeId=X` | Clear all (remove file) |

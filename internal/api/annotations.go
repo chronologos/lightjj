@@ -121,38 +121,50 @@ func annotationsPath(changeId string) (string, error) {
 // them: the full id, or a prefix. Each form used to be a file of its own, so an
 // agent's comments never showed beside the user's, and a change's comments
 // disappeared while it was divergent, with the ones written meanwhile lost once
-// it was resolved.
+// it was resolved. Comments a file of that kind holds move to the change's file
+// the first time a request names the change by the same id
+// (annotationStore.Fold).
 //
 // A change id of 12 or more characters is cut to 12 without asking jj: every
 // request the UI makes for a change that isn't divergent. A shorter change id
-// prefix, or a commit id or prefix of one (hidden commits too), must name
-// exactly one change. 0 status on success.
+// prefix, or a commit id or prefix of one (hidden commits too), is looked up,
+// and refused when it names no change or begins more than one id. 0 status on
+// success.
 func (s *Server) annotationKey(ctx context.Context, id string) (string, int, error) {
 	if id == "" {
 		return "", http.StatusBadRequest, errors.New("changeId required")
 	}
-	if jj.IsChangeId(id) && len(id) <= 64 {
-		return id[:12], 0, nil
-	}
-	args, ok := jj.IdIdentities(id)
-	if !ok || len(id) > 64 {
+	if len(id) > 64 {
 		return "", http.StatusBadRequest, errors.New("invalid changeId: give a change id or a commit id")
 	}
-	out, err := s.Runner.Run(ctx, args)
-	if err != nil {
-		return "", http.StatusInternalServerError, err
-	}
-	change := ""
-	for _, row := range jj.ParseIdentities(string(out)) {
-		if change != "" && row.ChangeId != change {
-			return "", http.StatusBadRequest, fmt.Errorf("changeId %s names more than one change: give more of it", id)
+	key := ""
+	if jj.IsChangeId(id) {
+		key = id[:12]
+	} else {
+		args, ok := jj.IdIdentities(id)
+		if !ok {
+			return "", http.StatusBadRequest, errors.New("invalid changeId: give a change id or a commit id")
 		}
-		change = row.ChangeId
+		out, err := s.Runner.Run(ctx, args)
+		if err != nil {
+			if jj.AmbiguousIdPrefix(err.Error()) {
+				return "", http.StatusBadRequest, fmt.Errorf("changeId %s begins more than one id: give more of it", id)
+			}
+			return "", http.StatusInternalServerError, err
+		}
+		// One change's commits: every copy of a divergent change, or one commit.
+		rows := jj.ParseIdentities(string(out))
+		if len(rows) == 0 {
+			return "", http.StatusBadRequest, fmt.Errorf("changeId %s names no change or commit in this repository", id)
+		}
+		key = rows[0].ChangeId
 	}
-	if change == "" {
-		return "", http.StatusBadRequest, fmt.Errorf("changeId %s names no change or commit in this repository", id)
+	if id != key {
+		if err := annotationStore.Fold(id, key, func(a *Annotation) { a.ChangeId = key }); err != nil {
+			return "", storeErrStatus(err), err
+		}
 	}
-	return change, 0, nil
+	return key, 0, nil
 }
 
 // GET /api/annotations?changeId=X

@@ -209,6 +209,51 @@ func (c *jsonCollection[T]) DeleteAll(key string) error {
 	return removeStoreFile(path)
 }
 
+// Fold moves the items stored under from into to's file, then removes from's
+// file: records a key once held that now belong to another. An item whose ID
+// to already holds stays as to has it (an earlier Fold that wrote to but
+// couldn't remove from leaves both, and to's may have been edited since). fix
+// runs on each item moved. A missing from file is nothing to do, and an
+// unparseable one is left where it is, unread.
+func (c *jsonCollection[T]) Fold(from, to string, fix func(*T)) error {
+	fromPath, err := c.path(from)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(fromPath); os.IsNotExist(err) {
+		return nil
+	}
+	toPath, unlock, err := c.lock(to)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	moved, err := readJSONStore[T](fromPath)
+	if errors.Is(err, errCorruptStore) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	items, err := readForWrite[T](toPath)
+	if err != nil {
+		return err
+	}
+	n := len(items)
+	for _, item := range moved {
+		if !slices.ContainsFunc(items, func(have T) bool { return have.GetID() == item.GetID() }) {
+			fix(&item)
+			items = append(items, item)
+		}
+	}
+	if len(items) > n {
+		if err := atomicWriteJSON(toPath, items); err != nil {
+			return &storeError{http.StatusInternalServerError, "write failed: " + err.Error()}
+		}
+	}
+	return removeStoreFile(fromPath)
+}
+
 func removeStoreFile(path string) error {
 	if err := writeProtected(path); err != nil {
 		return &storeError{http.StatusInternalServerError, "remove failed: " + err.Error()}

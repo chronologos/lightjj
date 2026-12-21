@@ -96,9 +96,9 @@ func TestAnnotations_AnyIdOfAChangeIsOneFile(t *testing.T) {
 func TestAnnotations_IdThatNamesNoOneChangeIsRefused(t *testing.T) {
 	srv, runner := newAnnotationsServerRunner(t)
 	ambiguous, _ := jj.IdIdentities("kmz")
-	runner.Expect(ambiguous).SetOutput([]byte(
-		`{"commit_id":"0123456789ab","change_id":"kmzvwtqpslny","hidden":false}` + "\n" +
-			`{"commit_id":"fedcba987654","change_id":"kmzlllllllll","hidden":false}` + "\n"))
+	// jj's refusal, as LocalRunner reports it (TestIntegrationAnnotations_IdForms
+	// checks the text on real jj).
+	runner.Expect(ambiguous).SetError(errors.New("exit code 1: Error: Change ID prefix `kmz` is ambiguous"))
 	unknown, _ := jj.IdIdentities("0000aaaa")
 	runner.Expect(unknown).SetOutput([]byte(""))
 	failing, _ := jj.IdIdentities("kmzv")
@@ -109,11 +109,12 @@ func TestAnnotations_IdThatNamesNoOneChangeIsRefused(t *testing.T) {
 		status   int
 		msg      string
 	}{
-		{"kmz", http.StatusBadRequest, "more than one change"},
+		{"kmz", http.StatusBadRequest, "begins more than one id"},
 		{"0000aaaa", http.StatusBadRequest, "no change or commit"},
 		{"kmzv", http.StatusInternalServerError, "jj exploded"},
 		{"xyzabc", http.StatusBadRequest, "invalid changeId"}, // neither alphabet: no jj call
 		{strings.Repeat("k", 65), http.StatusBadRequest, "invalid changeId"},
+		{strings.Repeat("a", 65), http.StatusBadRequest, "invalid changeId"},
 	} {
 		body, _ := json.Marshal(Annotation{ID: "a1", ChangeId: tc.changeId, FilePath: "f.go", Comment: "x"})
 		w := httptest.NewRecorder()
@@ -124,6 +125,55 @@ func TestAnnotations_IdThatNamesNoOneChangeIsRefused(t *testing.T) {
 	dir := filepath.Dir(must(annotationsPath("kmzvwtqpslny")))
 	_, err := os.Stat(dir)
 	assert.True(t, os.IsNotExist(err), "nothing written")
+}
+
+// Comments stored before one file held a change's comments sit in a file named
+// by the id the request gave: an agent's full id or prefix, or the commit id
+// the UI named a divergent row by. The first request by that id moves them
+// into the change's file; one the change's file already holds stays as it is.
+func TestAnnotations_OldFileFoldsIntoTheChange(t *testing.T) {
+	const change, full, commit = "kmzvwtqpslny", "kmzvwtqpslnyxwvutsrqponmlkzyxwvu", "0123456789ab"
+	srv, runner := newAnnotationsServerRunner(t)
+	byCommit, _ := jj.IdIdentities(commit)
+	runner.Expect(byCommit).SetOutput([]byte(`{"commit_id":"` + commit + `","change_id":"` + change + `","hidden":false}` + "\n"))
+	seed := func(key string, anns ...Annotation) string {
+		t.Helper()
+		path := must(annotationsPath(key))
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, atomicWriteJSON(path, anns))
+		return path
+	}
+	seed(change, Annotation{ID: "both", ChangeId: change, Comment: "edited since"}, Annotation{ID: "mine", ChangeId: change, Comment: "mine"})
+	oldFull := seed(full, Annotation{ID: "agent", ChangeId: full, Comment: "agent's"}, Annotation{ID: "both", ChangeId: full, Comment: "stale"})
+	oldCommit := seed(commit, Annotation{ID: "divergent", ChangeId: commit, Comment: "on a copy"})
+	corrupt := must(annotationsPath("kmzvwtqpslnyx"))
+	require.NoError(t, os.WriteFile(corrupt, []byte("{not json"), 0o644))
+
+	get := func(id string) map[string]string {
+		t.Helper()
+		w := httptest.NewRecorder()
+		srv.Mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/annotations?changeId="+id, nil))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var anns []Annotation
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &anns))
+		got := map[string]string{}
+		for _, a := range anns {
+			got[a.ID] = a.Comment
+			assert.Equal(t, change, a.ChangeId, a.ID)
+		}
+		return got
+	}
+
+	assert.Equal(t, map[string]string{"both": "edited since", "mine": "mine"}, get(change), "the change's own id names no old file")
+	assert.Equal(t, map[string]string{"both": "edited since", "mine": "mine", "agent": "agent's"}, get(full))
+	assert.Equal(t, map[string]string{"both": "edited since", "mine": "mine", "agent": "agent's", "divergent": "on a copy"}, get(commit))
+	for _, path := range []string{oldFull, oldCommit} {
+		_, err := os.Stat(path)
+		assert.True(t, os.IsNotExist(err), path)
+	}
+	assert.Len(t, get("kmzvwtqpslnyx"), 4, "an unreadable old file doesn't stop the change's")
+	_, err := os.Stat(corrupt)
+	assert.NoError(t, err, "and is left where it is")
 }
 
 func must[T any](v T, err error) T {

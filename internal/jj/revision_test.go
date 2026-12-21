@@ -54,6 +54,16 @@ func TestNotOneRevision(t *testing.T) {
 	}
 }
 
+// jj 0.40 and 0.48, as the runner reports them; TestIntegrationAnnotations_IdForms
+// (internal/api) checks the real ones.
+func TestAmbiguousIdPrefix(t *testing.T) {
+	assert.True(t, AmbiguousIdPrefix("exit code 1: Error: Change ID prefix `m` is ambiguous"))
+	assert.True(t, AmbiguousIdPrefix("exit code 1: Error: Commit ID prefix `f` is ambiguous"))
+	assert.False(t, AmbiguousIdPrefix(""))
+	assert.False(t, AmbiguousIdPrefix("exit code 1: Error: Revision `m` doesn't exist"))
+	assert.False(t, AmbiguousIdPrefix("exit code 1: Error: The revset has more than the expected 1 revisions"))
+}
+
 // Builders that take no revision: revsets (the log filter, ConflictList,
 // BookmarkList — jj's meaning is the point), operation ids, names, paths, or
 // nothing. IdIdentities takes an id prefix, which it always wraps in

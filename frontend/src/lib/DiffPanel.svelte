@@ -1905,7 +1905,7 @@
       <button
         class="btn btn-sm btn-danger"
         onclick={() => confirm(`Clear all ${annotations.list.length} annotations on this change?`) && annotations.clear()}
-        title="Delete all review comments on this revision"
+        title="Delete all review comments on this change (every copy, if it is divergent)"
       >Clear</button>
       {#if annListOpen && navAnnotations.length > 0}
         <ReviewJumpList

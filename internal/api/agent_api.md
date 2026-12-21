@@ -302,7 +302,9 @@ parameter: the full id (`jj log -T change_id`), the 12-character one
 default log shows 8 characters), or a commit id of the change. Comments are
 stored under, and read back with, the 12-character id, the one the UI uses,
 so the user sees them on that change — on every copy of it, if it is
-divergent. An id that names no change, or more than one, is a `400`.
+divergent. An id that names no change, or a prefix too short to name one
+(jj calls it ambiguous), is a `400`: give more of it. A change id of 12 or
+more characters is taken as given, without a lookup.
 
 `severity` is a closed vocabulary — values outside the list above store fine
 but render with no color and are filtered out of the per-severity chip bar.
