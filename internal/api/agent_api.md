@@ -38,7 +38,8 @@ The response body always goes to **stdout** — even on 4xx/5xx, so it can be
 piped to `jq`. Status and discovery errors go to **stderr**. Exit codes:
 `0` HTTP 2xx, `1` discovery/connection error, `2` usage error,
 `4` HTTP 4xx (request was wrong, don't retry), `5` HTTP 5xx (server error,
-maybe retry).
+maybe retry) or a streamed command whose last line reports an error. A
+response cut off before its end exits `1`.
 
 **Quote query strings.** A bare `&` backgrounds the shell command:
 

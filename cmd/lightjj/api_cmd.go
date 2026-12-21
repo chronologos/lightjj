@@ -351,9 +351,20 @@ func doAPIRequest(addr, method, path string, body io.Reader, extraHeaders []stri
 	if body != nil && !hasContentType {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	client := &http.Client{Timeout: 30 * time.Second}
+	// The wait for the response's headers is bounded, its body isn't: git
+	// push and fetch stream their progress for as long as they run, and the
+	// server stops the command when the client goes. A deadline on the whole
+	// exchange cut every push or fetch off at 30 s.
+	client := &http.Client{Transport: &http.Transport{
+		DialContext:           (&net.Dialer{Timeout: apiHeaderTimeout}).DialContext,
+		ResponseHeaderTimeout: apiHeaderTimeout,
+	}}
 	return client.Do(req)
 }
+
+// apiHeaderTimeout bounds connecting and waiting for a response's headers. A
+// var for tests.
+var apiHeaderTimeout = 30 * time.Second
 
 const apiUsage = `usage: lightjj api [flags] METHOD PATH [BODY]
 
@@ -488,8 +499,21 @@ func runAPISubcommand(args []string) int {
 	defer resp.Body.Close()
 	// stdout: response body, always — even on 4xx/5xx (the API returns JSON
 	// error objects that agents pipe to jq).
-	_, _ = io.Copy(os.Stdout, resp.Body)
+	tail := &lastLine{}
+	if _, err := io.Copy(io.MultiWriter(os.Stdout, tail), resp.Body); err != nil {
+		// What reached stdout is a cut-off body (the connection dropped, the
+		// server stopped): not the response the status promised.
+		fmt.Fprintf(os.Stderr, "\nlightjj api: response cut off after HTTP %d: %v\n", resp.StatusCode, err)
+		return 1
+	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		// A streamed command (git push, fetch) answers 200 before it runs and
+		// reports its failure in the last frame, {"done":true,"error":…}: the
+		// same failure a plain mutation answers with 500.
+		if strings.HasPrefix(resp.Header.Get("Content-Type"), "application/x-ndjson") && tail.failedFrame() {
+			fmt.Fprintln(os.Stderr, "lightjj api: the command failed (its error is in the last line)")
+			return 5
+		}
 		return 0
 	}
 	fmt.Fprintf(os.Stderr, "HTTP %d %s\n", resp.StatusCode, http.StatusText(resp.StatusCode))
@@ -503,6 +527,39 @@ func runAPISubcommand(args []string) int {
 	default:
 		return 1
 	}
+}
+
+// lastLine keeps the last non-empty line written to it (up to 1 MiB, the most
+// a stream frame holds), for the exit code of a streamed response.
+type lastLine struct{ cur, last []byte }
+
+func (l *lastLine) Write(p []byte) (int, error) {
+	for _, b := range p {
+		if b != '\n' {
+			if len(l.cur) < 1<<20 {
+				l.cur = append(l.cur, b)
+			}
+			continue
+		}
+		if len(l.cur) > 0 {
+			l.last, l.cur = l.cur, nil
+		}
+	}
+	return len(p), nil
+}
+
+// failedFrame reports whether the stream's last frame is a done frame with an
+// error.
+func (l *lastLine) failedFrame() bool {
+	line := l.last
+	if len(l.cur) > 0 {
+		line = l.cur
+	}
+	var frame struct {
+		Done  bool   `json:"done"`
+		Error string `json:"error"`
+	}
+	return json.Unmarshal(line, &frame) == nil && frame.Done && frame.Error != ""
 }
 
 // runSessionsSubcommand implements `lightjj sessions`. Lists ALL alive
