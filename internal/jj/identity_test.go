@@ -27,6 +27,20 @@ func TestExpectedIdentities(t *testing.T) {
 	assert.Contains(t, args, "--ignore-working-copy")
 }
 
+func TestHiddenAmong(t *testing.T) {
+	args := HiddenAmong([]string{"0123456789ab", "main@origin | x"}, true)
+	assert.Equal(t, []string{"log", "-r", "((exactly(commit_id(0123456789ab), 1)) | (main@origin | x)) ~ ::visible_heads()", "--limit", "1"}, args[:5])
+	assert.NotContains(t, args, "--ignore-working-copy") // it snapshots
+	assert.Contains(t, HiddenAmong([]string{"@"}, false), "--ignore-working-copy")
+}
+
+func TestMayNameHidden(t *testing.T) {
+	assert.False(t, MayNameHidden([]string{"kxyzwvutsrqp", "kxyzwvutsrqpkxyz"}))
+	for _, rev := range []string{"0123456789ab", "0123abcd", "main", "@", "kxyz", "x | y"} {
+		assert.True(t, MayNameHidden([]string{"kxyzwvutsrqp", rev}), rev)
+	}
+}
+
 func TestParseIdentities(t *testing.T) {
 	out := `{"commit_id":"aaa","change_id":"zzz","hidden":false}` + "\n" + "Warning: noise\n" + `{"commit_id":"bbb","change_id":"yyy","hidden":true}` + "\n"
 	assert.Equal(t, []RevIdentity{{CommitId: "aaa", ChangeId: "zzz"}, {CommitId: "bbb", ChangeId: "yyy", Hidden: true}}, ParseIdentities(out))

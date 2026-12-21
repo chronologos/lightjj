@@ -103,6 +103,7 @@ func TestBuilders_AcceptedByInstalledJJ(t *testing.T) {
 		"Identity":               {Identity("@"), Identity(chg)},
 		"Lineage":                {Lineage("@"), Lineage(cmt)},
 		"ExpectedIdentities":     {ExpectedIdentities([]Expectation{{"@", cmt}, {chg, cmt}, {cmt, cmt}})},
+		"HiddenAmong":            {HiddenAmong([]string{"@", cmt, chg}, true), HiddenAmong([]string{"@-"}, false)},
 	}
 
 	for _, name := range builderNames(t) {

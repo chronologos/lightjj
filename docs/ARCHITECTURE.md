@@ -93,8 +93,8 @@ flowchart TD
 | POST | `/api/describe` | Set description (stdin via `RunWithInput`); optional `base_commit_id` refuses it if the description changed since (409 `content_changed`) |
 | POST | `/api/restore` | Reset listed files to parent content |
 | POST | `/api/restore-from` | Restore content from one revision into another |
-| POST | `/api/rebase` | Rebase (`-r`/`-s`/`-b` × `-d`/`--insert-after`/`--insert-before`); `destination` (single) or `destinations[]` (megamerge edit-parents — repeated `-d` per parent) |
-| POST | `/api/squash` | Squash selected files into a target revision; `description_mode` (destination/source/combine) picks which description survives |
+| POST | `/api/rebase` | Rebase (`-r`/`-s`/`-b` × `-d`/`--insert-after`/`--insert-before`); `destination` (single) or `destinations[]` (megamerge edit-parents — repeated `-d` per parent); a destination naming a hidden commit is 409 `hidden_destination` |
+| POST | `/api/squash` | Squash selected files into a target revision; `description_mode` (destination/source/combine) picks which description survives; a destination naming a hidden commit is 409 `hidden_destination` |
 | POST | `/api/split` | Split revision by file selection |
 | POST | `/api/split-hunks` | Hunk-level split via `jj split --tool` re-entry (local-only) |
 | POST | `/api/undo` | Undo the last operation |
@@ -264,7 +264,7 @@ Two implementations:
 
 Thin HTTP handlers. Each handler: parses request → calls command builder → executes via runner → returns JSON. No business logic — just plumbing.
 
-**Generic mutation factory.** Handlers whose body is exactly decode→validate→build→`runMutation` don't exist as named functions: the route line in `routes()` is the handler, via `mutation[Req](s, validate, build)` (handlers.go). Each request struct carries `validate()`/`build()` methods; the route line passes them as method expressions (`mutation(s, rebaseRequest.validate, rebaseRequest.build)`). Families that share one request shape (op undo/restore, the bookmark operations) keep thin adapter factories (`opMutation`, `bookmarkMutation`, …) that delegate to `mutation()`. Handlers with extra behavior — stdin (describe), streaming (git push/fetch, alias), runner-backed validation (alias), non-400 guard statuses (workspace forget), server-state-dependent builds (workspace add), post-mutation side effects (snapshot, file-write) — stay hand-rolled.
+**Generic mutation factory.** Handlers whose body is exactly decode→validate→build→`runMutation` don't exist as named functions: the route line in `routes()` is the handler, via `mutation[Req](s, validate, build)` (handlers.go). Each request struct carries `validate()`/`build()` methods; the route line passes them as method expressions (`mutation(s, newRequest.validate, newRequest.build)`). Families that share one request shape (op undo/restore, the bookmark operations) keep thin adapter factories (`opMutation`, `bookmarkMutation`, …) that delegate to `mutation()`. Handlers with extra behavior — stdin (describe), streaming (git push/fetch, alias), runner-backed validation (alias), non-400 guard statuses (workspace forget), server-state-dependent builds (workspace add), post-mutation side effects (snapshot, file-write), a destination check (rebase, squash: `runMutationOnto` refuses a destination that names a hidden commit) — stay hand-rolled.
 
 **One success envelope.** Every mutation POST returns the `MutationResult` shape `{output, warnings?}`; non-jj actions (navigate, file-write, open-file, unlock-repo) return it with an empty `output`. Errors are `{error}` with a 4xx/5xx status. `/api/capabilities`'s `api_version` bumps when an existing shape changes incompatibly.
 

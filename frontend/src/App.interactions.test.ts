@@ -1208,6 +1208,28 @@ describe('App write targets', () => {
     expect(qs('.statusbar.squash-active')).not.toBeNull()
   })
 
+  // A destination that names a hidden commit (one rewritten or abandoned) —
+  // typed in the / box by its commit id or a prefix, or a hidden row the log
+  // shows — is refused by the server before jj brings it back (checkOnto,
+  // expect.go). Nothing changed: squash keeps its mode and file selection.
+  it('a squash refused as hidden_destination keeps the mode and its files, and says why', async () => {
+    const f = defaultFixtures()
+    setFixtures({ files: { ...f.files, kmid: [mkFileChange({ path: 'a.ts' }), mkFileChange({ path: 'b.ts' })] } })
+    setMutationError('squash', new ApiError('the destination names 0123456789ab, a hidden commit (rewritten or abandoned): jj would bring it back', 409, 'hidden_destination'))
+    await mountApp()
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await sleep(120)
+    await press('S')
+    await waitFor(() => qs('.statusbar.squash-active') !== null)
+    await fireEvent.click(document.querySelectorAll('.file-select-row')[0])
+    await waitFor(() => qs('.statusbar')?.textContent?.includes('1/2') === true)
+    await press('Enter')
+    await waitFor(() => qs('.message-text')?.textContent?.includes('a hidden commit (rewritten or abandoned)') === true)
+    expect(qs('.message-text')?.textContent).not.toContain('changed underneath')
+    expect(qs('.statusbar.squash-active')?.textContent).toContain('1/2')
+  })
+
   it('split sends the commit it was opened on; revision_changed cancels the mode and refreshes', async () => {
     const f = defaultFixtures()
     setFixtures({ files: { ...f.files, kmid: [mkFileChange({ path: 'a.ts' }), mkFileChange({ path: 'b.ts' })] } })
@@ -1278,6 +1300,23 @@ describe('App write targets', () => {
     expect(call.args.slice(0, 2)).toEqual([['kmid2'], 'kmid3'])
     expect(call.args[4]).toMatchObject({ expect: { kmid2: 'kmid2', kmid3: 'kmid3' } })
     await waitFor(() => calls.filter(c => c.method === 'log').length > logsBefore)
+  })
+
+  // A hidden row the log shows (a revset naming an old commit id) is no
+  // destination: its expect has no entry, and the server refuses it
+  // (hidden_destination, checkOnto) with its own message.
+  it('rebase onto a destination refused as hidden says why', async () => {
+    setMutationError('rebase', new ApiError('the destination names kmid3, a hidden commit (rewritten or abandoned): jj would bring it back', 409, 'hidden_destination'))
+    await mountDivergent()
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await press('R')
+    await waitFor(() => qs('.statusbar.rebase-active') !== null)
+    await press('j')
+    await waitFor(() => selectedEntry() === '2')
+    await press('Enter')
+    await waitFor(() => qs('.message-text')?.textContent?.includes('a hidden commit (rewritten or abandoned)') === true)
+    expect(qs('.message-text')?.textContent).not.toContain('changed underneath')
   })
 
   it('squash into a divergent row sends its commit with the sources', async () => {
@@ -1502,12 +1541,15 @@ describe('App write targets', () => {
   // The panel's actions are bound to the commits it loaded (divergence-actions.ts).
   // Refused, a retry from the same panel would be refused again: it closes, and
   // says why.
-  it('a divergence-panel action refused as changed closes the panel and says so', async () => {
+  it.each([
+    ['revision_changed', 'kmid2000 changed since you opened it'],
+    ['not_one_revision', "an id it names doesn't name exactly one revision: that change is divergent, or gone"],
+  ])('a divergence-panel action refused as changed (%s) closes the panel and says so', async (code, serverText) => {
     setApiHandler('divergence', async () => [{
       change_id: 'cmid', commit_id: 'kmid2'.padEnd(40, '0'), divergent: true, parent_commit_ids: ['ktrunk'.padEnd(40, '0')],
       parent_change_ids: ['ctrunk'], wc_reachable: false, bookmarks: [], description: 'mid', empty: false, is_working_copy: false,
     }])
-    setMutationError('abandon', new ApiError('kmid2000 changed since you opened it', 409, 'revision_changed'))
+    setMutationError('abandon', new ApiError(serverText, 409, code))
     await mountDivergent()
     await fireEvent.click(row(1).querySelector('.alert-badge-click')!)
     await waitFor(() => qs('.divergence-panel .strategy-pill') !== null)
@@ -1521,13 +1563,19 @@ describe('App write targets', () => {
   // A Keep refused after some of its steps went through (a commit it names
   // moved outside lightjj while it ran): the panel's plan no longer matches
   // the repo, so it closes, and the message says what was done and what wasn't.
-  it('a Keep stopped partway closes the panel and says what was done', async () => {
+  // A change id it names (for a commit its own earlier step rewrote) made
+  // divergent outside is refused as not_one_revision: a change outside too,
+  // not the server's "divergent, or gone" (changedOutside, divergence-actions.ts).
+  it.each([
+    ['revision_changed', 'kmid2000 changed since you opened it'],
+    ['not_one_revision', "an id it names doesn't name exactly one revision: that change is divergent, or gone"],
+  ])('a Keep stopped partway (%s) closes the panel and says what was done', async (code, serverText) => {
     const version = (commit: string, bookmarks: string[]) => ({
       change_id: 'cmid', commit_id: commit.padEnd(40, '0'), divergent: true, parent_commit_ids: ['ktrunk'.padEnd(40, '0')],
       parent_change_ids: ['ctrunk'], wc_reachable: false, bookmarks, description: 'mid', empty: false, is_working_copy: false,
     })
     setApiHandler('divergence', async () => [version('kmid2', []), version('kmid3', ['feat'])])
-    setMutationError('bookmarkSet', new ApiError('kmid2000 changed since you opened it', 409, 'revision_changed'))
+    setMutationError('bookmarkSet', new ApiError(serverText, 409, code))
     await mountDivergent()
     await fireEvent.click(row(1).querySelector('.alert-badge-click')!)
     await waitFor(() => qs('.divergence-panel .keep-btn') !== null)
