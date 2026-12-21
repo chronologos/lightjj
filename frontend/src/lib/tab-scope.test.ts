@@ -1,8 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { bindTab, requestBase, setActiveBase } from './tab-scope'
-import { api, onStale, setActiveTab, workspacesForTab, _testInternals } from './api'
+import { bindTab, requestBase, requestRun, setActiveBase, adoptRun, _resetRuns } from './tab-scope'
+import { api, onStale, onTabsChanged, onRestartRefused, listTabs, setActiveTab, workspacesForTab, _testInternals } from './api'
 
-beforeEach(() => setActiveBase('/tab/0'))
+beforeEach(() => { setActiveBase('/tab/0'); _resetRuns() })
 afterEach(() => vi.unstubAllGlobals())
 
 describe('bindTab', () => {
@@ -67,5 +67,77 @@ describe('op-ids come only from the active tab', () => {
     release()
     await p
     expect(_testInternals.lastOpId).toBeNull()
+  })
+})
+
+// The launch tab is /tab/0 in every server run. A page left open over a restart
+// sends the run of the tab list it holds, and the server refuses another run's.
+describe('run token', () => {
+  const where = (...pairs: [string, string][]) => new Map(pairs)
+  const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
+    new Response(JSON.stringify(body), { status, headers })
+
+  it('nothing is sent until a list brings a run; then every request carries it', async () => {
+    const sent: (string | null)[] = []
+    vi.stubGlobal('fetch', vi.fn(async (_u: string, init?: RequestInit) => {
+      sent.push(new Headers(init?.headers).get('X-Lightjj-Run'))
+      return json([], 200, { 'X-Lightjj-Run': 'r1' })
+    }))
+    const { run } = await listTabs()
+    expect(run).toBe('r1')
+    expect(sent).toEqual([null])
+    adoptRun(run, where(['0', '/a']))
+    await api.newRevision(['@'])
+    await api.gitPush(undefined, () => {}).catch(() => {}) // a stream: same header
+    expect(sent).toEqual([null, 'r1', 'r1'])
+  })
+
+  it('a client bound before a restart keeps working while its tab is the same workspace', () => {
+    adoptRun('r1', where(['0', '/a'], ['7', '/b']))
+    const seen: (string | null)[] = []
+    const client = { go: () => { seen.push(requestRun()) } }
+    const onA = bindTab(client, '/tab/0')
+    const onB = bindTab(client, '/tab/7')
+    // Relaunched from another workspace: tab 0 is /c now, and /b came back as 9.
+    adoptRun('r2', where(['0', '/c'], ['9', '/b']))
+    onA.go(); onB.go(); client.go()
+    expect(seen).toEqual(['r1', 'r1', 'r2'])
+    // Relaunched on /a again: the client bound to /a's tab 0 is right again.
+    adoptRun('r3', where(['0', '/a']))
+    seen.length = 0
+    onA.go()
+    expect(seen).toEqual(['r3'])
+  })
+
+  // Clients bound when the App mounts, before its first tab list arrives, count as
+  // bound in the run the page loaded from.
+  it('a client bound before the first list belongs to the run that list is from', () => {
+    const seen: (string | null)[] = []
+    const onLaunch = bindTab({ go: () => { seen.push(requestRun()) } })
+    adoptRun('r1', where(['0', '/a']))
+    onLaunch.go()
+    adoptRun('r2', where(['0', '/b']))
+    onLaunch.go()
+    expect(seen).toEqual(['r1', 'r1'])
+  })
+
+  it('a server without run tokens is sent none', () => {
+    adoptRun(null, where(['0', '/a']))
+    expect(requestRun()).toBeNull()
+  })
+
+  it('a refusal asks for the tab list; an action, not a read or the heartbeat, is reported', async () => {
+    adoptRun('r1', where(['0', '/a']))
+    const changed = vi.fn(), refused = vi.fn()
+    const off = [onTabsChanged(changed), onRestartRefused(refused)]
+    vi.stubGlobal('fetch', vi.fn(async () =>
+      json({ error: "lightjj restarted, so this didn't run: try again", code: 'server_restarted' }, 409)))
+    await expect(api.log()).rejects.toThrow("didn't run")
+    await api.setFocus({ change_id: 'x' })
+    expect([changed.mock.calls.length, refused.mock.calls.length]).toEqual([2, 0])
+    await expect(api.newRevision(['@'])).rejects.toMatchObject({ code: 'server_restarted' })
+    await expect(api.gitPush(undefined, () => {})).rejects.toMatchObject({ code: 'server_restarted' })
+    expect([changed.mock.calls.length, refused.mock.calls.length]).toEqual([4, 2])
+    off.forEach(f => f())
   })
 })

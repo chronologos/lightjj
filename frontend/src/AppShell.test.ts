@@ -11,6 +11,9 @@ const shell = vi.hoisted(() => ({
   // GET /tabs, and the "tabs may have changed" signal the active tab's stream gives.
   tabs: null as TabInfo[] | null,
   tabsChanged: null as (() => void) | null,
+  run: 'run1' as string | null, // GET /tabs's run token
+  adopted: [] as (string | null)[],
+  restartRefused: null as (() => void) | null, // api.ts: an action was refused after a restart
   activeBase: [] as string[],
   keepUnsaved: false, // the user answers "keep my unsaved work" to every leave prompt
   opened: null as TabInfo | null, // POST /tabs's answer
@@ -41,8 +44,10 @@ vi.mock('./lib/api', async (orig) => {
   const ok = { output: '' }
   return {
     ...real, ...m.netStubs,
-    listTabs: async () => shell.tabs ?? tabs,
+    listTabs: async () => ({ tabs: shell.tabs ?? tabs, run: shell.run }),
+    adoptRun: (run: string | null) => { shell.adopted.push(run) },
     onTabsChanged: (cb: () => void) => { shell.tabsChanged = cb; return () => { shell.tabsChanged = null } },
+    onRestartRefused: (cb: () => void) => { shell.restartRefused = cb; return () => { shell.restartRefused = null } },
     setActiveTab: (id: string) => { shell.activeBase.push(id) },
     openTab: async () => shell.opened!,
     workspacesForTab: async () => ws,
@@ -83,6 +88,8 @@ beforeEach(() => {
   config.tutorialVersion = APP_VERSION // no welcome modal
   shell.updateStaleFails = false
   shell.tabs = null
+  shell.run = 'run1'
+  shell.adopted = []
   shell.activeBase = []
   shell.keepUnsaved = false
   shell.opened = null
@@ -217,6 +224,56 @@ describe('AppShell after the server renumbers its tabs', () => {
     await new Promise(r => setTimeout(r, 100)) // the follow-up GET /tabs
     expect(active()).toBe('/r-d')
     expect(shell.activeBase.at(-1)).toBe('2003')
+  })
+
+  // The page holds the run of the tab list it last applied, and adopts a new one
+  // with the list, before it follows: from then on its requests carry that run.
+  it('adopts the run of each list it applies', async () => {
+    await onB()
+    expect(shell.adopted.at(-1)).toBe('run1')
+    shell.run = 'run2'
+    restart(tab('2001', '/r-b'))
+    await waitFor(() => shell.activeBase.at(-1) === '2001')
+    expect(shell.adopted.at(-1)).toBe('run2')
+  })
+
+  // An action refused because lightjj restarted: the follow remounts the App,
+  // whose own error message goes with it, so the shell says what happened.
+  it('says an action didn\'t run when the follow after its refusal remounts the App', async () => {
+    await onB()
+    shell.restartRefused!()
+    restart(tab('2001', '/r-b'))
+    await waitFor(() => shell.activeBase.at(-1) === '2001')
+    expect(qs('.message-bar.kind-warning')?.textContent).toContain("lightjj restarted, so what you just did didn't run: do it again")
+  })
+
+  // Relaunched from another workspace of the repo: the launch tab's id names it
+  // now. The refused action took place on the old one.
+  it('says so when the launch tab is another workspace after the restart', async () => {
+    shell.tabs = [tab('0', '/r')]
+    render(AppShell)
+    await waitFor(() => active() === '/r')
+    shell.restartRefused!()
+    shell.run = 'run2'
+    shell.tabs = [tab('0', '/r-x')]
+    shell.tabsChanged!()
+    await waitFor(() => active() === '/r-x')
+    expect(shell.activeBase.at(-1)).toBe('0')
+    expect(qs('.message-bar.kind-warning')?.textContent).toContain("lightjj restarted without /r, so what you just did didn't run")
+  })
+
+  // Relaunched on the same workspace: nothing moves, and the App, still mounted,
+  // shows the refused action's own error. A refusal is reported once.
+  it('says nothing more when nothing moves', async () => {
+    await onB()
+    shell.restartRefused!()
+    shell.run = 'run2'
+    restart(tab('1001', '/r-b'), tab('1002', '/r-c'))
+    await waitFor(() => shell.adopted.at(-1) === 'run2')
+    expect(qs('.message-bar')).toBeNull()
+    restart(tab('2001', '/r-b'))
+    await waitFor(() => shell.activeBase.at(-1) === '2001')
+    expect(qs('.message-bar')).toBeNull()
   })
 
   it('goes to the launch tab, and says so, when its workspace is no longer open', async () => {

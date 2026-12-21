@@ -790,3 +790,60 @@ func TestTabList_CarriesHost(t *testing.T) {
 	require.Len(t, tabs, 1)
 	assert.Equal(t, "u@h", tabs[0].Host)
 }
+
+// The launch tab is "0" in every run, so ids alone can't stop a page left open
+// over a restart from reaching another workspace: relaunched from another
+// workspace of the same repo (-R defaults to the current directory), tab 0 is that
+// workspace. The page sends back the run token of the tab list it holds, and a
+// request from an earlier run is refused before it reaches any tab.
+func TestTabs_RefuseStaleRun(t *testing.T) {
+	withConfigDir(t)
+	// A runner that fails the test on any command: nothing may reach a workspace.
+	newTab := func(string) *Server { return NewServer(testutil.NewMockRunner(t), "") }
+	resolve := func(p string) (string, error) { return p, nil }
+	launch := func(path string) *TabManager {
+		tm := NewTabManager(newTab, resolve)
+		tm.AddTab(newTab(""), path)
+		return tm
+	}
+	serve := func(tm *TabManager, req *http.Request, run string) *httptest.ResponseRecorder {
+		if run != "" {
+			req.Header.Set(RunHeader, run)
+		}
+		w := httptest.NewRecorder()
+		tm.Mux.ServeHTTP(w, req)
+		return w
+	}
+	refused := func(t *testing.T, w *httptest.ResponseRecorder) {
+		t.Helper()
+		assert.Equal(t, http.StatusConflict, w.Code)
+		assert.JSONEq(t, `{"error":"lightjj restarted, so this didn't run: try again","code":"`+ErrCodeServerRestarted+`"}`, w.Body.String())
+	}
+
+	run1 := launch("/ws-a")
+	list := serve(run1, httptest.NewRequest("GET", "/tabs", nil), "")
+	require.Equal(t, http.StatusOK, list.Code)
+	token := list.Header().Get(RunHeader)
+	require.Equal(t, run1.Run(), token)
+	run1.Shutdown()
+
+	run2 := launch("/ws-b")
+	require.NotEqual(t, token, run2.Run())
+	refused(t, serve(run2, jsonPost("/tab/0/api/new", []byte(`{"revisions":["@"]}`)), token))
+	refused(t, serve(run2, httptest.NewRequest("GET", "/tab/0/api/log", nil), token))
+	refused(t, serve(run2, jsonPost("/tabs", []byte(`{"path":"/ws-c"}`)), token))
+	refused(t, serve(run2, httptest.NewRequest("DELETE", "/tabs/0", nil), token))
+	assert.Nil(t, run2.FindByPath("/ws-c"))
+
+	// The tab list is how the page catches up: served whatever token it carries,
+	// with this run's.
+	list = serve(run2, httptest.NewRequest("GET", "/tabs", nil), token)
+	require.Equal(t, http.StatusOK, list.Code)
+	assert.Equal(t, run2.Run(), list.Header().Get(RunHeader))
+
+	// This run's token, or none (the agent CLI, curl), reaches the tabs as before.
+	for _, run := range []string{run2.Run(), ""} {
+		assert.Equal(t, http.StatusNotFound, serve(run2, httptest.NewRequest("GET", "/tab/99/api/log", nil), run).Code)
+		assert.Equal(t, http.StatusBadRequest, serve(run2, httptest.NewRequest("DELETE", "/tabs/0", nil), run).Code)
+	}
+}
