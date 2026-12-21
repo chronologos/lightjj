@@ -93,8 +93,15 @@ func parseDumps(t *testing.T, out []byte) []dump {
 }
 
 // fakeSSH stands in for ssh + sshd: it logs the call, then runs the last
-// argument with the login shell from the cwd sshd uses.
+// argument with the login shell from the cwd sshd uses. `ssh -G`, which reads
+// the local ssh config and reaches no remote, prints $LIGHTJJ_SSH_CONFIG and
+// is logged apart, as a config read.
 const fakeSSH = `#!/bin/sh
+if [ "$1" = -G ]; then
+	echo config >> "$LIGHTJJ_SSH_LOG"
+	printf '%s\n' "$LIGHTJJ_SSH_CONFIG"
+	exit 0
+fi
 echo call >> "$LIGHTJJ_SSH_LOG"
 if [ -n "$LIGHTJJ_SSH_FAIL" ]; then
 	echo 'ssh: connect to host example port 22: Connection refused' >&2
@@ -188,7 +195,7 @@ func exercise(t *testing.T, rm *remote) {
 	ctx := context.Background()
 	r := rm.r
 	wantJJ := func(args []string) []string {
-		return append([]string{"-R", rm.repo, jjNoWrap}, args...)
+		return append([]string{"-R", ".", jjNoWrap}, args...)
 	}
 	// The command runs with the caller's own LC_ALL, set or not, whatever
 	// locale sh read the script in.
@@ -481,7 +488,7 @@ func TestSSHRunner_RetriesCheckAfterConnectionFailure(t *testing.T) {
 	t.Setenv("LIGHTJJ_SSH_FAIL", "")
 	out, err := rm.r.Run(context.Background(), []string{"log"})
 	require.NoError(t, err)
-	assert.Equal(t, []string{"-R", rm.repo, jjNoWrap, "log"}, parseDumps(t, out)[0].args)
+	assert.Equal(t, []string{"-R", ".", jjNoWrap, "log"}, parseDumps(t, out)[0].args)
 	assert.Equal(t, 3, rm.calls(t), "failed check, check again, command")
 }
 
@@ -495,6 +502,48 @@ func TestSSHRunner_TimeoutIsNotARefusal(t *testing.T) {
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, ErrRemoteRefused)
 	assert.NotErrorIs(t, err, ErrLoginShell)
+}
+
+// A repo path that isn't absolute, as main.go keeps one typed at startup when
+// the workspace root couldn't be looked up (a network down), names the same
+// place from every command: a relative path from the remote home, where sshd
+// starts, and ~/ the remote home. jj runs there with `-R .`, gh and the write
+// check start there, and a CDPATH the remote exports changes nothing (cd
+// would go to the decoy, and print its name, ahead of the output).
+func TestSSHRunner_RelativeRepoPath(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	require.NoError(t, err)
+	rm := newRemote(t, sh, "")
+	rel := "code/it's a repo"
+	abs := filepath.Join(rm.home, rel)
+	require.NoError(t, os.MkdirAll(abs, 0o755))
+	decoy := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(decoy, rel), 0o755))
+	t.Setenv("CDPATH", decoy)
+	ctx := context.Background()
+
+	for _, p := range []string{rel, "~/" + rel} {
+		r := rm.r.ForRepo(p)
+		out, err := r.Run(ctx, []string{"log"})
+		require.NoError(t, err, p)
+		ds := parseDumps(t, out)
+		require.Len(t, ds, 1, p)
+		assert.Equal(t, []string{"-R", ".", jjNoWrap, "log"}, ds[0].args, p)
+		assert.Equal(t, abs, ds[0].cwd, p)
+
+		out, err = r.RunRaw(ctx, []string{"gh", "pr", "list"})
+		require.NoError(t, err, p)
+		ds = parseDumps(t, out)
+		require.Len(t, ds, 1, p)
+		assert.Equal(t, abs, ds[0].cwd, p)
+
+		require.NoError(t, r.WriteFile(ctx, "f.txt", []byte(p)), p)
+		got, err := os.ReadFile(filepath.Join(abs, "f.txt"))
+		require.NoError(t, err, p)
+		assert.Equal(t, p, string(got))
+	}
+	_, err = os.Stat(filepath.Join(decoy, rel, "f.txt"))
+	assert.ErrorIs(t, err, os.ErrNotExist, "a write followed CDPATH")
 }
 
 func TestSSHRunner_ForRepoSharesTheCheck(t *testing.T) {
@@ -518,12 +567,14 @@ func TestSSHRunner_ForRepoSharesTheCheck(t *testing.T) {
 	t.Setenv("LIGHTJJ_SSH_FAIL", "")
 	out, err := tab.Run(ctx, []string{"log"})
 	require.NoError(t, err)
-	assert.Equal(t, []string{"-R", other, jjNoWrap, "log"}, parseDumps(t, out)[0].args)
+	ds := parseDumps(t, out)
+	assert.Equal(t, []string{"-R", ".", jjNoWrap, "log"}, ds[0].args)
+	assert.Equal(t, other, ds[0].cwd)
 	assert.Equal(t, 4, rm.calls(t), "check, then the tab's command")
 
 	out, err = rm.r.Run(ctx, []string{"log"})
 	require.NoError(t, err)
-	assert.Equal(t, []string{"-R", rm.repo, jjNoWrap, "log"}, parseDumps(t, out)[0].args)
+	assert.Equal(t, []string{"-R", ".", jjNoWrap, "log"}, parseDumps(t, out)[0].args)
 	assert.Equal(t, 5, rm.calls(t), "the tab's check counts for the first runner")
 	newTab := rm.r.ForRepo(other)
 	_, err = newTab.Run(ctx, []string{"log"})

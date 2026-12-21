@@ -1012,7 +1012,7 @@ func WorkspaceUpdateStale() CommandArgs {
 // WorkspaceUpdateStaleAt returns `jj workspace update-stale` args scoped to
 // ANOTHER workspace via -R <path> (issue #21: recover a sibling workspace
 // without switching tabs). The caller MUST run this through RunRaw, prepending
-// "jj" — NOT Run/RunForMutation. Those inject the tab's own -R RepoDir
+// "jj" — NOT Run/RunForMutation. In SSH mode those inject the tab's own -R
 // (SSHRunner.wrapArgs), and jj rejects two --repository flags as a hard error;
 // RunRaw passes argv verbatim (local: cwd=RepoDir, the explicit -R overrides;
 // SSH: `cd RepoPath && <argv>`, the explicit -R targets the sibling).

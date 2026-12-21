@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -18,29 +21,37 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Every ssh invocation is sshBaseOpts, then host, then the trampoline.
-// Indices: [0..len(sshBaseOpts)-1]=opts, [n]=host, [n+1]=remote command.
-var n = len(sshBaseOpts)
-
 func TestSSHRunner_sshArgv(t *testing.T) {
+	// Every ssh invocation is the options, then host, then the trampoline.
+	// Before the user's ssh config has been read, every default applies.
 	r := NewSSHRunner("user@host", "/home/user/repo")
 	got := r.wrapArgs([]string{"log", "-r", "@"})
 
-	assert.Equal(t, sshBaseOpts, got[:n])
+	opts := []string{"-o", "LogLevel=ERROR", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15"}
+	n := len(opts)
+	assert.Equal(t, opts, got[:n])
 	assert.Equal(t, "user@host", got[n])
 	assert.Equal(t, remoteCommand(r.jjScript([]string{"log", "-r", "@"})), got[n+1])
 	assert.Len(t, got, n+2)
 }
 
 func TestSSHRunner_jjScript(t *testing.T) {
-	r := NewSSHRunner("user@host", "/home/user/repo")
 	// jjNoWrap injected at the runner boundary so every jj command gets
 	// wrap-safe output without per-builder overrides.
 	// It runs from the repo, as LocalRunner does: jj finds the repo's own
-	// config (its aliases) from its working directory, not from -R.
-	assert.Equal(t,
-		"cd -- '/home/user/repo' && set -- jj -R '/home/user/repo' '--config=ui.log-word-wrap=false' 'log' '-r' '@'",
-		r.jjScript([]string{"log", "-r", "@"}))
+	// config (its aliases) from its working directory, not from -R. `-R .`
+	// pins the workspace there without naming the path again: a relative
+	// one (kept as typed when startup couldn't resolve it) would be read
+	// from inside itself.
+	for repo, cd := range map[string]string{
+		"/home/user/repo": `cd -- '/home/user/repo'`,
+		"code/it's":       `cd -- './code/it'\''s'`, // from the remote home; "./" keeps cd off CDPATH
+		"~/code/proj":     `cd -- "$HOME"/'code/proj'`,
+	} {
+		assert.Equal(t,
+			cd+" && set -- jj -R . '--config=ui.log-word-wrap=false' 'log' '-r' '@'",
+			NewSSHRunner("user@host", repo).jjScript([]string{"log", "-r", "@"}), repo)
+	}
 }
 
 func TestSSHRunner_rawScript(t *testing.T) {
@@ -144,6 +155,17 @@ func TestSSHRunner_StalledConnectFails(t *testing.T) {
 		}
 	})
 
+	// A shorter ConnectTimeout than lightjj's own, so the test doesn't wait
+	// out ten seconds; it is passed the same way.
+	saved := sshDefaults
+	t.Cleanup(func() { sshDefaults = saved })
+	sshDefaults = append(sshDefaults[:0:0], sshDefaults...)
+	for i := range sshDefaults {
+		if sshDefaults[i].key == "connecttimeout" {
+			sshDefaults[i].opt = "ConnectTimeout=2"
+		}
+	}
+
 	r := NewSSHRunner("ssh://lightjj-test@"+ln.Addr().String(), "/repo")
 	r.local.Binary = ssh
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -153,6 +175,84 @@ func TestSSHRunner_StalledConnectFails(t *testing.T) {
 	require.Error(t, err)
 	assert.NoError(t, ctx.Err(), "ssh waited for the stalled server until the caller gave up")
 	assert.Less(t, time.Since(start), 30*time.Second)
+}
+
+// The user's own ssh config wins: lightjj adds ConnectTimeout and
+// ServerAliveInterval only where `ssh -G` shows them unset, so a host behind
+// a slow jump host keeps its longer timeout. `ssh -G` runs once per host,
+// for every runner ForRepo derives.
+func TestSSHRunner_RespectsUserSSHConfig(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in ssh is a shell script")
+	}
+	dir := t.TempDir()
+	repo := filepath.Join(dir, "repo")
+	require.NoError(t, os.Mkdir(repo, 0o755))
+	bin := filepath.Join(dir, "bin")
+	require.NoError(t, os.Mkdir(bin, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "jj"), []byte("#!/bin/sh\nexit 0\n"), 0o755))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// The stand-in logs each `ssh -G` and keeps the options of the last
+	// other call, then runs it as sshd would.
+	ssh := filepath.Join(dir, "ssh")
+	require.NoError(t, os.WriteFile(ssh, []byte(`#!/bin/sh
+if [ "$1" = -G ]; then
+	echo G >> "$LIGHTJJ_TEST_DIR/g.log"
+	[ -z "$LIGHTJJ_TEST_G_FAIL" ] || exit 255
+	printf '%s\n' "$LIGHTJJ_TEST_CONFIG"
+	exit 0
+fi
+printf '%s\n' "$@" > "$LIGHTJJ_TEST_DIR/argv"
+for last; do :; done
+exec /bin/sh -c "$last"
+`), 0o755))
+	t.Setenv("LIGHTJJ_TEST_DIR", dir)
+
+	unset := "user u\nhostname h\nserveralivecountmax 3\nserveraliveinterval 0\nconnecttimeout none"
+	for _, tc := range []struct {
+		name, config string
+		gFails       bool
+		want, absent []string
+	}{
+		{name: "nothing set", config: unset,
+			want: []string{"LogLevel=ERROR", "ConnectTimeout=10", "ServerAliveInterval=15"}},
+		{name: "the user's ConnectTimeout", config: strings.Replace(unset, "connecttimeout none", "connecttimeout 30", 1),
+			want: []string{"LogLevel=ERROR", "ServerAliveInterval=15"}, absent: []string{"ConnectTimeout=10"}},
+		{name: "the user's ServerAliveInterval", config: strings.Replace(unset, "serveraliveinterval 0", "serveraliveinterval 60", 1),
+			want: []string{"LogLevel=ERROR", "ConnectTimeout=10"}, absent: []string{"ServerAliveInterval=15"}},
+		{name: "ssh -G fails", gFails: true,
+			want: []string{"LogLevel=ERROR", "ConnectTimeout=10", "ServerAliveInterval=15"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_ = os.Remove(filepath.Join(dir, "g.log"))
+			t.Setenv("LIGHTJJ_TEST_CONFIG", tc.config)
+			t.Setenv("LIGHTJJ_TEST_G_FAIL", map[bool]string{true: "1"}[tc.gFails])
+			r := NewSSHRunner("example", repo)
+			r.local.Binary = ssh
+			tab := r.ForRepo(repo)
+			for _, rr := range []*SSHRunner{r, tab, r} {
+				_, err := rr.Run(context.Background(), []string{"log"})
+				require.NoError(t, err)
+				b, err := os.ReadFile(filepath.Join(dir, "argv"))
+				require.NoError(t, err)
+				argv := strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
+				host := slices.Index(argv, "example")
+				require.Positive(t, host, "%q", argv)
+				var opts []string
+				for i := 0; i+1 < host; i += 2 {
+					assert.Equal(t, "-o", argv[i])
+					opts = append(opts, argv[i+1])
+				}
+				assert.Equal(t, tc.want, opts)
+				for _, a := range tc.absent {
+					assert.NotContains(t, opts, a)
+				}
+			}
+			g, err := os.ReadFile(filepath.Join(dir, "g.log"))
+			require.NoError(t, err)
+			assert.Equal(t, "G\n", string(g), "ssh -G runs once for the host's runners")
+		})
+	}
 }
 
 func TestPosixQuote(t *testing.T) {
