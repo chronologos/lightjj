@@ -45,6 +45,9 @@ describe('DocView Escape', () => {
 describe('DocView Edit toggle', () => {
   afterEach(() => cleanup())
 
+  // No comments, on purpose: a highlight makes decoSet change on each
+  // rerender, and the decorations effect's setProps re-reads `editable`,
+  // which hid the bug (it showed only on documents without highlights).
   const loaded = () => ({
     doc: docSchema.node('doc', null, [docSchema.node('paragraph', null, [docSchema.text('hello')])]),
     comments: [],
@@ -58,6 +61,17 @@ describe('DocView Edit toggle', () => {
     const session = loaded()
     await rerender({ session, editable: false })
     expect(editableAttr()).toBe('false')
+    await rerender({ session, editable: true })
+    expect(editableAttr()).toBe('true')
+    await rerender({ session, editable: false })
+    expect(editableAttr()).toBe('false')
+  })
+
+  it('follows the toggle pressed before the document arrives', async () => {
+    const empty = { doc: null, comments: [], onTransaction: vi.fn() } as unknown as DocSession
+    const { rerender } = render(DocView, { props: { session: empty, editable: false } })
+    await rerender({ session: empty, editable: true })
+    const session = loaded()
     await rerender({ session, editable: true })
     expect(editableAttr()).toBe('true')
     await rerender({ session, editable: false })
