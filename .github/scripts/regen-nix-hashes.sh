@@ -11,15 +11,21 @@
 # Leaves flake.nix modified (or not); the caller decides whether to commit.
 # Used by update-nix-hashes.yml (commits the result to main) and nix.yml
 # (pull requests: builds with the regenerated hashes, commits nothing).
+# Each build goes through nix-build-retry.sh, which streams its output to the
+# job log, builds again only when the binary cache was unreachable, and leaves
+# the last attempt's output in $build_log for the parsing below.
 # Portable to the macOS runner: no grep -P, no GNU-only sed -i.
 set -euo pipefail
 
+build_log=$(mktemp)
+trap 'rm -f "$build_log"' EXIT
+
 fixes=0
-until out=$(nix build --no-link .# 2>&1); do
+until "$(dirname "$0")/nix-build-retry.sh" "$build_log" --no-link .#; do
+  out=$(<"$build_log")
   spec=$(sed -nE '\#specified:[[:space:]]+sha256-#{s#.*specified:[[:space:]]+(sha256-[A-Za-z0-9+/=]+).*#\1#p;q;}' <<<"$out")
   got=$(sed -nE '\#got:[[:space:]]+sha256-#{s#.*got:[[:space:]]+(sha256-[A-Za-z0-9+/=]+).*#\1#p;q;}' <<<"$out")
   if [ -z "$spec" ] || [ -z "$got" ] || ! grep -qF "$spec" flake.nix || [ "$fixes" -ge 2 ]; then
-    printf '%s\n' "$out" | tail -50
     # nix's error keeps only the last 25 lines of the failed build, which
     # usually cuts off the name of a failing test. Print the whole log.
     drv=$(sed -nE 's#.*nix log (/nix/store/[^[:space:]]+\.drv).*#\1#p' <<<"$out" | head -n 1)
