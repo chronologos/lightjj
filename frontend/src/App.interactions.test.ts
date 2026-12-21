@@ -501,6 +501,55 @@ describe('App remote visibility', () => {
     expect(calls.filter(c => c.method === 'log' && String(c.args[0]).includes('remote_bookmarks')).map(c => c.args[0]))
       .toEqual([want])
   })
+
+  const remoteBm = (name: string) => ({ name, conflict: false, synced: true, commit_id: 'kmid',
+    remotes: [{ remote: 'origin', commit_id: 'kmid', description: '', author_name: '', author_email: '', commit_ts: 0, mine: false, tracked: false, ahead: 0, behind: 0 }] })
+  const bpRow = (name: string) => [...document.querySelectorAll('.bp-row')]
+    .find(r => r.querySelector('.bp-name')?.textContent?.trim() === name) as HTMLElement | undefined
+  const visLogs = () => calls.filter(c => c.method === 'log' && String(c.args[0]).includes('remote_bookmarks')).map(c => c.args[0])
+
+  // One bookmark's eye on a hidden remote: the log revset used to list every
+  // visible remote bookmark by name, so a fetch that added or removed one
+  // resubmitted it — cursor back to @, checks cleared, a half-typed draft
+  // replaced — and the eye had been saved as "all the others hidden", so
+  // the fetched branch joined the log by itself.
+  it('a fetch that changes the remote bookmarks leaves the cursor, checks, draft and revset alone', async () => {
+    setFixtures({ info: mkInfo({ log_revset: 'builtin_log()' }), bookmarks: [remoteBm('main'), remoteBm('old')] })
+    await mountApp()
+    await press('2')
+    await waitFor(() => bpRow('main') !== undefined)
+    await fireEvent.click(bpRow('main')!.querySelector('.bp-eye')!)
+    const want = '(builtin_log()) | ancestors(remote_bookmarks(exact:"main", exact:"origin"), 2)'
+    await waitFor(() => visLogs().includes(want))
+
+    await press('1')
+    await waitFor(() => qs('.bp-list') === null)
+    await press('j')
+    await waitFor(() => selectedEntry() === '1')
+    await press(' ')
+    await waitFor(() => qs('.graph-row[data-entry="1"].checked') !== null)
+    const input = qs('.revset-input') as HTMLInputElement
+    await fireEvent.focus(input)
+    input.value = 'mine() & '
+    await fireEvent.input(input)
+
+    // Outside fetch: `fresh` arrives, `old` is gone. The focused revset input
+    // keeps the bookmark list in step (its completions), so it reloads.
+    setFixtures({ info: mkInfo({ log_revset: 'builtin_log()' }), bookmarks: [remoteBm('main'), remoteBm('fresh')] })
+    const bookmarkLoads = calls.filter(c => c.method === 'bookmarks').length
+    const logLoads = calls.filter(c => c.method === 'log').length
+    triggerStale('op-fetch')
+    await waitFor(() => calls.filter(c => c.method === 'bookmarks').length > bookmarkLoads)
+    await waitFor(() => calls.filter(c => c.method === 'log').length > logLoads)
+    await new Promise(r => setTimeout(r, 50))
+
+    expect(input.value).toBe('mine() & ')
+    expect(selectedEntry()).toBe('1')
+    expect(qs('.graph-row[data-entry="1"].checked')).not.toBeNull()
+    expect(visLogs()).toEqual([want, want])  // the op-id refresh, same revset
+    // The pick is an allow-list: `fresh` is not in the revset, and never will be.
+    expect(config.remoteVisibility['/test/repo']).toEqual({ origin: { visible: false, shown: ['main'] } })
+  })
 })
 
 describe('staleness + identity cursor', () => {

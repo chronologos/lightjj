@@ -24,7 +24,7 @@ The config file lives in your local config directory regardless of mode — only
 | `tutorialVersion` | `string` | `""` | Last-seen "what's new" version; managed by the UI |
 | `editorArgs` | `string[]` | `[]` | Open-in-editor command for local mode — see below |
 | `editorArgsRemote` | `string[]` | `[]` | Open-in-editor command for `--remote` mode — see below |
-| `remoteVisibility` | `{[repoPath]: {[remote]: {visible, hidden?}}}` | `{}` | Per-remote bookmark visibility in the revision graph, keyed by repo path so multi-repo tabs stay independent. `visible: true` adds that remote's bookmarks to the revset; `hidden: string[]` excludes specific bookmark names. |
+| `remoteVisibility` | `{[repoPath]: {[remote]: {visible, hidden?, shown?}}}` | `{}` | Per-remote bookmark visibility in the revision graph, keyed by repo path so multi-repo tabs stay independent. `visible: true` adds that remote's bookmarks to the revset, less the names in `hidden` (a branch fetched later shows up); `visible: false` with `shown: string[]` adds only those bookmarks (picked one by one in the Branches panel; a branch fetched later stays hidden). |
 | `hiddenCommentAuthors` | `string[]` | `[]` | Authors whose review comments render as collapsed stubs — cross-repo by design, so hiding a bot in one repo hides it everywhere. |
 
 ### Machine state (state.json)
