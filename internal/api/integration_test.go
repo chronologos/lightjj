@@ -631,7 +631,7 @@ func TestIntegrationMutation_TypedDestinationNotOneRevision(t *testing.T) {
 			var body map[string]string
 			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
 			assert.Equal(t, codeNotOneRevision, body["code"], "%s → %s", req.path, dest)
-			assert.Contains(t, body["error"], "divergent, or gone")
+			assert.Contains(t, body["error"], "divergent or gone, or a conflicted bookmark")
 		}
 	}
 	// Nothing moved.
@@ -828,7 +828,7 @@ func TestIntegrationMutation_HiddenRemoteTarget(t *testing.T) {
 		var resp map[string]string
 		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 		assert.Equal(t, codeHiddenRevision, resp["code"], path)
-		assert.Contains(t, resp["error"], old, path)
+		assert.Equal(t, "b@origin is at "+old+", a hidden commit (rewritten or abandoned), and jj would bring it back", resp["error"], path)
 	}
 	refused("/api/bookmark/set-to-remote")
 	// Track, once the local bookmark is gone.
@@ -851,6 +851,138 @@ func TestIntegrationMutation_HiddenRemoteTarget(t *testing.T) {
 	assert.Equal(t,
 		jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "k@origin", "-T", "commit_id"),
 		jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "k", "-T", "commit_id"))
+
+	// No such remote bookmark: set-to-remote has nothing to set to (404, where
+	// jj's own refusal was a 500), while track of a local bookmark the remote
+	// doesn't have yet is jj's "not created yet" tracking, and still goes.
+	jjExec("bookmark", "create", "n", "-r", "@")
+	w = apiPost(t, srv, "/api/bookmark/set-to-remote", bookmarkRemoteRequest{Name: "n", Remote: "origin"})
+	require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "there is no remote bookmark n@origin")
+	w = apiPost(t, srv, "/api/bookmark/track", bookmarkRemoteRequest{Name: "n", Remote: "origin"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Contains(t, jjExec("bookmark", "list", "--all-remotes", "--ignore-working-copy", "-T", `if(tracked, name ++ "@" ++ remote ++ "\n")`), "n@origin")
+}
+
+// A remote tag with a remote bookmark's name: from jj 0.48, which imports
+// remote tags, the symbol `"rel"@"origin"` resolves the tag first, so a look
+// or a command that named the remote bookmark that way acted on the tag's
+// commit — track's hidden-target look let a hidden target come back as a
+// divergent copy, and set-to-remote moved the local bookmark to the tag.
+// Both go by the remote bookmark (jj.RemoteBookmark), on 0.40 and 0.48.
+func TestIntegrationBookmarkRemoteTarget_SameNamedTag(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+	remote := t.TempDir()
+	out, err := exec.Command("git", "init", "--bare", remote).CombinedOutput()
+	require.NoError(t, err, string(out))
+	jjExec("git", "remote", "add", "origin", remote)
+	commit := func(rev string) string {
+		return strings.TrimSpace(jjExec("log", "--no-graph", "--ignore-working-copy", "-r", rev, "-T", "commit_id"))
+	}
+	// rel and vis are remote bookmarks; a tag of each name is on another commit.
+	jjExec("new", "root()", "-m", "rel bookmark")
+	jjExec("bookmark", "create", "rel", "-r", "@")
+	jjExec("new", "root()", "-m", "rel tag")
+	jjExec("bookmark", "create", "relt", "-r", "@")
+	jjExec("new", "root()", "-m", "vis bookmark")
+	jjExec("bookmark", "create", "vis", "-r", "@")
+	jjExec("new", "root()", "-m", "vis tag")
+	jjExec("bookmark", "create", "vist", "-r", "@")
+	jjExec("git", "push", "--bookmark", "rel", "--bookmark", "relt", "--bookmark", "vis", "--bookmark", "vist")
+	for _, name := range []string{"rel", "vis"} {
+		tag := exec.Command("git", "--git-dir", remote, "tag", name, commit(name+"t"))
+		tag.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1") // no tag.gpgSign
+		out, err := tag.CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
+	jjExec("new", "root()", "-m", "w")
+	relOld := commit("rel")
+	jjExec("describe", "-r", "rel", "-m", "rel bookmark two", "--ignore-immutable") // rel@origin's target is hidden now
+	jjExec("git", "fetch")
+	require.Equal(t, commit("relt"), commit(`tags(exact:"rel")`), "the fetch brought the tag")
+	srv := NewServer(r, "")
+	visible := func() string {
+		return jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "all()", "-T", `commit_id ++ "\n"`)
+	}
+	before := visible()
+
+	refused := func(path string) {
+		t.Helper()
+		w := apiPost(t, srv, path, bookmarkRemoteRequest{Name: "rel", Remote: "origin"})
+		require.Equal(t, http.StatusConflict, w.Code, "%s: %s", path, w.Body.String())
+		var resp map[string]string
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		assert.Equal(t, codeHiddenRevision, resp["code"], path)
+		assert.Equal(t, "rel@origin is at "+relOld[:12]+", a hidden commit (rewritten or abandoned), and jj would bring it back", resp["error"], path)
+	}
+	refused("/api/bookmark/set-to-remote")
+	w := apiPost(t, srv, "/api/bookmark/untrack", bookmarkRemoteRequest{Name: "rel", Remote: "origin"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	jjExec("bookmark", "delete", "rel")
+	refused("/api/bookmark/track")
+	assert.Equal(t, before, visible())
+	assert.Empty(t, strings.TrimSpace(jjExec("log", "--no-graph", "-r", "divergent()", "-T", "commit_id")))
+
+	// vis@origin's target is visible: set-to-remote puts vis there, not on the
+	// tag. Read by function: after the fetch, the symbol vis is the tag.
+	visTarget := commit(`remote_bookmarks(exact:"vis", exact:"origin")`)
+	require.NotEqual(t, commit(`tags(exact:"vis")`), visTarget)
+	jjExec("bookmark", "set", "vis", "-r", "@", "--allow-backwards")
+	w = apiPost(t, srv, "/api/bookmark/set-to-remote", bookmarkRemoteRequest{Name: "vis", Remote: "origin"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, visTarget, commit(`bookmarks(exact:"vis")`))
+}
+
+// A conflicted remote bookmark (two fetches at one operation, each seeing the
+// branch elsewhere) has two targets: set-to-remote needs one, and refuses it
+// by name (409) where jj's own failure was a 500; track still goes, and the
+// local bookmark takes on the conflict. Not colocated: in a colocated repo
+// jj 0.40's import of the git refs settles the conflict itself.
+func TestIntegrationBookmarkRemoteTarget_Conflicted(t *testing.T) {
+	t.Parallel()
+	dir, remote := t.TempDir(), t.TempDir()
+	run := func(cwd, name string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command(name, args...)
+		cmd.Dir = cwd
+		cmd.Env = append(os.Environ(), "JJ_CONFIG=", "NO_COLOR=1", "JJ_USER=Test User", "JJ_EMAIL=test@test",
+			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t",
+			"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1") // no commit.gpgsign or hooks from the developer's config
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		require.NoError(t, err, "%s %v: %s%s", name, args, out, stderr.Bytes())
+		return string(out)
+	}
+	run(remote, "git", "init", "-q", "-b", "main")
+	run(remote, "git", "commit", "-q", "--allow-empty", "-m", "base")
+	branchAt := func(msg string) { // cb on a new commit off main, each time
+		run(remote, "git", "checkout", "-q", "-B", "cb", "main")
+		run(remote, "git", "commit", "-q", "--allow-empty", "-m", msg)
+	}
+	branchAt("c1")
+	run(dir, "jj", "git", "init", "--no-colocate")
+	run(dir, "jj", "git", "remote", "add", "origin", remote)
+	run(dir, "jj", "git", "fetch")
+	op := strings.TrimSpace(run(dir, "jj", "op", "log", "--no-graph", "-n1", "-T", "id", "--ignore-working-copy"))
+	branchAt("c2")
+	run(dir, "jj", "git", "fetch")
+	branchAt("c3")
+	run(dir, "jj", "git", "fetch", "--at-op", op)
+	targets := strings.Fields(run(dir, "jj", "log", "--no-graph", "-r", `remote_bookmarks(exact:"cb", exact:"origin")`, "-T", `commit_id ++ "\n"`))
+	require.Len(t, targets, 2, "cb@origin is conflicted")
+
+	srv := NewServer(runner.NewLocalRunner(dir), "")
+	w := apiPost(t, srv, "/api/bookmark/set-to-remote", bookmarkRemoteRequest{Name: "cb", Remote: "origin"})
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	var resp map[string]string
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, codeNotOneRevision, resp["code"])
+	assert.Equal(t, "cb@origin is conflicted: it points to 2 commits, and the bookmark can be set to one only (a fetch from origin usually settles it)", resp["error"])
+	w = apiPost(t, srv, "/api/bookmark/track", bookmarkRemoteRequest{Name: "cb", Remote: "origin"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Contains(t, run(dir, "jj", "bookmark", "list", "cb", "--ignore-working-copy"), "conflicted")
 }
 
 // git push --change creates a push bookmark on the revision it names, and on a
@@ -899,6 +1031,72 @@ func TestIntegrationGitPush_HiddenChange(t *testing.T) {
 	assert.NotContains(t, w.Body.String(), `"error"`)
 	assert.Contains(t, bookmarks(), "push-"+cur.ChangeId+"@origin")
 	assert.Empty(t, strings.TrimSpace(jjExec("log", "--no-graph", "-r", "divergent()", "-T", "commit_id")))
+}
+
+// The app's own way to the hidden-commit refusal: it pushes a divergent row
+// by commit id (effectiveId), and @ is on that copy with an edit not yet
+// snapshotted. The commit id the log showed is @'s before the snapshot, which
+// the check's own snapshot hides, so the push is refused rather than putting
+// a push bookmark on that commit and bringing it back as a third copy
+// (jj 0.40, 0.48). With the log reloaded, the new commit id goes.
+func TestIntegrationGitPush_DivergentWorkingCopyEdited(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	remote := t.TempDir()
+	out, err := exec.Command("git", "init", "-q", "--bare", remote).CombinedOutput()
+	require.NoError(t, err, string(out))
+	jjExec("git", "remote", "add", "origin", remote)
+	writeFile(t, r.RepoDir, "a.txt", "a\n")
+	jjExec("describe", "-m", "c")
+	old := strings.TrimSpace(jjExec("log", "--no-graph", "-r", "@", "-T", "commit_id"))
+	jjExec("describe", "-m", "c2")
+	jjExec("edit", old) // revives it: two visible copies of one change, @ on the first
+	divergent := func() []string {
+		return strings.Fields(jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "divergent()", "-T", `commit_id ++ "\n"`))
+	}
+	require.Len(t, divergent(), 2)
+
+	srv := NewServer(r, r.RepoDir)
+	writeFile(t, r.RepoDir, "a.txt", "edited\n") // not snapshotted: the log reads with --ignore-working-copy
+	var wc jj.Commit
+	for _, row := range getLogRows(t, srv, "") {
+		if row.Commit.IsWorkingCopy {
+			wc = row.Commit
+		}
+	}
+	require.True(t, wc.Divergent, "@ is a divergent copy")
+	require.True(t, strings.HasPrefix(old, wc.CommitId), "the log shows @ before the snapshot")
+	bookmarks := func() string {
+		return jjExec("bookmark", "list", "--all-remotes", "--ignore-working-copy", "-T", `name ++ "@" ++ remote ++ "\n"`)
+	}
+	before := bookmarks()
+
+	w := apiPost(t, srv, "/api/git/push", gitFlagsRequest{Flags: []string{"--change", wc.CommitId, "--remote", "origin"}})
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	var resp map[string]string
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, codeHiddenRevision, resp["code"])
+	assert.Contains(t, resp["error"], wc.CommitId)
+	// Nothing pushed, and still two copies: the snapshot replaced @'s commit.
+	assert.Equal(t, before, bookmarks())
+	copies := divergent()
+	assert.Len(t, copies, 2)
+	assert.NotContains(t, copies, old)
+
+	// The log, reloaded, shows @'s new commit id, and that one goes.
+	var cur jj.Commit
+	for _, row := range getLogRows(t, srv, "") {
+		if row.Commit.IsWorkingCopy {
+			cur = row.Commit
+		}
+	}
+	require.NotEqual(t, wc.CommitId, cur.CommitId)
+	w = apiPost(t, srv, "/api/git/push", gitFlagsRequest{Flags: []string{"--change", cur.CommitId, "--remote", "origin"}})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.NotContains(t, w.Body.String(), `"error"`)
+	assert.Contains(t, bookmarks(), "push-"+cur.ChangeId+"@origin")
+	assert.Len(t, divergent(), 2)
 }
 
 func TestIntegrationRebase(t *testing.T) {
@@ -1067,6 +1265,151 @@ func TestIntegrationUndo(t *testing.T) {
 	var resp map[string]string
 	require.NoError(t, json.Unmarshal(gw.Body.Bytes(), &resp))
 	assert.Equal(t, "original description", resp["description"])
+}
+
+// lightjj snapshots a background workspace tab now and then, and an agent may
+// run jj there: either leaves the newest operation in another workspace. `u`
+// then undid that snapshot on jj 0.40, reporting success with the user's own
+// action still in place, and jj 0.48 refused with a hint about flags lightjj
+// can't pass. It must refuse, by name, on both, and touch neither workspace.
+func TestIntegrationUndo_OtherWorkspaceOperation(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+	jjExec("describe", "-m", "original description")
+	twoDir := filepath.Join(t.TempDir(), "two")
+	jjExec("workspace", "add", "--name", "two", twoDir)
+
+	srv := NewServer(r, r.RepoDir)
+	w := apiPost(t, srv, "/api/describe", map[string]any{"revision": "@", "description": "changed description"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	// The other tab's snapshot of an agent's edit, as lightjj takes it.
+	writeFile(t, twoDir, "agent.txt", "agent's work")
+	other := NewServer(runner.NewLocalRunner(twoDir), twoDir)
+	require.Equal(t, http.StatusOK, apiPost(t, other, "/api/snapshot", map[string]any{}).Code)
+
+	w = apiPost(t, srv, "/api/undo", map[string]any{})
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), codeUndoOtherWorkspace)
+	assert.Contains(t, w.Body.String(), `workspace \"two\"`)
+
+	desc := map[string]string{}
+	require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/description?revision=@").Body.Bytes(), &desc))
+	assert.Equal(t, "changed description", desc["description"], "nothing was undone")
+	got, err := os.ReadFile(filepath.Join(twoDir, "agent.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "agent's work", string(got))
+
+	// Its own tab refuses it too: a snapshot of edits made outside lightjj.
+	w = apiPost(t, other, "/api/undo", map[string]any{})
+	require.Equal(t, http.StatusConflict, w.Code, "a snapshot, so refused there too: %s", w.Body.String())
+	assert.Contains(t, w.Body.String(), codeUndoSnapshot)
+}
+
+// Files edited since the last operation are a snapshot `jj undo` takes and then
+// undoes, on every jj version: `u` took the edits off disk and left the action
+// it was pressed for in place. It must refuse and leave the files alone.
+func TestIntegrationUndo_FileEditsSinceLastOperation(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+	jjExec("describe", "-m", "original description")
+
+	srv := NewServer(r, r.RepoDir)
+	w := apiPost(t, srv, "/api/describe", map[string]any{"revision": "@", "description": "changed description"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	writeFile(t, r.RepoDir, "edit.txt", "unsaved to jj") // no snapshot yet
+	w = apiPost(t, srv, "/api/undo", map[string]any{})
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), codeUndoSnapshot)
+
+	got, err := os.ReadFile(filepath.Join(r.RepoDir, "edit.txt"))
+	require.NoError(t, err, "the edit must stay on disk")
+	assert.Equal(t, "unsaved to jj", string(got))
+	desc := map[string]string{}
+	require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/description?revision=@").Body.Bytes(), &desc))
+	assert.Equal(t, "changed description", desc["description"])
+}
+
+// saveAt saves path in lightjj as the UI does: bound to @'s change.
+func saveAt(t *testing.T, srv *Server, jjExec func(args ...string) string, path, content string) {
+	t.Helper()
+	change := strings.TrimSpace(jjExec("log", "--ignore-working-copy", "--no-graph", "-r", "@", "-T", "change_id.short()"))
+	w := apiPost(t, srv, "/api/file-write", map[string]any{"path": path, "content": content, "expect_change_id": change})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+}
+
+// A save made in lightjj (the file editor, a conflict resolution) is recorded
+// as a snapshot too, but it is the user's action: `u` undoes it, one save per
+// press, while a snapshot of an edit made outside is still refused.
+func TestIntegrationUndo_SaveInLightjj(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+	writeFile(t, r.RepoDir, "f.txt", "v1")
+	jjExec("describe", "-m", "base")
+
+	srv := NewServer(r, r.RepoDir)
+	saveAt(t, srv, jjExec, "f.txt", "v2")
+	saveAt(t, srv, jjExec, "f.txt", "v3")
+	for _, want := range []string{"v2", "v1"} {
+		w := apiPost(t, srv, "/api/undo", map[string]any{})
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		got, err := os.ReadFile(filepath.Join(r.RepoDir, "f.txt"))
+		require.NoError(t, err)
+		assert.Equal(t, want, string(got))
+	}
+
+	saveAt(t, srv, jjExec, "f.txt", "saved")
+	writeFile(t, r.RepoDir, "other.txt", "edited outside")
+	w := apiPost(t, srv, "/api/undo", map[string]any{})
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "this working copy")
+}
+
+// Save with nothing changed (Save on a clean buffer, Ctrl/Cmd+S) records no
+// operation. The newest one is then whatever came before it, here a snapshot
+// of edits made outside lightjj, and `u` must not take that for the save:
+// it would delete outside.txt.
+func TestIntegrationUndo_UnchangedSaveAfterOutsideEdit(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+	writeFile(t, r.RepoDir, "f.txt", "v1")
+	jjExec("describe", "-m", "base")
+
+	srv := NewServer(r, r.RepoDir)
+	writeFile(t, r.RepoDir, "outside.txt", "edited outside")
+	require.Equal(t, http.StatusOK, apiPost(t, srv, "/api/snapshot", map[string]any{}).Code) // the snapshot loop's tick
+	saveAt(t, srv, jjExec, "f.txt", "v1")                                                    // same bytes
+
+	w := apiPost(t, srv, "/api/undo", map[string]any{})
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), codeUndoSnapshot)
+	_, err := os.Stat(filepath.Join(r.RepoDir, "outside.txt"))
+	assert.NoError(t, err, "the outside edit must stay on disk")
+}
+
+// Repeated undo walks back through this workspace's own operations, as
+// `jj undo` does, and names each one it undid.
+func TestIntegrationUndo_Repeated(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+	jjExec("describe", "-m", "first")
+
+	srv := NewServer(r, r.RepoDir)
+	for _, d := range []string{"second", "third"} {
+		w := apiPost(t, srv, "/api/describe", map[string]any{"revision": "@", "description": d})
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	}
+	for _, want := range []string{"second", "first"} {
+		w := apiPost(t, srv, "/api/undo", map[string]any{})
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var resp map[string]string
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		assert.Contains(t, resp["undone"], "describe commit")
+		desc := map[string]string{}
+		require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/description?revision=@").Body.Bytes(), &desc))
+		assert.Equal(t, want, desc["description"])
+	}
 }
 
 // ---------------------------------------------------------------------------

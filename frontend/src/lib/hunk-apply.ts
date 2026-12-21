@@ -122,8 +122,10 @@ export interface HunkSpec {
 export interface HunkPlan {
   /** Fully-resolved revert/delete actions. */
   resolved: SpecAction[]
-  /** Files needing synthesis. leftContent='' for additions (no $left/file). */
-  partials: Array<{ path: string; accepted: DiffHunk[]; leftIsEmpty: boolean }>
+  /** Files needing synthesis. leftContent='' for additions (no $left/file).
+   *  `leftPath` is where the left content lives: the rename's source for a
+   *  renamed file (its hunks are numbered against that file), else `path`. */
+  partials: Array<{ path: string; leftPath: string; accepted: DiffHunk[]; leftIsEmpty: boolean }>
 }
 
 export function planHunkSpec(
@@ -140,34 +142,44 @@ export function planHunkSpec(
 
     const ft = typeOf(file.filePath)
 
+    // A rename (with edits — a pure rename has no hunks, so it's 'all'): $left
+    // has only the source path, $right only the destination.
+    const source = file.sourcePath && file.sourcePath !== file.filePath ? file.sourcePath : undefined
+
     if (state === 'none') {
       // D + none is the "undo a deletion" case: $right lacks the file
       // (jj materialized the delete), $left has it → revert restores.
       // A + none is "don't add this file": $right has it, $left doesn't
-      // → delete removes. M + none is a plain revert.
-      resolved.push(ft === 'A' ? { path: file.filePath, action: 'delete' }
-                               : { path: file.filePath, action: 'revert' })
+      // → delete removes. M + none is a plain revert. A rename + none undoes
+      // the rename: the source comes back from $left, the destination goes.
+      if (source) {
+        resolved.push({ path: source, action: 'revert' }, { path: file.filePath, action: 'delete' })
+      } else {
+        resolved.push(ft === 'A' ? { path: file.filePath, action: 'delete' }
+                                 : { path: file.filePath, action: 'revert' })
+      }
       continue
     }
 
     // state === 'some'. D can't reach here (deletion is one hunk → no 'some').
-    // A's left side is empty; M's needs a fetch.
+    // A's left side is empty; M's needs a fetch — a rename's, of its source.
+    // The rename itself stays in the selected half, with the accepted edits.
     const accepted = file.hunks.filter((_, i) => selected.has(hunkKey(file.filePath, i)))
-    partials.push({ path: file.filePath, accepted, leftIsEmpty: ft === 'A' })
+    partials.push({ path: file.filePath, leftPath: source ?? file.filePath, accepted, leftIsEmpty: ft === 'A' })
   }
 
   return { resolved, partials }
 }
 
 /** Resolve a plan into a final spec given fetched left contents.
- *  `leftContents` keys must cover every `partials[i].path` where `!leftIsEmpty`. */
+ *  `leftContents` keys must cover every `partials[i].leftPath` where `!leftIsEmpty`. */
 export function resolvePlan(
   plan: HunkPlan,
   leftContents: ReadonlyMap<string, string>,
 ): HunkSpec {
   const files: SpecAction[] = [...plan.resolved]
   for (const p of plan.partials) {
-    const left = p.leftIsEmpty ? '' : (leftContents.get(p.path) ?? '')
+    const left = p.leftIsEmpty ? '' : (leftContents.get(p.leftPath) ?? '')
     files.push({ path: p.path, action: 'write', content: applyHunks(left, p.accepted) })
   }
   return { files }

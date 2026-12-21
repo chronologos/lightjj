@@ -211,6 +211,56 @@ func TestApplyHunkSpec_RevertPreservesMode_Create(t *testing.T) {
 	}
 }
 
+func TestApplyHunkSpec_RevertRestoresMode_Truncate(t *testing.T) {
+	// The TRUNCATE path (M+none) when the commit also changed the mode: the
+	// file is rejected whole, so $right must get $left's mode back with its
+	// content. Truncating alone kept $right's, and jj committed the new
+	// executable bit in the selected half (jj 0.40, 0.48).
+	if runtime.GOOS == "windows" {
+		t.Skip("no execute bit: Windows keeps only a read-only flag")
+	}
+	for _, c := range []struct {
+		name        string
+		left, right os.FileMode
+	}{
+		{"made executable", 0644, 0755},
+		{"made not executable", 0755, 0644},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			leftDir := filepath.Join(dir, "left")
+			rightDir := filepath.Join(dir, "right")
+			os.MkdirAll(leftDir, 0755)
+			os.MkdirAll(rightDir, 0755)
+			left, right := filepath.Join(leftDir, "x.sh"), filepath.Join(rightDir, "x.sh")
+			os.WriteFile(left, []byte("old\n"), 0644)
+			os.WriteFile(right, []byte("new\n"), 0644)
+			if err := os.Chmod(left, c.left); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(right, c.right); err != nil {
+				t.Fatal(err)
+			}
+
+			spec := writeSpec(t, []hunkSpecFile{{Path: "x.sh", Action: "revert"}})
+			if err := applyHunkSpec(spec, leftDir, rightDir); err != nil {
+				t.Fatal(err)
+			}
+
+			fi, err := os.Stat(right)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fi.Mode().Perm() != c.left {
+				t.Errorf("mode = %v, want $left's %v", fi.Mode().Perm(), c.left)
+			}
+			if got := readFile(t, right); got != "old\n" {
+				t.Errorf("content = %q", got)
+			}
+		})
+	}
+}
+
 // umaskedPerm returns the permission bits a file created with 0777 actually
 // gets, i.e. 0777 with the process umask cleared. Probing with a file keeps
 // the test portable (no syscall.Umask, which would also race other tests).

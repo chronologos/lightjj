@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { revsetQuote, buildVisibilityRevset, syncVisibility } from './remote-visibility'
+import { revsetQuote, bookmarkRevset, remoteBookmarkRevset, buildVisibilityRevset, syncVisibility } from './remote-visibility'
 import type { Bookmark, BookmarkRemote, RemoteVisibility } from './api'
 
 describe('revsetQuote', () => {
@@ -25,6 +25,17 @@ describe('revsetQuote', () => {
   })
 })
 
+// By function, never a symbol: jj resolves `"x"` and `"x"@"o"` to a tag of
+// that name first. Name and remote are each an exact, quoted pattern.
+describe('bookmarkRevset / remoteBookmarkRevset', () => {
+  it('name a bookmark by function, each name quoted as an exact pattern', () => {
+    expect(bookmarkRevset('main')).toBe('bookmarks(exact:"main")')
+    expect(bookmarkRevset('x|y')).toBe('bookmarks(exact:"x|y")')
+    expect(remoteBookmarkRevset('main', 'origin')).toBe('remote_bookmarks(exact:"main", exact:"origin")')
+    expect(remoteBookmarkRevset('a@b', 'r"x')).toBe('remote_bookmarks(exact:"a@b", exact:"r\\"x")')
+  })
+})
+
 const mkRemote = (over: Partial<BookmarkRemote> = {}): BookmarkRemote => ({
   remote: 'origin', commit_id: 'abc', description: '', author_name: '', author_email: '', commit_ts: 0, mine: false, tracked: true, ahead: 0, behind: 0, ...over,
 })
@@ -45,7 +56,7 @@ describe('buildVisibilityRevset', () => {
 
   it('visible remote, no hidden list → remote_bookmarks(remote=...)', () => {
     const vis: RemoteVisibility = { origin: { visible: true } }
-    expect(buildVisibilityRevset(vis, [])).toBe('ancestors(remote_bookmarks(remote="origin"), 2)')
+    expect(buildVisibilityRevset(vis, [])).toBe('ancestors(remote_bookmarks(remote=exact:"origin"), 2)')
   })
 
   it('visible remote, empty hidden[] → still uses remote_bookmarks() shorthand', () => {
@@ -53,20 +64,20 @@ describe('buildVisibilityRevset', () => {
     // for both. Using per-bookmark enumeration for 0 hidden would produce an
     // empty parts[] if bookmarks prop hadn't loaded yet.
     const vis: RemoteVisibility = { origin: { visible: true, hidden: [] } }
-    expect(buildVisibilityRevset(vis, [])).toBe('ancestors(remote_bookmarks(remote="origin"), 2)')
+    expect(buildVisibilityRevset(vis, [])).toBe('ancestors(remote_bookmarks(remote=exact:"origin"), 2)')
   })
 
-  // --- THE BUG: `@` is a revset operator, not part of a string literal ---
-  // Original code emitted `"main@upstream"` — jj looks up a SYMBOL literally
-  // named `main@upstream` (doesn't exist) → empty result → "nothing visible".
-  // Correct form: `"main"@"upstream"` — name quoted, @ unquoted, remote quoted.
-  it('per-bookmark enumeration leaves @ unquoted as operator', () => {
+  // --- Each remote bookmark by remote_bookmarks(), never a symbol ---
+  // `"main@upstream"` named a SYMBOL literally called `main@upstream`
+  // (nothing visible); `"main"@"upstream"` names a remote tag `main` first
+  // from jj 0.48. remote_bookmarks(exact:…, exact:…) names the bookmark only.
+  it('per-bookmark enumeration names each remote bookmark, not a symbol', () => {
     const vis: RemoteVisibility = { upstream: { visible: true, hidden: ['other'] } }
     const bms = [mkBm('main', ['upstream']), mkBm('other', ['upstream'])]
     const revset = buildVisibilityRevset(vis, bms)
-    // Must contain `"main"@"upstream"` — the @ outside the quotes.
-    expect(revset).toBe('ancestors("main"@"upstream", 2)')
-    expect(revset).not.toContain('"main@upstream"')  // the bug form
+    expect(revset).toBe('ancestors(remote_bookmarks(exact:"main", exact:"upstream"), 2)')
+    expect(revset).not.toContain('"main@upstream"')  // a symbol named main@upstream
+    expect(revset).not.toContain('"main"@"upstream"')  // a remote tag main first, from jj 0.48
   })
 
   it('per-bookmark enumeration joins multiple visible with |', () => {
@@ -77,18 +88,16 @@ describe('buildVisibilityRevset', () => {
       mkBm('hidden-one', ['upstream']),
     ]
     expect(buildVisibilityRevset(vis, bms))
-      .toBe('ancestors("feat-a"@"upstream" | "feat-b"@"upstream", 2)')
+      .toBe('ancestors(remote_bookmarks(exact:"feat-a", exact:"upstream") | remote_bookmarks(exact:"feat-b", exact:"upstream"), 2)')
   })
 
-  it('per-bookmark enumeration quotes special-char names independently of @', () => {
-    // Git-created branch with @ in the NAME — must quote name but not the
-    // operator. `"release@v2"@"upstream"` ≠ `"release@v2@upstream"`.
+  it('per-bookmark enumeration quotes special-char names and the remote separately', () => {
+    // Git-created branch with @ in the NAME: quoted, it is a name, never
+    // the name@remote operator.
     const vis: RemoteVisibility = { upstream: { visible: true, hidden: ['x'] } }
     const bms = [mkBm('release@v2', ['upstream']), mkBm('x', ['upstream'])]
     const revset = buildVisibilityRevset(vis, bms)
-    expect(revset).toBe('ancestors("release@v2"@"upstream", 2)')
-    // The bug form: name-@ and @-remote collapsed into one quoted string.
-    expect(revset).not.toContain('"release@v2@upstream"')
+    expect(revset).toBe('ancestors(remote_bookmarks(exact:"release@v2", exact:"upstream"), 2)')
   })
 
   it('all bookmarks hidden → remote contributes no part (not empty string)', () => {
@@ -110,7 +119,7 @@ describe('buildVisibilityRevset', () => {
     ]
     // flatMap over remotes[]: ONE entry (the upstream one), not two.
     expect(buildVisibilityRevset(vis, bms))
-      .toBe('ancestors("main"@"upstream", 2)')
+      .toBe('ancestors(remote_bookmarks(exact:"main", exact:"upstream"), 2)')
   })
 
   it('multiple visible remotes → parts joined with |', () => {
@@ -123,7 +132,7 @@ describe('buildVisibilityRevset', () => {
       upstream: { visible: true },
     }
     expect(buildVisibilityRevset(vis, []))
-      .toBe('ancestors(remote_bookmarks(remote="origin") | remote_bookmarks(remote="upstream"), 2)')
+      .toBe('ancestors(remote_bookmarks(remote=exact:"origin") | remote_bookmarks(remote=exact:"upstream"), 2)')
   })
 
   it('object key order does not affect WHICH remotes are included', () => {
@@ -135,8 +144,8 @@ describe('buildVisibilityRevset', () => {
       origin: { visible: true },
     }
     const revset = buildVisibilityRevset(vis, [])
-    expect(revset).toContain('remote_bookmarks(remote="origin")')
-    expect(revset).toContain('remote_bookmarks(remote="upstream")')
+    expect(revset).toContain('remote_bookmarks(remote=exact:"origin")')
+    expect(revset).toContain('remote_bookmarks(remote=exact:"upstream")')
     expect(revset).toMatch(/^ancestors\(.+ \| .+, 2\)$/)
   })
 
@@ -147,7 +156,7 @@ describe('buildVisibilityRevset', () => {
     }
     const bms = [mkBm('main', ['upstream']), mkBm('x', ['upstream'])]
     expect(buildVisibilityRevset(vis, bms))
-      .toBe('ancestors(remote_bookmarks(remote="origin") | "main"@"upstream", 2)')
+      .toBe('ancestors(remote_bookmarks(remote=exact:"origin") | remote_bookmarks(exact:"main", exact:"upstream"), 2)')
   })
 
   // --- Indeterminate (null) vs genuinely-empty ('') ---
@@ -177,7 +186,7 @@ describe('buildVisibilityRevset', () => {
     // remote_bookmarks() is evaluated by jj, not us — empty bookmarks[]
     // doesn't affect it. Only hidden-mode needs the enumeration input.
     const vis: RemoteVisibility = { origin: { visible: true } }
-    expect(buildVisibilityRevset(vis, [])).toBe('ancestors(remote_bookmarks(remote="origin"), 2)')
+    expect(buildVisibilityRevset(vis, [])).toBe('ancestors(remote_bookmarks(remote=exact:"origin"), 2)')
   })
 })
 
@@ -303,7 +312,7 @@ describe('syncVisibility', () => {
 
   it('tab-switch restore: filter rehydrated, prev fresh — tracking resumes', () => {
     // AppShell preserves revsetFilter via initialState, but prev is plain
-    // `let` — resets on {#key activeTabId} remount. User was tracking in
+    // `let` — resets on per-tab {#key} remount. User was tracking in
     // tab A (filter='anc'), switches away and back → filter restored but
     // prev=undefined. Mount 3-step runs again; filter never matches prev
     // until bookmarks load rebaselines prev to the SAME revset the filter

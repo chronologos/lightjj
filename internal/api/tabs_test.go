@@ -75,21 +75,21 @@ func TestTabList(t *testing.T) {
 
 func TestTabList_StableOrder(t *testing.T) {
 	tm := NewTabManager(nil, nil)
-	// AddTab three times, then verify list order is 0,1,2 not map-random.
+	// AddTab three times, then verify list order is open order, not map-random.
+	var ids []string
 	for i := 0; i < 3; i++ {
 		runner := testutil.NewMockRunner(t)
 		runner.Allow(jj.CurrentOpId()).SetOutput([]byte("op"))
 		allowTabEnrichment(runner)
-		tm.AddTab(NewServer(runner, ""), "/r")
+		ids = append(ids, tm.AddTab(NewServer(runner, ""), "/r").ID)
 	}
 	w := httptest.NewRecorder()
 	tm.Mux.ServeHTTP(w, httptest.NewRequest("GET", "/tabs", nil))
 	var tabs []Tab
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &tabs))
 	require.Len(t, tabs, 3)
-	assert.Equal(t, "0", tabs[0].ID)
-	assert.Equal(t, "1", tabs[1].ID)
-	assert.Equal(t, "2", tabs[2].ID)
+	assert.Equal(t, LaunchTabID, tabs[0].ID)
+	assert.Equal(t, ids, []string{tabs[0].ID, tabs[1].ID, tabs[2].ID})
 }
 
 // TestTabList_Enrichment covers the grouping-key derivation: two tabs — one
@@ -269,7 +269,7 @@ func TestTabManager_OpenTabRoots(t *testing.T) {
 	s0 := mkSrv()
 	tm.AddTab(s0, "/repo/main")
 	s1 := mkSrv()
-	tm.AddTab(s1, "/repo/feat")
+	feat := tm.AddTab(s1, "/repo/feat")
 
 	// Every mounted Server gets the injection (startup tab included) and they
 	// all see the same live tab set.
@@ -280,7 +280,7 @@ func TestTabManager_OpenTabRoots(t *testing.T) {
 
 	// Closing a tab drops its root from the report.
 	w := httptest.NewRecorder()
-	tm.Mux.ServeHTTP(w, httptest.NewRequest("DELETE", "/tabs/1", nil))
+	tm.Mux.ServeHTTP(w, httptest.NewRequest("DELETE", "/tabs/"+feat.ID, nil))
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.ElementsMatch(t, []string{"/repo/main"}, s0.OpenTabRoots())
 }
@@ -301,15 +301,17 @@ func TestTabManager_TabRefsAndOnTabsChange(t *testing.T) {
 	tm.OnTabsChange = func() { seen = append(seen, tm.TabRefs()) }
 
 	tm.AddTab(mkSrv(), "/repo/main")
-	tm.AddTab(mkSrv(), "/repo/restored")
+	restored := tm.AddTab(mkSrv(), "/repo/restored").ID
 	assert.Empty(t, seen, "startup AddTab must not fire OnTabsChange")
-	assert.Equal(t, []TabRef{{ID: "0", Path: "/repo/main"}, {ID: "1", Path: "/repo/restored"}}, tm.TabRefs())
+	assert.Equal(t, []TabRef{{ID: "0", Path: "/repo/main"}, {ID: restored, Path: "/repo/restored"}}, tm.TabRefs())
 
 	w := httptest.NewRecorder()
 	tm.Mux.ServeHTTP(w, jsonPost("/tabs", []byte(`{"path":"/repo/new"}`)))
 	require.Equal(t, http.StatusOK, w.Code)
+	var opened Tab
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &opened))
 	require.Len(t, seen, 1)
-	assert.Equal(t, []TabRef{{"0", "/repo/main"}, {"1", "/repo/restored"}, {"2", "/repo/new"}}, seen[0])
+	assert.Equal(t, []TabRef{{"0", "/repo/main"}, {restored, "/repo/restored"}, {opened.ID, "/repo/new"}}, seen[0])
 
 	// Dedup hit (already open) is not a change.
 	w = httptest.NewRecorder()
@@ -318,10 +320,10 @@ func TestTabManager_TabRefsAndOnTabsChange(t *testing.T) {
 	assert.Len(t, seen, 1)
 
 	w = httptest.NewRecorder()
-	tm.Mux.ServeHTTP(w, httptest.NewRequest("DELETE", "/tabs/1", nil))
+	tm.Mux.ServeHTTP(w, httptest.NewRequest("DELETE", "/tabs/"+restored, nil))
 	require.Equal(t, http.StatusOK, w.Code)
 	require.Len(t, seen, 2)
-	assert.Equal(t, []TabRef{{"0", "/repo/main"}, {"2", "/repo/new"}}, seen[1])
+	assert.Equal(t, []TabRef{{"0", "/repo/main"}, {opened.ID, "/repo/new"}}, seen[1])
 
 	// Rejected close (tab 0) is not a change either.
 	w = httptest.NewRecorder()
@@ -354,12 +356,19 @@ func TestTabManager_OpenAndCloseBumpRevision(t *testing.T) {
 	newTab := func(string) *Server { return NewServer(testutil.NewMockRunner(t), "") }
 	tm := NewTabManager(newTab, func(p string) (string, error) { return p, nil })
 	tm.AddTab(newTab(""), "/start")
-	for _, req := range []*http.Request{jsonPost("/tabs", []byte(`{"path":"/x"}`)), httptest.NewRequest("DELETE", "/tabs/1", nil)} {
+	var opened Tab
+	for _, req := range []func() *http.Request{
+		func() *http.Request { return jsonPost("/tabs", []byte(`{"path":"/x"}`)) },
+		func() *http.Request { return httptest.NewRequest("DELETE", "/tabs/"+opened.ID, nil) },
+	} {
 		rev := tm.tabsRevision()
 		w := httptest.NewRecorder()
-		tm.Mux.ServeHTTP(w, req)
+		tm.Mux.ServeHTTP(w, req())
 		require.Equal(t, http.StatusOK, w.Code)
 		assert.Greater(t, tm.tabsRevision(), rev)
+		if opened.ID == "" {
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &opened))
+		}
 	}
 }
 
@@ -375,24 +384,25 @@ func TestTabFindByPath(t *testing.T) {
 
 func TestTabClose(t *testing.T) {
 	tm := NewTabManager(nil, nil)
+	var id string
 	for i := 0; i < 2; i++ {
 		runner := testutil.NewMockRunner(t)
 		runner.Allow(jj.CurrentOpId()).SetOutput([]byte("op"))
-		tm.AddTab(NewServer(runner, ""), "/r")
+		id = tm.AddTab(NewServer(runner, ""), "/r").ID
 	}
 
 	w := httptest.NewRecorder()
-	tm.Mux.ServeHTTP(w, httptest.NewRequest("DELETE", "/tabs/1", nil))
+	tm.Mux.ServeHTTP(w, httptest.NewRequest("DELETE", "/tabs/"+id, nil))
 	assert.Equal(t, http.StatusOK, w.Code)
 
 	tm.mu.RLock()
-	_, exists := tm.tabs["1"]
+	_, exists := tm.tabs[id]
 	tm.mu.RUnlock()
 	assert.False(t, exists)
 
 	// Dispatch to closed tab now 404s
 	w = httptest.NewRecorder()
-	tm.Mux.ServeHTTP(w, httptest.NewRequest("GET", "/tab/1/api/log", nil))
+	tm.Mux.ServeHTTP(w, httptest.NewRequest("GET", "/tab/"+id+"/api/log", nil))
 	assert.Equal(t, http.StatusNotFound, w.Code)
 }
 
@@ -456,16 +466,16 @@ func TestTabManager_IdleShutdown_CrossTab(t *testing.T) {
 	tm := NewTabManager(nil, nil)
 
 	// Two tabs, each with a Watcher (no fsnotify — just the subscribe hooks).
+	var watchers []*Watcher
 	for i := 0; i < 2; i++ {
 		r := testutil.NewMockRunner(t)
 		r.Allow(jj.CurrentOpId()).SetOutput([]byte("op"))
 		s := NewServer(r, "")
 		s.Watcher = newWatcher(s) // bare watcher, no fsnotify/goroutines
-		tm.AddTab(s, "/r")
+		watchers = append(watchers, tm.AddTab(s, "/r").srv.Watcher)
 	}
 
-	w0 := tm.tabs["0"].srv.Watcher
-	w1 := tm.tabs["1"].srv.Watcher
+	w0, w1 := watchers[0], watchers[1]
 
 	// Browser opens, connects to tab 0 BEFORE SetIdleShutdown — avoids the
 	// arm-at-start timer racing the server-setup loop above (10ms is tight
@@ -525,20 +535,21 @@ func TestTabManager_IdleShutdown_CloseOrder(t *testing.T) {
 	// if {#key} cleanup runs before the new mount's effect). totalSubs dips
 	// to 0 momentarily → timer starts → incSub cancels it.
 	tm := NewTabManager(nil, nil)
+	var ids []string
 	for i := 0; i < 2; i++ {
 		r := testutil.NewMockRunner(t)
 		r.Allow(jj.CurrentOpId()).SetOutput([]byte("op"))
 		s := NewServer(r, "")
 		s.Watcher = newWatcher(s)
-		tm.AddTab(s, "/r")
+		ids = append(ids, tm.AddTab(s, "/r").ID)
 	}
 
-	_, unsub0 := tm.tabs["0"].srv.Watcher.subscribe()
+	_, unsub0 := tm.tabs[ids[0]].srv.Watcher.subscribe()
 	tm.SetIdleShutdown(50 * time.Millisecond) // totalSubs==1, arm-at-start skipped
 	unsub0()                                  // totalSubs: 1→0, timer starts
 	require.NotNil(t, tm.idleTimer)
 
-	_, unsub1 := tm.tabs["1"].srv.Watcher.subscribe() // totalSubs: 0→1, timer cancelled
+	_, unsub1 := tm.tabs[ids[1]].srv.Watcher.subscribe() // totalSubs: 0→1, timer cancelled
 	assert.Nil(t, tm.idleTimer)
 
 	select {
@@ -601,9 +612,9 @@ func TestTabPersistence(t *testing.T) {
 		assert.NotEqual(t, "/startup-repo", pt.Path)
 	}
 
-	// Close /repo-a (tab 1) → only /repo-b left in config.
+	// Close /repo-a → only /repo-b left in config.
 	w := httptest.NewRecorder()
-	tm.Mux.ServeHTTP(w, httptest.NewRequest("DELETE", "/tabs/1", nil))
+	tm.Mux.ServeHTTP(w, httptest.NewRequest("DELETE", "/tabs/"+tm.FindByPath("/repo-a").ID, nil))
 	require.Equal(t, http.StatusOK, w.Code)
 
 	got = ReadPersistedTabs()
@@ -653,7 +664,7 @@ func TestRestoreTabs_FailedTabSurvives(t *testing.T) {
 	tm := launch()
 	assert.Equal(t, []string{"/startup-repo", "/other"}, paths(tm))
 	do(tm, jsonPost("/tabs", []byte(`{"path":"/new"}`)))
-	do(tm, httptest.NewRequest("DELETE", "/tabs/1", nil)) // /other
+	do(tm, httptest.NewRequest("DELETE", "/tabs/"+tm.FindByPath("/other").ID, nil))
 
 	mounted = true
 	assert.Equal(t, []string{"/startup-repo", "/mnt/repo", "/new"}, paths(launch()))
@@ -714,11 +725,125 @@ func TestTabPersistence_NeverTouchesConfig(t *testing.T) {
 	tm.Mux.ServeHTTP(w, jsonPost("/tabs", []byte(`{"path":"/repo-a"}`)))
 	require.Equal(t, http.StatusOK, w.Code)
 	w = httptest.NewRecorder()
-	tm.Mux.ServeHTTP(w, httptest.NewRequest("DELETE", "/tabs/1", nil))
+	tm.Mux.ServeHTTP(w, httptest.NewRequest("DELETE", "/tabs/"+tm.FindByPath("/repo-a").ID, nil))
 	require.Equal(t, http.StatusOK, w.Code)
 
 	data, err := os.ReadFile(configFile)
 	require.NoError(t, err)
 	assert.Equal(t, original, string(data),
 		"tab persistence must never rewrite config.json")
+}
+
+// A page that was open before a restart on the same address still holds the ids
+// of the earlier run. Its next request must be refused, not served by whichever
+// workspace the new run numbered the same: restoring /b and /c without /a used to
+// give /c the id /b had, and a page showing /b then created a change in /c.
+func TestTabIDs_NotReusedAcrossRuns(t *testing.T) {
+	withConfigDir(t)
+	// A runner that fails the test on any command: nothing may reach a workspace.
+	newTab := func(string) *Server { return NewServer(testutil.NewMockRunner(t), "") }
+	resolve := func(p string) (string, error) { return p, nil }
+	launch := func() *TabManager {
+		tm := NewTabManager(newTab, resolve)
+		tm.Mode = "local"
+		tm.AddTab(newTab(""), "/main")
+		tm.RestoreTabs()
+		return tm
+	}
+	serve := func(tm *TabManager, req *http.Request) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		tm.Mux.ServeHTTP(w, req)
+		return w
+	}
+
+	run1 := launch()
+	for _, p := range []string{"/a", "/b", "/c"} {
+		require.Equal(t, http.StatusOK, serve(run1, jsonPost("/tabs", []byte(`{"path":"`+p+`"}`))).Code)
+	}
+	require.Equal(t, http.StatusOK, serve(run1, httptest.NewRequest("DELETE", "/tabs/"+run1.FindByPath("/a").ID, nil)).Code)
+	old := run1.TabRefs()
+	run1.Shutdown()
+
+	time.Sleep(time.Millisecond) // a restart takes at least this long
+	run2 := launch()
+	refs := run2.TabRefs()
+	require.Equal(t, []string{"/main", "/b", "/c"}, []string{refs[0].Path, refs[1].Path, refs[2].Path})
+	assert.Equal(t, LaunchTabID, refs[0].ID)
+	for _, ref := range old[1:] {
+		w := serve(run2, jsonPost("/tab/"+ref.ID+"/api/new", []byte(`{"revisions":["@"]}`)))
+		assert.Equal(t, http.StatusNotFound, w.Code, "run 1's id for %s", ref.Path)
+	}
+}
+
+// The page keys a tab's workspace on host and path: two --remote sessions on
+// different hosts can serve the same path on one address.
+func TestTabList_CarriesHost(t *testing.T) {
+	tm := NewTabManager(nil, nil)
+	tm.Host = "u@h"
+	r := testutil.NewMockRunner(t)
+	allowTabEnrichment(r)
+	tm.AddTab(NewServer(r, ""), "/r")
+	w := httptest.NewRecorder()
+	tm.Mux.ServeHTTP(w, httptest.NewRequest("GET", "/tabs", nil))
+	var tabs []Tab
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &tabs))
+	require.Len(t, tabs, 1)
+	assert.Equal(t, "u@h", tabs[0].Host)
+}
+
+// The launch tab is "0" in every run, so ids alone can't stop a page left open
+// over a restart from reaching another workspace: relaunched from another
+// workspace of the same repo (-R defaults to the current directory), tab 0 is that
+// workspace. The page sends back the run token of the tab list it holds, and a
+// request from an earlier run is refused before it reaches any tab.
+func TestTabs_RefuseStaleRun(t *testing.T) {
+	withConfigDir(t)
+	// A runner that fails the test on any command: nothing may reach a workspace.
+	newTab := func(string) *Server { return NewServer(testutil.NewMockRunner(t), "") }
+	resolve := func(p string) (string, error) { return p, nil }
+	launch := func(path string) *TabManager {
+		tm := NewTabManager(newTab, resolve)
+		tm.AddTab(newTab(""), path)
+		return tm
+	}
+	serve := func(tm *TabManager, req *http.Request, run string) *httptest.ResponseRecorder {
+		if run != "" {
+			req.Header.Set(RunHeader, run)
+		}
+		w := httptest.NewRecorder()
+		tm.Mux.ServeHTTP(w, req)
+		return w
+	}
+	refused := func(t *testing.T, w *httptest.ResponseRecorder) {
+		t.Helper()
+		assert.Equal(t, http.StatusConflict, w.Code)
+		assert.JSONEq(t, `{"error":"lightjj restarted, so this didn't run: try again","code":"`+ErrCodeServerRestarted+`"}`, w.Body.String())
+	}
+
+	run1 := launch("/ws-a")
+	list := serve(run1, httptest.NewRequest("GET", "/tabs", nil), "")
+	require.Equal(t, http.StatusOK, list.Code)
+	token := list.Header().Get(RunHeader)
+	require.Equal(t, run1.Run(), token)
+	run1.Shutdown()
+
+	run2 := launch("/ws-b")
+	require.NotEqual(t, token, run2.Run())
+	refused(t, serve(run2, jsonPost("/tab/0/api/new", []byte(`{"revisions":["@"]}`)), token))
+	refused(t, serve(run2, httptest.NewRequest("GET", "/tab/0/api/log", nil), token))
+	refused(t, serve(run2, jsonPost("/tabs", []byte(`{"path":"/ws-c"}`)), token))
+	refused(t, serve(run2, httptest.NewRequest("DELETE", "/tabs/0", nil), token))
+	assert.Nil(t, run2.FindByPath("/ws-c"))
+
+	// The tab list is how the page catches up: served whatever token it carries,
+	// with this run's.
+	list = serve(run2, httptest.NewRequest("GET", "/tabs", nil), token)
+	require.Equal(t, http.StatusOK, list.Code)
+	assert.Equal(t, run2.Run(), list.Header().Get(RunHeader))
+
+	// This run's token, or none (the agent CLI, curl), reaches the tabs as before.
+	for _, run := range []string{run2.Run(), ""} {
+		assert.Equal(t, http.StatusNotFound, serve(run2, httptest.NewRequest("GET", "/tab/99/api/log", nil), run).Code)
+		assert.Equal(t, http.StatusBadRequest, serve(run2, httptest.NewRequest("DELETE", "/tabs/0", nil), run).Code)
+	}
 }

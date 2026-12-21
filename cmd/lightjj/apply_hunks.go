@@ -185,10 +185,21 @@ func copyPreserve(src, dst string) error {
 		return err
 	}
 	// O_TRUNC: if dst exists (M+none — file present in both trees), truncate
-	// keeps its mode; if not (D+none — restoring), O_CREATE uses fi.Mode().
+	// keeps its mode, so it's set to $left's below; if not (D+none —
+	// restoring), O_CREATE uses fi.Mode().
+	_, statErr := os.Lstat(dst)
 	df, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, fi.Mode())
 	if err != nil {
 		return err
+	}
+	// Reverting restores $left's mode too: the commit may have changed the
+	// executable bit, and a file put back in $left's state must not carry that
+	// change into the selected half (jj reads the bit back from $right).
+	if statErr == nil {
+		if err := df.Chmod(fi.Mode().Perm()); err != nil {
+			df.Close()
+			return err
+		}
 	}
 	if _, err := io.Copy(df, sf); err != nil {
 		df.Close()

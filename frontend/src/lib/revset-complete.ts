@@ -8,7 +8,7 @@
 // and mutable() included — come from the repo's config. jj still validates what
 // is submitted, so a function newer than the user's jj only costs an error.
 
-import { revsetQuote } from './remote-visibility'
+import { bookmarkRevset, remoteBookmarkRevset, revsetQuote } from './remote-visibility'
 
 export type ArgKind = 'expr' | 'string' | 'bookmark' | 'tag' | 'remote' | 'date' | 'text'
 
@@ -241,10 +241,15 @@ export function completeRevset(text: string, caret: number, src: RevsetSources, 
       else add('alias', a.name, doc)
     }
     for (const f of REVSET_FUNCTIONS) if (!aliasNames.has(f.name)) addFunction('function', f.name, f.sig, f.doc)
+    // A bookmark that shares its name with a tag goes in by function: jj
+    // resolves the symbol to the tag first (remote-visibility.ts).
+    const tagNames = new Set(src.tags)
     for (const b of src.bookmarks) {
       const name = symbol(b.name, symbolAliases)
-      if (b.local) add('bookmark', b.name, '', name)
-      for (const r of b.remotes) add('remote', `${b.name}@${r}`, '', `${name}@${symbol(r, symbolAliases)}`)
+      const shadowed = tagNames.has(b.name)
+      if (b.local) add('bookmark', b.name, '', shadowed ? bookmarkRevset(b.name) : name)
+      for (const r of b.remotes) add('remote', `${b.name}@${r}`, '',
+        shadowed ? remoteBookmarkRevset(b.name, r) : `${name}@${symbol(r, symbolAliases)}`)
     }
     for (const t of src.tags) add('tag', t, '', symbol(t, symbolAliases))
     for (const w of src.workspaces) add('workspace', `${w}@`, 'working copy', `${symbol(w, symbolAliases)}@`)

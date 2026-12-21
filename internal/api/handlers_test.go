@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -559,19 +560,6 @@ func TestHandleSquash_InvalidDescriptionMode(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 }
 
-func TestHandleUndo(t *testing.T) {
-	runner := testutil.NewMockRunner(t)
-	runner.Expect(jj.Undo()).SetOutput([]byte(""))
-	defer runner.Verify()
-
-	srv := newTestServer(runner)
-	req := jsonPost("/api/undo", []byte("{}"))
-	w := httptest.NewRecorder()
-	srv.Mux.ServeHTTP(w, req)
-
-	assert.Equal(t, http.StatusOK, w.Code)
-}
-
 func TestHandleSnapshot(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
 	runner.Expect(jj.DebugSnapshot()).SetOutput([]byte(""))
@@ -984,6 +972,7 @@ func (c *ctxRecorder) RunForMutation(ctx context.Context, args []string, stdin s
 // jj mid-checkout, so mutations must not inherit that cancellation.
 func TestMutation_SurvivesClientDisconnect(t *testing.T) {
 	runner := &ctxRecorder{MockRunner: testutil.NewMockRunner(t)}
+	expectUndoChecks(runner.MockRunner)
 	runner.Expect(jj.Undo()).SetOutput([]byte(""))
 	defer runner.Verify()
 	srv := newTestServer(runner.MockRunner)
@@ -1837,7 +1826,8 @@ func TestHandleRebase_InvalidModes(t *testing.T) {
 
 func TestHandleBookmarkTrack(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
-	runner.Expect(jj.HiddenAmong([]string{`"feature"@"origin"`}, true)).SetOutput(nil)
+	// No remote bookmark yet: jj tracks it as "not created yet", so it still goes.
+	runner.Expect(jj.RemoteBookmarkTargets("feature", "origin", true)).SetOutput(nil)
 	runner.Expect(jj.BookmarkTrack("feature", "origin")).SetOutput([]byte(""))
 	defer runner.Verify()
 
@@ -1863,7 +1853,7 @@ func TestHandleBookmarkTrack_NoRemote(t *testing.T) {
 
 func TestHandleBookmarkSetToRemote(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
-	runner.Expect(jj.HiddenAmong([]string{`"master"@"origin"`}, true)).SetOutput(nil)
+	runner.Expect(jj.RemoteBookmarkTargets("master", "origin", true)).SetOutput([]byte(`{"commit_id":"0123456789ab","change_id":"kxyzwvutsrqp","hidden":false}` + "\n"))
 	runner.Expect(jj.BookmarkSetToRemote("master", "origin")).SetOutput([]byte("Moved bookmark master from div +abc... to +def..."))
 	defer runner.Verify()
 
@@ -1874,6 +1864,69 @@ func TestHandleBookmarkSetToRemote(t *testing.T) {
 	srv.Mux.ServeHTTP(w, req)
 
 	assert.Equal(t, http.StatusOK, w.Code)
+}
+
+// Set-to-remote with no such remote bookmark (a fetch deleted it since the log
+// was loaded) is a 404 that names it, not jj's "Revision … doesn't exist" as
+// a 500; the command doesn't run.
+func TestHandleBookmarkSetToRemote_Missing(t *testing.T) {
+	runner := testutil.NewMockRunner(t)
+	runner.Allow(jj.CurrentOpId()).SetOutput([]byte("abc123"))
+	runner.Expect(jj.RemoteBookmarkTargets("gone", "origin", true)).SetOutput(nil)
+	defer runner.Verify()
+	srv := newTestServer(runner)
+	body, _ := json.Marshal(bookmarkRemoteRequest{Name: "gone", Remote: "origin"})
+	w := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(w, jsonPost("/api/bookmark/set-to-remote", body))
+	assert.Equal(t, http.StatusNotFound, w.Code)
+	var resp map[string]string
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, "there is no remote bookmark gone@origin (fetch to see what origin has now)", resp["error"])
+}
+
+// A conflicted remote bookmark has several targets. Track refuses one hidden
+// among them, naming the remote bookmark; set-to-remote, which needs one
+// target (jj fails "resolved to more than one revision", a 500), refuses the
+// conflicted bookmark itself first.
+func TestHandleBookmarkRemoteTarget_HiddenAmongTargets(t *testing.T) {
+	for _, tc := range []struct{ path, code, msg string }{
+		{"/api/bookmark/track", codeHiddenRevision, "b@up is at fedcba987654, a hidden commit (rewritten or abandoned), and jj would bring it back"},
+		{"/api/bookmark/set-to-remote", codeNotOneRevision, "b@up is conflicted: it points to 2 commits, and the bookmark can be set to one only (a fetch from up usually settles it)"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			runner := testutil.NewMockRunner(t)
+			runner.Allow(jj.CurrentOpId()).SetOutput([]byte("abc123"))
+			runner.Expect(jj.RemoteBookmarkTargets("b", "up", true)).SetOutput([]byte(
+				`{"commit_id":"0123456789ab","change_id":"kxyzwvutsrqp","hidden":false}` + "\n" +
+					`{"commit_id":"fedcba987654","change_id":"kmnopqrstuvw","hidden":true}` + "\n"))
+			defer runner.Verify()
+			srv := newTestServer(runner)
+			body, _ := json.Marshal(bookmarkRemoteRequest{Name: "b", Remote: "up"})
+			w := httptest.NewRecorder()
+			srv.Mux.ServeHTTP(w, jsonPost(tc.path, body))
+			require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+			var resp map[string]string
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+			assert.Equal(t, tc.code, resp["code"])
+			assert.Equal(t, tc.msg, resp["error"])
+		})
+	}
+}
+
+// Track of a conflicted remote bookmark whose targets are all visible goes
+// ahead: jj tracks it, and the local bookmark takes on the conflict.
+func TestHandleBookmarkTrack_Conflicted(t *testing.T) {
+	runner := testutil.NewMockRunner(t)
+	runner.Expect(jj.RemoteBookmarkTargets("b", "up", true)).SetOutput([]byte(
+		`{"commit_id":"0123456789ab","change_id":"kxyzwvutsrqp","hidden":false}` + "\n" +
+			`{"commit_id":"fedcba987654","change_id":"kmnopqrstuvw","hidden":false}` + "\n"))
+	runner.Expect(jj.BookmarkTrack("b", "up")).SetOutput([]byte(""))
+	defer runner.Verify()
+	srv := newTestServer(runner)
+	body, _ := json.Marshal(bookmarkRemoteRequest{Name: "b", Remote: "up"})
+	w := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(w, jsonPost("/api/bookmark/track", body))
+	assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
 }
 
 func TestHandleBookmarkSetToRemote_NoRemote(t *testing.T) {
@@ -2056,7 +2109,7 @@ func TestRunMutation_NotOneRevision(t *testing.T) {
 		var m map[string]string
 		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &m))
 		assert.Equal(t, codeNotOneRevision, m["code"], msg)
-		assert.Contains(t, m["error"], "divergent, or gone", msg)
+		assert.Contains(t, m["error"], "divergent or gone, or a conflicted bookmark", msg)
 	}
 }
 
@@ -3427,6 +3480,35 @@ func TestValidateFlags_EqualsFormat(t *testing.T) {
 	assert.Contains(t, err.Error(), "flag not allowed: --force=true")
 }
 
+// The push whitelist and GitPush's pinning agree. Every spelling of a jj git
+// push flag whose value is a revision (jj 0.40 through 0.48: --change/-c, and
+// --revision with its alias --revisions and its short -r) has its value pinned
+// by GitPush, whether allowedGitPushFlags admits it today or not, so admitting
+// one later can't send a bare id that a tag or bookmark of that name would
+// stand in for. And every flag the whitelist admits is either pinned that way
+// or listed below as naming no revision, so admitting a new flag means
+// deciding which; --named NAME=REVISION, which GitPush doesn't pin, is neither.
+func TestAllowedGitPushFlags_RevisionsPinned(t *testing.T) {
+	const id = "kxyzwvutsrqp"
+	pinned := jj.PinRevision(id)
+	pins := func(flag string) bool {
+		return slices.Equal(jj.CommandArgs{"git", "push", flag, pinned}, jj.GitPush(flag, id)) &&
+			slices.Equal(jj.CommandArgs{"git", "push", flag + "=" + pinned}, jj.GitPush(flag+"="+id))
+	}
+	for _, flag := range []string{"--change", "-c", "--revision", "--revisions", "-r"} {
+		assert.True(t, pins(flag), "GitPush doesn't pin %s's value", flag)
+	}
+	namesNoRevision := map[string]bool{
+		"--bookmark": true, "--all": true, "--deleted": true, "--remote": true,
+		"--dry-run": true, "--tracked": true, "--option": true, "-o": true,
+	}
+	for flag := range allowedGitPushFlags {
+		assert.True(t, namesNoRevision[flag] || pins(flag),
+			"%s is admitted for git push: if its value is a revision, make GitPush pin it (gitPushRevisionFlags); otherwise list it here", flag)
+	}
+	assert.False(t, pins("--named"))
+}
+
 func TestGithubRepoFromURL(t *testing.T) {
 	tests := []struct {
 		url  string
@@ -3768,11 +3850,6 @@ func TestHandleRemotes_RunnerError(t *testing.T) {
 	runnerErrorTest(t, "GET", "/api/remotes", jj.GitRemoteList(), "remote list failed", nil)
 }
 
-func TestHandleUndo_RunnerError(t *testing.T) {
-	body, _ := json.Marshal(struct{}{})
-	runnerErrorTest(t, "POST", "/api/undo", jj.Undo(), "undo failed", body)
-}
-
 func TestHandleOpLog_RunnerError(t *testing.T) {
 	runnerErrorTest(t, "GET", "/api/oplog", jj.OpLog(50), "oplog failed", nil)
 }
@@ -3808,7 +3885,7 @@ func TestHandleBookmarkForget_RunnerError(t *testing.T) {
 
 func TestHandleBookmarkTrack_RunnerError(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
-	runner.Expect(jj.HiddenAmong([]string{`"main"@"origin"`}, true)).SetOutput(nil)
+	runner.Expect(jj.RemoteBookmarkTargets("main", "origin", true)).SetOutput(nil)
 	runner.Expect(jj.BookmarkTrack("main", "origin")).SetError(errors.New("track failed"))
 	defer runner.Verify()
 	srv := newTestServer(runner)

@@ -51,6 +51,11 @@ type Server struct {
 	wsName   string
 	wsNameMu sync.Mutex
 
+	// savedOps are the operations this tab's own file saves recorded
+	// (handleFileWrite), newest last: snapshots that undo may undo (undo.go).
+	savedOps   []string
+	savedOpsMu sync.Mutex
+
 	// Watcher provides SSE auto-refresh. Nil only on --no-watch or constructor
 	// failure. Set by main.go after NewServer; routes() tolerates nil.
 	Watcher *Watcher
@@ -169,21 +174,7 @@ func (s *Server) resolveWsNameAsync() {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		workspaces, pathMap, err := s.workspacePathMap(ctx)
-		if err != nil {
-			return
-		}
-		var candidates []string
-		for _, ws := range workspaces {
-			if ws.Current {
-				candidates = append(candidates, ws.Name)
-			}
-		}
-		ourRoot := s.RepoDir
-		if ourRoot == "" {
-			ourRoot = s.RepoPath
-		}
-		name := pickCurrentWorkspace(candidates, pathMap, ourRoot)
+		name := s.resolveWsName(ctx)
 		if name == "" {
 			return
 		}
@@ -195,6 +186,27 @@ func (s *Server) resolveWsNameAsync() {
 			s.onWsName()
 		}
 	}()
+}
+
+// resolveWsName asks jj which workspace this Server is: "" when jj fails or
+// the answer is ambiguous (pickCurrentWorkspace). Undo calls it directly, so
+// a rename since the cached name was resolved can't fool its check.
+func (s *Server) resolveWsName(ctx context.Context) string {
+	workspaces, pathMap, err := s.workspacePathMap(ctx)
+	if err != nil {
+		return ""
+	}
+	var candidates []string
+	for _, ws := range workspaces {
+		if ws.Current {
+			candidates = append(candidates, ws.Name)
+		}
+	}
+	ourRoot := s.RepoDir
+	if ourRoot == "" {
+		ourRoot = s.RepoPath
+	}
+	return pickCurrentWorkspace(candidates, pathMap, ourRoot)
 }
 
 func NewServer(r runner.CommandRunner, repoDir string) *Server {
@@ -263,7 +275,7 @@ func (s *Server) routes() {
 	reg("POST /api/split-hunks", s.handleSplitHunks) // tempfile setup, local-only
 	reg("POST /api/resolve", mutation(s, resolveRequest.validate, resolveRequest.build))
 	reg("POST /api/merge-resolve", s.handleMergeResolve) // tempfile setup, local-only
-	reg("POST /api/undo", mutation(s, nil, undoRequest.build))
+	reg("POST /api/undo", s.handleUndo)                  // refuses another workspace's operation or a snapshot (undo.go)
 	reg("POST /api/op/undo", s.opMutation(jj.OpRevert))
 	reg("POST /api/op/restore", s.opMutation(jj.OpRestore))
 	reg("POST /api/restore-from", mutation(s, restoreFromRequest.validate, restoreFromRequest.build))
@@ -286,9 +298,9 @@ func (s *Server) routes() {
 	}))
 	reg("POST /api/bookmark/advance", s.bookmarkRevMutation(jj.BookmarkAdvance))
 	reg("POST /api/bookmark/forget", s.bookmarkMutation(jj.BookmarkForget))
-	reg("POST /api/bookmark/track", s.bookmarkRemoteTargetMutation(jj.BookmarkTrack))
+	reg("POST /api/bookmark/track", s.bookmarkRemoteTargetMutation(jj.BookmarkTrack, false))
 	reg("POST /api/bookmark/untrack", s.bookmarkRemoteMutation(jj.BookmarkUntrack))
-	reg("POST /api/bookmark/set-to-remote", s.bookmarkRemoteTargetMutation(jj.BookmarkSetToRemote))
+	reg("POST /api/bookmark/set-to-remote", s.bookmarkRemoteTargetMutation(jj.BookmarkSetToRemote, true))
 
 	reg("GET /api/aliases", s.handleAliases)
 	reg("GET /api/revset-symbols", s.handleRevsetSymbols)
@@ -513,7 +525,23 @@ func (s *Server) runMutation(w http.ResponseWriter, r *http.Request, args []stri
 // on revs: none of them may name a hidden commit (checkHidden, after the
 // expect). The mutation() factory calls it with a request's operands().
 func (s *Server) runMutationOn(w http.ResponseWriter, r *http.Request, args []string, revs []string) bool {
-	return s.runMutationReporting(w, r, args, "", revs, nil)
+	return s.runMutationReporting(w, r, args, "", s.hiddenOperands(revs), nil)
+}
+
+// precondition checks a mutation against the repository before it runs: after
+// checkExpect (expected is what it proved visible), under the snapshot pause, in
+// the mutation's detached context. On failure it has written the response.
+type precondition func(ctx context.Context, w http.ResponseWriter, expected []jj.Expectation) bool
+
+// hiddenOperands is the precondition of a command that acts on, builds on or
+// lands on revs (checkHidden); nil when there are none.
+func (s *Server) hiddenOperands(revs []string) precondition {
+	if len(revs) == 0 {
+		return nil
+	}
+	return func(ctx context.Context, w http.ResponseWriter, expected []jj.Expectation) bool {
+		return s.checkHidden(ctx, w, revs, expected)
+	}
 }
 
 // runMutationWithInput is runMutationOn for commands that need stdin (describe).
@@ -525,13 +553,14 @@ func (s *Server) runMutationOn(w http.ResponseWriter, r *http.Request, args []st
 // containing a "Warning:" line is returned as "warnings"; otherwise it's merged
 // into "output" so the MessageBar shows success but details are still expandable.
 func (s *Server) runMutationWithInput(w http.ResponseWriter, r *http.Request, args []string, stdin string, revs []string) bool {
-	return s.runMutationReporting(w, r, args, stdin, revs, nil)
+	return s.runMutationReporting(w, r, args, stdin, s.hiddenOperands(revs), nil)
 }
 
 // runMutationReporting is runMutationWithInput whose success response also
 // carries what report returns (merge-resolve's commit_id). report runs after the
-// command, in its context, before the op-id refresh. revs: runMutationOn.
-func (s *Server) runMutationReporting(w http.ResponseWriter, r *http.Request, args []string, stdin string, revs []string, report func(context.Context) map[string]string) bool {
+// command, in its context, before the op-id refresh. check, when not nil, runs
+// before the command (hiddenOperands for runMutationOn's revs).
+func (s *Server) runMutationReporting(w http.ResponseWriter, r *http.Request, args []string, stdin string, check precondition, report func(context.Context) map[string]string) bool {
 	resume := s.pauseSnapshot()
 	defer resume()
 	ctx, cancel := mutationContext(r)
@@ -540,13 +569,14 @@ func (s *Server) runMutationReporting(w http.ResponseWriter, r *http.Request, ar
 	if !ok {
 		return false
 	}
-	if len(revs) > 0 && !s.checkHidden(ctx, w, revs, expected) {
+	if check != nil && !check(ctx, w, expected) {
 		return false
 	}
 	stdout, stderr, err := s.Runner.RunForMutation(ctx, args, stdin)
 	if err != nil {
 		// A pinned id (jj.PinRevision) that doesn't name exactly one revision:
-		// a change that is divergent, or gone. Its own code, not
+		// a change that is divergent, or gone; or a bookmark the `/` picker
+		// sends as exactly(bookmarks(…), 1) that is conflicted. Its own code, not
 		// revision_changed: the id may be one the client read (a change id a
 		// Keep names after its own earlier step rewrote it, made divergent
 		// outside since), or one a person typed (a rebase or squash
@@ -554,7 +584,7 @@ func (s *Server) runMutationReporting(w http.ResponseWriter, r *http.Request, ar
 		// decides (the Keep treats it as a change outside, divergence-actions.ts).
 		if jj.NotOneRevision(err.Error()) {
 			s.refreshOpId()
-			s.writeConflict(w, codeNotOneRevision, "an id it names doesn't name exactly one revision: that change is divergent, or gone")
+			s.writeConflict(w, codeNotOneRevision, "a revision it names isn't exactly one commit: a change that is divergent or gone, or a conflicted bookmark")
 			return false
 		}
 		s.writeError(w, http.StatusInternalServerError, err.Error())

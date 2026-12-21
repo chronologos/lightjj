@@ -50,6 +50,7 @@ func TestBuilders_AcceptedByInstalledJJ(t *testing.T) {
 		"OpRevert":               {OpRevert(op)},
 		"OpRestore":              {OpRestore(op)},
 		"OpShow":                 {OpShow(op)},
+		"OpAt":                   {OpAt(""), OpAt(op)},
 		"RestoreFromTo":          {RestoreFromTo("@", "@"), RestoreFromTo(cmt, chg)},
 		"BookmarkSet":            {BookmarkSet("@", "b"), BookmarkSet(chg, "b")},
 		"BookmarkSetToRemote":    {BookmarkSetToRemote("b", "origin")},
@@ -106,6 +107,7 @@ func TestBuilders_AcceptedByInstalledJJ(t *testing.T) {
 		"Lineage":                {Lineage("@"), Lineage(cmt)},
 		"ExpectedIdentities":     {ExpectedIdentities([]Expectation{{"@", cmt}, {chg, cmt}, {cmt, cmt}})},
 		"HiddenAmong":            {HiddenAmong([]string{"@", cmt, chg}, true), HiddenAmong([]string{"@-"}, false)},
+		"RemoteBookmarkTargets":  {RemoteBookmarkTargets("b", "origin", true), RemoteBookmarkTargets(`we"ird|x`, "a@b", false)},
 	}
 
 	for _, name := range builderNames(t) {

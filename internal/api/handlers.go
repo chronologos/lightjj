@@ -1015,14 +1015,6 @@ func (s *Server) composeSquashMessage(ctx context.Context, mode, destination str
 	return strings.Join(parts, "\n\n"), nil
 }
 
-// undoRequest has no fields — POST /api/undo takes an empty JSON body. The
-// struct exists so mutation() still enforces a valid JSON body + Content-Type.
-type undoRequest struct{}
-
-func (undoRequest) build() (jj.CommandArgs, error) {
-	return jj.Undo(), nil
-}
-
 // opIdRe validates op-ids: hex, at least 12 chars (jj's short form).
 // Embedded in a jj arg, so charset restriction blocks flag injection.
 var opIdRe = regexp.MustCompile(`^[a-f0-9]{12,64}$`)
@@ -1127,13 +1119,30 @@ func (s *Server) bookmarkRemoteMutation(build func(name, remote string) jj.Comma
 
 // bookmarkRemoteTargetMutation is bookmarkRemoteMutation for a command that
 // puts the local bookmark on the remote bookmark's target (track,
-// set-to-remote): that target is its operand, so checkHidden refuses it when
-// hidden — after a pushed commit is rewritten here, `name@remote` still names
-// the old version, and landing the bookmark on it brings it back as a
-// divergent copy of its change (jj 0.40, 0.48). Untrack moves nothing.
-func (s *Server) bookmarkRemoteTargetMutation(build func(name, remote string) jj.CommandArgs) http.HandlerFunc {
-	return mutation(s, bookmarkRemoteTargetRequest.validate,
-		func(req bookmarkRemoteTargetRequest) (jj.CommandArgs, error) { return build(req.Name, req.Remote), nil })
+// set-to-remote), which checkRemoteTarget looks at first: it refuses a hidden
+// one — after a pushed commit is rewritten here, `name@remote` still names the
+// old version, and landing the bookmark on it brings it back as a divergent
+// copy of its change (jj 0.40, 0.48) — and, with mustExist, a remote bookmark
+// that doesn't exist: set-to-remote has nothing to set to, while track of a
+// local bookmark not yet on the remote is jj's "not created yet" tracking.
+// Untrack moves nothing. Hand-rolled because that look is not checkHidden's:
+// its refusal names the remote bookmark, which an operand's can't.
+func (s *Server) bookmarkRemoteTargetMutation(build func(name, remote string) jj.CommandArgs, mustExist bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req bookmarkRemoteRequest
+		if err := decodeBody(w, r, &req); err != nil {
+			s.writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := req.validate(); err != nil {
+			s.writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.runMutationReporting(w, r, build(req.Name, req.Remote), "",
+			func(ctx context.Context, w http.ResponseWriter, expected []jj.Expectation) bool {
+				return s.checkRemoteTarget(ctx, w, req.Name, req.Remote, mustExist, expected)
+			}, nil)
+	}
 }
 
 type restoreFromRequest struct {
@@ -1561,14 +1570,6 @@ func (q bookmarkRemoteRequest) validate() error {
 	return nil
 }
 
-// bookmarkRemoteTargetRequest is a bookmarkRemoteRequest whose command lands
-// the local bookmark on the remote's target (bookmarkRemoteTargetMutation).
-type bookmarkRemoteTargetRequest struct{ bookmarkRemoteRequest }
-
-func (q bookmarkRemoteTargetRequest) operands() []string {
-	return []string{jj.RemoteBookmark(q.Name, q.Remote)}
-}
-
 type gitFlagsRequest struct {
 	Flags []string `json:"flags,omitempty"`
 }
@@ -1821,7 +1822,7 @@ func (s *Server) handleMergeResolve(w http.ResponseWriter, r *http.Request) {
 	if req.BaseCommitId == "" {
 		revs = []string{req.Revision}
 	}
-	s.runMutationReporting(w, r, jj.ResolveApply(req.Revision, s.SelfBinary, resultPath, req.Path), "", revs, func(ctx context.Context) map[string]string {
+	s.runMutationReporting(w, r, jj.ResolveApply(req.Revision, s.SelfBinary, resultPath, req.Path), "", s.hiddenOperands(revs), func(ctx context.Context) map[string]string {
 		// A hidden commit (the divergent commit id the resolve just rewrote) is
 		// no base: the client keeps the one it has.
 		out, err := s.Runner.Run(ctx, jj.SnapshotIdentity(req.Revision))
@@ -1972,9 +1973,15 @@ func (s *Server) handleFileWrite(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// The tab's own snapshot loop waits, so the snapshots on either side of
+	// the write are this save's and the op-id read after it names the save's
+	// operation (rememberSave).
+	resume := s.pauseSnapshot()
+	defer resume()
 	ctx, cancel := mutationContext(r)
 	defer cancel()
-	if !s.checkFileWrite(ctx, w, req, filepath.ToSlash(cleaned)) {
+	before, ok := s.checkFileWrite(ctx, w, req, filepath.ToSlash(cleaned))
+	if !ok {
 		return
 	}
 	if err := s.Runner.WriteFile(ctx, cleaned, []byte(req.Content)); err != nil {
@@ -1992,10 +1999,17 @@ func (s *Server) handleFileWrite(w http.ResponseWriter, r *http.Request) {
 	// Not trySnapshot: the returned commit_id must include this write.
 	// The commit this write produced = the base for the client's next one.
 	out, err := s.Runner.Run(ctx, jj.SnapshotIdentity("@"))
-	s.refreshOpId()
+	opId := s.refreshOpId()
 	if err == nil {
 		if id, ok := jj.ParseIdentity(string(out)); ok {
 			resp["commit_id"] = id.CommitId
+			// Only a save that changed @ made an operation of its own. An
+			// unchanged one (Save on a clean buffer) made none, and opId is
+			// whatever came before: an outside edit's snapshot, maybe, which
+			// undo must not take for the user's.
+			if before.CommitId != "" && id.CommitId != before.CommitId {
+				s.rememberSave(opId)
+			}
 		}
 	}
 	// Standard MutationResult envelope — see handleNavigate.

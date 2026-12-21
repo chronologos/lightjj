@@ -1,5 +1,5 @@
 // Tri-state comment visibility + per-thread overrides. Per-App-instance —
-// tabs are separate repos via {#key activeTabId} remount; a module singleton
+// tabs are separate repos via the per-tab {#key} remount; a module singleton
 // would make ⇧C in one tab flip another. hiddenAuthors lives in config.svelte.ts
 // (the single localStorage surface), not here.
 //
