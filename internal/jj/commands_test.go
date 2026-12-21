@@ -165,10 +165,10 @@ func TestBookmarkSet(t *testing.T) {
 
 func TestBookmarkSetToRemote(t *testing.T) {
 	for name, rev := range map[string]string{
-		"master":          `"master"@"origin"`,
-		"release/v1.21.1": `"release/v1.21.1"@"origin"`,
-		"x|y":             `"x|y"@"origin"`,
-		`a"b\c`:           `"a\"b\\c"@"origin"`,
+		"master":          `remote_bookmarks(exact:"master", exact:"origin")`,
+		"release/v1.21.1": `remote_bookmarks(exact:"release/v1.21.1", exact:"origin")`,
+		"x|y":             `remote_bookmarks(exact:"x|y", exact:"origin")`,
+		`a"b\c`:           `remote_bookmarks(exact:"a\"b\\c", exact:"origin")`,
 	} {
 		assert.Equal(t, []string{"bookmark", "set", "-r", rev, QuoteSymbol(name), "--allow-backwards"}, BookmarkSetToRemote(name, "origin"))
 	}

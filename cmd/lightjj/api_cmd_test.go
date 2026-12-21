@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/chronologos/lightjj/internal/api"
 	"github.com/chronologos/lightjj/testutil"
@@ -810,6 +811,90 @@ func TestRunAPISubcommandExitCodes(t *testing.T) {
 			assert.Equal(t, c.exit, got)
 		})
 	}
+
+	// A body cut off before its end is not the response its 2xx status
+	// promised: the old client ignored the copy's error and exited 0 with
+	// whatever arrived (a git fetch's first progress line, at its 30 s
+	// deadline).
+	t.Run("body cut off → exit 1", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "1000")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"line":"Fetching from Git remotes: origin"}` + "\n"))
+			w.(http.Flusher).Flush()
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err == nil {
+				conn.Close()
+			}
+		}))
+		defer srv.Close()
+		addr := strings.TrimPrefix(srv.URL, "http://")
+		assert.Equal(t, 1, runAPISubcommand([]string{"--addr", addr, "POST", "/api/git/fetch", "{}"}))
+	})
+
+	// A streamed body may take as long as its command runs; only the wait for
+	// headers is bounded.
+	t.Run("stream longer than the header timeout completes", func(t *testing.T) {
+		orig := apiHeaderTimeout
+		apiHeaderTimeout = 200 * time.Millisecond
+		t.Cleanup(func() { apiHeaderTimeout = orig })
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"line":"a"}` + "\n"))
+			w.(http.Flusher).Flush()
+			time.Sleep(600 * time.Millisecond)
+			_, _ = w.Write([]byte(`{"done":true}` + "\n"))
+		}))
+		defer srv.Close()
+		addr := strings.TrimPrefix(srv.URL, "http://")
+		assert.Equal(t, 0, runAPISubcommand([]string{"--addr", addr, "POST", "/api/git/fetch", "{}"}))
+	})
+
+	// streamMutation answers 200 before jj runs; a failure comes in the last
+	// frame. Exit as a plain mutation's 500 does.
+	streamCases := []struct {
+		name, body, contentType string
+		exit                    int
+	}{
+		{"stream failed → exit 5", `{"line":"Error: rejected"}` + "\n" + `{"done":true,"error":"Error: rejected","op_id":"ab"}` + "\n", "application/x-ndjson", 5},
+		{"stream failed, no trailing newline → exit 5", `{"done":true,"error":"x","op_id":"ab"}`, "application/x-ndjson", 5},
+		{"stream succeeded → exit 0", `{"line":"ok"}` + "\n" + `{"done":true,"output":"ok","op_id":"ab"}` + "\n", "application/x-ndjson", 0},
+		{"plain JSON with an error field → exit 0", `{"done":true,"error":"x"}`, "application/json", 0},
+		// On failure the done frame carries the command's whole output, so
+		// it can be far longer than any one {"line":…} frame.
+		{"stream failed with a 2 MiB error frame → exit 5", `{"line":"a"}` + "\n" + `{"done":true,"error":"` + strings.Repeat("x", 2<<20) + `","op_id":"ab"}` + "\n", "application/x-ndjson", 5},
+		{"stream succeeded with a 2 MiB output frame → exit 0", `{"done":true,"output":"` + strings.Repeat("x", 2<<20) + `","op_id":"ab"}` + "\n", "application/x-ndjson", 0},
+		// The server writes a done frame unless the client has gone: a stream
+		// that ends without one was cut short.
+		{"stream with no done frame → exit 1", `{"line":"Fetching"}` + "\n", "application/x-ndjson", 1},
+		{"empty stream → exit 1", "", "application/x-ndjson", 1},
+	}
+	for _, c := range streamCases {
+		t.Run(c.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", c.contentType)
+				_, _ = w.Write([]byte(c.body))
+			}))
+			defer srv.Close()
+			addr := strings.TrimPrefix(srv.URL, "http://")
+			assert.Equal(t, c.exit, runAPISubcommand([]string{"--addr", addr, "POST", "/api/git/fetch", "{}"}))
+		})
+	}
+
+	t.Run("no headers within the timeout → exit 1", func(t *testing.T) {
+		orig := apiHeaderTimeout
+		apiHeaderTimeout = 200 * time.Millisecond
+		t.Cleanup(func() { apiHeaderTimeout = orig })
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-release
+		}))
+		defer srv.Close()
+		defer close(release)
+		addr := strings.TrimPrefix(srv.URL, "http://")
+		assert.Equal(t, 1, runAPISubcommand([]string{"--addr", addr, "GET", "/api/x"}))
+	})
 
 	t.Run("connection refused → exit 1", func(t *testing.T) {
 		// Port 1 is below every OS's ephemeral range, so no test server

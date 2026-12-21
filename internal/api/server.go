@@ -575,7 +575,8 @@ func (s *Server) runMutationReporting(w http.ResponseWriter, r *http.Request, ar
 	stdout, stderr, err := s.Runner.RunForMutation(ctx, args, stdin)
 	if err != nil {
 		// A pinned id (jj.PinRevision) that doesn't name exactly one revision:
-		// a change that is divergent, or gone. Its own code, not
+		// a change that is divergent, or gone; or a bookmark the `/` picker
+		// sends as exactly(bookmarks(…), 1) that is conflicted. Its own code, not
 		// revision_changed: the id may be one the client read (a change id a
 		// Keep names after its own earlier step rewrote it, made divergent
 		// outside since), or one a person typed (a rebase or squash
@@ -583,7 +584,7 @@ func (s *Server) runMutationReporting(w http.ResponseWriter, r *http.Request, ar
 		// decides (the Keep treats it as a change outside, divergence-actions.ts).
 		if jj.NotOneRevision(err.Error()) {
 			s.refreshOpId()
-			s.writeConflict(w, codeNotOneRevision, "an id it names doesn't name exactly one revision: that change is divergent, or gone")
+			s.writeConflict(w, codeNotOneRevision, "a revision it names isn't exactly one commit: a change that is divergent or gone, or a conflicted bookmark")
 			return false
 		}
 		s.writeError(w, http.StatusInternalServerError, err.Error())

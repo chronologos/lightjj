@@ -303,7 +303,7 @@ func BookmarkSet(revision string, name string) CommandArgs {
 }
 
 // BookmarkSetToRemote snaps a (typically conflicted) local bookmark to its
-// remote-tracking ref `name@remote`. Always passes --allow-backwards because
+// remote-tracking ref name@remote (RemoteBookmark). Always passes --allow-backwards because
 // the whole point of this command is "override whatever local state is, match
 // remote": a conflicted bookmark has multiple targets that aren't in any
 // ancestry relation, and even non-conflicted overrides may move backwards.
@@ -313,16 +313,20 @@ func BookmarkSet(revision string, name string) CommandArgs {
 // "Warning: Moving bookmarks backwards or sideways" instead. jj plans to delete
 // the flag ("0.54+"); drop it when jj.MinVersion reaches 0.48 (BACKLOG.md).
 //
-// Name and remote are quoted separately: the @ between them must stay an operator,
-// and an unquoted name like `x|y` is a union of two other revisions.
+// jj fails it when the remote bookmark doesn't exist or is conflicted (more
+// than one target); checkRemoteTarget (internal/api) refuses both first.
 func BookmarkSetToRemote(name string, remote string) CommandArgs {
 	return []string{"bookmark", "set", "-r", RemoteBookmark(name, remote), QuoteSymbol(name), "--allow-backwards"}
 }
 
-// RemoteBookmark is the revision `name@remote` names: the remote bookmark's
-// target. Name and remote are quoted separately (BookmarkSetToRemote).
+// RemoteBookmark is the revset of the remote bookmark name@remote's targets:
+// none when there is no such remote bookmark, more than one when it is
+// conflicted, hidden ones included. Not the symbol `"name"@"remote"`: from jj
+// 0.48, which imports remote tags, that resolves a remote tag of the same name
+// before the bookmark (jj 0.40 has no remote tags). remote_bookmarks() selects
+// by bookmark and remote name only (jj 0.40–0.48), each an exact pattern.
 func RemoteBookmark(name, remote string) string {
-	return QuoteSymbol(name) + "@" + QuoteSymbol(remote)
+	return "remote_bookmarks(" + exactName(name) + ", " + exactName(remote) + ")"
 }
 
 func BookmarkMove(revision string, bookmark string, extraFlags ...string) CommandArgs {

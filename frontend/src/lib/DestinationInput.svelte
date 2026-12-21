@@ -2,14 +2,17 @@
   import type { Bookmark } from './api'
   import { fuzzyMatch } from './fuzzy'
   import BookmarkPicker from './BookmarkPicker.svelte'
-  import { revsetQuote } from './remote-visibility'
+  import { bookmarkRevset } from './remote-visibility'
 
   // Transient destination picker for inline rebase/squash modes — opened with
   // `/` when the j/k cursor can't reach the target (off-revset bookmark like
   // a freshly-synced upstream main). Input accepts a bookmark name OR a raw
   // change_id/revset; bookmarks get autocompleted, anything else passes
-  // straight through to jj (which validates the revset). A bookmark name is
-  // quoted: unquoted, `x|y` would be a revset of two other revisions.
+  // straight through to jj (which validates the revset). A picked bookmark goes
+  // by bookmarkRevset, never as its name: unquoted, `x|y` is a revset of two
+  // other revisions, and even quoted, a tag of that name stands in for it.
+  // exactly(…, 1) keeps a conflicted bookmark one destination (jj refuses it)
+  // rather than a merge of its targets. The name comes along as the label.
   //
   // Deliberately NOT BookmarkInput: that component's semantics are inverted
   // ("move bookmark X to HERE" — cursor is the data, input is the name).
@@ -20,7 +23,8 @@
     open: boolean
     /** Rendered as "Rebase <verb>" / "Squash <verb>" — e.g. "onto", "into", "after". */
     verb: string
-    onsubmit: (dest: string) => void
+    /** label: the picked bookmark's name, for messages; absent for typed text. */
+    onsubmit: (dest: string, label?: string) => void
   }
 
   let { open = $bindable(false), verb, onsubmit }: Props = $props()
@@ -46,7 +50,7 @@
   hint="Enter to {verb.split(' ')[0].toLowerCase()} · Esc to cancel · ↑↓ select"
   {rank}
   closeOnPick
-  onpick={(name, isBookmark) => onsubmit(isBookmark ? revsetQuote(name) : name)}
+  onpick={(name, isBookmark) => isBookmark ? onsubmit(`exactly(${bookmarkRevset(name)}, 1)`, name) : onsubmit(name)}
 >
   {#snippet row(bm: Bookmark)}
     {bm.name}

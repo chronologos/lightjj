@@ -13,9 +13,29 @@ export function revsetQuote(s: string): string {
   return `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
 }
 
+// A bookmark goes into a revset by name through these, never as the symbol
+// `"name"` or `"name"@"remote"`: jj resolves a symbol tag first, so a tag of
+// the same name stands in for the bookmark — a local tag for `"name"` (jj
+// 0.40–0.48; a fetch brings one), a remote tag for `"name"@"remote"` (from
+// jj 0.48, which imports remote tags). Each is empty when there is no such
+// bookmark and has more than one commit when it is conflicted; wrap one in
+// exactly(…, 1) where a single revision is needed.
+
+/** Local bookmark `name`'s target(s). */
+export function bookmarkRevset(name: string): string {
+  return `bookmarks(exact:${revsetQuote(name)})`
+}
+
+/** Remote bookmark `name@remote`'s target(s), hidden ones included. Mirrors
+ *  jj.RemoteBookmark (commands.go). */
+export function remoteBookmarkRevset(name: string, remote: string): string {
+  return `remote_bookmarks(exact:${revsetQuote(name)}, exact:${revsetQuote(remote)})`
+}
+
 // Builds a revset that shows commits reachable from the visible remote bookmarks.
-// Uses remote_bookmarks(remote="X") — the named `remote=` arg selects by remote name,
-// not bookmark name pattern. Returns '' if no remotes are visible.
+// Uses remote_bookmarks(remote=exact:"X") — the named `remote=` arg selects by
+// remote name, not bookmark name pattern; exact: because the pattern is a glob
+// by default. Returns '' if no remotes are visible.
 //
 // Returns null if a hidden-list is set but bookmarks is empty — per-bookmark
 // enumeration needs the bookmark list to know what's NOT hidden. Without it,
@@ -23,24 +43,20 @@ export function revsetQuote(s: string): string {
 // The caller's sync effect skips null so bookmarks-loading doesn't look like a
 // user toggle.
 //
-// Per-bookmark enumeration uses `"name"@remote`, NOT `"name@remote"` — quoting
-// the whole string makes jj look up a SYMBOL literally named `name@remote`
-// (which doesn't exist). The `@` must stay unquoted to function as the
-// operator. Remote is also quoted independently to survive special chars.
+// Per-bookmark enumeration uses remoteBookmarkRevset, not a symbol (see there).
 export function buildVisibilityRevset(vis: RemoteVisibility, bookmarks: Bookmark[]): string | null {
   const parts: string[] = []
   for (const [remote, entry] of Object.entries(vis)) {
     if (!entry.visible) continue
-    const qRemote = revsetQuote(remote)
     if (!entry.hidden?.length) {
-      parts.push(`remote_bookmarks(remote=${qRemote})`)
+      parts.push(`remote_bookmarks(remote=exact:${revsetQuote(remote)})`)
     } else {
       if (bookmarks.length === 0) return null
       const hidden = new Set(entry.hidden)
       const visible = bookmarks
         .flatMap(bm => (bm.remotes ?? [])
           .filter(r => r.remote === remote && !hidden.has(bm.name))
-          .map(() => `${revsetQuote(bm.name)}@${qRemote}`)
+          .map(() => remoteBookmarkRevset(bm.name, remote))
         )
       if (visible.length > 0) parts.push(visible.join(' | '))
     }
