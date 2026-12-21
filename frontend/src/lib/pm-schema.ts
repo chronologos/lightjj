@@ -387,14 +387,16 @@ function blockNodes(tokens: Token[]): Node[] {
 // which may hold colons, a comment, a list item, an indented or blank line, a
 // flow collection's closing bracket), the first that isn't blank or a comment a
 // key (front matter is a mapping), and no fence may open before the closing
-// `---`, where the match would end inside a code block. Valid YAML of another
-// shape (a quoted string's continuation at the start of a line) reads as
-// markdown.
+// `---`, where the match would end inside a code block. A block scalar's lines
+// (`key: |`, then lines indented further) are its text, fences included. Valid
+// YAML of another shape (a quoted string's continuation at the start of a
+// line) reads as markdown.
 const TOML_FRONT_MATTER = /^\uFEFF?\+\+\+[ \t]*\n(?![ \t]*\n)(?:[\s\S]*?\n)?\+\+\+[ \t]*(?:\n|$)/
 const YAML_FRONT_MATTER = /^\uFEFF?---[ \t]*\n(?![ \t]*\n)([\s\S]*?\n)?(?:---|\.\.\.)[ \t]*(?:\n|$)/
 const YAML_LINE = /^(?:[ \t]*$|[ \t]|#|-(?:[ \t]|$)|[\]}]|[^\s#].*?:(?:[ \t]|$))/
 const YAML_KEY = /^[ \t]*[^\s#-].*?:(?:[ \t]|$)/
 const FENCE_LINE = /^ {0,3}(?:`{3,}|~{3,})/
+const BLOCK_SCALAR = /(?::|^[ \t]*-)[ \t]+[|>][-+0-9]*[ \t]*(?:#.*)?$/
 
 function frontMatter(src: string): string | null {
   const toml = TOML_FRONT_MATTER.exec(src)
@@ -404,7 +406,14 @@ function frontMatter(src: string): string | null {
   const lines = (m[1] ?? '').split('\n').slice(0, -1)
   const first = lines.find((l) => !/^[ \t]*(?:#|$)/.test(l))
   if (lines.length > 0 && !(first !== undefined && YAML_KEY.test(first))) return null
-  return lines.every((l) => YAML_LINE.test(l) && !FENCE_LINE.test(l)) ? m[0] : null
+  let scalar = -1 // the indent of the key whose block scalar the lines are in
+  for (const l of lines) {
+    const indent = /^[ \t]*/.exec(l)![0].length
+    if (scalar >= 0 && (indent > scalar || indent === l.length)) continue
+    scalar = BLOCK_SCALAR.test(l) ? indent : -1
+    if (!YAML_LINE.test(l) || FENCE_LINE.test(l)) return null
+  }
+  return m[0]
 }
 
 export function parseMarkdown(md: string): Node {
@@ -506,6 +515,23 @@ function escapeLineStart(line: string): string {
   return line
 }
 
+// Inline HTML that opens an HTML block at the start of a line, even one inside
+// a paragraph: CommonMark's kinds 1 to 6 (marked's list of block tags adds meta).
+const HTML_BLOCK_START = new RegExp(
+  '^<(?:(?:script|pre|style|textarea)(?:[\\s>]|$)|!--|\\?|![A-Za-z]|!\\[CDATA\\[|/?(?:' +
+    'address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|' +
+    'fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|' +
+    'menuitem|meta|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|' +
+    'tr|track|ul)(?:[\\s>]|/>|$))',
+  'i',
+)
+
+// The alt's `<` sees the `>` its own destination or title can hold.
+function imageMarkdown(a: Node['attrs']): string {
+  const dest = `(${fmtHref(a.src)}${fmtTitle(a.title)})`
+  return `![${escapeInline(a.alt ?? '', false, true, false, dest.includes('>'))}]${dest}`
+}
+
 function serializeInline(parent: Node, lineStarts = true): string {
   let out = ''
   let active: readonly Mark[] = []
@@ -529,37 +555,62 @@ function serializeInline(parent: Node, lineStarts = true): string {
     while (j < parent.childCount && m.isInSet(parent.child(j).marks)) j++
     return j - i
   }
-  // Whether text after the child at index i holds a `>`: without one, no `<`
-  // before it can open a tag, a comment or an autolink.
+  // Whether what is written after the child at index i's text holds a `>`
+  // (later text, an image, a link's destination or title, its own link's
+  // included): without one, no `<` before it can open a tag, a comment or an
+  // autolink.
+  const linkCloses = (c: Node) => c.marks.map((m) => (m.type.name === 'link' ? MARK_DELIM.link(m, false, '') : '')).join('')
   const gtAfter: boolean[] = []
   for (let i = parent.childCount - 1, seen = false; i >= 0; i--) {
-    gtAfter[i] = seen
-    seen ||= (parent.child(i).text ?? '').includes('>')
+    const c = parent.child(i)
+    const closes = linkCloses(c).includes('>')
+    gtAfter[i] = seen || closes
+    seen ||= closes || (c.type.name === 'image' ? imageMarkdown(c.attrs) : c.text ?? '').includes('>')
   }
+  // next's marks besides the first n active ones, each of which must match one
+  // of them: a mark can be there twice (`*_a_*` is an em in an em), and each
+  // copy is a delimiter of its own. null when one doesn't match.
+  const besides = (next: readonly Mark[], n: number): Mark[] | null => {
+    const left = [...next]
+    for (let i = 0; i < n; i++) {
+      const j = left.findIndex((m) => m.eq(active[i]))
+      if (j < 0) return null
+      left.splice(j, 1)
+    }
+    return left
+  }
+  // Code and inline HTML are written as they are: a mark opened inside them
+  // would be read as their text, or (HTML has no delimiter) nest inside it and
+  // be closed and reopened where it ends. So they open innermost.
+  const isVerbatim = (m: Mark) => m.type.name === 'code' || m.type.name === 'raw_html'
   // The active marks the next content keeps, outermost first, whatever their
   // order in the schema: a link stays open around an em or a code span in its
-  // text (closed and reopened, `[a *b*](u)` was three links). A code span
-  // holds no markup and no line break, so it closes before either.
+  // text (closed and reopened, `[a *b*](u)` was three links). Code and inline
+  // HTML hold no markup and a code span no line break, so they close before
+  // either.
   const kept = (next: readonly Mark[], lineBreak: boolean) => {
     let keep = 0
-    while (keep < active.length && active[keep].isInSet(next)) keep++
-    const code = active.findIndex((m) => m.type.name === 'code')
-    if (code < 0 || code >= keep) return keep
-    const opensMore = next.some((m) => !m.isInSet(active.slice(0, keep)))
-    return opensMore || lineBreak ? code : keep
+    while (keep < active.length && besides(next, keep + 1)) keep++
+    const v = active.findIndex(isVerbatim)
+    if (v < 0 || v >= keep) return keep
+    return besides(next, keep)!.length > 0 || lineBreak ? v : keep
   }
   parent.forEach((child, _offset, index) => {
     if (child.type.name === 'hard_break') {
-      const next = index + 1 < parent.childCount ? parent.child(index + 1).marks : []
-      close(kept(next, true))
+      const after = parent.maybeChild(index + 1)
+      const next = after?.marks ?? []
+      // Inline HTML next is written as it is: with a mark kept open across the
+      // break, the line could start with it, and `<!--` or `<div` there opens an
+      // HTML block. Reopened, the line starts with the mark's delimiter.
+      const opensBlock = next.some((m) => m.type.name === 'raw_html') && HTML_BLOCK_START.test(after?.text ?? '')
+      close(opensBlock ? 0 : kept(next, true))
       out += '\\\n'
       return
     }
     const marks = child.marks
     close(kept(marks, false))
-    const opening = marks
-      .filter((m) => !m.isInSet(active))
-      .map((m, order) => ({ m, order, r: m.type.name === 'code' ? -1 : reach(m, index) }))
+    const opening = besides(marks, active.length)!
+      .map((m, order) => ({ m, order, r: isVerbatim(m) ? -1 : reach(m, index) }))
       .sort((a, b) => b.r - a.r || a.order - b.order)
     for (const { m } of opening) {
       if (m.type.name === 'link') guardBang()
@@ -568,9 +619,8 @@ function serializeInline(parent: Node, lineStarts = true): string {
       active = [...active, m]
     }
     if (child.type.name === 'image') {
-      const a = child.attrs
       guardBang()
-      out += `![${escapeInline(a.alt ?? '', false, true, false)}](${fmtHref(a.src)}${fmtTitle(a.title)})`
+      out += imageMarkdown(child.attrs)
       return
     }
     const verbatim = marks.some((m) => m.type.name === 'code' || m.type.name === 'raw_html')

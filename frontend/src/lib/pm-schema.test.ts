@@ -256,6 +256,19 @@ describe('pm-schema: a save keeps what the document says', () => {
     ['a link holding a hard break', 'a [b\\\nc](u) d\n'],
     ['emphasis holding a hard break', '*a\\\nb*\n'],
     ['a < that opens nothing', 'a<b and List<T is open\n'],
+    ['bold opening between kbd tags', 'Press <kbd>Ctrl</kbd>**<kbd>C</kbd> now**\n'],
+    ['emphasis opening with a tag after a <br>', 'x<br>*<b>bold</b> text*\n'],
+    ['a link opening with an img tag after a <br>', 'Get it:<br>[<img src="i.png"> Download](u)\n'],
+    ['a link holding a b tag, in a sup tag', '<sup>[<b>1</b>](#fn)</sup>\n'],
+    ['strikethrough opening with an s tag', '<br>~~<s>x</s> y~~\n'],
+    ['bold opening with a comment after a hard break', '**Note**\\\n**<!-- todo --> fix**\n'],
+    ['bold opening with a div tag after a hard break', '**a**\\\n**<div> b**\n'],
+    ['a link holding a hard break, then a kbd tag', '[a\\\n<kbd>b</kbd>](u)\n'],
+    ['an escaped <!-- before a link whose title holds -->', 'a \\<!-- [y](u "-->")\n'],
+    ['an escaped tag before an image whose alt is >', 'a \\<b x=![>](u.png)\n'],
+    ['an escaped autolink-like < before an image whose alt is >', 'a \\<foo:a![>](u.png)\n'],
+    ['an image whose alt holds an escaped <!-- and whose title holds -->', '![a \\<!-- b](u.png "-->")\n'],
+    ['YAML front matter with a block scalar holding a fence', '---\ntitle: Install\ndescription: |\n  Run this:\n  ```sh\n  npm i\n  ```\n---\n\nBody\n'],
   ])('%s: byte for byte', (_, md) => {
     expect(rt(md)).toBe(md)
   })
@@ -323,6 +336,9 @@ describe('pm-schema: a save keeps what the document says', () => {
     ['an image alt with brackets', '![a [b] c](x.png)\n'],
     ['an ATX heading ending in a backslash', '### a\\\nb\n'],
     ['a setext heading ending in a backslash', 'a\\\n===\n'],
+    ['emphasis in emphasis, two delimiters', '*_Dune_ by Herbert*\n'],
+    ['emphasis in emphasis, underscores', '__a_ b_\n'],
+    ['emphasis in emphasis, one delimiter', '*a *b* c*\n'],
   ])('%s: reads back as the same document, and saving again changes nothing', (_, md) => {
     const once = rt(md)
     expect(json(once)).toBe(json(md))
