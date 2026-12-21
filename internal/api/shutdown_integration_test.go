@@ -1,0 +1,288 @@
+//go:build integration && unix
+
+package api
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// These tests run the lightjj binary, since what they test is the process
+// exiting: main's shutdown on a signal and on --auto-shutdown. Unix only
+// (signals).
+
+var lightjjBin struct {
+	once sync.Once
+	path string
+	err  error
+}
+
+// lightjjBinary builds cmd/lightjj once per test run.
+func lightjjBinary(t *testing.T) string {
+	t.Helper()
+	lightjjBin.once.Do(func() {
+		dir, err := os.MkdirTemp("", "lightjj-bin-")
+		if err != nil {
+			lightjjBin.err = err
+			return
+		}
+		lightjjBin.path = filepath.Join(dir, "lightjj")
+		out, err := exec.Command("go", "build", "-o", lightjjBin.path, "github.com/chronologos/lightjj/cmd/lightjj").CombinedOutput()
+		if err != nil {
+			lightjjBin.err = errors.New(err.Error() + ": " + string(out))
+		}
+	})
+	require.NoError(t, lightjjBin.err)
+	return lightjjBin.path
+}
+
+// lockedBuffer is a bytes.Buffer the process writes to while the test reads.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.String()
+}
+
+type lightjjProc struct {
+	url    string
+	cmd    *exec.Cmd
+	out    *lockedBuffer
+	exited chan struct{} // closed when the process has exited; then err is its Wait result
+	err    error
+}
+
+// startLightjj runs lightjj on repo with its own home, config, state and
+// session dirs, and waits for it to listen.
+func startLightjj(t *testing.T, repo string, args ...string) *lightjjProc {
+	t.Helper()
+	home := t.TempDir()
+	p := &lightjjProc{out: &lockedBuffer{}, exited: make(chan struct{})}
+	p.cmd = exec.Command(lightjjBinary(t), append([]string{"-R", repo, "--addr", "127.0.0.1:0", "--no-browser", "--snapshot-interval", "0"}, args...)...)
+	p.cmd.Env = append(os.Environ(), "HOME="+home, "XDG_CONFIG_HOME="+filepath.Join(home, "config"),
+		"XDG_STATE_HOME="+filepath.Join(home, "state"), "XDG_RUNTIME_DIR="+filepath.Join(home, "run"))
+	p.cmd.Stdout, p.cmd.Stderr = p.out, p.out
+	require.NoError(t, p.cmd.Start())
+	go func() { p.err = p.cmd.Wait(); close(p.exited) }()
+	t.Cleanup(func() {
+		_ = p.cmd.Process.Kill()
+		<-p.exited
+	})
+	listening := regexp.MustCompile(`listening on (http://\S+)`)
+	require.Eventually(t, func() bool {
+		m := listening.FindStringSubmatch(p.out.String())
+		if m != nil {
+			p.url = m[1]
+		}
+		return m != nil
+	}, 30*time.Second, 10*time.Millisecond, "lightjj never listened: %s", p.out.String())
+	return p
+}
+
+func (p *lightjjProc) running() bool {
+	select {
+	case <-p.exited:
+		return false
+	default:
+		return true
+	}
+}
+
+// waitExit waits for the process to exit and returns its exit code.
+func (p *lightjjProc) waitExit(t *testing.T, within time.Duration) int {
+	t.Helper()
+	select {
+	case <-p.exited:
+	case <-time.After(within):
+		t.Fatalf("lightjj didn't exit within %v: %s", within, p.out.String())
+	}
+	var exit *exec.ExitError
+	if errors.As(p.err, &exit) {
+		return exit.ExitCode()
+	}
+	require.NoError(t, p.err)
+	return 0
+}
+
+// heldPushRepo makes a repo with one described change and a bare remote
+// "origin" whose pre-receive hook holds a push until release is called.
+func heldPushRepo(t *testing.T) (repo, changeId, commitId string, jjExec func(args ...string) string, release func()) {
+	t.Helper()
+	r, jjExec := jjTestRepo(t)
+	remote := t.TempDir()
+	out, err := exec.Command("git", "init", "-q", "--bare", remote).CombinedOutput()
+	require.NoError(t, err, string(out))
+	gone := filepath.Join(t.TempDir(), "release")
+	hook := "#!/bin/sh\ni=0\nwhile [ ! -e '" + gone + "' ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done\n"
+	require.NoError(t, os.WriteFile(filepath.Join(remote, "hooks", "pre-receive"), []byte(hook), 0o755))
+	jjExec("git", "remote", "add", "origin", remote)
+	writeFile(t, r.RepoDir, "a.txt", "a\n")
+	jjExec("describe", "-m", "c")
+	ids := strings.Fields(jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "@", "-T", `change_id ++ " " ++ commit_id`))
+	require.Len(t, ids, 2)
+	var once sync.Once
+	release = func() { once.Do(func() { require.NoError(t, os.WriteFile(gone, nil, 0o644)) }) }
+	t.Cleanup(release) // never leave a hook waiting
+	return r.RepoDir, ids[0], ids[1], jjExec, release
+}
+
+// startPush starts a push of change through p's tab 0 and returns its stream,
+// once jj's first line (before git's push, which the hook holds) has come.
+func startPush(t *testing.T, p *lightjjProc, change string) *bufio.Reader {
+	t.Helper()
+	body, err := json.Marshal(gitFlagsRequest{Flags: []string{"--change", change, "--remote", "origin"}})
+	require.NoError(t, err)
+	req, err := http.NewRequest(http.MethodPost, p.url+"/tab/0/api/git/push", bytes.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	t.Cleanup(func() { resp.Body.Close() })
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	stream := bufio.NewReader(resp.Body)
+	first, err := stream.ReadString('\n')
+	require.NoError(t, err, first)
+	require.Contains(t, first, `"line"`)
+	return stream
+}
+
+// lastFrame reads the stream to its end and returns its last frame.
+func lastFrame(t *testing.T, stream *bufio.Reader) map[string]any {
+	t.Helper()
+	var last string
+	for {
+		line, err := stream.ReadString('\n')
+		if strings.TrimSpace(line) != "" {
+			last = line
+		}
+		if err != nil {
+			break
+		}
+	}
+	var frame map[string]any
+	require.NoError(t, json.Unmarshal([]byte(last), &frame), "last frame: %q", last)
+	return frame
+}
+
+// pushedTo is the commit jj has recorded for the push bookmark on origin, ""
+// until it has. The bookmark is named for the change's short id.
+func pushedTo(jjExec func(args ...string) string) string {
+	return strings.TrimSpace(jjExec("log", "--no-graph", "--ignore-working-copy",
+		"-r", `remote_bookmarks(glob:"push-*", exact:"origin")`, "-T", "commit_id"))
+}
+
+// SIGTERM (a service manager stopping lightjj, `kill`) while a push runs:
+// lightjj waits for the push, refusing new writes meanwhile, and the page gets
+// jj's answer; then it exits 0. It used to exit at once: jj ran on orphaned,
+// and the page's stream was cut with no answer.
+func TestIntegrationShutdown_SignalWaitsForPush(t *testing.T) {
+	t.Parallel()
+	repo, change, commit, jjExec, release := heldPushRepo(t)
+	p := startLightjj(t, repo)
+	stream := startPush(t, p, change)
+
+	require.NoError(t, p.cmd.Process.Signal(syscall.SIGTERM))
+	require.Eventually(t, func() bool { return strings.Contains(p.out.String(), "waiting up to") || !p.running() },
+		30*time.Second, 10*time.Millisecond)
+	require.True(t, p.running(), "lightjj exited under a running push: %s", p.out.String())
+	assert.Contains(t, p.out.String(), "POST /tab/0/api/git/push")
+
+	// A write that comes now is refused; it didn't run.
+	resp, err := http.Post(p.url+"/tab/0/api/undo", "application/json", strings.NewReader(`{}`))
+	require.NoError(t, err)
+	var refusal map[string]string
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&refusal))
+	resp.Body.Close()
+	assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+	assert.Equal(t, ErrCodeShuttingDown, refusal["code"])
+
+	release()
+	frame := lastFrame(t, stream)
+	assert.Equal(t, true, frame["done"], "the page got the push's answer: %v", frame)
+	assert.Nil(t, frame["error"], "%v", frame)
+	assert.Equal(t, 0, p.waitExit(t, 60*time.Second), p.out.String())
+	assert.Equal(t, commit, pushedTo(jjExec), "jj recorded the push")
+	assert.Contains(t, jjExec("op", "log", "--no-graph", "--ignore-working-copy", "-n", "1", "-T", "description"), "push")
+}
+
+// A second signal while lightjj waits exits at once (code 1), for whoever
+// doesn't want to wait. jj isn't killed: it runs on, orphaned, as it did on
+// every exit before.
+func TestIntegrationShutdown_SecondSignalExitsNow(t *testing.T) {
+	t.Parallel()
+	repo, change, commit, jjExec, release := heldPushRepo(t)
+	p := startLightjj(t, repo)
+	startPush(t, p, change)
+
+	require.NoError(t, p.cmd.Process.Signal(syscall.SIGTERM))
+	require.Eventually(t, func() bool { return strings.Contains(p.out.String(), "waiting up to") || !p.running() },
+		30*time.Second, 10*time.Millisecond)
+	require.True(t, p.running(), "lightjj exited under a running push: %s", p.out.String())
+	require.NoError(t, p.cmd.Process.Signal(syscall.SIGTERM))
+	assert.Equal(t, 1, p.waitExit(t, 30*time.Second), p.out.String())
+	assert.Contains(t, p.out.String(), "second signal")
+
+	release()
+	assert.Eventually(t, func() bool { return pushedTo(jjExec) == commit }, 60*time.Second, 50*time.Millisecond,
+		"the orphaned jj finished the push and recorded it")
+}
+
+// --auto-shutdown fires when the last browser tab has gone, here while a push
+// it started still runs (the tab was closed right after pressing Push): the
+// push finishes and is recorded before lightjj exits.
+func TestIntegrationShutdown_IdleWaitsForPush(t *testing.T) {
+	t.Parallel()
+	repo, change, commit, jjExec, release := heldPushRepo(t)
+	p := startLightjj(t, repo, "--auto-shutdown", "200ms")
+
+	// A browser tab: its event stream holds off the idle shutdown.
+	ctx, closeTab := context.WithCancel(context.Background())
+	defer closeTab()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.url+"/tab/0/api/events", nil)
+	require.NoError(t, err)
+	events, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	_, err = bufio.NewReader(events.Body).ReadString('\n') // connected
+	require.NoError(t, err)
+	stream := startPush(t, p, change)
+	closeTab()
+	events.Body.Close()
+
+	require.Eventually(t, func() bool { return strings.Contains(p.out.String(), "waiting up to") || !p.running() },
+		30*time.Second, 10*time.Millisecond)
+	require.True(t, p.running(), "lightjj exited under a running push: %s", p.out.String())
+	assert.Contains(t, p.out.String(), "no browser connected")
+
+	release()
+	frame := lastFrame(t, stream)
+	assert.Equal(t, true, frame["done"], "%v", frame)
+	assert.Nil(t, frame["error"], "%v", frame)
+	assert.Equal(t, 0, p.waitExit(t, 60*time.Second), p.out.String())
+	assert.Equal(t, commit, pushedTo(jjExec), "jj recorded the push")
+}

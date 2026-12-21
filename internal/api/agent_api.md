@@ -40,7 +40,9 @@ piped to `jq`. Status and discovery errors go to **stderr**. Exit codes:
 `4` HTTP 4xx (request was wrong, don't retry — except a 409 whose `code` is
 `server_restarted`: lightjj restarted since the session file was read and
 nothing ran, so run the same command again), `5` HTTP 5xx (server error,
-maybe retry) or a streamed command whose last line reports an error. A
+maybe retry — except a 503 whose `code` is `shutting_down`: lightjj is
+exiting once the commands already running finish, and this one didn't run)
+or a streamed command whose last line reports an error. A
 response cut off before its end exits `1`, and so does a streamed command
 whose last line isn't its `{"done":true,…}` frame: its outcome is unknown.
 

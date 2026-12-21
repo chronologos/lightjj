@@ -330,7 +330,9 @@ func main() {
 		openBrowser(url)
 	}
 
-	// Clean up watchers + child workspace instances across all tabs on shutdown
+	// On a signal or the idle shutdown: let the requests that write (a push, a
+	// rebase, a file save) finish first, refusing new ones, then clean up
+	// watchers across all tabs and exit. A second signal exits at once.
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
@@ -339,6 +341,12 @@ func main() {
 		case <-tm.ShutdownCh:
 		}
 		session.Remove()
+		go func() {
+			<-sigCh
+			log.Printf("shutting down: second signal, exiting now")
+			os.Exit(1)
+		}()
+		tm.Drain(api.ShutdownWait)
 		tm.Shutdown()
 		os.Exit(0)
 	}()
