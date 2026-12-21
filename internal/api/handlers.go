@@ -732,6 +732,8 @@ func (q newRequest) build() (jj.CommandArgs, error) {
 	return jj.New(jj.FromIDs(q.Revisions)), nil
 }
 
+func (q newRequest) operands() []string { return q.Revisions }
+
 type editRequest struct {
 	Revision        string `json:"revision"`
 	IgnoreImmutable bool   `json:"ignore_immutable"`
@@ -748,6 +750,8 @@ func (q editRequest) build() (jj.CommandArgs, error) {
 	return jj.Edit(q.Revision, q.IgnoreImmutable), nil
 }
 
+func (q editRequest) operands() []string { return []string{q.Revision} }
+
 type abandonRequest struct {
 	Revisions       []string `json:"revisions"`
 	IgnoreImmutable bool     `json:"ignore_immutable"`
@@ -763,6 +767,10 @@ func (q abandonRequest) validate() error {
 func (q abandonRequest) build() (jj.CommandArgs, error) {
 	return jj.Abandon(jj.FromIDs(q.Revisions), q.IgnoreImmutable), nil
 }
+
+// abandonRequest has no operands(): jj skips a hidden revision ("already
+// hidden") and says so, which is what was asked. The divergence panel's
+// abandon binds its commits with X-JJ-Expect instead.
 
 // metaeditChangeIdRequest wraps `jj metaedit --update-change-id` — the "split
 // identity" divergence resolution. See docs/jj-divergence.md and the jj guide
@@ -781,6 +789,8 @@ func (q metaeditChangeIdRequest) validate() error {
 func (q metaeditChangeIdRequest) build() (jj.CommandArgs, error) {
 	return jj.MetaeditUpdateChangeId(q.Revision), nil
 }
+
+func (q metaeditChangeIdRequest) operands() []string { return []string{q.Revision} }
 
 type restoreRequest struct {
 	Revision string   `json:"revision"`
@@ -804,6 +814,8 @@ func (q restoreRequest) validate() error {
 func (q restoreRequest) build() (jj.CommandArgs, error) {
 	return jj.Restore(q.Revision, q.Files), nil
 }
+
+func (q restoreRequest) operands() []string { return []string{q.Revision} }
 
 type describeRequest struct {
 	Revision    string `json:"revision"`
@@ -834,7 +846,7 @@ func (s *Server) handleDescribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	args, stdin := jj.SetDescription(req.Revision, req.Description)
-	s.runMutationWithInput(w, r, args, stdin)
+	s.runMutationWithInput(w, r, args, stdin, []string{req.Revision})
 }
 
 type rebaseRequest struct {
@@ -911,24 +923,9 @@ func (q rebaseRequest) destinations() []string {
 	return q.Destinations
 }
 
-// handleRebase is the mutation factory plus checkOnto (expect.go): a
-// destination that names a hidden commit is refused before jj brings it back.
-func (s *Server) handleRebase(w http.ResponseWriter, r *http.Request) {
-	var req rebaseRequest
-	if err := decodeBody(w, r, &req); err != nil {
-		s.writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if err := req.validate(); err != nil {
-		s.writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	args, err := req.build()
-	if err != nil {
-		s.writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	s.runMutationOnto(w, r, args, req.destinations())
+// operands are what it moves and where to: neither may be hidden (checkHidden).
+func (q rebaseRequest) operands() []string {
+	return append(slices.Clone(q.Revisions), q.destinations()...)
 }
 
 type squashRequest struct {
@@ -982,7 +979,11 @@ func (s *Server) handleSquash(w http.ResponseWriter, r *http.Request) {
 		}
 		message = msg
 	}
-	s.runMutationOnto(w, r, jj.Squash(jj.FromIDs(req.Revisions), req.Destination, req.Files, req.KeepEmptied, req.IgnoreImmutable, message), []string{req.Destination})
+	// A hidden source is refused too, although squashing all of one brings
+	// nothing back (it ends empty, abandoned): part of one leaves the rest,
+	// rewritten, as a copy of its change. Squashing an abandoned commit's
+	// changes into a revision is the evolog's restore, or jj's own squash.
+	s.runMutationOn(w, r, jj.Squash(jj.FromIDs(req.Revisions), req.Destination, req.Files, req.KeepEmptied, req.IgnoreImmutable, message), append(slices.Clone(req.Revisions), req.Destination))
 }
 
 // composeSquashMessage reads the descriptions a squash will combine and joins
@@ -1036,12 +1037,17 @@ var opIdRe = regexp.MustCompile(`^[a-f0-9]{12,64}$`)
 // validate = no validation. A build error is also a 400. It's a free
 // function, not a Server method — Go methods can't have type parameters.
 //
+// A Req with an operands() method (operandRequest) names the revisions the
+// command rewrites, builds on or lands on: runMutationOn refuses one that names
+// a hidden commit, which jj would bring back (checkHidden, expect.go). A new
+// request that takes a revision declares it there, unless acting on a hidden
+// commit is what it is for (restore-from's `from`) or jj refuses it itself.
+//
 // Handlers with EXTRA behavior stay hand-rolled: stdin (describe), streaming
 // (git push/fetch, alias, index-paths), runner-backed validation (alias),
 // non-400 guard statuses (workspace forget's 409), server-state-dependent
-// builds (workspace add), post-mutation side effects (snapshot,
-// update-stale, file-write), or a destination check (rebase and squash:
-// runMutationOnto refuses a destination that names a hidden commit).
+// builds (workspace add), or post-mutation side effects (snapshot,
+// update-stale, file-write).
 func mutation[Req any](s *Server, validate func(Req) error, build func(Req) (jj.CommandArgs, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req Req
@@ -1060,9 +1066,17 @@ func mutation[Req any](s *Server, validate func(Req) error, build func(Req) (jj.
 			s.writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		s.runMutation(w, r, args)
+		var revs []string
+		if o, ok := any(req).(operandRequest); ok {
+			revs = o.operands()
+		}
+		s.runMutationOn(w, r, args, revs)
 	}
 }
+
+// operandRequest is a mutation request whose revisions must not be hidden
+// (mutation, checkHidden).
+type operandRequest interface{ operands() []string }
 
 // The factories below are thin adapters over mutation() for families of
 // routes that share one request shape but differ only in the command builder
@@ -1132,6 +1146,10 @@ func (q restoreFromRequest) validate() error {
 func (q restoreFromRequest) build() (jj.CommandArgs, error) {
 	return jj.RestoreFromTo(q.From, q.To), nil
 }
+
+// operands is To only: From is read, and the evolog restores old versions,
+// which are hidden.
+func (q restoreFromRequest) operands() []string { return []string{q.To} }
 
 // handleSnapshot asks jj to observe the working copy on demand. Called by the
 // frontend on tab focus so users don't wait up to 5s for the periodic loop
@@ -1204,7 +1222,11 @@ func (s *Server) handleWorkspaceAdd(w http.ResponseWriter, r *http.Request) {
 	}
 	baseRoot := filepath.Dir(filepath.Dir(s.repoStorePath())) // <defaultRoot>/.jj/repo → <defaultRoot>
 	dest := filepath.Join(filepath.Dir(baseRoot), filepath.Base(baseRoot)+"-"+req.Name)
-	s.runMutation(w, r, jj.WorkspaceAdd(dest, req.Name, req.Revision))
+	var revs []string // none: the default, @-, is visible
+	if req.Revision != "" {
+		revs = []string{req.Revision}
+	}
+	s.runMutationOn(w, r, jj.WorkspaceAdd(dest, req.Name, req.Revision), revs)
 }
 
 type workspaceNameRequest struct {
@@ -1516,6 +1538,8 @@ type bookmarkRevisionRequest struct {
 	Name     string `json:"name"`
 }
 
+func (q bookmarkRevisionRequest) operands() []string { return []string{q.Revision} }
+
 type bookmarkNameRequest struct {
 	Name string `json:"name"`
 }
@@ -1585,6 +1609,8 @@ func (q splitRequest) build() (jj.CommandArgs, error) {
 	return jj.Split(q.Revision, q.Files, q.Parallel), nil
 }
 
+func (q splitRequest) operands() []string { return []string{q.Revision} }
+
 // hunkSpecRequest mirrors frontend's HunkSpec. The handler treats Spec as an
 // opaque json.RawMessage — it's the frontend↔apply_hunks.go contract; the
 // handler is just a courier. Schema changes there don't touch this file.
@@ -1648,7 +1674,7 @@ func (s *Server) handleSplitHunks(w http.ResponseWriter, r *http.Request) {
 	}
 	defer os.Remove(configFile)
 
-	s.runMutation(w, r, jj.SplitWithTool(req.Revision, configFile, req.Description))
+	s.runMutationOn(w, r, jj.SplitWithTool(req.Revision, configFile, req.Description), []string{req.Revision})
 }
 
 // writeHunkToolConfig emits an ephemeral merge-tools TOML definition.
@@ -1707,6 +1733,8 @@ func (q resolveRequest) validate() error {
 func (q resolveRequest) build() (jj.CommandArgs, error) {
 	return jj.Resolve(q.Revision, q.File, q.Tool), nil
 }
+
+func (q resolveRequest) operands() []string { return []string{q.Revision} }
 
 type mergeResolveRequest struct {
 	Revision string `json:"revision"`
@@ -1768,7 +1796,11 @@ func (s *Server) handleMergeResolve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.Close()
-	s.runMutationReporting(w, r, jj.ResolveApply(req.Revision, s.SelfBinary, resultPath, req.Path), "", nil, func(ctx context.Context) map[string]string {
+	var revs []string // with a base, checkResolveBase has refused a hidden revision
+	if req.BaseCommitId == "" {
+		revs = []string{req.Revision}
+	}
+	s.runMutationReporting(w, r, jj.ResolveApply(req.Revision, s.SelfBinary, resultPath, req.Path), "", revs, func(ctx context.Context) map[string]string {
 		// A hidden commit (the divergent commit id the resolve just rewrote) is
 		// no base: the client keeps the one it has.
 		out, err := s.Runner.Run(ctx, jj.SnapshotIdentity(req.Revision))

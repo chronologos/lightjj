@@ -1210,12 +1210,12 @@ describe('App write targets', () => {
 
   // A destination that names a hidden commit (one rewritten or abandoned) —
   // typed in the / box by its commit id or a prefix, or a hidden row the log
-  // shows — is refused by the server before jj brings it back (checkOnto,
+  // shows — is refused by the server before jj brings it back (checkHidden,
   // expect.go). Nothing changed: squash keeps its mode and file selection.
-  it('a squash refused as hidden_destination keeps the mode and its files, and says why', async () => {
+  it('a squash refused as hidden_revision keeps the mode and its files, and says why', async () => {
     const f = defaultFixtures()
     setFixtures({ files: { ...f.files, kmid: [mkFileChange({ path: 'a.ts' }), mkFileChange({ path: 'b.ts' })] } })
-    setMutationError('squash', new ApiError('the destination names 0123456789ab, a hidden commit (rewritten or abandoned): jj would bring it back', 409, 'hidden_destination'))
+    setMutationError('squash', new ApiError('0123456789ab is a hidden commit (rewritten or abandoned), and jj would bring it back', 409, 'hidden_revision'))
     await mountApp()
     await fireEvent.click(row(1))
     await waitFor(() => selectedEntry() === '1')
@@ -1304,9 +1304,9 @@ describe('App write targets', () => {
 
   // A hidden row the log shows (a revset naming an old commit id) is no
   // destination: its expect has no entry, and the server refuses it
-  // (hidden_destination, checkOnto) with its own message.
+  // (hidden_revision, checkHidden) with its own message.
   it('rebase onto a destination refused as hidden says why', async () => {
-    setMutationError('rebase', new ApiError('the destination names kmid3, a hidden commit (rewritten or abandoned): jj would bring it back', 409, 'hidden_destination'))
+    setMutationError('rebase', new ApiError('kmid3 is a hidden commit (rewritten or abandoned), and jj would bring it back', 409, 'hidden_revision'))
     await mountDivergent()
     await fireEvent.click(row(1))
     await waitFor(() => selectedEntry() === '1')
@@ -1457,6 +1457,28 @@ describe('App write targets', () => {
     await waitFor(() => qs('.message-text')?.textContent?.includes('revision changed underneath') === true)
     expect(expectArg('newRevision')).toEqual({ kmid2: 'kmid2' })
     await waitFor(() => calls.filter(c => c.method === 'log').length > logsBefore)
+  })
+
+  // A hidden row (a revset naming an old commit id) is sent by its commit id
+  // with no expectation: the server refuses the hidden commit itself
+  // (hidden_revision, checkHidden), and the message says why — nothing changed
+  // underneath, so the log isn't reloaded for it.
+  it("'n' on a hidden row refused as hidden_revision says why", async () => {
+    setMutationError('newRevision', new ApiError('khid1 is a hidden commit (rewritten or abandoned), and jj would bring it back', 409, 'hidden_revision'))
+    const f = defaultFixtures()
+    const hidden = mkRevision({ change_id: 'cmid', commit_id: 'khid1' })
+    hidden.commit.hidden = true
+    setFixtures({ revisions: [f.revisions[0], hidden, f.revisions[2]] })
+    render(App)
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 3)
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await sleep(120)
+    await press('n')
+    await waitFor(() => qs('.message-text')?.textContent?.includes('a hidden commit (rewritten or abandoned)') === true)
+    expect(qs('.message-text')?.textContent).not.toContain('changed underneath')
+    expect(calls.find(c => c.method === 'newRevision')!.args[0]).toEqual(['khid1'])
+    expect(expectArg('newRevision')).toEqual({})
   })
 
   it.each([

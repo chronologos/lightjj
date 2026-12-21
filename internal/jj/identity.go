@@ -46,9 +46,9 @@ const lineageTemplate = `'{"commit_id":' ++ json(commit.commit_id().short()) ++ 
 
 // HiddenAmong resolves the revisions and lists any hidden commit among them
 // (one at most: --limit 1), as identity rows (ParseIdentities reads them). A
-// rebase or squash destination given by commit id, or typed as a revset, can
-// name a hidden commit — jj resolves a commit id, and any prefix of one, to
-// hidden commits too — and jj would bring it back. visible_heads() doesn't grow
+// mutation's revision given by commit id, or typed as a revset, can name a
+// hidden commit — jj resolves a commit id, and any prefix of one, to hidden
+// commits too — and jj would bring it back (checkHidden, internal/api). visible_heads() doesn't grow
 // to take in a hidden commit the revset names, as all() does (jj 0.40–0.48).
 // snapshot false adds --ignore-working-copy, for a caller that has just taken
 // one.
