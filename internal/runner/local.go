@@ -208,6 +208,14 @@ func (e *exitError) Error() string {
 	return fmt.Sprintf("%s: exit code %d (no output)", cmd, e.code)
 }
 
+// CommandMissing reports whether err, from RunRaw, means the program isn't
+// installed where the repo lives: not on this machine's PATH, or, over SSH, the
+// remote sh's "command not found" status.
+func CommandMissing(err error) bool {
+	var exit *exitError
+	return errors.Is(err, exec.ErrNotFound) || errors.As(err, &exit) && exit.code == 127
+}
+
 func (r *LocalRunner) run(ctx context.Context, args []string, stdin string) ([]byte, error) {
 	stdout, _, err := r.runSeparate(ctx, args, stdin)
 	return stdout, err

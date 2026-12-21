@@ -44,7 +44,7 @@ describe('tab routing', () => {
     await api.diff('sha256abc')
     expect(_testInternals.cache.has('diff:sha256abc')).toBe(true)
 
-    mockFetch.mockResolvedValue(mockResponse({ remotes: ['origin'], github_repo: '', forge: '', repo_url: '' }))
+    mockFetch.mockResolvedValue(mockResponse({ remotes: ['origin'], github_repo: '', forge: '', repo_url: '', repo_urls: {} }))
     await api.remotes()
 
     setActiveTab('1')
@@ -52,7 +52,7 @@ describe('tab routing', () => {
     // commit_id cache survives — SHA-256 is globally unique across repos
     expect(_testInternals.cache.has('diff:sha256abc')).toBe(true)
     // per-repo memo cleared
-    mockFetch.mockResolvedValue(mockResponse({ remotes: ['upstream'], github_repo: '', forge: '', repo_url: '' }))
+    mockFetch.mockResolvedValue(mockResponse({ remotes: ['upstream'], github_repo: '', forge: '', repo_url: '', repo_urls: {} }))
     const r = await api.remotes()
     expect(r.remotes).toEqual(['upstream']) // refetched, not the tab-0 memo
     expect(mockFetch).toHaveBeenLastCalledWith('/tab/1/api/remotes', expect.anything())
@@ -376,7 +376,7 @@ describe('onStale', () => {
 
   it('op-id change drops the aliases/remotes session memos so the next call refetches', async () => {
     // Memoize remotes under op1.
-    mockFetch.mockResolvedValueOnce(mockResponse({ remotes: ['origin'], github_repo: '', forge: '', repo_url: '' }, 'op1'))
+    mockFetch.mockResolvedValueOnce(mockResponse({ remotes: ['origin'], github_repo: '', forge: '', repo_url: '', repo_urls: {} }, 'op1'))
     await api.remotes()
     await api.remotes() // memo hit
     expect(mockFetch).toHaveBeenCalledTimes(1)
@@ -702,7 +702,7 @@ describe('prefetchRevision', () => {
 
 describe('session-cached endpoints', () => {
   it('caches remotes() — second call does not fetch', async () => {
-    mockFetch.mockResolvedValue(mockResponse({ remotes: ['origin', 'upstream'], github_repo: '', forge: '', repo_url: '' }))
+    mockFetch.mockResolvedValue(mockResponse({ remotes: ['origin', 'upstream'], github_repo: '', forge: '', repo_url: '', repo_urls: {} }))
     const r1 = await api.remotes()
     const r2 = await api.remotes()
     expect(r1.remotes).toEqual(['origin', 'upstream'])
@@ -713,7 +713,7 @@ describe('session-cached endpoints', () => {
   it('retries remotes() after failure', async () => {
     mockFetch.mockRejectedValueOnce(new Error('fail'))
     await expect(api.remotes()).rejects.toThrow('fail')
-    mockFetch.mockResolvedValueOnce(mockResponse({ remotes: ['origin'], github_repo: '', forge: '', repo_url: '' }))
+    mockFetch.mockResolvedValueOnce(mockResponse({ remotes: ['origin'], github_repo: '', forge: '', repo_url: '', repo_urls: {} }))
     const r = await api.remotes()
     expect(r.remotes).toEqual(['origin'])
     expect(mockFetch).toHaveBeenCalledTimes(2)
@@ -1114,6 +1114,7 @@ describe('prLabel', () => {
     expect(prLabel({ ...pr, forge: 'github' })).toBe('PR #12')
     expect(prLabel({ ...pr, forge: 'gitlab' })).toBe('MR !12')
     expect(prLabel({ ...pr, forge: 'gitlab', is_draft: true, mine: false, author: 'bob' })).toBe('Draft MR !12 by bob')
+    expect(prLabel({ ...pr, forge: 'github', stale: true })).toBe('PR #12 (may be out of date)')
   })
 })
 

@@ -30,7 +30,7 @@ import {
   resetMockApi, calls, triggerNavigate, triggerStale,
   setFixtures, defaultFixtures, mkRevision, setLogHandler, setEvologHandler, setMutationError, setApiDelay, setApiHandler, mkInfo, mkFileChange,
 } from './testutil/mock-api'
-import type { LogEntry } from './lib/api'
+import type { LogEntry, PullRequest } from './lib/api'
 import { waitFor, waitForFrame } from './testutil/wait-for'
 import { EditorView } from '@codemirror/view'
 import { ApiError } from './lib/api-error'
@@ -370,6 +370,19 @@ describe('App.svelte interactions', () => {
     const badge = qs('.graph-row[data-entry="1"] .pr-badge') as HTMLAnchorElement
     expect(badge.getAttribute('href')).toBe('https://github.com/o/r/pull/2')
     expect(badge.title).toContain('PR #2 by bob')
+  })
+
+  it('a PR kept through a failed listing says so on its badge and on the PRs chip', async () => {
+    const f = defaultFixtures()
+    f.revisions[1].bookmarks = [{ name: 'me/a' }]
+    setFixtures({ revisions: f.revisions, pullRequests: [
+      { forge: 'github', bookmark: 'me/a', url: 'https://github.com/o/r/pull/1', number: 1, is_draft: false, mine: true, stale: true },
+    ] })
+    await mountApp()
+    await waitFor(() => qs('.pr-badge') !== null)
+    expect((qs('.pr-badge') as HTMLElement).title).toContain('PR #1 (may be out of date)')
+    const chip = [...document.querySelectorAll<HTMLElement>('.preset-chip')].find(c => c.textContent?.startsWith('PRs'))
+    expect(chip?.title).toContain('may be out of date')
   })
 
   it('agent navigate can apply a revset before selecting a change', async () => {
@@ -2860,6 +2873,54 @@ describe('App Create PR affordance', () => {
     await fireEvent.input(input)
     const labels = [...document.querySelectorAll('.palette-label')].map(l => l.textContent)
     expect(labels.some(l => l?.includes('Create PR for feat'))).toBe(offered)
+  })
+
+  // origin is the user's fork, upstream the repository PRs go to.
+  const fork = { githubRepo: 'acme/widget', remotes: ['origin', 'upstream'], remoteRepos: { origin: 'me/widget' } }
+  const bobs: PullRequest = { forge: 'github', bookmark: 'feat', url: 'https://github.com/acme/widget/pull/20', number: 20, is_draft: false, mine: false, author: 'bob' }
+  const mine: PullRequest = { ...bobs, url: 'https://github.com/acme/widget/pull/5', number: 5, mine: true, author: 'me' }
+  const featOn = (...on: string[]) => {
+    const [wc, ...rest] = defaultFixtures().revisions
+    return [{ ...wc, bookmarks: [{ name: 'feat' }], remote_bookmarks: on.map(remote => ({ name: 'feat', remote })) } as LogEntry, ...rest]
+  }
+  const menuItem = (text: string) =>
+    [...document.querySelectorAll('.ctx-item')].find(b => b.textContent?.includes(text)) as HTMLElement | undefined
+
+  it.each([
+    [['origin'], 'https://github.com/me/widget/pull/new/feat'],
+    [['origin', 'upstream'], 'https://github.com/acme/widget/compare/feat?expand=1'],
+  ])('a branch on %j opens %s', async (on, url) => {
+    setFixtures({ ...fork, revisions: featOn(...on) })
+    const open = vi.spyOn(window, 'open').mockReturnValue(null)
+    try {
+      await mountApp()
+      await waitFor(() => qs('.bookmark-badge') !== null)
+      await waitFor(() => calls.some(c => c.method === 'remotes'))
+      await new Promise(r => setTimeout(r, 30))
+      await fireEvent.contextMenu(qs('.bookmark-badge')!)
+      await waitFor(() => menuItem('Create PR') !== undefined)
+      await fireEvent.click(menuItem('Create PR')!)
+      expect(open).toHaveBeenCalledWith(url, '_blank', 'noopener')
+    } finally {
+      open.mockRestore()
+    }
+  })
+
+  it('a colleague\'s PR from a same-named branch never takes your PR\'s badge', async () => {
+    setFixtures({ ...fork, revisions: featOn('origin', 'upstream'), pullRequests: [mine, bobs] })
+    await mountApp()
+    await waitFor(() => qs('.pr-badge') !== null)
+    expect(qs('.pr-badge .pr-number')!.textContent).toBe('#5')
+  })
+
+  it('a colleague\'s PR from upstream leaves Create PR on the same-named branch in your fork', async () => {
+    setFixtures({ ...fork, revisions: featOn('origin'), pullRequests: [bobs] })
+    await mountApp()
+    await waitFor(() => qs('.pr-badge') !== null)
+    await new Promise(r => setTimeout(r, 30))
+    await fireEvent.contextMenu(qs('.pr-badge')!)
+    await waitFor(() => menuItem('Create PR') !== undefined)
+    expect(menuItem('Open PR #20 by bob')).toBeDefined()
   })
 })
 

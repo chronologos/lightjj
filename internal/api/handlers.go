@@ -361,7 +361,11 @@ type remotesResponse struct {
 	Remotes    []string `json:"remotes"`
 	GitHubRepo string   `json:"github_repo"` // "owner/repo"; "" = no GitHub remote
 	Forge      string   `json:"forge"`       // "github" | "gitlab"; "" = no recognized forge
-	RepoURL    string   `json:"repo_url"`    // the repository's web page; "" = no recognized forge
+	RepoURL    string   `json:"repo_url"`    // web page of the repository PRs go to; "" = no recognized forge
+	// RepoURLs: remote name → its repository's web page, for the remotes on
+	// RepoURL's forge. A branch pushed only to a fork is in that remote's
+	// repository, not in RepoURL's.
+	RepoURLs map[string]string `json:"repo_urls"`
 }
 
 func (s *Server) handleRemotes(w http.ResponseWriter, r *http.Request) {
@@ -372,9 +376,10 @@ func (s *Server) handleRemotes(w http.ResponseWriter, r *http.Request) {
 	}
 	f := s.forgeRepo(output)
 	resp := remotesResponse{
-		Remotes: jj.ParseRemoteListOutput(string(output), s.DefaultRemote),
-		Forge:   f.kind,
-		RepoURL: f.url(),
+		Remotes:  jj.ParseRemoteListOutput(string(output), s.DefaultRemote),
+		Forge:    f.kind,
+		RepoURL:  f.url(),
+		RepoURLs: f.repoURLs(jj.ParseRemoteURLs(string(output))),
 	}
 	if f.kind == forgeGitHub {
 		resp.GitHubRepo = f.path

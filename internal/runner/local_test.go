@@ -154,6 +154,16 @@ func TestLocalRunner_RunRaw_PreservesErrorFormatting(t *testing.T) {
 	assert.Contains(t, err.Error(), "exit code 4: nope")
 }
 
+func TestCommandMissing(t *testing.T) {
+	r := NewLocalRunner(t.TempDir())
+	_, err := r.RunRaw(context.Background(), []string{"lightjj-no-such-program", "pr", "list"})
+	require.Error(t, err)
+	assert.True(t, CommandMissing(err), err)
+	assert.False(t, CommandMissing(&exitError{code: 1, output: "HTTP 502: Bad Gateway"}))
+	assert.False(t, CommandMissing(&exitError{code: 255, output: "ssh: connect to host"}))
+	assert.False(t, CommandMissing(nil))
+}
+
 func TestLocalRunner_RunRaw_HonorsRepoDir(t *testing.T) {
 	// gh infers owner/repo from cwd. If RunRaw doesn't propagate RepoDir
 	// to cmd.Dir, gh runs wherever lightjj was started and returns PRs

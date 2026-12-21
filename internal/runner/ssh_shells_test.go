@@ -426,6 +426,15 @@ func TestSSHRunner_RefusesShellThatCannotRunIt(t *testing.T) {
 	assert.Contains(t, err.Error(), "exit code 1: 'sh' is not recognized")
 }
 
+func TestSSHRunner_CommandMissing(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	require.NoError(t, err)
+	rm := newRemote(t, sh, "")
+	_, err = rm.r.RunRaw(context.Background(), []string{"lightjj-no-such-program", "pr", "list"})
+	require.Error(t, err)
+	assert.True(t, CommandMissing(err), err)
+}
+
 func TestSSHRunner_RefusesRemoteWithoutSh(t *testing.T) {
 	// The login shell runs, but finds no sh (an rbash PATH or a ForceCommand
 	// gate fails the same way): a refusal, not a lost connection.

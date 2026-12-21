@@ -124,7 +124,7 @@ A file path that restore or split by files names and that matches no file is 409
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| GET | `/api/remotes` | Git remotes + the forge (`github`/`gitlab`) and web URL of the repo (empty if none) for PR/MR-compare URLs |
+| GET | `/api/remotes` | Git remotes + the forge (`github`/`gitlab`) and web URL of the repo PRs go to (empty if none), and of each remote on that forge (`repo_urls`), for new-PR/MR URLs |
 | POST | `/api/git/push` | `jj git push` (streamed; flag-whitelisted); a `--change` naming a hidden commit is 409 `hidden_revision`, before the stream starts |
 | POST | `/api/git/fetch` | `jj git fetch` (streamed; flag-whitelisted) |
 
@@ -204,7 +204,7 @@ Tab routes are host-level (registered by `TabManager` in `tabs.go`, not in `rout
 | GET | `/api/aliases` | User-configured jj aliases |
 | GET | `/api/revset-symbols` | Revset aliases (jj's built-in ones included) and local tag names, for filter-bar completion |
 | POST | `/api/alias` | Run a configured alias (validated against config; streamed output) |
-| GET | `/api/pull-requests` | Open PR/MR info per bookmark via `gh` or `glab` (own `@me` set ∪ recent same-repo PRs; `mine` flag) |
+| GET | `/api/pull-requests` | Open PR/MR info per bookmark via `gh` or `glab` (own `@me` set ∪ recent same-repo PRs; `mine` flag). While the CLI fails, the last listing with `stale` set; 502 if there is none yet |
 | GET | `/api/symbol` | rg-backed symbol definition lookup |
 
 **Agent & automation**
