@@ -12,7 +12,7 @@
 // change: the notice promises it, and pm-schema.test.ts checks that a save
 // reads back as the same document.
 
-import { Schema, type Node, type NodeSpec, type MarkSpec, type Mark } from 'prosemirror-model'
+import { Schema, Mark, type Node, type NodeSpec, type MarkSpec } from 'prosemirror-model'
 import { Lexer, type Token, type Tokens } from 'marked'
 
 // ─── Schema ───────────────────────────────────────────────────────────────
@@ -203,7 +203,8 @@ const marks: Record<string, MarkSpec> = {
   },
   // Inline HTML (`<span title="…">`, `<kbd>`, `<!-- … -->`), kept as the text
   // it is so a save writes it back byte for byte: escaped like prose, a `_` or
-  // `*` in it grew a backslash on every save. Not inclusive, so text typed
+  // `*` in it grew a backslash on every save. Also an escape the serializer
+  // wouldn't write again (`\[^1]`, see inlineNodes). Not inclusive, so text typed
   // after a tag isn't raw too. Parsed back from its own span, so a copy and
   // paste inside the editor keeps it (rendered as text, never as HTML: the
   // span holds the source).
@@ -228,7 +229,27 @@ const FOOTNOTE_REF = /^(?:\[\^[^\]\s]+\]){1,2}$/
 
 function inlineNodes(tokens: Token[] | undefined, activeMarks: readonly Mark[] = []): Node[] {
   const out: Node[] = []
-  for (const tok of tokens ?? []) {
+  const toks = tokens ?? []
+  const inLink = activeMarks.some((m) => m.type.name === 'link')
+  for (const [i, tok] of toks.entries()) {
+    // `\[^1]` is text, which written bare (see FOOTNOTE) would be a footnote
+    // reference, or at a line start a definition: kept as the source it is.
+    // Not in a link's text, where the serializer escapes every `[`.
+    // `[\^1]` too: the `[` before it goes with it.
+    if (tok.type === 'escape' && !inLink) {
+      const after = textAfter(toks, i)
+      if (tok.text === '[' && FOOTNOTE.test('[' + after)) {
+        out.push(s.text(tok.raw, [...activeMarks, s.mark('raw_html')]))
+        continue
+      }
+      const prev = out.at(-1)
+      if (tok.text === '^' && FOOTNOTE.test('[^' + after) && prev?.isText && prev.text!.endsWith('[') && Mark.sameSet(prev.marks, Mark.setFrom(activeMarks))) {
+        out.pop()
+        if (prev.text!.length > 1) out.push(s.text(prev.text!.slice(0, -1), prev.marks))
+        out.push(s.text('[' + tok.raw, [...activeMarks, s.mark('raw_html')]))
+        continue
+      }
+    }
     switch (tok.type) {
       case 'text':
       case 'escape': {
@@ -271,7 +292,9 @@ function inlineNodes(tokens: Token[] | undefined, activeMarks: readonly Mark[] =
         break
       }
       case 'br':
-        out.push(s.node('hard_break'))
+        // With the marks around it, so a break inside `*a\` + `b*` stays inside
+        // the em and one between `*a*\` + `*b*` doesn't (see serializeInline).
+        out.push(s.node('hard_break', null, [], activeMarks))
         break
       case 'image': {
         const t = tok as Tokens.Image
@@ -296,6 +319,17 @@ function inlineNodes(tokens: Token[] | undefined, activeMarks: readonly Mark[] =
   return out
 }
 
+// The text of the tokens after index i (an escape's character, not its
+// backslash), enough of it for FOOTNOTE.
+function textAfter(tokens: Token[], i: number): string {
+  let text = ''
+  for (let j = i + 1; j < tokens.length && text.length < 256; j++) {
+    const t = tokens[j]
+    text += t.type === 'escape' || t.type === 'text' ? (t as Tokens.Text).text : t.raw
+  }
+  return text
+}
+
 function blockNodes(tokens: Token[]): Node[] {
   const out: Node[] = []
   for (const tok of tokens) {
@@ -310,9 +344,13 @@ function blockNodes(tokens: Token[]): Node[] {
       case 'paragraph':
         out.push(s.node('paragraph', null, inlineNodes((tok as Tokens.Paragraph).tokens)))
         break
-      case 'blockquote':
-        out.push(s.node('blockquote', null, blockNodes((tok as Tokens.Blockquote).tokens)))
+      case 'blockquote': {
+        // An empty quote (a line holding only `>`) has no blocks, which the
+        // schema refuses: the whole file failed to open.
+        const children = blockNodes((tok as Tokens.Blockquote).tokens)
+        out.push(s.node('blockquote', null, children.length ? children : [s.node('paragraph')]))
         break
+      }
       case 'code': {
         const t = tok as Tokens.Code
         // marked keeps the last line's newline in an indented block that ends
@@ -536,21 +574,68 @@ function imageMarkdown(a: Node['attrs'], gtAfter = false, lineStarts = false): s
   return `![${escapeInline(a.alt ?? '', false, true, lineStarts, gtAfter || dest.includes('>'))}]${dest}`
 }
 
+// Emphasis and strikethrough: a delimiter with whitespace on its inner side
+// opens or closes nothing (`**bold **` is literal asterisks, `* a*` a list
+// item), so whitespace at the edge of their text is written outside them.
+const isFlanking = (m: Mark) => m.type.name === 'em' || m.type.name === 'strong' || m.type.name === 'del'
+const LEADING_SPACE = /^\s+/
+const TRAILING_SPACE = /\s+$/
+// How much of the end of the output serializeInline keeps at hand: guardBang
+// counts the backslashes before a `!`.
+const TAIL = 16
+
 function serializeInline(parent: Node, lineStarts = true): string {
   let out = ''
+  // out's last characters. Reading the end of `out` itself (endsWith, slice)
+  // flattens the string being built, a copy of all of it per inline node:
+  // saving one paragraph of 25k nodes took seconds.
+  let tail = ''
+  const write = (s: string) => {
+    out += s
+    tail = s.length >= TAIL ? s.slice(-TAIL) : (tail + s).slice(-TAIL)
+  }
   let active: readonly Mark[] = []
   // close-side delimiter per active mark — computed at open time so the code
   // mark's backtick count (which depends on content) matches on both sides.
   let closeDelim: string[] = []
+  let openDelim: string[] = []
+  // What isn't written yet, in the order it will be: whitespace (the end of
+  // the last text, a hard break, the start of the next), then the opening
+  // delimiters of the emphasis marks opened since, active[written..]. Content
+  // writes all of it; an emphasis closing goes before the whitespace, and one
+  // closing before any content writes nothing (its text was all whitespace).
+  let space = ''
+  let written = 0
+  // Spaces starting a line are dropped, as a read drops them.
+  const flush = () => {
+    if (out.length === 0 || tail.endsWith('\n')) space = space.replace(/^[ \t]+/, '')
+    if (space) write(space.replace(/\n[ \t]+$/, '\n'))
+    space = ''
+    for (; written < active.length; written++) write(openDelim[written])
+  }
   const close = (upto: number) => {
-    for (let i = active.length - 1; i >= upto; i--) out += closeDelim[i]
+    for (let i = Math.min(written, active.length) - 1; i >= upto; i--) {
+      if (!isFlanking(active[i])) {
+        if (space) write(space)
+        space = ''
+      }
+      write(closeDelim[i])
+    }
     active = active.slice(0, upto)
     closeDelim = closeDelim.slice(0, upto)
+    openDelim = openDelim.slice(0, upto)
+    written = Math.min(written, upto)
   }
   // A literal `!` immediately before a `[` that we emit (link open or image)
-  // would re-parse as an image; retroactively escape it.
+  // would re-parse as an image; retroactively escape it. It is escaped already
+  // after an odd run of backslashes (`\\!` is a backslash, then a bare `!`).
   const guardBang = () => {
-    if (out.endsWith('!') && !out.endsWith('\\!')) out = out.slice(0, -1) + '\\!'
+    flush()
+    const bang = /(\\*)!$/.exec(tail)
+    if (bang && bang[1].length % 2 === 0) {
+      out = out.slice(0, -1) + '\\!'
+      tail = (tail.slice(0, -1) + '\\!').slice(-TAIL)
+    }
   }
   // How many siblings after index i also carry m (its copy-th copy: a mark can
   // be there twice): the further a mark runs, the further out it opens, so
@@ -603,19 +688,32 @@ function serializeInline(parent: Node, lineStarts = true): string {
   }
   parent.forEach((child, _offset, index) => {
     if (child.type.name === 'hard_break') {
+      // Only the marks around the break and after it stay open: `*a*\` + `*b*`
+      // written as one em, `*a\` + `b*`, is another document.
       const next = index + 1 < parent.childCount ? parent.child(index + 1).marks : []
-      close(kept(next, true))
-      out += '\\\n'
+      const both = next.filter((m) => child.marks.some((b) => b.eq(m)))
+      close(kept(both, true))
+      space += '\\\n'
       return
     }
     const marks = child.marks
     close(kept(marks, false))
+    const raw = marks.some((m) => m.type.name === 'raw_html')
+    const verbatim = raw || marks.some((m) => m.type.name === 'code')
+    let text = child.text ?? ''
     const opening = besides(marks, active.length)!
       .map((m, order, all) => {
         const copy = copies(active, m) + copies(all.slice(0, order), m)
         return { m, order, copy, r: isVerbatim(m) ? -1 : reach(m, index, copy) }
       })
       .sort((a, b) => b.r - a.r || a.order - b.order)
+    // Leading whitespace goes before emphasis that hasn't begun, unless a link
+    // (or code, inline HTML) opens here too: its text begins with it.
+    if (!verbatim && (written < active.length || opening.some(({ m }) => isFlanking(m))) && opening.every(({ m }) => isFlanking(m))) {
+      const lead = LEADING_SPACE.exec(text)?.[0] ?? ''
+      text = text.slice(lead.length)
+      space += lead
+    }
     for (const { m, copy, r } of opening) {
       if (m.type.name === 'link') guardBang()
       let open = MARK_DELIM[m.type.name](m, true, child.text ?? '')
@@ -626,30 +724,38 @@ function serializeInline(parent: Node, lineStarts = true): string {
       // into the text after it), where the `*` stays.
       const outer = active.findLastIndex((a) => a.type === m.type)
       const after = parent.maybeChild(index + r)
-      const glued = !!after?.isText && copies(after.marks, m) >= copy && WORD.test(after.text![0])
-      if ((m.type.name === 'em' || m.type.name === 'strong') && outer >= 0 && closeDelim[outer][0] === '*' && !WORD.test(out.slice(-1)) && !glued) {
+      // Whitespace ending the mark's text is written after it.
+      const spaced = TRAILING_SPACE.test(parent.maybeChild(index + r - 1)?.text ?? '')
+      const glued = !spaced && !!after?.isText && copies(after.marks, m) >= copy && WORD.test(after.text![0])
+      const before = written < active.length ? openDelim.at(-1)! : space || tail
+      if ((m.type.name === 'em' || m.type.name === 'strong') && outer >= 0 && closeDelim[outer][0] === '*' && !WORD.test(before.slice(-1)) && !glued) {
         open = shut = open.replace(/\*/g, '_')
       }
-      out += open
       closeDelim.push(shut)
+      openDelim.push(open)
       active = [...active, m]
+      if (!isFlanking(m)) flush()
     }
     if (child.type.name === 'image') {
       guardBang()
-      out += imageMarkdown(child.attrs, gtAfter[index], lineStarts)
+      write(imageMarkdown(child.attrs, gtAfter[index], lineStarts))
       return
     }
-    const raw = marks.some((m) => m.type.name === 'raw_html')
-    const verbatim = raw || marks.some((m) => m.type.name === 'code')
-    const inLink = marks.some((m) => m.type.name === 'link')
-    const text = child.text ?? ''
-    // Inline HTML starting a line after a break, where it would open an HTML
-    // block: indented, it goes on with the paragraph (HTML_BLOCK_START).
-    if (raw && lineStarts && out.endsWith('\n') && HTML_BLOCK_START.test(text)) out += '    '
-    // At the start of the block, or of a line after a hard break.
-    out += verbatim ? text : escapeInline(text, out === '' || out.endsWith('\n'), inLink, lineStarts, gtAfter[index])
+    const trail = verbatim ? '' : TRAILING_SPACE.exec(text)?.[0] ?? ''
+    const body = text.slice(0, text.length - trail.length)
+    if (body) {
+      flush()
+      // Inline HTML starting a line after a break, where it would open an HTML
+      // block: indented, it goes on with the paragraph (HTML_BLOCK_START).
+      if (raw && lineStarts && tail.endsWith('\n') && HTML_BLOCK_START.test(body)) write('    ')
+      const inLink = marks.some((m) => m.type.name === 'link')
+      // At the start of the block, or of a line after a hard break.
+      write(verbatim ? body : escapeInline(body, out.length === 0 || tail.endsWith('\n'), inLink, lineStarts, gtAfter[index]))
+    }
+    space += trail
   })
   close(0)
+  if (space) write(space)
   // Hard breaks ending a block (Shift+Enter last, with or without spaces after)
   // break nothing: written, they leave a literal backslash, which the next save
   // doubles, or a blank line that ends a setext heading early.
