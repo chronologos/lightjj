@@ -42,6 +42,9 @@ const mockApi = api as typeof api & {
   __reset: () => void
 }
 
+/** The working copy as App's log gives it: change `wcchange` at commitId. */
+const wc = (commit_id: string, divergent = false) => () => ({ commit_id, change_id: 'wcchange', divergent })
+
 const MD = `# Design
 
 This is the first paragraph with a distinctive phrase here.
@@ -58,7 +61,7 @@ beforeEach(() => {
 describe('createDocSession', () => {
   it('import_ populates state from fileShow', async () => {
     mockApi.__setContent(MD)
-    const s = createDocSession('docs/DESIGN.md', () => 'abc123')
+    const s = createDocSession('docs/DESIGN.md', wc('abc123'))
     await s.import_()
     expect(s.doc).not.toBeNull()
     expect(s.doc!.textContent).toContain('distinctive phrase')
@@ -75,7 +78,7 @@ describe('createDocSession', () => {
 
   it('addComment captures anchor and persists', async () => {
     mockApi.__setContent(MD)
-    const s = createDocSession('docs/DESIGN.md', () => 'abc123')
+    const s = createDocSession('docs/DESIGN.md', wc('abc123'))
     await s.import_()
     // Find PM positions for "distinctive phrase" by scanning textContent.
     const flat = s.doc!.textContent
@@ -111,7 +114,7 @@ describe('createDocSession', () => {
 
   it('round-trip: comment re-found at same PM position after re-import', async () => {
     mockApi.__setContent(MD)
-    const s = createDocSession('docs/DESIGN.md', () => 'abc123')
+    const s = createDocSession('docs/DESIGN.md', wc('abc123'))
     await s.import_()
     let pmFrom = -1
     s.doc!.descendants((node, pos) => {
@@ -124,7 +127,7 @@ describe('createDocSession', () => {
     await s.addComment(pmFrom, pmTo, 'x')
 
     // Fresh session, same content — refind should land at the same PM positions.
-    const s2 = createDocSession('docs/DESIGN.md', () => 'abc123')
+    const s2 = createDocSession('docs/DESIGN.md', wc('abc123'))
     await s2.import_()
     expect(s2.comments).toHaveLength(1)
     expect(s2.comments[0].orphaned).toBe(false)
@@ -134,7 +137,7 @@ describe('createDocSession', () => {
 
   it('refind orphans when selection text removed', async () => {
     mockApi.__setContent(MD)
-    const s = createDocSession('docs/DESIGN.md', () => 'abc123')
+    const s = createDocSession('docs/DESIGN.md', wc('abc123'))
     await s.import_()
     let pmFrom = -1
     s.doc!.descendants((node, pos) => {
@@ -147,7 +150,7 @@ describe('createDocSession', () => {
 
     // Content changes: the phrase is gone AND its surrounding context is gone.
     mockApi.__setContent('# Design\n\nUnrelated.\n')
-    const s2 = createDocSession('docs/DESIGN.md', () => 'def456')
+    const s2 = createDocSession('docs/DESIGN.md', wc('def456'))
     await s2.import_()
     expect(s2.comments).toHaveLength(1)
     expect(s2.comments[0].orphaned).toBe(true)
@@ -156,7 +159,7 @@ describe('createDocSession', () => {
 
   it('refreshComments places agent-posted comments without resetting dirty state', async () => {
     mockApi.__setContent(MD)
-    const s = createDocSession('docs/DESIGN.md', () => 'abc123')
+    const s = createDocSession('docs/DESIGN.md', wc('abc123'))
     await s.import_()
     expect(s.dirty).toBe(false)
     applyEdit(s, tr => tr.insertText('X', 1, 1))
@@ -183,7 +186,7 @@ describe('createDocSession', () => {
       suggestion: { replacement: 'replaced text', baseVersion: 0 },
       body: '', author: 'agent', createdAt: 1,
     }])
-    const s = createDocSession('docs/DESIGN.md', () => 'cid')
+    const s = createDocSession('docs/DESIGN.md', wc('cid'))
     await s.import_()
     expect(s.comments[0].orphaned).toBe(false)
     const origFrom = s.comments[0].from
@@ -199,19 +202,19 @@ describe('createDocSession', () => {
 
   it('normalizationDiff: null when round-trip identical, populated otherwise', async () => {
     mockApi.__setContent('# H\n\npara\n')
-    const s = createDocSession('a.md', () => 'cid')
+    const s = createDocSession('a.md', wc('cid'))
     await s.import_()
     expect(s.normalizationDiff).toBeNull()
 
     mockApi.__setContent('* star bullet\n')
-    const s2 = createDocSession('a.md', () => 'cid')
+    const s2 = createDocSession('a.md', wc('cid'))
     await s2.import_()
     expect(s2.normalizationDiff).toBe('- star bullet\n')
   })
 
   it('a CRLF file is written back as CRLF, and an unedited one is not "normalized"', async () => {
     mockApi.__setContent('# H\r\n\r\npara\r\n')
-    const s = createDocSession('a.md', () => 'cid')
+    const s = createDocSession('a.md', wc('cid'))
     await s.import_()
     expect(s.normalizationDiff).toBeNull()
     applyEdit(s, tr => tr.insertText('X', 1, 1))
@@ -221,14 +224,14 @@ describe('createDocSession', () => {
 
   it('mixed line endings surface as a normalization before anything is written', async () => {
     mockApi.__setContent('# H\r\n\npara\n')
-    const s = createDocSession('a.md', () => 'cid')
+    const s = createDocSession('a.md', wc('cid'))
     await s.import_()
     expect(s.normalizationDiff).toBe('# H\n\npara\n')
   })
 
   it('a file that is not valid UTF-8 is refused', async () => {
     vi.mocked(api.fileShow).mockResolvedValueOnce({ content: '# caf\uFFFD\n', lossy: true })
-    const s = createDocSession('a.md', () => 'cid')
+    const s = createDocSession('a.md', wc('cid'))
     await s.import_()
     expect(s.error).toContain('not valid UTF-8')
     expect(await s.commitBack()).toBe('noop')
@@ -237,7 +240,7 @@ describe('createDocSession', () => {
 
   it('commitBack: noop when not dirty', async () => {
     mockApi.__setContent('# H\n')
-    const s = createDocSession('a.md', () => 'cid')
+    const s = createDocSession('a.md', wc('cid'))
     await s.import_()
     expect(s.dirty).toBe(false)
     expect(await s.commitBack()).toBe('noop')
@@ -256,7 +259,7 @@ describe('createDocSession', () => {
       suggestion: { replacement: 'Archived', baseVersion: 0 },
       body: '', author: 'agent', createdAt: 1,
     }])
-    const s = createDocSession('x.md', () => 'cid')
+    const s = createDocSession('x.md', wc('cid'))
     await s.import_()
     const spec = s.acceptSuggestion('s1')!
     applyEdit(s, tr => tr.insertText(spec.replacement, spec.from, spec.to))
@@ -276,7 +279,7 @@ describe('createDocSession', () => {
       suggestion: { replacement: 'tail (extended).', baseVersion: 0 },
       body: '', author: 'a', createdAt: 1,
     }])
-    const s = createDocSession('x.md', () => 'cid')
+    const s = createDocSession('x.md', wc('cid'))
     await s.import_()
     const spec = s.acceptSuggestion('s1')!
     applyEdit(s, tr => tr.insertText(spec.replacement, spec.from, spec.to))
@@ -297,36 +300,76 @@ describe('createDocSession', () => {
 
   it('commitBack: ok writes serialized doc and clears dirty', async () => {
     mockApi.__setContent('# H\n\npara\n')
-    const s = createDocSession('a.md', () => 'cid')
+    const s = createDocSession('a.md', wc('cid'))
     await s.import_()
     applyEdit(s, tr => tr.insertText('X', 1, 1))
     expect(s.dirty).toBe(true)
     expect(await s.commitBack()).toBe('ok')
-    expect(api.fileWrite).toHaveBeenCalledWith('a.md', s.serialize(), { baseCommitId: 'cid' })
+    expect(api.fileWrite).toHaveBeenCalledWith('a.md', s.serialize(), { expectChangeId: 'wcchange', baseCommitId: 'cid' })
     expect(s.dirty).toBe(false)
     expect(s.normalizationDiff).toBeNull()
     // The write's own commit is the base of the next one.
     applyEdit(s, tr => tr.insertText('Y', 1, 1))
     expect(await s.commitBack()).toBe('ok')
-    expect(api.fileWrite).toHaveBeenLastCalledWith('a.md', s.serialize(), { baseCommitId: 'cid2' })
+    expect(api.fileWrite).toHaveBeenLastCalledWith('a.md', s.serialize(), { expectChangeId: 'wcchange', baseCommitId: 'cid2' })
   })
 
   it('commitBack: stale when file changed externally; overwrite forces write', async () => {
     mockApi.__setContent('# H\n\npara\n')
-    const s = createDocSession('a.md', () => 'cid')
+    const s = createDocSession('a.md', wc('cid'))
     await s.import_()
     applyEdit(s, tr => tr.insertText('X', 1, 1))
     vi.mocked(api.fileWrite).mockRejectedValueOnce(new ApiError('changed', 409, 'content_changed'))
     expect(await s.commitBack()).toBe('stale')
     expect(s.dirty).toBe(true)
-    await s.overwrite()
-    expect(api.fileWrite).toHaveBeenLastCalledWith('a.md', s.serialize(), undefined)
+    expect(await s.overwrite()).toBe('ok')
+    // Overwrite drops the content check, not the change the text belongs to.
+    expect(api.fileWrite).toHaveBeenLastCalledWith('a.md', s.serialize(), { expectChangeId: 'wcchange' })
     expect(s.dirty).toBe(false)
+  })
+
+  // The document belongs to the change it was read from. With only the content
+  // check, a save after `jj edit` of another change outside (whose file held
+  // the same bytes) went into that change, and Overwrite after one whose file
+  // differed rewrote it — the parent, once, conflicting the change edited here.
+  it('a save is bound to the change the document was read from; @ moved since is refused', async () => {
+    mockApi.__setContent('# H\n\npara\n')
+    let at = { commit_id: 'cid', change_id: 'wcchange', divergent: false }
+    const s = createDocSession('a.md', () => at)
+    await s.import_()
+    applyEdit(s, tr => tr.insertText('X', 1, 1))
+    at = { commit_id: 'other', change_id: 'otherchange', divergent: false } // the log caught up with `jj edit`
+    vi.mocked(api.fileWrite).mockRejectedValueOnce(new ApiError('the working copy is no longer at wcchange', 409, 'wc_moved'))
+    expect(await s.commitBack()).toBe('moved')
+    expect(vi.mocked(api.fileWrite).mock.lastCall![2]).toEqual({ expectChangeId: 'wcchange', baseCommitId: 'cid' })
+    expect(s.dirty).toBe(true)
+    vi.mocked(api.fileWrite).mockRejectedValueOnce(new ApiError('the working copy is no longer at wcchange', 409, 'wc_moved'))
+    expect(await s.overwrite()).toBe('moved')
+    expect(vi.mocked(api.fileWrite).mock.lastCall![2]).toEqual({ expectChangeId: 'wcchange' })
+    expect(s.dirty).toBe(true)
+    // Reload from disk reads the new @, and binds to it.
+    await s.reload()
+    applyEdit(s, tr => tr.insertText('Y', 1, 1))
+    expect(await s.commitBack()).toBe('ok')
+    expect(vi.mocked(api.fileWrite).mock.lastCall![2]).toEqual({ expectChangeId: 'otherchange', baseCommitId: 'other' })
+  })
+
+  it('a copy of a divergent change is bound by its commit: the change id names every copy', async () => {
+    mockApi.__setContent('# H\n')
+    const s = createDocSession('a.md', wc('copy1', true))
+    await s.import_()
+    applyEdit(s, tr => tr.insertText('X', 1, 1))
+    expect(await s.commitBack()).toBe('ok')
+    expect(vi.mocked(api.fileWrite).mock.lastCall![2]).toEqual({ expectCommitId: 'copy1', baseCommitId: 'copy1' })
+    // The save made a later version of the copy; the binding stays on the copy.
+    applyEdit(s, tr => tr.insertText('Y', 1, 1))
+    expect(await s.overwrite()).toBe('ok')
+    expect(vi.mocked(api.fileWrite).mock.lastCall![2]).toEqual({ expectCommitId: 'copy1' })
   })
 
   it('reload re-imports and resets dirty', async () => {
     mockApi.__setContent('# H\n')
-    const s = createDocSession('a.md', () => 'cid')
+    const s = createDocSession('a.md', wc('cid'))
     await s.import_()
     applyEdit(s, tr => tr.insertText('X', 1, 1))
     expect(s.dirty).toBe(true)
@@ -350,7 +393,7 @@ describe('createDocSession', () => {
 
     it('follows edits made before it, so Add anchors to the selected text', async () => {
       mockApi.__setContent(MD)
-      const s = createDocSession('d.md', () => 'cid')
+      const s = createDocSession('d.md', wc('cid'))
       await s.import_()
       const from = posOf(s, 'Another paragraph')
       s.setCommentRange(from, from + 'Another paragraph'.length)
@@ -363,7 +406,7 @@ describe('createDocSession', () => {
 
     it('is dropped when the selected text is deleted', async () => {
       mockApi.__setContent(MD)
-      const s = createDocSession('d.md', () => 'cid')
+      const s = createDocSession('d.md', wc('cid'))
       await s.import_()
       const from = posOf(s, 'Another')
       s.setCommentRange(from, from + 'Another'.length)
@@ -373,7 +416,7 @@ describe('createDocSession', () => {
 
     it('is dropped by a reload: its positions belong to the old text', async () => {
       mockApi.__setContent(MD)
-      const s = createDocSession('d.md', () => 'cid')
+      const s = createDocSession('d.md', wc('cid'))
       await s.import_()
       s.setCommentRange(1, 4)
       mockApi.__setContent('Inserted at the top.\n\n' + MD)
@@ -384,7 +427,7 @@ describe('createDocSession', () => {
 
   it('resolveComment + removeComment', async () => {
     mockApi.__setContent(MD)
-    const s = createDocSession('docs/DESIGN.md', () => 'abc123')
+    const s = createDocSession('docs/DESIGN.md', wc('abc123'))
     await s.import_()
     let pmFrom = -1
     s.doc!.descendants((node, pos) => {
@@ -434,7 +477,7 @@ describe('createDocSession', () => {
         createdAt: 3,
       },
     ])
-    const s = createDocSession('docs/DESIGN.md', () => 'abc123')
+    const s = createDocSession('docs/DESIGN.md', wc('abc123'))
     await s.import_()
 
     const spec = s.acceptSuggestion('sg1')

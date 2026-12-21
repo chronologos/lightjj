@@ -584,10 +584,17 @@
     docCommentDraft = null
   }
 
+  /** A save refused because @ is no longer the change the document was read
+   *  from: the text stays in the editor (FileEditor's wording). */
+  const docMovedMessage = (path: string) =>
+    `Not saved — the working copy is no longer the change ${path} was opened in. Your text is still here; jj edit back to it to save.`
+
   async function handleDocCommit() {
     if (!docSession) return
+    const path = docFilePath ?? docSession.filePath
     const result = await withMutation(() => docSession!.commitBack()).catch(showError)
     if (result === 'stale') docStale = true
+    else if (result === 'moved') setMessage({ kind: 'error', text: docMovedMessage(path) })
     else if (result === 'ok') {
       setMessage({ kind: 'success', text: `Saved ${docFilePath}` })
       // Explicit reload (DiffPanel.onfilesaved precedent) — withMutation doesn't
@@ -599,10 +606,12 @@
 
   async function handleDocOverwrite() {
     if (!docSession) return
+    const path = docFilePath ?? docSession.filePath
     // undefined = blocked by another mutation (already reported) or failed: the
-    // file was NOT written, so keep the banner.
-    const ok = await withMutation(async () => { await docSession!.overwrite(); return true }).catch(showError)
-    if (!ok) return
+    // file was NOT written, so keep the banner. So does 'moved'.
+    const result = await withMutation(() => docSession!.overwrite()).catch(showError)
+    if (result === 'moved') setMessage({ kind: 'error', text: docMovedMessage(path) })
+    if (result !== 'ok') return
     docStale = false
     setMessage({ kind: 'success', text: `Saved ${docFilePath} (overwrote external change)` })
     void logSync.refresh()
@@ -632,7 +641,7 @@
     docAgentPopover = false
     docFocusedComment = null
     docCommentDraft = null
-    docSession = createDocSession(path, () => workingCopyEntry?.commit.commit_id)
+    docSession = createDocSession(path, () => workingCopyEntry?.commit)
     void docSession.import_().catch(e => setMessage(errorMessage(e)))
   }
 

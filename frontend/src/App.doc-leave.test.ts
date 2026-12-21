@@ -5,7 +5,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, fireEvent, cleanup } from '@testing-library/svelte'
 
 const doc = vi.hoisted(() => ({
-  dirty: true, sessions: 0, commit: 'ok' as 'ok' | 'stale', reloads: 0,
+  dirty: true, sessions: 0, commit: 'ok' as 'ok' | 'stale' | 'moved', overwrite: 'ok' as 'ok' | 'moved', reloads: 0,
   ranges: [] as [number, number][], added: [] as [number, number, string][],
 }))
 vi.mock('./lib/api', async (orig) => {
@@ -19,7 +19,7 @@ vi.mock('./lib/doc-session.svelte', () => ({
     return {
       doc: null, comments: [], openComments: [], orphanedComments: [], saving: false, error: '', busy: false,
       normalizationDiff: null, baseCommitId: '', get dirty() { return doc.dirty },
-      import_: async () => {}, refreshComments: async () => {}, commitBack: async () => doc.commit, overwrite: async () => {},
+      import_: async () => {}, refreshComments: async () => {}, commitBack: async () => doc.commit, overwrite: async () => doc.overwrite,
       reload: async () => { doc.reloads++ },
       // Not reactive, so a fixed range: the real session maps it through edits.
       commentRange: { from: 5, to: 9 },
@@ -45,7 +45,7 @@ const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 let confirmSpy: ReturnType<typeof vi.spyOn>
 beforeEach(async () => {
   resetMockApi(); cleanup()
-  doc.dirty = true; doc.sessions = 0; doc.commit = 'ok'; doc.reloads = 0; doc.ranges = []; doc.added = []
+  doc.dirty = true; doc.sessions = 0; doc.commit = 'ok'; doc.overwrite = 'ok'; doc.reloads = 0; doc.ranges = []; doc.added = []
   confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false) as never
 })
 afterEach(() => confirmSpy.mockRestore())
@@ -296,4 +296,51 @@ describe('agent hint', () => {
     expect(hint()).toBeNull()
     expect(inDoc()).toBe(true)
   })
+})
+
+// The document belongs to the change it was read from (doc-session binds the
+// write to it). When @ has moved to another change since, the save is refused
+// and the text stays: it used to be written into whatever @ had become.
+describe('the working copy moved since the document was opened', () => {
+  const messageText = () => qs('.message-text')?.textContent ?? ''
+
+  it('Save says so and keeps the document open with its edits', async () => {
+    await openDoc()
+    doc.commit = 'moved'
+    await fireEvent.click(button('.doc-mode-header', 'Save')!)
+    await waitFor(() => messageText().includes('Not saved'))
+    expect(messageText()).toContain('no longer the change d.md was opened in')
+    expect(button('.doc-banner', 'Overwrite anyway')).toBeUndefined()
+    expect(inDoc()).toBe(true)
+  })
+
+  it('Overwrite anyway says so and keeps the banner', async () => {
+    await openDoc()
+    doc.commit = 'stale'
+    await fireEvent.click(button('.doc-mode-header', 'Save')!)
+    await waitFor(() => button('.doc-banner', 'Overwrite anyway') !== undefined)
+    doc.overwrite = 'moved'
+    await fireEvent.click(button('.doc-banner', 'Overwrite anyway')!)
+    await waitFor(() => messageText().includes('Not saved'))
+    expect(button('.doc-banner', 'Overwrite anyway')).toBeDefined()
+  })
+})
+
+// Doc mode reads and saves the working copy's file. Offered on another
+// revision's file, it showed @'s version under that revision's diff, and saved
+// edits made to it into @.
+it('Doc is offered on the working copy only', async () => {
+  const f = defaultFixtures()
+  const md = 'diff --git a/d.md b/d.md\n--- a/d.md\n+++ b/d.md\n@@ -1 +1 @@\n-a\n+b\n'
+  setFixtures({
+    diffs: { ...f.diffs, kwc: md, kmid: md },
+    files: { ...f.files, kwc: [mkFileChange({ path: 'd.md' })], kmid: [mkFileChange({ path: 'd.md' })] },
+  })
+  render(App)
+  await waitFor(() => button('.diff-file', 'Doc') !== undefined)
+  if (qs('.welcome-modal')) await fireEvent.keyDown(qs('.welcome-modal')!, { key: 'Escape' })
+  await press('j')
+  await waitFor(() => qs('.diff-file') !== null && button('.diff-file', 'Preview') !== undefined && button('.diff-file', 'Doc') === undefined)
+  await press('k')
+  await waitFor(() => button('.diff-file', 'Doc') !== undefined)
 })

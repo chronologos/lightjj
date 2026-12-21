@@ -94,7 +94,10 @@
     onopenfile?: (path: string, line?: number) => void
     /** Open the file-history overlay for a path. */
     onfilehistory?: (path: string) => void
-    /** Open a markdown file in document mode (ProseMirror view + range comments). */
+    /** Open a markdown file in document mode (ProseMirror view + range comments).
+     *  Doc mode reads and saves the working copy's file, so it is offered only
+     *  on the working copy: from another revision it showed, and saved into @,
+     *  a version of the file other than the one the user was looking at. */
     onopendoc?: (path: string) => void
     /** An App modal/overlay is open above the panel — its dropdowns leave
      *  Escape to that layer (see ReviewJumpList). */
@@ -462,6 +465,7 @@
   // diffTarget changes. Multi-check mode (revset) doesn't support annotations
   // (which commit would they belong to?).
   const annotations = createAnnotationStore()
+  const docOpener = $derived(diffTarget?.kind === 'single' && diffTarget.isWorkingCopy ? onopendoc : undefined)
   const MODE_GLYPH: Record<CommentMode, string> = { auto: '◐', hide: '○', show: '●' }
 
   interface AnnotationBubbleState {
@@ -2070,7 +2074,7 @@
             {oncontextmenu}
             {onopenfile}
             {onfilehistory}
-            {onopendoc}
+            onopendoc={docOpener}
             oncompare={diffTarget?.kind === 'single' ? toggleCompare : undefined}
             annotationsForLine={diffTarget?.kind === 'single' ? annotations.forLine : undefined}
             annotationsForFile={diffTarget?.kind === 'single' ? annotations.forFile : undefined}
