@@ -257,8 +257,8 @@ func (s *Server) routes() {
 	reg("POST /api/metaedit-change-id", mutation(s, metaeditChangeIdRequest.validate, metaeditChangeIdRequest.build))
 	reg("POST /api/restore", mutation(s, restoreRequest.validate, restoreRequest.build))
 	reg("POST /api/describe", s.handleDescribe) // stdin → runMutationWithInput
-	reg("POST /api/rebase", mutation(s, rebaseRequest.validate, rebaseRequest.build))
-	reg("POST /api/squash", s.handleSquash) // hand-rolled: source/combine description modes read descriptions first (issue #22)
+	reg("POST /api/rebase", s.handleRebase)     // hand-rolled: checkOnto refuses a hidden destination
+	reg("POST /api/squash", s.handleSquash)     // hand-rolled: source/combine description modes read descriptions first (issue #22)
 	reg("POST /api/split", mutation(s, splitRequest.validate, splitRequest.build))
 	reg("POST /api/split-hunks", s.handleSplitHunks) // tempfile setup, local-only
 	reg("POST /api/resolve", mutation(s, resolveRequest.validate, resolveRequest.build))
@@ -518,18 +518,27 @@ func (s *Server) runMutation(w http.ResponseWriter, r *http.Request, args []stri
 // containing a "Warning:" line is returned as "warnings"; otherwise it's merged
 // into "output" so the MessageBar shows success but details are still expandable.
 func (s *Server) runMutationWithInput(w http.ResponseWriter, r *http.Request, args []string, stdin string) bool {
-	return s.runMutationReporting(w, r, args, stdin, nil)
+	return s.runMutationReporting(w, r, args, stdin, nil, nil)
+}
+
+// runMutationOnto is runMutation for a rebase or squash: onto, its
+// destinations, must not name a hidden commit (checkOnto, after the expect).
+func (s *Server) runMutationOnto(w http.ResponseWriter, r *http.Request, args []string, onto []string) bool {
+	return s.runMutationReporting(w, r, args, "", onto, nil)
 }
 
 // runMutationReporting is runMutationWithInput whose success response also
 // carries what report returns (merge-resolve's commit_id). report runs after the
-// command, in its context, before the op-id refresh.
-func (s *Server) runMutationReporting(w http.ResponseWriter, r *http.Request, args []string, stdin string, report func(context.Context) map[string]string) bool {
+// command, in its context, before the op-id refresh. onto: runMutationOnto.
+func (s *Server) runMutationReporting(w http.ResponseWriter, r *http.Request, args []string, stdin string, onto []string, report func(context.Context) map[string]string) bool {
 	resume := s.pauseSnapshot()
 	defer resume()
 	ctx, cancel := mutationContext(r)
 	defer cancel()
 	if !s.checkExpect(ctx, w, r) {
+		return false
+	}
+	if len(onto) > 0 && !s.checkOnto(ctx, w, r, onto) {
 		return false
 	}
 	stdout, stderr, err := s.Runner.RunForMutation(ctx, args, stdin)

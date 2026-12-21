@@ -36,6 +36,8 @@ const (
 	codeContentChanged  = "content_changed"
 	// A pinned id names no visible revision, or more than one (runMutation).
 	codeNotOneRevision = "not_one_revision"
+	// A rebase or squash destination names a hidden commit (checkOnto).
+	codeHiddenDestination = "hidden_destination"
 )
 
 // expectIdRe admits change/commit ids only — never revset syntax.
@@ -94,6 +96,40 @@ func (s *Server) checkExpect(ctx context.Context, w http.ResponseWriter, r *http
 		return false
 	}
 	return true
+}
+
+// checkOnto refuses a rebase or squash whose destinations name a hidden commit
+// (rewritten or abandoned): jj resolves a commit id, and any prefix of one, to
+// hidden commits too, and would bring it back — squash into one leaves a
+// divergent copy of its change, and rebasing onto an old version of a source's
+// descendant panics jj (0.40, 0.48). A destination the client read off a row is
+// bound by its expect too (commitIdOperandsExpect), but a hidden row the log
+// shows gets no entry there, and a destination typed into the `/` box has no
+// row at all. Change ids skip the check: change_id() names visible commits
+// only. It runs after checkExpect and resolves against a fresh snapshot (the
+// one checkExpect took, else its own), as the command will: typing @'s commit
+// id over unsnapshotted edits would otherwise name the commit that snapshot
+// hides. On failure it has written the response.
+func (s *Server) checkOnto(ctx context.Context, w http.ResponseWriter, r *http.Request, onto []string) bool {
+	if !jj.MayNameHidden(onto) {
+		return true
+	}
+	snapshot := r.Header.Get(expectHeader) == "" // checkExpect took none
+	out, err := s.Runner.Run(ctx, jj.HiddenAmong(onto, snapshot))
+	if err != nil {
+		// A destination that doesn't parse, or a pinned id that doesn't name one
+		// revision: the command refuses it the same way, and runMutation answers
+		// that refusal with its own code.
+		return true
+	}
+	hidden := jj.ParseIdentities(string(out))
+	if len(hidden) == 0 {
+		return true
+	}
+	s.refreshOpId() // a snapshot, checkExpect's or its own, may have advanced it
+	s.writeConflict(w, codeHiddenDestination, fmt.Sprintf(
+		"the destination names %s, a hidden commit (rewritten or abandoned): jj would bring it back", hidden[0].CommitId))
+	return false
 }
 
 // expectationsHold runs one ExpectedIdentities call: every rev still resolves

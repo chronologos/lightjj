@@ -896,15 +896,39 @@ func (q rebaseRequest) build() (jj.CommandArgs, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid target_mode")
 	}
-	destinations := q.Destinations
-	if q.Destination != "" {
-		destinations = []string{q.Destination}
-	}
-	return jj.Rebase(jj.FromIDs(q.Revisions), destinations, sourceMode, targetMode, jj.RebaseOptions{
+	return jj.Rebase(jj.FromIDs(q.Revisions), q.destinations(), sourceMode, targetMode, jj.RebaseOptions{
 		SkipEmptied:     q.SkipEmptied,
 		IgnoreImmutable: q.IgnoreImmutable,
 		SimplifyParents: q.SimplifyParents,
 	}), nil
+}
+
+// destinations is what the rebase goes onto: Destination, or Destinations.
+func (q rebaseRequest) destinations() []string {
+	if q.Destination != "" {
+		return []string{q.Destination}
+	}
+	return q.Destinations
+}
+
+// handleRebase is the mutation factory plus checkOnto (expect.go): a
+// destination that names a hidden commit is refused before jj brings it back.
+func (s *Server) handleRebase(w http.ResponseWriter, r *http.Request) {
+	var req rebaseRequest
+	if err := decodeBody(w, r, &req); err != nil {
+		s.writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := req.validate(); err != nil {
+		s.writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	args, err := req.build()
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.runMutationOnto(w, r, args, req.destinations())
 }
 
 type squashRequest struct {
@@ -958,7 +982,7 @@ func (s *Server) handleSquash(w http.ResponseWriter, r *http.Request) {
 		}
 		message = msg
 	}
-	s.runMutation(w, r, jj.Squash(jj.FromIDs(req.Revisions), req.Destination, req.Files, req.KeepEmptied, req.IgnoreImmutable, message))
+	s.runMutationOnto(w, r, jj.Squash(jj.FromIDs(req.Revisions), req.Destination, req.Files, req.KeepEmptied, req.IgnoreImmutable, message), []string{req.Destination})
 }
 
 // composeSquashMessage reads the descriptions a squash will combine and joins
@@ -1006,18 +1030,18 @@ var opIdRe = regexp.MustCompile(`^[a-f0-9]{12,64}$`)
 // Every handler whose body is exactly that pipeline registers as a route line
 // in server.go routes(): reg(pattern, mutation(s, req.validate, req.build)).
 //
-// Req stays a NAMED request struct (newRequest, rebaseRequest, …) so tests
+// Req stays a NAMED request struct (newRequest, abandonRequest, …) so tests
 // keep marshaling typed values; validate/build are usually method expressions
 // on that struct (xRequest.validate has type func(xRequest) error). nil
-// validate = no validation. A build error is also a 400 (e.g. rebase mode
-// validation). It's a free function, not a Server method — Go methods can't
-// have type parameters.
+// validate = no validation. A build error is also a 400. It's a free
+// function, not a Server method — Go methods can't have type parameters.
 //
 // Handlers with EXTRA behavior stay hand-rolled: stdin (describe), streaming
 // (git push/fetch, alias, index-paths), runner-backed validation (alias),
 // non-400 guard statuses (workspace forget's 409), server-state-dependent
-// builds (workspace add), or post-mutation side effects (snapshot,
-// update-stale, file-write).
+// builds (workspace add), post-mutation side effects (snapshot,
+// update-stale, file-write), or a destination check (rebase and squash:
+// runMutationOnto refuses a destination that names a hidden commit).
 func mutation[Req any](s *Server, validate func(Req) error, build func(Req) (jj.CommandArgs, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req Req
@@ -1744,7 +1768,7 @@ func (s *Server) handleMergeResolve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.Close()
-	s.runMutationReporting(w, r, jj.ResolveApply(req.Revision, s.SelfBinary, resultPath, req.Path), "", func(ctx context.Context) map[string]string {
+	s.runMutationReporting(w, r, jj.ResolveApply(req.Revision, s.SelfBinary, resultPath, req.Path), "", nil, func(ctx context.Context) map[string]string {
 		// A hidden commit (the divergent commit id the resolve just rewrote) is
 		// no base: the client keeps the one it has.
 		out, err := s.Runner.Run(ctx, jj.SnapshotIdentity(req.Revision))
