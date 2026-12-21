@@ -42,6 +42,25 @@ func TestRemoteBookmarkTargets(t *testing.T) {
 	assert.Contains(t, RemoteBookmarkTargets("b", "origin", false), "--ignore-working-copy")
 }
 
+func TestIdIdentities(t *testing.T) {
+	for id, revset := range map[string]string{
+		"kxyz":                             "change_id(kxyz)",
+		"kxyzwvutsrqpkxyzwvutsrqpkxyzwvut": "change_id(kxyzwvutsrqpkxyzwvutsrqpkxyzwvut)",
+		"0123abcd":                         "commit_id(0123abcd)",
+		"a":                                "commit_id(a)",
+	} {
+		args, ok := IdIdentities(id)
+		assert.True(t, ok, id)
+		assert.Equal(t, []string{"log", "-r", revset}, args[:3], id)
+		assert.Contains(t, args, "--ignore-working-copy", id)
+		assert.NotContains(t, args, "--limit", id) // every commit, to tell one change from several
+	}
+	for _, id := range []string{"", "xyzabc", "main", "@", "k|z", "a)", "0123 ", "ABC", "g"} {
+		_, ok := IdIdentities(id)
+		assert.False(t, ok, "%q", id)
+	}
+}
+
 func TestMayNameHidden(t *testing.T) {
 	assert.False(t, MayNameHidden([]string{"kxyzwvutsrqp", "kxyzwvutsrqpkxyz"}))
 	for _, rev := range []string{"0123456789ab", "0123abcd", "main", "@", "kxyz", "x | y"} {

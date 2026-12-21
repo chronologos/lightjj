@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -59,6 +60,10 @@ type jsonCollection[T hasID] struct {
 	// deleteMatch reports whether item should be removed when deleting id.
 	// nil means exact ID match; doc comments override it to cascade replies.
 	deleteMatch func(item T, id string) bool
+
+	// setID gives an item another ID. Fold needs it, to move in an item whose
+	// ID the destination already holds for another record.
+	setID func(item *T, id string)
 }
 
 // storeError carries the HTTP status a handler should respond with: key
@@ -209,6 +214,113 @@ func (c *jsonCollection[T]) DeleteAll(key string) error {
 	return removeStoreFile(path)
 }
 
+// Fold moves the items stored under from into to's file, then removes from's
+// file: records a key once held that now belong to another. fix runs on each
+// item moved. An item to already holds as it is (a fold that a crash cut short
+// before removing from) isn't added again; one whose ID to holds with other
+// content moves under another ID (foldItem), since nothing says which of the
+// two is the one to keep. A from file that is missing, write-protected,
+// unreadable or unparseable, or that can't be removed, is left where it is,
+// and nothing moves (what was written to to is taken back): items moved out of
+// a file that stays would come back after each Delete. write says the fold is part of a write a client asked for, which
+// moves a corrupt to file aside (readForWrite) as the write itself would; a
+// read never does, and a to file it can't read is an error.
+func (c *jsonCollection[T]) Fold(from, to string, fix func(*T), write bool) error {
+	fromPath, err := c.path(from)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(fromPath); err != nil {
+		return nil
+	}
+	toPath, unlock, err := c.lock(to)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	leave := func(why error) error {
+		log.Printf("%s left where it is: %v", fromPath, why)
+		return nil
+	}
+	if err := writeProtected(fromPath); err != nil {
+		return leave(err)
+	}
+	moved, err := readJSONStore[T](fromPath)
+	if err != nil {
+		return leave(err)
+	}
+	read := readJSONStore[T]
+	if write {
+		read = readForWrite[T]
+	}
+	items, err := read(toPath)
+	if err != nil {
+		return err
+	}
+	n := len(items)
+	for _, item := range moved {
+		fix(&item)
+		had := len(items)
+		if items = foldItem(items, item, from, c.setID); len(items) > had && items[had].GetID() != item.GetID() {
+			log.Printf("%s: %q moves as %q, since %s holds another record with its ID", fromPath, item.GetID(), items[had].GetID(), toPath)
+		}
+	}
+	if len(items) > n {
+		if err := atomicWriteJSON(toPath, items); err != nil {
+			return &storeError{http.StatusInternalServerError, "write failed: " + err.Error()}
+		}
+	}
+	// Refused by what writeProtected can't see: an immutable or locked file, a
+	// sticky directory, a file another program holds open.
+	if err := removeFile(fromPath); err != nil && !os.IsNotExist(err) {
+		if len(items) > n {
+			var undo error
+			if n == 0 {
+				undo = os.Remove(toPath)
+			} else {
+				undo = atomicWriteJSON(toPath, items[:n])
+			}
+			if undo != nil {
+				return &storeError{http.StatusInternalServerError, "remove failed, and taking back what moved failed: " + undo.Error()}
+			}
+		}
+		return leave(err)
+	}
+	return nil
+}
+
+// foldItem adds item, moved out of from's file, to items unless items already
+// holds it. Under its own ID when that is free; else, when the item there
+// differs, under ID-from, ID-from-from, … until one is free or holds the item
+// as it is. Two files can hold one ID for two different records: each id form
+// of a change had its own file, and agents choose their IDs ("a1"). Dropping
+// either would lose a comment; the renamed one stays visible, and can be
+// deleted or amended under its new ID. The new ID depends only on from, so a
+// fold that a crash cut short finds the copy it made and doesn't add another.
+func foldItem[T hasID](items []T, item T, from string, setID func(*T, string)) []T {
+	for id := item.GetID(); ; id += "-" + from {
+		setID(&item, id)
+		i := slices.IndexFunc(items, func(have T) bool { return have.GetID() == id })
+		if i < 0 {
+			return append(items, item)
+		}
+		if sameJSON(items[i], item) {
+			return items
+		}
+	}
+}
+
+// sameJSON reports whether a and b store as the same JSON: the records a
+// file holds are what they marshal to.
+func sameJSON(a, b any) bool {
+	ja, err := json.Marshal(a)
+	if err != nil {
+		return false
+	}
+	jb, err := json.Marshal(b)
+	return err == nil && bytes.Equal(ja, jb)
+}
+
 func removeStoreFile(path string) error {
 	if err := writeProtected(path); err != nil {
 		return &storeError{http.StatusInternalServerError, "remove failed: " + err.Error()}
@@ -335,6 +447,10 @@ var syncFile = (*os.File).Sync
 // renameFile is os.Rename; a var so tests can refuse the rename, which takes
 // root (chattr +i) or a second user (a sticky directory) to refuse for real.
 var renameFile = os.Rename
+
+// removeFile is os.Remove; a var so tests can refuse the removal, for the
+// same reason.
+var removeFile = os.Remove
 
 // syncDir makes a rename in dir durable. Best-effort: the rename has already
 // happened, so the write is reported as done either way. Windows has no
