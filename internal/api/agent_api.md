@@ -44,10 +44,12 @@ maybe retry) or a streamed command whose last line reports an error. A
 response cut off before its end exits `1`, and so does a streamed command
 whose last line isn't its `{"done":true,…}` frame: its outcome is unknown.
 
-Streamed commands (git push and fetch, alias runs) run on the server only
-while `lightjj api` waits for them: interrupting it, or a shell timeout
-killing it, stops the command partway. Give a push or fetch a timeout long
-enough for the remote.
+Streamed commands (git push and fetch, alias runs) run to their end on the
+server even when `lightjj api` stops waiting: interrupting it, or a shell
+timeout killing it, loses only the output, and the command gets 10 more
+minutes to finish. Read `GET <base>/api/oplog` to see whether it did, and
+don't send it again until then. Give a push or fetch a timeout long enough
+for the remote, so you see its outcome.
 
 **Quote query strings.** A bare `&` backgrounds the shell command:
 

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -2361,6 +2362,75 @@ func TestHandleGitPush_RunnerErrorNoOutput(t *testing.T) {
 	var done map[string]any
 	require.NoError(t, json.Unmarshal([]byte(strings.TrimRight(w.Body.String(), "\n")), &done))
 	assert.Equal(t, "exit status 128", done["error"])
+}
+
+// A streamed command outlives its client: the client leaving doesn't cancel
+// it, and only streamGrace after that does. While the client is there it has
+// no bound; its own cancel ends it at once.
+func TestStreamContext_OutlivesTheClient(t *testing.T) {
+	old := streamGrace
+	streamGrace = 50 * time.Millisecond
+	t.Cleanup(func() { streamGrace = old })
+
+	reqCtx, leave := context.WithCancel(context.Background())
+	ctx, cancel := streamContext(httptest.NewRequest("POST", "/api/git/push", nil).WithContext(reqCtx))
+	defer cancel()
+	leave()
+	assert.NoError(t, ctx.Err(), "the client leaving doesn't stop the command")
+	select {
+	case <-ctx.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("not cancelled streamGrace after the client left")
+	}
+
+	staying, stay := context.WithCancel(context.Background())
+	defer stay()
+	ctx, cancel = streamContext(httptest.NewRequest("POST", "/api/git/push", nil).WithContext(staying))
+	time.Sleep(4 * streamGrace)
+	assert.NoError(t, ctx.Err(), "no bound while the client is there")
+	cancel()
+	assert.Error(t, ctx.Err())
+}
+
+// overlongRunner streams out, and notes whether the reader reached its end.
+type overlongRunner struct {
+	*testutil.MockRunner
+	out     []byte
+	reached bool
+}
+
+func (r *overlongRunner) StreamCombined(context.Context, []string) (io.ReadCloser, error) {
+	return io.NopCloser(readerFunc(func(p []byte) (int, error) {
+		n := copy(p, r.out)
+		r.out = r.out[n:]
+		if len(r.out) == 0 {
+			r.reached = true
+			if n == 0 {
+				return 0, io.EOF
+			}
+		}
+		return n, nil
+	})), nil
+}
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+// A line longer than the scanner takes stops the scan, but the rest of jj's
+// output is still read: closing the pipe early would kill jj partway, as a
+// client leaving used to.
+func TestStreamMutation_ReadsPastAnOverlongLine(t *testing.T) {
+	mock := testutil.NewMockRunner(t)
+	mock.Allow(jj.CurrentOpId()).SetOutput([]byte("abc123"))
+	r := &overlongRunner{MockRunner: mock, out: []byte("start\n" + strings.Repeat("x", 1<<20+10) + "\nlast\n")}
+	srv := NewServer(r, "")
+	body, _ := json.Marshal(gitFlagsRequest{Flags: []string{"--all"}})
+	w := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(w, jsonPost("/api/git/push", body))
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.True(t, r.reached, "jj's output was read to its end")
+	assert.Contains(t, w.Body.String(), `"done":true`)
 }
 
 // --- Commit tests ---
