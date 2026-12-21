@@ -487,6 +487,22 @@ describe('App.svelte interactions', () => {
 // the cursor is identity-keyed (selectedId → derived selectedIndex), so a
 // refresh that shifts row positions cannot silently re-bind the cursor (and the
 // diff panel) to a different revision.
+// A remote's eye adds its bookmarks to the default log; it used to replace the
+// log, so the working copy and every local stack dropped out of the graph.
+describe('App remote visibility', () => {
+  afterEach(() => { config.remoteVisibility = {} })
+
+  it('a visible remote keeps the configured log and adds its bookmarks', async () => {
+    setFixtures({ info: mkInfo({ log_revset: 'builtin_log()' }) })
+    config.remoteVisibility = { '/test/repo': { origin: { visible: true } } }
+    await mountApp()
+    const want = '(builtin_log()) | ancestors(remote_bookmarks(remote=exact:"origin"), 2)'
+    await waitFor(() => calls.some(c => c.method === 'log' && c.args[0] === want))
+    expect(calls.filter(c => c.method === 'log' && String(c.args[0]).includes('remote_bookmarks')).map(c => c.args[0]))
+      .toEqual([want])
+  })
+})
+
 describe('staleness + identity cursor', () => {
   const logCalls = () => calls.filter(c => c.method === 'log').length
 
