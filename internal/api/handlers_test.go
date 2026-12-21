@@ -2182,6 +2182,47 @@ func TestHandleGitPush_PinsChangeId(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code)
 }
 
+// A --change naming a hidden commit is refused before the push starts: jj
+// would create the push bookmark on it and bring it back. A change id isn't
+// looked at (TestHandleGitPush_PinsChangeId); a visible commit id is pushed.
+func TestHandleGitPush_RefusesHiddenChange(t *testing.T) {
+	const hidden = "0123456789ab"
+	hiddenRow := []byte(`{"commit_id":"` + hidden + `","change_id":"kxyzwvutsrqp","hidden":true}` + "\n")
+	for _, tt := range []struct {
+		flags []string
+		look  []string
+	}{
+		{[]string{"--change", hidden, "--remote", "origin"}, []string{hidden}},
+		{[]string{"--change=" + hidden}, []string{hidden}},
+		{[]string{"--change", "kqrstuvwxyzk", "--change", "@-", "--change", hidden}, []string{"@-", hidden}},
+	} {
+		runner := testutil.NewMockRunner(t)
+		runner.Expect(jj.HiddenAmong(tt.look, true)).SetOutput(hiddenRow)
+		srv := newTestServer(runner)
+		body, _ := json.Marshal(gitFlagsRequest{Flags: tt.flags})
+		w := httptest.NewRecorder()
+		srv.Mux.ServeHTTP(w, jsonPost("/api/git/push", body))
+		runner.Verify() // the look ran, and no push after it
+		require.Equal(t, http.StatusConflict, w.Code, "%q: %s", tt.flags, w.Body.String())
+		var m map[string]string
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &m))
+		assert.Equal(t, codeHiddenRevision, m["code"])
+		assert.Equal(t, hidden+" is a hidden commit (rewritten or abandoned), and jj would bring it back", m["error"])
+	}
+
+	runner := testutil.NewMockRunner(t)
+	runner.Expect(jj.HiddenAmong([]string{hidden}, true)).SetOutput(nil)
+	runner.Expect([]string{"git", "push", "--change", "exactly(commit_id(0123456789ab), 1)"}).
+		SetOutput([]byte("Creating bookmark push-kxyzwvutsrqp for revision kxyzwvutsrqp\n"))
+	defer runner.Verify()
+	srv := newTestServer(runner)
+	body, _ := json.Marshal(gitFlagsRequest{Flags: []string{"--change", hidden}})
+	w := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(w, jsonPost("/api/git/push", body))
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Body.String(), `"done":true`)
+}
+
 func TestHandleGitPush_RunnerError(t *testing.T) {
 	// Real-world failure: jj writes "Error: ..." to stderr (streamed as a line),
 	// then exits non-zero (surfaces on Close). streamMutation echoes the streamed

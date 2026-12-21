@@ -123,7 +123,7 @@ A revision a mutation rewrites, builds on or lands on that names a hidden commit
 | Method | Path | Purpose |
 |--------|------|---------|
 | GET | `/api/remotes` | Git remotes + the forge (`github`/`gitlab`) and web URL of the repo (empty if none) for PR/MR-compare URLs |
-| POST | `/api/git/push` | `jj git push` (streamed; flag-whitelisted) |
+| POST | `/api/git/push` | `jj git push` (streamed; flag-whitelisted); a `--change` naming a hidden commit is 409 `hidden_revision`, before the stream starts |
 | POST | `/api/git/fetch` | `jj git fetch` (streamed; flag-whitelisted) |
 
 **Conflicts & merge**
