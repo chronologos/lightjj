@@ -504,6 +504,12 @@ func (s *Server) trySnapshot(ctx context.Context) (ran bool, err error) {
 // any healthy checkout; it exists so a wedged subprocess can't leak forever.
 const mutationTimeout = 10 * time.Minute
 
+// ShutdownWait bounds how long shutdown waits for the writes still running
+// (TabManager.Drain): mutationTimeout, so it cuts off no detached mutation
+// before that mutation's own bound would. A stream whose client still watches
+// has no bound of its own, so this is the one it gets.
+const ShutdownWait = mutationTimeout
+
 // mutationContext detaches a working-copy-writing command from the HTTP request.
 // exec.CommandContext SIGKILLs on cancel, and r.Context() is cancelled by a page
 // reload, a tab close, or the frontend's own 60s abort — killing jj mid-checkout
