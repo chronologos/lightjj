@@ -36,7 +36,7 @@
               inherit version pnpm;
               fetcherVersion = 3;
               src = "${src}/frontend";
-              hash = "sha256-J4AFS4ZLXLskMrzWusa1Yxy+ELAOQe1E/uWKmduFa2M=";
+              hash = "sha256-e99LIbRB4PfjZqU44HdVTTFiyB7yoDvpITePNsFhvFA=";
             };
 
             nativeBuildInputs = [
