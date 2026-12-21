@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -59,6 +60,10 @@ type jsonCollection[T hasID] struct {
 	// deleteMatch reports whether item should be removed when deleting id.
 	// nil means exact ID match; doc comments override it to cascade replies.
 	deleteMatch func(item T, id string) bool
+
+	// setID gives an item another ID. Fold needs it, to move in an item whose
+	// ID the destination already holds for another record.
+	setID func(item *T, id string)
 }
 
 // storeError carries the HTTP status a handler should respond with: key
@@ -210,13 +215,14 @@ func (c *jsonCollection[T]) DeleteAll(key string) error {
 }
 
 // Fold moves the items stored under from into to's file, then removes from's
-// file: records a key once held that now belong to another. An item whose ID
-// to already holds stays as to has it (to's may have been edited since a fold
-// that a crash cut short). fix runs on each item moved. A from file that is
-// missing, write-protected, unreadable or unparseable, or that can't be
-// removed, is left where it is, and nothing moves (what was written to to is
-// taken back): items moved out of a file that stays would come back after each
-// Delete. write says the fold is part of a write a client asked for, which
+// file: records a key once held that now belong to another. fix runs on each
+// item moved. An item to already holds as it is (a fold that a crash cut short
+// before removing from) isn't added again; one whose ID to holds with other
+// content moves under another ID (foldItem), since nothing says which of the
+// two is the one to keep. A from file that is missing, write-protected,
+// unreadable or unparseable, or that can't be removed, is left where it is,
+// and nothing moves (what was written to to is taken back): items moved out of
+// a file that stays would come back after each Delete. write says the fold is part of a write a client asked for, which
 // moves a corrupt to file aside (readForWrite) as the write itself would; a
 // read never does, and a to file it can't read is an error.
 func (c *jsonCollection[T]) Fold(from, to string, fix func(*T), write bool) error {
@@ -253,9 +259,10 @@ func (c *jsonCollection[T]) Fold(from, to string, fix func(*T), write bool) erro
 	}
 	n := len(items)
 	for _, item := range moved {
-		if !slices.ContainsFunc(items, func(have T) bool { return have.GetID() == item.GetID() }) {
-			fix(&item)
-			items = append(items, item)
+		fix(&item)
+		had := len(items)
+		if items = foldItem(items, item, from, c.setID); len(items) > had && items[had].GetID() != item.GetID() {
+			log.Printf("%s: %q moves as %q, since %s holds another record with its ID", fromPath, item.GetID(), items[had].GetID(), toPath)
 		}
 	}
 	if len(items) > n {
@@ -280,6 +287,38 @@ func (c *jsonCollection[T]) Fold(from, to string, fix func(*T), write bool) erro
 		return leave(err)
 	}
 	return nil
+}
+
+// foldItem adds item, moved out of from's file, to items unless items already
+// holds it. Under its own ID when that is free; else, when the item there
+// differs, under ID-from, ID-from-from, … until one is free or holds the item
+// as it is. Two files can hold one ID for two different records: each id form
+// of a change had its own file, and agents choose their IDs ("a1"). Dropping
+// either would lose a comment; the renamed one stays visible, and can be
+// deleted or amended under its new ID. The new ID depends only on from, so a
+// fold that a crash cut short finds the copy it made and doesn't add another.
+func foldItem[T hasID](items []T, item T, from string, setID func(*T, string)) []T {
+	for id := item.GetID(); ; id += "-" + from {
+		setID(&item, id)
+		i := slices.IndexFunc(items, func(have T) bool { return have.GetID() == id })
+		if i < 0 {
+			return append(items, item)
+		}
+		if sameJSON(items[i], item) {
+			return items
+		}
+	}
+}
+
+// sameJSON reports whether a and b store as the same JSON: the records a
+// file holds are what they marshal to.
+func sameJSON(a, b any) bool {
+	ja, err := json.Marshal(a)
+	if err != nil {
+		return false
+	}
+	jb, err := json.Marshal(b)
+	return err == nil && bytes.Equal(ja, jb)
 }
 
 func removeStoreFile(path string) error {

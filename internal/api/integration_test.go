@@ -4141,3 +4141,31 @@ func TestIntegrationAnnotations_IdForms(t *testing.T) {
 		assert.Equal(t, change, a.ChangeId, a.ID)
 	}
 }
+
+// A commit id's old file and the change's file each hold an "a1", for two
+// different comments: the fold, through jj's lookup of the commit id, keeps
+// both.
+func TestIntegrationAnnotations_FoldKeepsATakenId(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	withConfigDir(t)
+	srv := NewServer(r, "")
+	jjExec("commit", "-m", "c")
+	ids := strings.Fields(jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "description(exact:\"c\n\")", "-T", `change_id.short() ++ " " ++ commit_id`))
+	require.Len(t, ids, 2)
+	change, commit := ids[0], ids[1]
+	seed := func(key string, ann Annotation) {
+		path := must(annotationsPath(key))
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, atomicWriteJSON(path, []Annotation{ann}))
+	}
+	seed(change, Annotation{ID: "a1", ChangeId: change, FilePath: "f", Comment: "run 2"})
+	seed(commit, Annotation{ID: "a1", ChangeId: commit, FilePath: "f", Comment: "run 1"})
+
+	var anns []Annotation
+	require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/annotations?changeId="+commit).Body.Bytes(), &anns))
+	got := map[string]string{}
+	for _, a := range anns {
+		got[a.ID] = a.Comment
+	}
+	assert.Equal(t, map[string]string{"a1": "run 2", "a1-" + commit: "run 1"}, got)
+}

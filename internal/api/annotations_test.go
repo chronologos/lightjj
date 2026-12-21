@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -165,15 +166,81 @@ func TestAnnotations_OldFileFoldsIntoTheChange(t *testing.T) {
 	}
 
 	assert.Equal(t, map[string]string{"both": "edited since", "mine": "mine"}, get(change), "the change's own id names no old file")
-	assert.Equal(t, map[string]string{"both": "edited since", "mine": "mine", "agent": "agent's"}, get(full))
-	assert.Equal(t, map[string]string{"both": "edited since", "mine": "mine", "agent": "agent's", "divergent": "on a copy"}, get(commit))
+	assert.Equal(t, map[string]string{"both": "edited since", "mine": "mine", "agent": "agent's", "both-" + full: "stale"}, get(full))
+	assert.Equal(t, map[string]string{"both": "edited since", "mine": "mine", "agent": "agent's", "both-" + full: "stale", "divergent": "on a copy"}, get(commit))
 	for _, path := range []string{oldFull, oldCommit} {
 		_, err := os.Stat(path)
 		assert.True(t, os.IsNotExist(err), path)
 	}
-	assert.Len(t, get("kmzvwtqpslnyx"), 4, "an unreadable old file doesn't stop the change's")
+	assert.Len(t, get("kmzvwtqpslnyx"), 5, "an unreadable old file doesn't stop the change's")
 	_, err := os.Stat(corrupt)
 	assert.NoError(t, err, "and is left where it is")
+}
+
+// Two files can hold one id for two different comments: each id form of a
+// change had its own file, and agents choose their ids (SKILL.md's "a1"). A
+// fold keeps both, the moved one under an id made from the old file's, and
+// drops only a comment the change's file holds as it is. Run again over the
+// same old file, as after a crash between writing the change's file and
+// removing the old one, it adds nothing.
+func TestAnnotations_FoldKeepsACommentWhoseIdIsTaken(t *testing.T) {
+	const change, full = "kmzvwtqpslny", "kmzvwtqpslnyxwvutsrqponmlkzyxwvu"
+	srv, _ := newAnnotationsServerRunner(t)
+	changePath, fullPath := must(annotationsPath(change)), must(annotationsPath(full))
+	require.NoError(t, os.MkdirAll(filepath.Dir(changePath), 0o755))
+	run2 := Annotation{ID: "a1", ChangeId: change, FilePath: "f.go", LineNum: 3, Comment: "run 2's a1", CreatedAt: 2}
+	same := Annotation{ID: "a3", ChangeId: change, FilePath: "f.go", LineNum: 9, Comment: "in both", CreatedAt: 1}
+	require.NoError(t, atomicWriteJSON(changePath, []Annotation{run2, same}))
+	old := []Annotation{
+		{ID: "a1", ChangeId: full, FilePath: "f.go", LineNum: 7, Comment: "run 1's a1", CreatedAt: 1, Author: "agent"},
+		{ID: "a2", ChangeId: full, FilePath: "f.go", LineNum: 8, Comment: "run 1's a2", CreatedAt: 1, Author: "agent"},
+		{ID: "a3", ChangeId: full, FilePath: "f.go", LineNum: 9, Comment: "in both", CreatedAt: 1},
+	}
+	require.NoError(t, atomicWriteJSON(fullPath, old))
+
+	get := func() map[string]Annotation {
+		t.Helper()
+		w := httptest.NewRecorder()
+		srv.Mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/annotations?changeId="+full, nil))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var anns []Annotation
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &anns))
+		got := map[string]Annotation{}
+		for _, a := range anns {
+			require.NotContains(t, got, a.ID, "one record per id")
+			got[a.ID] = a
+		}
+		return got
+	}
+	moved := old[0]
+	moved.ID, moved.ChangeId = "a1-"+full, change
+	want := map[string]Annotation{
+		"a1":         run2,
+		"a1-" + full: moved,
+		"a2":         {ID: "a2", ChangeId: change, FilePath: "f.go", LineNum: 8, Comment: "run 1's a2", CreatedAt: 1, Author: "agent"},
+		"a3":         same,
+	}
+	assert.Equal(t, want, get())
+	_, err := os.Stat(fullPath)
+	assert.True(t, os.IsNotExist(err), "the old file is folded in")
+
+	// The old file again, as a crash would leave it: nothing is added twice.
+	require.NoError(t, atomicWriteJSON(fullPath, old))
+	assert.Equal(t, want, get())
+	_, err = os.Stat(fullPath)
+	assert.True(t, os.IsNotExist(err))
+
+	// The moved comment is the agent's to amend under its new id.
+	body, _ := json.Marshal(Annotation{ID: "a1-" + full, ChangeId: full, FilePath: "f.go", LineNum: 7, Comment: "amended"})
+	req := httptest.NewRequest("POST", "/api/annotations", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	got := get()
+	assert.Equal(t, "amended", got["a1-"+full].Comment)
+	assert.Equal(t, "run 2's a1", got["a1"].Comment)
+	assert.Len(t, got, 4)
 }
 
 // An old file is left where it is when moving it could misattach its comments

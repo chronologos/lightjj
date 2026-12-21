@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -498,4 +499,25 @@ func TestAtomicWriteFile_UnsupportedSyncStillWrites(t *testing.T) {
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
 	assert.Equal(t, "new", string(data))
+}
+
+// foldItem drops only an item held as it is, and otherwise walks ID, ID-from,
+// ID-from-from, … to the first ID that is free or holds the item as it is.
+func TestFoldItem(t *testing.T) {
+	setID := func(it *storeItem, id string) { it.ID = id }
+	held := []storeItem{{ID: "a1", Body: "x"}, {ID: "a1-f", Body: "y"}}
+	for _, tc := range []struct {
+		name string
+		item storeItem
+		want []storeItem
+	}{
+		{"free id", storeItem{ID: "a2", Body: "z"}, append(slices.Clone(held), storeItem{ID: "a2", Body: "z"})},
+		{"held as it is", storeItem{ID: "a1", Body: "x"}, held},
+		{"moved before", storeItem{ID: "a1", Body: "y"}, held},
+		{"taken twice", storeItem{ID: "a1", Body: "z"}, append(slices.Clone(held), storeItem{ID: "a1-f-f", Body: "z"})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, foldItem(slices.Clone(held), tc.item, "f", setID))
+		})
+	}
 }

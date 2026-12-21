@@ -62,6 +62,7 @@ var annotationStore = &jsonCollection[Annotation]{
 	pathFor: annotationsPath,
 	merge:   mergeAnnotation,
 	stamp:   stampAnnotation,
+	setID:   func(a *Annotation, id string) { a.ID = id },
 }
 
 // mergeAnnotation preserves an existing record's status/resolution/
