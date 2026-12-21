@@ -85,7 +85,9 @@
         action: () => toggleExpand(op) },
       { label: `Copy op ID (${op.id})`, action: () => navigator.clipboard.writeText(op.id) },
       { separator: true },
-      { label: 'Undo this operation', danger: true, disabled: op.is_current || !onopundo,
+      // The newest operation too: `u` refuses one made in another workspace or
+      // a snapshot of file edits (undo.go), and this is where it points.
+      { label: 'Undo this operation', danger: true, disabled: !onopundo,
         action: () => onopundo?.(op.id) },
       { label: 'Restore to here', danger: true, disabled: op.is_current || !onoprestore,
         action: () => onoprestore?.(op.id) },
