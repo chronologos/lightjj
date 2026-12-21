@@ -65,8 +65,9 @@ export function expandTabs(s: string, width = 4): string {
   return out
 }
 
-// Multiline so the marker matches as its own header line, not mid-string.
-const BINARY_MARKER_RE = /^(?:Binary files? .* differ|Binary file differs)$/m
+// Multiline so the marker matches as its own header line, not mid-string. Its
+// paths may hold newlines (jj writes them raw), so the marker may span lines.
+const BINARY_MARKER_RE = /^(?:Binary files (?:a\/|\/dev\/null)[\s\S]*? and (?:b\/|\/dev\/null)[\s\S]*? differ|Binary file differs)$/m
 
 export function parseDiffContent(raw: string): DiffFile[] {
   if (!raw) return []
@@ -126,10 +127,11 @@ export function parseDiffContent(raw: string): DiffFile[] {
     } else if (currentFile && line.startsWith('copy from ')) {
       currentFile.copySource = line.slice('copy from '.length)
       currentFile.header += '\n' + line
-    } else if (line.startsWith('\\')) {
+    } else if (currentHunk && line.startsWith('\\')) {
       // `\ No newline at end of file` — metadata, not a content line. Would
       // otherwise fall into the hunk branch as a context line and inflate
-      // newCount → wrong context-expand gap boundaries.
+      // newCount → wrong context-expand gap boundaries. (Only ever inside a
+      // hunk: before the first, a line starting with `\` is part of a path.)
     } else if (currentHunk) {
       // Expand tabs in the SOURCE portion (after the +/-/space marker) for
       // display. CSS tab stops are measured from the block's content edge, so
@@ -143,8 +145,11 @@ export function parseDiffContent(raw: string): DiffFile[] {
       else if (line.startsWith('-')) dl.type = 'remove'
       if (expanded !== src) dl.raw = line
       currentHunk.lines.push(dl)
-    } else if (currentFile && line.trim()) {
-      // Lines between file header and first hunk (e.g. "Binary file..." or index lines)
+    } else if (currentFile && (line.trim() || currentFile.header.startsWith('diff --git '))) {
+      // Lines between file header and first hunk (e.g. "Binary file..." or
+      // index lines). In a git header, an empty one too: jj writes paths raw,
+      // so a path holding a newline goes on over the next lines, and one
+      // holding "\n\n" has an empty line in it.
       currentFile.header += '\n' + line
     }
   }
@@ -152,7 +157,18 @@ export function parseDiffContent(raw: string): DiffFile[] {
   // Compute filePath for each file now that headers are fully assembled
   for (const file of files) {
     if (!file.filePath) {
-      file.filePath = filePathFromHeader(file.header)
+      // A git header read whole names a rename's or copy's source too, where
+      // the line-by-line reading above stops at a newline in the path.
+      const git = gitHeaderPaths(file.header)
+      if (git) {
+        file.filePath = git.path
+        if (git.renamedFrom !== undefined) file.sourcePath = git.renamedFrom
+        else delete file.sourcePath
+        if (git.copiedFrom !== undefined) file.copySource = git.copiedFrom
+        else delete file.copySource
+      } else {
+        file.filePath = filePathFromHeader(file.header)
+      }
     }
     // Binary detection: 0 hunks + a binary marker in the (now fully-assembled)
     // header. Covers jj-style "Binary file differs" and git-style
@@ -172,34 +188,47 @@ export function parseDiffContent(raw: string): DiffFile[] {
   return files
 }
 
+// jj writes paths raw (0.40 through 0.48): no quoting, so `diff --git a/a b/c
+// b/a b/c` is one file `a b/c`, and a path holding a newline goes on over the
+// header's next lines. Read whole, the header still names each path, because
+// each appears twice:
+//   - a rename or copy: `diff --git a/S b/D`, then at once `rename from S` (or
+//     `copy from S`) and `rename to D` (`copy to D`);
+//   - any other file: `diff --git a/P b/P`, then a header line of jj's own
+//     (additions, deletions, mode changes and binaries name P on both sides).
+// The backreferences pin each path where it repeats, across lines and with
+// " b/" in it. GIT_SAME_RE takes the shortest P followed by one of jj's header
+// lines, which tells `x b/x` + a second path line apart from a file `x`;
+// GIT_SAME_ANY_RE, the shortest followed by any line, reads a header line jj
+// doesn't write today. A path line that itself begins like a line the parser
+// acts on (`diff --git `, `@@`, a jj-style `Modified ` header) still splits
+// the file: no line-based reading can tell it apart.
+const GIT_MOVED_RE = /^diff --git a\/([\s\S]*) b\/([\s\S]*)\n(?:similarity index \d+%\n)?(rename|copy) from \1\n\3 to \2(?:\n|$)/
+const GIT_SAME_RE = /^diff --git a\/([\s\S]*?) b\/\1(?:$|\n(?=(?:new file|deleted file|old) mode [0-7]+\n|index [0-9a-f]+\.\.[0-9a-f]+|Binary files a\/|--- (?:a\/|\/dev\/null)))/
+const GIT_SAME_ANY_RE = /^diff --git a\/([\s\S]*?) b\/\1(?:$|\n)/
+
+/** A git header's paths, or undefined when it fits neither shape above (the
+ *  caller falls back to the first line alone). */
+function gitHeaderPaths(header: string): { path: string; renamedFrom?: string; copiedFrom?: string } | undefined {
+  const moved = GIT_MOVED_RE.exec(header)
+  if (moved) return moved[3] === 'rename' ? { path: moved[2], renamedFrom: moved[1] } : { path: moved[2], copiedFrom: moved[1] }
+  const same = GIT_SAME_RE.exec(header) ?? GIT_SAME_ANY_RE.exec(header)
+  if (same) return { path: same[1] }
+  return undefined
+}
+
 // Extract file path from diff header for matching with changedFiles.
 // Uses the b/ (destination) path from git-style headers to handle copies/renames
 // correctly — the a/ path is the source and can appear in multiple diff entries.
 export function filePathFromHeader(header: string): string {
   // jj headers: "Modified regular file src/main.go:" or "Added regular file new.go:" etc.
   // Also git-style: "diff --git a/file b/file"
-  const headerLines = header.split('\n')
-  const firstLine = headerLines[0]
+  const firstLine = header.split('\n', 1)[0]
   // Match jj-style: "Modified regular file path/to/file:"
   const jjMatch = firstLine.match(/^(?:Modified|Added|Deleted|Copied|Renamed)\s+(?:regular\s+)?file\s+(.+?)(?::)?$/)
   if (jjMatch) return jjMatch[1]
-  // jj writes paths raw, so the `diff --git` line alone can't be split where
-  // a path holds " b/" (a directory named "a b": `diff --git a/a b/c b/a b/c`).
-  // A rename or copy names its destination on a line of its own; any other
-  // file has the same path on both sides, so the line is `a/P b/P` (jj 0.40,
-  // 0.48: additions, deletions, mode changes and binaries too).
-  const GIT = 'diff --git a/'
-  if (firstLine.startsWith(GIT)) {
-    for (const l of headerLines) {
-      if (l.startsWith('rename to ')) return l.slice('rename to '.length)
-      if (l.startsWith('copy to ')) return l.slice('copy to '.length)
-    }
-    const rest = firstLine.slice(GIT.length)
-    const n = (rest.length - ' b/'.length) / 2
-    if (Number.isInteger(n) && n > 0 && rest.slice(n, n + 3) === ' b/' && rest.slice(0, n) === rest.slice(n + 3)) {
-      return rest.slice(0, n)
-    }
-  }
+  const git = gitHeaderPaths(header)
+  if (git) return git.path
   // Match git-style: "diff --git a/source b/destination"
   // Use b/ (destination) to avoid duplicate keys on copies/renames
   const gitMatch = firstLine.match(/^diff --git a\/.+? b\/(.+)$/)

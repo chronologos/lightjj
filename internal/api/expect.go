@@ -41,6 +41,9 @@ const (
 	// A revision a mutation acts on, builds on or lands on names a hidden
 	// commit (checkHidden).
 	codeHiddenRevision = "hidden_revision"
+	// A path a mutation names matches no file in the trees jj looked at
+	// (runMutation): jj only warns, and exits 0.
+	codePathsUnmatched = "paths_unmatched"
 )
 
 // expectIdRe admits change/commit ids only — never revset syntax.

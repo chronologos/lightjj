@@ -482,6 +482,181 @@ rename to dir with space/rënamed "fïle".txt
       expect(filePathFromHeader('diff --git a/q b/q b/q b/q b/q b/q')).toBe('q b/q b/q')
     })
   })
+
+  // A path holding a newline: jj writes it raw over two lines or more, in the
+  // `diff --git` line and every line that names it. Output of `jj diff --git`,
+  // jj 0.48.0 (0.40.0 differs only in the hunk headers' context text).
+  describe('a path holding a newline', () => {
+    const diff = [
+      "diff --git a/e",
+      "",
+      "e b/e",
+      "",
+      "e",
+      "new file mode 100644",
+      "index 0000000000..d905d9da82",
+      "--- /dev/null",
+      "+++ b/e",
+      "",
+      "e",
+      "@@ -0,0 +1,1 @@",
+      "+e",
+      "diff --git a/n",
+      "index 1 b/n",
+      "index 1",
+      "new file mode 100644",
+      "index 0000000000..8ba3a16384",
+      "--- /dev/null",
+      "+++ b/n",
+      "index 1",
+      "@@ -0,0 +1,1 @@",
+      "+n",
+      "diff --git a/s",
+      "\\ back b/s",
+      "\\ back",
+      "new file mode 100644",
+      "index 0000000000..b4785957bc",
+      "--- /dev/null",
+      "+++ b/s",
+      "\\ back",
+      "@@ -0,0 +1,1 @@",
+      "+s",
+      "diff --git a/x b/x",
+      "more b/x b/x",
+      "more",
+      "new file mode 100644",
+      "index 0000000000..6178079822",
+      "--- /dev/null",
+      "+++ b/x b/x",
+      "more",
+      "@@ -0,0 +1,1 @@",
+      "+b",
+      "diff --git a/bin",
+      "b b/bin",
+      "b",
+      "index bdc955b7b2..8835708590 100644",
+      "Binary files a/bin",
+      "b and b/bin",
+      "b differ",
+      "diff --git a/src",
+      "s b/cp",
+      "c",
+      "copy from src",
+      "s",
+      "copy to cp",
+      "c",
+      "index e8823e1766..d983fe09bb 100644",
+      "--- a/src",
+      "s",
+      "+++ b/cp",
+      "c",
+      "@@ -6,7 +6,7 @@ NINE",
+      " 6",
+      " 7",
+      " 8",
+      "-9",
+      "+NINE",
+      " 10",
+      " 11",
+      " 12",
+      "@@ -17,7 +17,7 @@ NINE",
+      " 17",
+      " 18",
+      " 19",
+      "-20",
+      "+TWENTY",
+      " 21",
+      " 22",
+      " 23",
+      "diff --git a/del",
+      "d b/del",
+      "d",
+      "deleted file mode 100644",
+      "index 587be6b4c3..0000000000",
+      "--- a/del",
+      "d",
+      "+++ /dev/null",
+      "@@ -1,1 +0,0 @@ x",
+      "-x",
+      "diff --git a/mode",
+      "m b/mode",
+      "m",
+      "old mode 100644",
+      "new mode 100755",
+      "diff --git a/r",
+      "old b/r",
+      "new",
+      "rename from r",
+      "old",
+      "rename to r",
+      "new",
+      "index e8823e1766..d88749b242 100644",
+      "--- a/r",
+      "old",
+      "+++ b/r",
+      "new",
+      "@@ -2,7 +2,7 @@ FIVE",
+      " 2",
+      " 3",
+      " 4",
+      "-5",
+      "+FIVE",
+      " 6",
+      " 7",
+      " 8",
+      "diff --git a/src",
+      "s b/src",
+      "s",
+      "index e8823e1766..e1615c7f97 100644",
+      "--- a/src",
+      "s",
+      "+++ b/src",
+      "s",
+      "@@ -6,7 +6,7 @@ NINE",
+      " 6",
+      " 7",
+      " 8",
+      "-9",
+      "+NINE",
+      " 10",
+      " 11",
+      " 12",
+      ""
+    ].join('\n')
+
+    it('names each file by its whole path', () => {
+      const files = parseDiffContent(diff)
+      expect(files.map(f => f.filePath)).toEqual([
+        'e\n\ne', 'n\nindex 1', 's\n\\ back', 'x b/x\nmore', 'bin\nb', 'cp\nc', 'del\nd', 'mode\nm', 'r\nnew', 'src\ns',
+      ])
+      expect(files.find(f => f.filePath === 'r\nnew')?.sourcePath).toBe('r\nold')
+      expect(files.find(f => f.filePath === 'cp\nc')?.copySource).toBe('src\ns')
+      expect(files.filter(f => f.sourcePath || f.copySource).length).toBe(2)
+      expect(files.find(f => f.filePath === 'bin\nb')?.isBinary).toBe(true)
+    })
+
+    it('keeps each file\'s hunks whole', () => {
+      const files = parseDiffContent(diff)
+      expect(files.map(f => f.hunks.length)).toEqual([1, 1, 1, 1, 0, 2, 1, 0, 1, 1])
+      expect(files.find(f => f.filePath === 's\n\\ back')?.hunks[0].lines).toEqual([{ type: 'add', content: '+s' }])
+    })
+
+    // Lines in a path that look like the header lines jj writes after it.
+    it('reads a path line that begins like a header line', () => {
+      const [idx] = parseDiffContent('diff --git a/x b/x\nindex y b/x b/x\nindex y\nnew file mode 100644\nindex 0000000000..8ba3a16384\n--- /dev/null\n+++ b/x b/x\nindex y\n@@ -0,0 +1,1 @@\n+n\n')
+      expect(idx.filePath).toBe('x b/x\nindex y')
+      const [ren] = parseDiffContent('diff --git a/x\nrename from y b/x\nrename from y\nnew file mode 100644\nindex 0000000000..8ba3a16384\n--- /dev/null\n+++ b/x\nrename from y\n@@ -0,0 +1,1 @@\n+n\n')
+      expect(ren.filePath).toBe('x\nrename from y')
+      expect(ren.sourcePath).toBeUndefined()
+      const [mode] = parseDiffContent('diff --git a/a\nBinary files b\nc differ b/a\nBinary files b\nc differ\nold mode 100644\nnew mode 100755\n')
+      expect(mode.filePath).toBe('a\nBinary files b\nc differ')
+      expect(mode.isBinary).toBe(false)
+    })
+
+    it('reads a header with a line jj doesn\'t write after the first', () => {
+      expect(filePathFromHeader('diff --git a/x\ny b/x\ny\nsome new line')).toBe('x\ny')
+    })
+  })
 })
 
 // Real `jj diff --tool :git` output captured from a scratch repo. Covers the

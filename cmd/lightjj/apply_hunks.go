@@ -18,6 +18,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/chronologos/lightjj/internal/runner"
 )
 
 type hunkSpecFile struct {
@@ -40,28 +42,43 @@ func applyHunkSpec(specPath, leftDir, rightDir string) error {
 		return fmt.Errorf("parse spec: %w", err)
 	}
 
-	// Resolve once — either dir might sit under a symlink (macOS /tmp →
-	// /private/tmp). All per-file containment checks are against these.
-	resolvedRight, err := filepath.EvalSymlinks(rightDir)
-	if err != nil {
-		return fmt.Errorf("resolve $right: %w", err)
+	// Deletes run first. A path the commit turned from a link or a file into
+	// a directory (or back) is two entries in jj's diff, the old path's and
+	// the new one's beneath it, listed in path order: `d` (a link) before
+	// `d/g.txt`. Left out whole, that is a revert of `d` and a delete of
+	// `d/g.txt`, and the revert can only put `d` back once the directory is
+	// empty. Run in the other order, a delete never needs anything a revert
+	// or write creates, and a revert or write never needs a path a delete
+	// removes (each names a different path, and a tree can't hold both a
+	// path and one beneath it).
+	files := make([]hunkSpecFile, 0, len(spec.Files))
+	for _, f := range spec.Files {
+		if f.Action == "delete" {
+			files = append(files, f)
+		}
 	}
-	resolvedLeft, err := filepath.EvalSymlinks(leftDir)
-	if err != nil {
-		return fmt.Errorf("resolve $left: %w", err)
+	for _, f := range spec.Files {
+		if f.Action != "delete" {
+			files = append(files, f)
+		}
 	}
 
-	for _, f := range spec.Files {
+	for _, f := range files {
 		// Reject escapes. Paths come from our own frontend (trusted boundary)
 		// but the spec file sat in /tmp between write and read — defense in
 		// depth against a local attacker racing the tmpfile. IsLocal refuses
 		// an absolute path, one that climbs out once cleaned, and on Windows
 		// a rooted (`\x`) or drive-relative (`C:x`) one too, which IsAbs
 		// lets through.
-		if !filepath.IsLocal(f.Path) {
+		// "." (also "./" and "a/..", which IsLocal accepts) names $right
+		// itself, which no action may replace. CheckLocalName (IsLocal, plus
+		// on Windows the names it would read as another: "..." or ". " is
+		// $right too, once Windows trims the trailing periods and spaces)
+		// refuses the rest, as it does for the server's file writes.
+		clean := filepath.Clean(f.Path)
+		if err := runner.CheckLocalName(f.Path); err != nil || clean == "." {
 			return fmt.Errorf("path escape: %q", f.Path)
 		}
-		clean := filepath.Clean(f.Path)
 
 		right := filepath.Join(rightDir, clean)
 
@@ -73,7 +90,7 @@ func applyHunkSpec(specPath, leftDir, rightDir string) error {
 		// (`a/link.go` where `link.go → /etc/passwd`) only endangers `write`,
 		// which refuses it below: `delete` and `revert` replace the leaf
 		// without following it (os.Remove unlinks the link, not its target).
-		if err := parentWithin(right, resolvedRight, "$right"); err != nil {
+		if err := parentsAreDirs(rightDir, clean, "$right"); err != nil {
 			return fmt.Errorf("%s: %w", f.Path, err)
 		}
 
@@ -105,9 +122,11 @@ func applyHunkSpec(specPath, leftDir, rightDir string) error {
 			// $left's mode since we might be CREATING the target.
 			left := filepath.Join(leftDir, clean)
 			// The read must stay inside $left too: a symlinked directory on
-			// the way would make it read from wherever that link points. The
-			// leaf may be a symlink — copyPreserve restores it as one.
-			if err := parentWithin(left, resolvedLeft, "$left"); err != nil {
+			// the way would make it read from wherever that link points (and
+			// from a file that isn't the tree's: a tree holding a link at `d`
+			// holds nothing at `d/f`). The leaf may be a symlink —
+			// copyPreserve restores it as one.
+			if err := parentsAreDirs(leftDir, clean, "$left"); err != nil {
 				return fmt.Errorf("%s: %w", f.Path, err)
 			}
 			if err := copyPreserve(left, right); err != nil {
@@ -136,29 +155,41 @@ func isSymlink(path string) bool {
 	return err == nil && fi.Mode()&os.ModeSymlink != 0
 }
 
-// parentWithin verifies target's directories resolve inside root, following
-// any symlinks among them; name labels root in the error. root must already
-// be EvalSymlinks-resolved (callers resolve once, check per file).
-func parentWithin(target, root, name string) error {
-	// The NEAREST EXISTING ancestor decides where the write lands: the
-	// directories below it don't exist yet, and MkdirAll creates them under
-	// it. A missing parent alone proves nothing — for `link/new/f` with
-	// `link → /elsewhere`, `link/new` is missing and MkdirAll follows `link`.
-	// (A missing parent is otherwise normal: the D+none case where the whole
-	// dir was deleted.) A dangling symlink on the way also reads as missing;
-	// MkdirAll then refuses it, since it exists and isn't a directory.
-	dir := filepath.Dir(target)
-	resolved, err := filepath.EvalSymlinks(dir)
-	for os.IsNotExist(err) && filepath.Dir(dir) != dir {
-		dir = filepath.Dir(dir)
-		resolved, err = filepath.EvalSymlinks(dir)
+// parentsAreDirs verifies that every directory between root and the entry at
+// rel (a clean, local path) that exists is a real directory: not a symlink,
+// whether it points outside root or inside it. A tracked path never sits under
+// a link (a tree holding a link at `d` holds nothing at `d/f`), so a link on
+// the way only ever comes from a selection no tree can hold, like keeping a
+// directory turned into a link while leaving out a deletion beneath it, and
+// following it would read or write some other file: outside the repo, or
+// another file of it. name labels root in the error.
+//
+// The directories from the first missing one down don't exist yet: MkdirAll
+// creates them, under the last one checked, which is real. (A missing parent
+// is normal: the D+none case where the whole directory was deleted.) Lstat
+// reports a Windows junction as irregular, not a directory, so it is refused
+// too.
+func parentsAreDirs(root, rel, name string) error {
+	parent := filepath.Dir(rel)
+	if parent == "." {
+		return nil
 	}
-	if err != nil {
-		return err
-	}
-	sep := string(filepath.Separator)
-	if resolved != root && !strings.HasPrefix(resolved+sep, root+sep) {
-		return fmt.Errorf("parent escapes %s", name)
+	dir := root
+	for _, part := range strings.Split(parent, string(filepath.Separator)) {
+		dir = filepath.Join(dir, part)
+		fi, err := os.Lstat(dir)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("a parent directory is a symlink in %s", name)
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("a parent directory is not a directory in %s", name)
+		}
 	}
 	return nil
 }
@@ -188,8 +219,10 @@ func copyPreserve(src, dst string) error {
 	}
 	// The commit may have turned this file into a symlink: remove the link
 	// (not what it points at), so the file is created in its place rather
-	// than written through it.
-	if isSymlink(dst) {
+	// than written through it. Or into a directory, which the deletes before
+	// this emptied (applyHunkSpec runs them first): os.Remove refuses one that
+	// still holds anything, so a selection that keeps a file beneath it fails.
+	if fi, err := os.Lstat(dst); err == nil && (fi.Mode()&os.ModeSymlink != 0 || fi.IsDir()) {
 		if err := os.Remove(dst); err != nil {
 			return err
 		}
