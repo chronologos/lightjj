@@ -165,10 +165,28 @@ export function parseDiffContent(raw: string): DiffFile[] {
 export function filePathFromHeader(header: string): string {
   // jj headers: "Modified regular file src/main.go:" or "Added regular file new.go:" etc.
   // Also git-style: "diff --git a/file b/file"
-  const firstLine = header.split('\n')[0]
+  const headerLines = header.split('\n')
+  const firstLine = headerLines[0]
   // Match jj-style: "Modified regular file path/to/file:"
   const jjMatch = firstLine.match(/^(?:Modified|Added|Deleted|Copied|Renamed)\s+(?:regular\s+)?file\s+(.+?)(?::)?$/)
   if (jjMatch) return jjMatch[1]
+  // jj writes paths raw, so the `diff --git` line alone can't be split where
+  // a path holds " b/" (a directory named "a b": `diff --git a/a b/c b/a b/c`).
+  // A rename or copy names its destination on a line of its own; any other
+  // file has the same path on both sides, so the line is `a/P b/P` (jj 0.40,
+  // 0.48: additions, deletions, mode changes and binaries too).
+  const GIT = 'diff --git a/'
+  if (firstLine.startsWith(GIT)) {
+    for (const l of headerLines) {
+      if (l.startsWith('rename to ')) return l.slice('rename to '.length)
+      if (l.startsWith('copy to ')) return l.slice('copy to '.length)
+    }
+    const rest = firstLine.slice(GIT.length)
+    const n = (rest.length - ' b/'.length) / 2
+    if (Number.isInteger(n) && n > 0 && rest.slice(n, n + 3) === ' b/' && rest.slice(0, n) === rest.slice(n + 3)) {
+      return rest.slice(0, n)
+    }
+  }
   // Match git-style: "diff --git a/source b/destination"
   // Use b/ (destination) to avoid duplicate keys on copies/renames
   const gitMatch = firstLine.match(/^diff --git a\/.+? b\/(.+)$/)
