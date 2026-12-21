@@ -463,6 +463,23 @@ describe('findFileConflicts', () => {
     expect(findFileConflicts([{ lines: ctxMarkers }, { lines: lookalikeHunk }])).toEqual([[], []])
   })
 
+  it('the whole file\'s width wins over the lines in view', () => {
+    // A descendant of a conflicted commit that adds a shorter lookalike while
+    // its markers are unchanged and outside every hunk: in view, the lookalike
+    // is the longest `<` run. The caller passes the width of the whole file.
+    expect(findFileConflicts([{ lines: lookalikeHunk }])[0]).toHaveLength(1) // what the hunks alone say
+    expect(findFileConflicts([{ lines: lookalikeHunk }], 13)).toEqual([[]])
+    const [first, second] = findFileConflicts([{ lines: conflictHunk }, { lines: lookalikeHunk }], 13)
+    expect(first.map(r => r.label)).toEqual(['conflict 1 of 1'])
+    expect(second).toEqual([])
+  })
+
+  it('a whole-file width of 0 (no start marker in the file) opens no region', () => {
+    // 0 is not "discover the width per region": the file has no marker at all,
+    // so a `<` run in view is text.
+    expect(findFileConflicts([{ lines: lookalikeHunk }], 0)).toEqual([[]])
+  })
+
   it('a removed line is the old file\'s: its longer markers do not set the width', () => {
     const oldMarker = { type: 'remove', content: `-${'<'.repeat(20)} conflict 1 of 1` } as DiffLine
     const [regions] = findFileConflicts([{ lines: [oldMarker, ...conflictHunk] }])
