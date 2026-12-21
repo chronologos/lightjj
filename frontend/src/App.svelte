@@ -1,5 +1,5 @@
 <script module lang="ts">
-  // Module-scope: survives the {#key activeTabId} remount in AppShell.
+  // Module-scope: survives the per-tab {#key} remount in AppShell.
   // Without this guard, switching tabs re-runs the welcome check and re-opens
   // the modal if tutorialVersion hasn't been persisted yet (user hasn't clicked).
   let welcomeCheckDone = false
@@ -64,9 +64,9 @@
     return inlineMode
   }
 
-  // initialState is passed inside {#key activeTabId} — it never changes
-  // mid-lifetime (key change = remount). untrack() silences Svelte's
-  // state_referenced_locally warning; we DO want the mount-time snapshot.
+  // initialState is read once, at mount: AppShell remounts App ({#key}) for
+  // every tab it shows. untrack() silences Svelte's state_referenced_locally
+  // warning; we DO want the mount-time snapshot.
   const init = untrack(() => initialState)
 
   import { api, effectiveId, idRevset, pinRevision, prLabel, prNoun, multiRevset, computeConnectedCommitIds, getCached, prefetchRevision, onStale, onStaleWC, onPollFail, onSSEState, onNavigate, wireAutoRefresh, clearAllCaches, bookmarkPushFlags, agentBaseURL, type LogEntry, type FileChange, type OpEntry, type EvologEntry, type Workspace, type Alias, type PullRequest, type DiffTarget, type Bookmark, type MutationResult, type RemotesResponse, type RevsetSymbols, type StaleImmutableGroup, type NavigatePayload, type TabInfo, type Expect, commitIdOperandsExpect, idOperandsExpect } from './lib/api'
@@ -2000,16 +2000,16 @@
     return { kind: 'warning', text: `${successMsg} — ${firstWarn}`, details }
   }
 
-  async function runMutation(
-    fn: () => Promise<MutationResult>,
-    successMsg: string,
+  async function runMutation<R extends MutationResult>(
+    fn: () => Promise<R>,
+    successMsg: string | ((result: R) => string),
     opts?: { before?: () => void, after?: () => void, changedText?: string },
   ) {
     return withMutation(async () => {
       try {
         opts?.before?.()
         const result = await fn()
-        setMessage(mutationMessage(successMsg, result))
+        setMessage(mutationMessage(typeof successMsg === 'string' ? successMsg : successMsg(result), result))
         opts?.after?.()
         await logSync.refresh()
       } catch (e) { showChangedUnderneathError(e, { modeOpen: false, text: opts?.changedText }) }
@@ -2031,8 +2031,10 @@
   const handleEdit = (id: string) =>
     runMutation(() => api.edit(id, false, operandsExpect([id])), `Editing ${id.slice(0, 8)}`)
 
+  // The server refuses an undo that would reverse another workspace's
+  // operation or a snapshot of file edits (409, its message says which).
   const handleUndo = () =>
-    runMutation(() => api.undo(), 'Undo successful')
+    runMutation(() => api.undo(), r => r.undone ? `Undid: ${r.undone.split('\n')[0]}` : 'Undo successful')
 
   // One-click stale-WC recovery. `after` clears optimistically — server also
   // clears its flag, but its state event is a round trip away; without this the success toast auto-clears

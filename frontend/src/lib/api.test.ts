@@ -1059,6 +1059,35 @@ describe('event stream', () => {
     expect(changed).toHaveBeenCalledTimes(2)
   })
 
+  // A restarted lightjj numbers its tabs afresh: the tab this stream was for can
+  // be gone (404), and then no state event says that the tab list changed.
+  it('a refused reconnect reports that the tab list may have changed', async () => {
+    vi.useFakeTimers()
+    try {
+      const changed = vi.fn()
+      unsub.push(onTabsChanged(changed))
+      FakeES.last.emit('state', st())
+      const first = FakeES.last
+      first.close() // the restart cut the stream after it had served events
+      first.dispatchEvent(new Event('error'))
+      expect(changed).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1100)
+      const second = FakeES.last
+      expect(second).not.toBe(first)
+      second.close() // the new server refuses this tab id
+      second.dispatchEvent(new Event('error'))
+      expect(changed).toHaveBeenCalledTimes(1)
+    } finally { vi.useRealTimers() }
+  })
+
+  it('a request refused with 404 for its tab reports that the tab list may have changed', async () => {
+    const changed = vi.fn()
+    unsub.push(onTabsChanged(changed))
+    mockFetch.mockResolvedValueOnce(new Response('404 page not found', { status: 404 }))
+    await expect(api.oplog(5)).rejects.toThrow()
+    expect(changed).toHaveBeenCalledTimes(1)
+  })
+
   it('a reconnect reports everything again, so nothing missed while away sticks', async () => {
     vi.useFakeTimers()
     try {

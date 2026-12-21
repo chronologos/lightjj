@@ -146,6 +146,38 @@ func (s *Server) checkHidden(ctx context.Context, w http.ResponseWriter, revs []
 	return false
 }
 
+// checkRemoteTarget is checkHidden for a command that lands the local bookmark
+// on the remote bookmark name@remote's target (track, set-to-remote:
+// bookmarkRemoteTargetMutation), in one look that also says whether the remote
+// bookmark exists (jj.RemoteBookmarkTargets). Its refusals name the remote
+// bookmark, since the user picked that, not the commit: 409 hidden_revision
+// when a target is hidden, and 404 when there is no such remote bookmark and
+// mustExist (set-to-remote, where jj fails "Revision … doesn't exist"; a
+// remote bookmark a fetch deleted since the log was loaded is the usual case).
+// Snapshots as checkHidden does, unless checkExpect has. A look jj fails goes
+// on to the command, as there. On failure it has written the response.
+func (s *Server) checkRemoteTarget(ctx context.Context, w http.ResponseWriter, name, remote string, mustExist bool, expected []jj.Expectation) bool {
+	out, err := s.Runner.Run(ctx, jj.RemoteBookmarkTargets(name, remote, len(expected) == 0))
+	if err != nil {
+		return true
+	}
+	targets := jj.ParseIdentities(string(out))
+	ref := name + "@" + remote
+	if len(targets) == 0 && mustExist {
+		s.refreshOpId() // the snapshot may have advanced it
+		s.writeError(w, http.StatusNotFound, fmt.Sprintf("there is no remote bookmark %s (fetch to see what %s has now)", ref, remote))
+		return false
+	}
+	i := slices.IndexFunc(targets, func(id jj.RevIdentity) bool { return id.Hidden })
+	if i < 0 {
+		return true
+	}
+	s.refreshOpId()
+	s.writeConflict(w, codeHiddenRevision, fmt.Sprintf(
+		"%s is at %s, a hidden commit (rewritten or abandoned), and jj would bring it back", ref, targets[i].CommitId))
+	return false
+}
+
 // expectationsHold runs one ExpectedIdentities call: every rev still resolves
 // to its commit, visible, and each expected commit id came back whole (the log
 // showed it so; commit_id() matches a prefix).
@@ -179,35 +211,43 @@ func (s *Server) expectationsHold(ctx context.Context, expected []jj.Expectation
 // too (`jj edit` onto it outside, before the client's log caught up). @ must be
 // that commit, or a later version of the same copy (a snapshot, describe or
 // rebase of it: inLineage).
-func (s *Server) checkFileWrite(ctx context.Context, w http.ResponseWriter, req fileWriteRequest, path string) bool {
+//
+// It returns @ as it read it, after its snapshot and before the write: what
+// handleFileWrite compares with @ after the write to tell whether the save
+// changed anything (rememberSave). Zero when there was no precondition to
+// check (every save from the UI has one) or jj's answer didn't parse.
+func (s *Server) checkFileWrite(ctx context.Context, w http.ResponseWriter, req fileWriteRequest, path string) (jj.RevIdentity, bool) {
 	if req.ExpectChangeId == "" && req.ExpectCommitId == "" && req.BaseCommitId == "" {
-		return true
+		return jj.RevIdentity{}, true
 	}
 	// Snapshots too — also the safety net for the write itself: whatever is on disk now
 	// becomes recoverable from the evolog before it is replaced.
 	out, err := s.Runner.Run(ctx, jj.SnapshotIdentity("@"))
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, err.Error())
-		return false
+		return jj.RevIdentity{}, false
 	}
 	id, ok := jj.ParseIdentity(string(out))
+	if !ok {
+		id = jj.RevIdentity{}
+	}
 	if req.ExpectChangeId != "" && (!ok || id.ChangeId != req.ExpectChangeId) {
 		s.refreshOpId()
 		s.writeConflict(w, codeWCMoved, fmt.Sprintf("the working copy is no longer at %s", shortID(req.ExpectChangeId)))
-		return false
+		return jj.RevIdentity{}, false
 	}
 	if req.ExpectCommitId != "" && !(ok && s.inLineage(ctx, id, req.ExpectCommitId)) {
 		s.refreshOpId()
 		s.writeConflict(w, codeWCMoved, fmt.Sprintf("the working copy is no longer at %s", shortID(req.ExpectCommitId)))
-		return false
+		return jj.RevIdentity{}, false
 	}
 	// Same commit = same content. Otherwise something else changed: was it this file?
 	if req.BaseCommitId != "" && !(ok && id.CommitId == req.BaseCommitId) && !s.fileUnchanged(ctx, "@", req.BaseCommitId, path) {
 		s.refreshOpId()
 		s.writeConflict(w, codeContentChanged, fmt.Sprintf("%s changed since you opened it", path))
-		return false
+		return jj.RevIdentity{}, false
 	}
-	return true
+	return id, true
 }
 
 // inLineage reports whether commit is at, or a version at was made from and

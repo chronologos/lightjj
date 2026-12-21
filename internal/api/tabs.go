@@ -1,6 +1,9 @@
 package api
 
 import (
+	"cmp"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"log"
 	"net/http"
@@ -37,10 +40,30 @@ type Tab struct {
 	// keeps the wire compact for solo/fresh tabs.
 	WsName string `json:"wsName,omitempty"`
 	Stale  bool   `json:"stale,omitempty"`
+	// Host is the manager's Host (the --remote user@host; empty locally), so a
+	// page can tell the same path on two hosts apart across a restart.
+	Host string `json:"host,omitempty"`
 
 	srv     *Server
 	handler http.Handler
 }
+
+// LaunchTabID is the id of the first tab added, the repo lightjj was started
+// on (-R): /tab/0/ in every run. It can't be closed.
+const LaunchTabID = "0"
+
+// RunHeader carries the run token: a random value fixed for one server run. GET
+// /tabs answers with it, and a page sends back the token of the run whose tab list
+// it holds. Ids alone can't tell a page left open over a restart that its tab is
+// gone: the launch tab is "0" in every run, and a relaunch from another workspace of
+// the same repo (-R defaults to the current directory) puts that workspace there.
+// A request carrying another run's token is refused (refuseStaleRun); one carrying
+// none (the agent CLI, curl, a page that hasn't loaded the list yet) is served.
+const RunHeader = "X-Lightjj-Run"
+
+// ErrCodeServerRestarted is the code of the refusal: the page fetches the tab list
+// and follows its workspace, as for an id that 404s.
+const ErrCodeServerRestarted = "server_restarted"
 
 // TabFactory constructs a Server for a new repo tab. Path is the resolved
 // workspace root (output of TabResolve); the factory need not re-resolve.
@@ -68,7 +91,16 @@ type TabManager struct {
 
 	mu   sync.RWMutex
 	tabs map[string]*Tab
-	next int
+	// next is the id of the next tab after the launch tab, which is always "0".
+	// It starts at the start time in microseconds, so no tab id is ever handed out
+	// twice across runs: a page still holding an id from an earlier run on this
+	// address gets 404 rather than whatever workspace has that number now. That
+	// holds while the clock doesn't step back, since a run spends far more than a
+	// microsecond on each tab it opens.
+	next int64
+	// run is this run's token (RunHeader). Random, not the start time: two runs
+	// must never share it, whatever the clock does.
+	run string
 
 	newTab  TabFactory
 	resolve TabResolve
@@ -162,6 +194,8 @@ func NewTabManager(newTab TabFactory, resolve TabResolve) *TabManager {
 		newTab:     newTab,
 		resolve:    resolve,
 		ShutdownCh: make(chan struct{}),
+		next:       time.Now().UnixMicro(),
+		run:        newRunToken(),
 	}
 	m.tabsRev.Store(time.Now().UnixMilli())
 	m.Mux.HandleFunc("GET /tabs", m.handleList)
@@ -182,6 +216,30 @@ func NewTabManager(newTab TabFactory, resolve TabResolve) *TabManager {
 	return m
 }
 
+func newRunToken() string {
+	var b [8]byte
+	rand.Read(b[:]) // never fails (crypto/rand panics rather than return an error)
+	return hex.EncodeToString(b[:])
+}
+
+// Run returns this run's token (RunHeader).
+func (m *TabManager) Run() string { return m.run }
+
+// refuseStaleRun answers 409 server_restarted, and reports true, when the request
+// carries another run's token. The page that sent it holds tab ids from before a
+// restart, and in this run its tab id may name another workspace (tab 0 always
+// exists), so nothing it sends may run. Every route that takes a tab id from the
+// page checks it; GET /tabs doesn't, since that is how the page catches up.
+func (m *TabManager) refuseStaleRun(w http.ResponseWriter, r *http.Request) bool {
+	got := r.Header.Get(RunHeader)
+	if got == "" || got == m.run {
+		return false
+	}
+	writeJSONErrorCode(w, http.StatusConflict, ErrCodeServerRestarted,
+		"lightjj restarted, so this didn't run: try again")
+	return true
+}
+
 // AddTab mounts a pre-constructed Server. Used by main.go for the startup
 // tab (constructed from CLI flags before the factory exists). Dynamic tab
 // creation goes through handleCreate instead.
@@ -192,14 +250,18 @@ func (m *TabManager) AddTab(srv *Server, path string) *Tab {
 }
 
 func (m *TabManager) addLocked(srv *Server, path string) *Tab {
-	id := strconv.Itoa(m.next)
-	m.next++
+	id := LaunchTabID
+	if _, ok := m.tabs[LaunchTabID]; ok {
+		id = strconv.FormatInt(m.next, 10)
+		m.next++
+	}
 	t := &Tab{
 		ID:       id,
 		Kind:     "repo",
 		Name:     filepath.Base(path),
 		Path:     path,
 		RepoRoot: srv.repoRoot(),
+		Host:     m.Host,
 		srv:      srv,
 		handler:  http.StripPrefix("/tab/"+id, srv.Mux),
 	}
@@ -285,6 +347,9 @@ func (m *TabManager) Shutdown() {
 }
 
 func (m *TabManager) handleDispatch(w http.ResponseWriter, r *http.Request) {
+	if m.refuseStaleRun(w, r) {
+		return
+	}
 	id := r.PathValue("id")
 	m.mu.RLock()
 	t := m.tabs[id]
@@ -297,17 +362,18 @@ func (m *TabManager) handleDispatch(w http.ResponseWriter, r *http.Request) {
 }
 
 // sortedTabs returns all tabs in numeric ID order (= open order — IDs are
-// monotonic via m.next++). Map iteration is random. Called under m.mu RLock.
+// monotonic via m.next++, after the launch tab's 0). Map iteration is random.
+// Called under m.mu RLock.
 func (m *TabManager) sortedTabs() []*Tab {
 	out := make([]*Tab, 0, len(m.tabs))
 	for _, t := range m.tabs {
 		out = append(out, t)
 	}
-	// Atoi ignores errors: IDs are strconv.Itoa output, round-trip is exact.
+	// Errors ignored: IDs are FormatInt output, round-trip is exact.
 	slices.SortFunc(out, func(a, b *Tab) int {
-		ai, _ := strconv.Atoi(a.ID)
-		bi, _ := strconv.Atoi(b.ID)
-		return ai - bi
+		ai, _ := strconv.ParseInt(a.ID, 10, 64)
+		bi, _ := strconv.ParseInt(b.ID, 10, 64)
+		return cmp.Compare(ai, bi)
 	})
 	return out
 }
@@ -325,7 +391,7 @@ func (m *TabManager) handleList(w http.ResponseWriter, r *http.Request) {
 	for i, t := range src {
 		v := Tab{
 			ID: t.ID, Kind: t.Kind, Name: t.Name, Path: t.Path,
-			RepoRoot: t.RepoRoot,
+			RepoRoot: t.RepoRoot, Host: t.Host,
 		}
 		if t.srv != nil {
 			v.WsName = t.srv.wsNameCached()
@@ -335,6 +401,7 @@ func (m *TabManager) handleList(w http.ResponseWriter, r *http.Request) {
 		}
 		out[i] = v
 	}
+	w.Header().Set(RunHeader, m.run)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(out)
 }
@@ -344,6 +411,11 @@ type createTabRequest struct {
 }
 
 func (m *TabManager) handleCreate(w http.ResponseWriter, r *http.Request) {
+	// The answer is an id of this run; a page on an earlier run's list would mount
+	// it beside ids that no longer mean what it thinks.
+	if m.refuseStaleRun(w, r) {
+		return
+	}
 	if m.newTab == nil || m.resolve == nil {
 		writeJSONError(w, http.StatusNotImplemented,
 			"tab opening unavailable in this mode; use port-forward (see README) or a second 'lightjj --remote host:/other/path' instance")
@@ -429,7 +501,7 @@ func (m *TabManager) TabRefs() []TabRef {
 // blocks the HTTP response (callers invoke this AFTER writing their
 // response). Mode=="" (tests) → skip entirely.
 func (m *TabManager) persistTab(t *Tab, write func(PersistedTab) error) {
-	if m.Mode == "" || t.ID == "0" {
+	if m.Mode == "" || t.ID == LaunchTabID {
 		return
 	}
 	if err := write(PersistedTab{Path: t.Path, Mode: m.Mode, Host: m.Host}); err != nil {
@@ -500,11 +572,14 @@ func (m *TabManager) writeTab(w http.ResponseWriter, t *Tab) {
 }
 
 func (m *TabManager) handleClose(w http.ResponseWriter, r *http.Request) {
+	if m.refuseStaleRun(w, r) {
+		return
+	}
 	id := r.PathValue("id")
 	// Tab 0 is the -R startup tab — always present, never closeable.
 	// persistTab() excludes it from state; closing it would break the
 	// "startup anchor" invariant and leave restored tabs with no primary.
-	if id == "0" {
+	if id == LaunchTabID {
 		writeJSONError(w, http.StatusBadRequest, "cannot close the startup tab")
 		return
 	}

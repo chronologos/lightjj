@@ -215,9 +215,10 @@ func TestGitPush_PinsRevisions(t *testing.T) {
 		"--change"}, got)
 
 	// Every spelling GitPush reads, with id-shaped values.
-	got = GitPush("-c", "0123456789ab", "--revisions", "kxyzwvutsrqp", "--revisions=0123456789ab", "-r", "kxyzwvutsrqp", "--change=kxyzwvutsrqp", "-c=0123456789ab")
+	got = GitPush("-c", "0123456789ab", "--revision", "kxyzwvutsrqp", "--revisions", "kxyzwvutsrqp", "--revisions=0123456789ab", "-r", "kxyzwvutsrqp", "--change=kxyzwvutsrqp", "-c=0123456789ab")
 	assert.Equal(t, []string{"git", "push",
 		"-c", "exactly(commit_id(0123456789ab), 1)",
+		"--revision", "exactly(change_id(kxyzwvutsrqp), 1)",
 		"--revisions", "exactly(change_id(kxyzwvutsrqp), 1)",
 		"--revisions=exactly(commit_id(0123456789ab), 1)",
 		"-r", "exactly(change_id(kxyzwvutsrqp), 1)",
@@ -225,12 +226,13 @@ func TestGitPush_PinsRevisions(t *testing.T) {
 		"-c=exactly(commit_id(0123456789ab), 1)"}, got)
 }
 
-// The revisions --change/-c name, as GitPush reads the flags: not --revisions/-r
-// (a hidden commit has no bookmark to push), not a bookmark named like an id,
-// not a trailing --change with no value.
+// The revisions --change/-c name, as GitPush reads the flags: not
+// --revision/--revisions/-r (they push only local bookmarks and tags, which
+// never sit on a hidden commit), not a bookmark named like an id, not a
+// trailing --change with no value.
 func TestGitPushChanges(t *testing.T) {
 	assert.Equal(t, []string{"kxyzwvutsrqp", "0123456789ab", "@", "abc|def"}, GitPushChanges([]string{
-		"--change", "kxyzwvutsrqp", "-r", "0123456789ab", "--change=0123456789ab", "--bookmark", "0123456789ab",
+		"--change", "kxyzwvutsrqp", "-r", "0123456789ab", "--revision", "0123456789ab", "--change=0123456789ab", "--bookmark", "0123456789ab",
 		"-c", "@", "--revisions=kxyzwvutsrqp", "-c=abc|def", "--remote", "origin", "--change",
 	}))
 	assert.Equal(t, []string{}, GitPushChanges([]string{"--all"}))
@@ -626,6 +628,66 @@ func TestParseOpLog(t *testing.T) {
 	assert.True(t, entries[0].IsCurrent)
 	assert.Equal(t, "weird \"quoted\" desc with\nnewline and \x1f separator", entries[1].Description)
 	assert.False(t, entries[1].IsCurrent)
+}
+
+func TestOpAt(t *testing.T) {
+	head := OpAt("")
+	assert.Equal(t, []string{"op", "log", "--no-graph", "--color", "never", "--ignore-working-copy", "--limit", "1", "-T"}, head[:len(head)-1])
+	at := OpAt("abc123")
+	assert.Equal(t, []string{"--at-op", "abc123"}, at[8:10])
+	tmpl := at[len(at)-1]
+	for _, f := range []string{`json(self.id())`, `json(self.description())`, `json(self.workspace_name())`, `json(self.snapshot())`} {
+		assert.Contains(t, tmpl, f)
+	}
+	assert.NotContains(t, tmpl, "json(self)")
+}
+
+func TestParseOpInfo(t *testing.T) {
+	op, ok := ParseOpInfo(`{"id":"abc","description":"snapshot working copy","workspace":"\"my \\\"ws\\\"\"@","snapshot":true}` + "\n")
+	require.True(t, ok)
+	assert.Equal(t, OpInfo{ID: "abc", Description: "snapshot working copy", Workspace: `my "ws"`, Snapshot: true}, op)
+
+	op, ok = ParseOpInfo(`{"id":"def","description":"add workspace 'two'","workspace":"","snapshot":false}`)
+	require.True(t, ok)
+	assert.Equal(t, "", op.Workspace)
+
+	_, ok = ParseOpInfo("")
+	assert.False(t, ok)
+	_, ok = ParseOpInfo(`{"description":"no id"}`)
+	assert.False(t, ok)
+}
+
+func TestOpWorkspaceName(t *testing.T) {
+	for in, want := range map[string]string{
+		"default@":          "default",
+		"feat-1.x@":         "feat-1.x",
+		`"my ws"@`:          "my ws",
+		`"x|y"@`:            "x|y",
+		`"a@b"@`:            "a@b",
+		`"q\"\\"@`:          `q"\`,
+		`"t\tr\rn\n0\0"@`:   "t\tr\rn\n0\x00",
+		`"us\x1f bel\x07"@`: "us\x1f bel\x07",
+		`"bad\q \xZZ \x1"@`: `bad\q \xZZ \x1`,
+		"":                  "",
+	} {
+		assert.Equal(t, want, opWorkspaceName(in), in)
+	}
+}
+
+func TestUndoStackTarget(t *testing.T) {
+	id, ok := UndoStackTarget("undo: restore to operation 07e8a59e2b5d0c0a")
+	assert.True(t, ok)
+	assert.Equal(t, "07e8a59e2b5d0c0a", id)
+	for _, desc := range []string{
+		"new empty commit",
+		"undo: restore to operation ",
+		"undo: restore to operation --at-op=x",
+		"undo: restore to operation ABC",
+		"redo: restore to operation 07e8a59e2b5d",
+	} {
+		_, ok := UndoStackTarget(desc)
+		assert.False(t, ok, desc)
+	}
 }
 
 func TestParseOpLog_Empty(t *testing.T) {

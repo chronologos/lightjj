@@ -303,7 +303,7 @@ describe('syncVisibility', () => {
 
   it('tab-switch restore: filter rehydrated, prev fresh — tracking resumes', () => {
     // AppShell preserves revsetFilter via initialState, but prev is plain
-    // `let` — resets on {#key activeTabId} remount. User was tracking in
+    // `let` — resets on per-tab {#key} remount. User was tracking in
     // tab A (filter='anc'), switches away and back → filter restored but
     // prev=undefined. Mount 3-step runs again; filter never matches prev
     // until bookmarks load rebaselines prev to the SAME revset the filter

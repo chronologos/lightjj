@@ -268,6 +268,6 @@ export const netStubs = {
   agentBaseURL: () => 'http://test/tab/0',
   // Tab-level helpers (AppShell uses these; App doesn't, but importActual
   // would expose the real fetch-backed ones to anyone who does):
-  listTabs: async () => [],
+  listTabs: async () => ({ tabs: [], run: null }),
   setActiveTab: () => {},
 }

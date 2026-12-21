@@ -828,7 +828,7 @@ func TestIntegrationMutation_HiddenRemoteTarget(t *testing.T) {
 		var resp map[string]string
 		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 		assert.Equal(t, codeHiddenRevision, resp["code"], path)
-		assert.Contains(t, resp["error"], old, path)
+		assert.Equal(t, "b@origin is at "+old+", a hidden commit (rewritten or abandoned), and jj would bring it back", resp["error"], path)
 	}
 	refused("/api/bookmark/set-to-remote")
 	// Track, once the local bookmark is gone.
@@ -851,6 +851,17 @@ func TestIntegrationMutation_HiddenRemoteTarget(t *testing.T) {
 	assert.Equal(t,
 		jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "k@origin", "-T", "commit_id"),
 		jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "k", "-T", "commit_id"))
+
+	// No such remote bookmark: set-to-remote has nothing to set to (404, where
+	// jj's own refusal was a 500), while track of a local bookmark the remote
+	// doesn't have yet is jj's "not created yet" tracking, and still goes.
+	jjExec("bookmark", "create", "n", "-r", "@")
+	w = apiPost(t, srv, "/api/bookmark/set-to-remote", bookmarkRemoteRequest{Name: "n", Remote: "origin"})
+	require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "there is no remote bookmark n@origin")
+	w = apiPost(t, srv, "/api/bookmark/track", bookmarkRemoteRequest{Name: "n", Remote: "origin"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Contains(t, jjExec("bookmark", "list", "--all-remotes", "--ignore-working-copy", "-T", `if(tracked, name ++ "@" ++ remote ++ "\n")`), "n@origin")
 }
 
 // git push --change creates a push bookmark on the revision it names, and on a
@@ -899,6 +910,72 @@ func TestIntegrationGitPush_HiddenChange(t *testing.T) {
 	assert.NotContains(t, w.Body.String(), `"error"`)
 	assert.Contains(t, bookmarks(), "push-"+cur.ChangeId+"@origin")
 	assert.Empty(t, strings.TrimSpace(jjExec("log", "--no-graph", "-r", "divergent()", "-T", "commit_id")))
+}
+
+// The app's own way to the hidden-commit refusal: it pushes a divergent row
+// by commit id (effectiveId), and @ is on that copy with an edit not yet
+// snapshotted. The commit id the log showed is @'s before the snapshot, which
+// the check's own snapshot hides, so the push is refused rather than putting
+// a push bookmark on that commit and bringing it back as a third copy
+// (jj 0.40, 0.48). With the log reloaded, the new commit id goes.
+func TestIntegrationGitPush_DivergentWorkingCopyEdited(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	remote := t.TempDir()
+	out, err := exec.Command("git", "init", "-q", "--bare", remote).CombinedOutput()
+	require.NoError(t, err, string(out))
+	jjExec("git", "remote", "add", "origin", remote)
+	writeFile(t, r.RepoDir, "a.txt", "a\n")
+	jjExec("describe", "-m", "c")
+	old := strings.TrimSpace(jjExec("log", "--no-graph", "-r", "@", "-T", "commit_id"))
+	jjExec("describe", "-m", "c2")
+	jjExec("edit", old) // revives it: two visible copies of one change, @ on the first
+	divergent := func() []string {
+		return strings.Fields(jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "divergent()", "-T", `commit_id ++ "\n"`))
+	}
+	require.Len(t, divergent(), 2)
+
+	srv := NewServer(r, r.RepoDir)
+	writeFile(t, r.RepoDir, "a.txt", "edited\n") // not snapshotted: the log reads with --ignore-working-copy
+	var wc jj.Commit
+	for _, row := range getLogRows(t, srv, "") {
+		if row.Commit.IsWorkingCopy {
+			wc = row.Commit
+		}
+	}
+	require.True(t, wc.Divergent, "@ is a divergent copy")
+	require.True(t, strings.HasPrefix(old, wc.CommitId), "the log shows @ before the snapshot")
+	bookmarks := func() string {
+		return jjExec("bookmark", "list", "--all-remotes", "--ignore-working-copy", "-T", `name ++ "@" ++ remote ++ "\n"`)
+	}
+	before := bookmarks()
+
+	w := apiPost(t, srv, "/api/git/push", gitFlagsRequest{Flags: []string{"--change", wc.CommitId, "--remote", "origin"}})
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	var resp map[string]string
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, codeHiddenRevision, resp["code"])
+	assert.Contains(t, resp["error"], wc.CommitId)
+	// Nothing pushed, and still two copies: the snapshot replaced @'s commit.
+	assert.Equal(t, before, bookmarks())
+	copies := divergent()
+	assert.Len(t, copies, 2)
+	assert.NotContains(t, copies, old)
+
+	// The log, reloaded, shows @'s new commit id, and that one goes.
+	var cur jj.Commit
+	for _, row := range getLogRows(t, srv, "") {
+		if row.Commit.IsWorkingCopy {
+			cur = row.Commit
+		}
+	}
+	require.NotEqual(t, wc.CommitId, cur.CommitId)
+	w = apiPost(t, srv, "/api/git/push", gitFlagsRequest{Flags: []string{"--change", cur.CommitId, "--remote", "origin"}})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.NotContains(t, w.Body.String(), `"error"`)
+	assert.Contains(t, bookmarks(), "push-"+cur.ChangeId+"@origin")
+	assert.Len(t, divergent(), 2)
 }
 
 func TestIntegrationRebase(t *testing.T) {
@@ -1067,6 +1144,151 @@ func TestIntegrationUndo(t *testing.T) {
 	var resp map[string]string
 	require.NoError(t, json.Unmarshal(gw.Body.Bytes(), &resp))
 	assert.Equal(t, "original description", resp["description"])
+}
+
+// lightjj snapshots a background workspace tab now and then, and an agent may
+// run jj there: either leaves the newest operation in another workspace. `u`
+// then undid that snapshot on jj 0.40, reporting success with the user's own
+// action still in place, and jj 0.48 refused with a hint about flags lightjj
+// can't pass. It must refuse, by name, on both, and touch neither workspace.
+func TestIntegrationUndo_OtherWorkspaceOperation(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+	jjExec("describe", "-m", "original description")
+	twoDir := filepath.Join(t.TempDir(), "two")
+	jjExec("workspace", "add", "--name", "two", twoDir)
+
+	srv := NewServer(r, r.RepoDir)
+	w := apiPost(t, srv, "/api/describe", map[string]any{"revision": "@", "description": "changed description"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	// The other tab's snapshot of an agent's edit, as lightjj takes it.
+	writeFile(t, twoDir, "agent.txt", "agent's work")
+	other := NewServer(runner.NewLocalRunner(twoDir), twoDir)
+	require.Equal(t, http.StatusOK, apiPost(t, other, "/api/snapshot", map[string]any{}).Code)
+
+	w = apiPost(t, srv, "/api/undo", map[string]any{})
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), codeUndoOtherWorkspace)
+	assert.Contains(t, w.Body.String(), `workspace \"two\"`)
+
+	desc := map[string]string{}
+	require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/description?revision=@").Body.Bytes(), &desc))
+	assert.Equal(t, "changed description", desc["description"], "nothing was undone")
+	got, err := os.ReadFile(filepath.Join(twoDir, "agent.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "agent's work", string(got))
+
+	// Its own tab refuses it too: a snapshot of edits made outside lightjj.
+	w = apiPost(t, other, "/api/undo", map[string]any{})
+	require.Equal(t, http.StatusConflict, w.Code, "a snapshot, so refused there too: %s", w.Body.String())
+	assert.Contains(t, w.Body.String(), codeUndoSnapshot)
+}
+
+// Files edited since the last operation are a snapshot `jj undo` takes and then
+// undoes, on every jj version: `u` took the edits off disk and left the action
+// it was pressed for in place. It must refuse and leave the files alone.
+func TestIntegrationUndo_FileEditsSinceLastOperation(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+	jjExec("describe", "-m", "original description")
+
+	srv := NewServer(r, r.RepoDir)
+	w := apiPost(t, srv, "/api/describe", map[string]any{"revision": "@", "description": "changed description"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	writeFile(t, r.RepoDir, "edit.txt", "unsaved to jj") // no snapshot yet
+	w = apiPost(t, srv, "/api/undo", map[string]any{})
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), codeUndoSnapshot)
+
+	got, err := os.ReadFile(filepath.Join(r.RepoDir, "edit.txt"))
+	require.NoError(t, err, "the edit must stay on disk")
+	assert.Equal(t, "unsaved to jj", string(got))
+	desc := map[string]string{}
+	require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/description?revision=@").Body.Bytes(), &desc))
+	assert.Equal(t, "changed description", desc["description"])
+}
+
+// saveAt saves path in lightjj as the UI does: bound to @'s change.
+func saveAt(t *testing.T, srv *Server, jjExec func(args ...string) string, path, content string) {
+	t.Helper()
+	change := strings.TrimSpace(jjExec("log", "--ignore-working-copy", "--no-graph", "-r", "@", "-T", "change_id.short()"))
+	w := apiPost(t, srv, "/api/file-write", map[string]any{"path": path, "content": content, "expect_change_id": change})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+}
+
+// A save made in lightjj (the file editor, a conflict resolution) is recorded
+// as a snapshot too, but it is the user's action: `u` undoes it, one save per
+// press, while a snapshot of an edit made outside is still refused.
+func TestIntegrationUndo_SaveInLightjj(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+	writeFile(t, r.RepoDir, "f.txt", "v1")
+	jjExec("describe", "-m", "base")
+
+	srv := NewServer(r, r.RepoDir)
+	saveAt(t, srv, jjExec, "f.txt", "v2")
+	saveAt(t, srv, jjExec, "f.txt", "v3")
+	for _, want := range []string{"v2", "v1"} {
+		w := apiPost(t, srv, "/api/undo", map[string]any{})
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		got, err := os.ReadFile(filepath.Join(r.RepoDir, "f.txt"))
+		require.NoError(t, err)
+		assert.Equal(t, want, string(got))
+	}
+
+	saveAt(t, srv, jjExec, "f.txt", "saved")
+	writeFile(t, r.RepoDir, "other.txt", "edited outside")
+	w := apiPost(t, srv, "/api/undo", map[string]any{})
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "this working copy")
+}
+
+// Save with nothing changed (Save on a clean buffer, Ctrl/Cmd+S) records no
+// operation. The newest one is then whatever came before it, here a snapshot
+// of edits made outside lightjj, and `u` must not take that for the save:
+// it would delete outside.txt.
+func TestIntegrationUndo_UnchangedSaveAfterOutsideEdit(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+	writeFile(t, r.RepoDir, "f.txt", "v1")
+	jjExec("describe", "-m", "base")
+
+	srv := NewServer(r, r.RepoDir)
+	writeFile(t, r.RepoDir, "outside.txt", "edited outside")
+	require.Equal(t, http.StatusOK, apiPost(t, srv, "/api/snapshot", map[string]any{}).Code) // the snapshot loop's tick
+	saveAt(t, srv, jjExec, "f.txt", "v1")                                                    // same bytes
+
+	w := apiPost(t, srv, "/api/undo", map[string]any{})
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), codeUndoSnapshot)
+	_, err := os.Stat(filepath.Join(r.RepoDir, "outside.txt"))
+	assert.NoError(t, err, "the outside edit must stay on disk")
+}
+
+// Repeated undo walks back through this workspace's own operations, as
+// `jj undo` does, and names each one it undid.
+func TestIntegrationUndo_Repeated(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+	jjExec("describe", "-m", "first")
+
+	srv := NewServer(r, r.RepoDir)
+	for _, d := range []string{"second", "third"} {
+		w := apiPost(t, srv, "/api/describe", map[string]any{"revision": "@", "description": d})
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	}
+	for _, want := range []string{"second", "first"} {
+		w := apiPost(t, srv, "/api/undo", map[string]any{})
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var resp map[string]string
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		assert.Contains(t, resp["undone"], "describe commit")
+		desc := map[string]string{}
+		require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/description?revision=@").Body.Bytes(), &desc))
+		assert.Equal(t, want, desc["description"])
+	}
 }
 
 // ---------------------------------------------------------------------------
