@@ -8,7 +8,9 @@
 // Round-trip is normalized, not byte-identical: list markers become `-`,
 // emphasis becomes `*`, indented code becomes fenced, trailing whitespace
 // is stripped. The doc-mode import flow shows the normalization diff up
-// front so the rewrite is never a surprise.
+// front so the rewrite is never a surprise. What the document says must not
+// change: the notice promises it, and pm-schema.test.ts checks that a save
+// reads back as the same document.
 
 import { Schema, type Node, type NodeSpec, type MarkSpec, type Mark } from 'prosemirror-model'
 import { Lexer, type Token, type Tokens } from 'marked'
@@ -209,6 +211,8 @@ export const docSchema = new Schema({ nodes, marks })
 
 const s = docSchema
 
+const FOOTNOTE_REF = /^\[\^[^\]\s]+\]$/
+
 function inlineNodes(tokens: Token[] | undefined, activeMarks: readonly Mark[] = []): Node[] {
   const out: Node[] = []
   for (const tok of tokens ?? []) {
@@ -241,6 +245,14 @@ function inlineNodes(tokens: Token[] | undefined, activeMarks: readonly Mark[] =
       }
       case 'link': {
         const t = tok as Tokens.Link
+        // `[^1]: Note.` is a valid link reference definition to marked (one
+        // word is a destination), so `[^1]` resolves as a reference link —
+        // which the serializer wrote inline, `[^1](Note.)`. It is a footnote
+        // reference (markdown-render's, GitHub's): keep it as text.
+        if (FOOTNOTE_REF.test(t.raw)) {
+          out.push(s.text(t.raw, activeMarks))
+          break
+        }
         const link = s.mark('link', { href: t.href, title: t.title ?? null })
         out.push(...inlineNodes(t.tokens, [...activeMarks, link]))
         break
@@ -284,7 +296,11 @@ function blockNodes(tokens: Token[]): Node[] {
         break
       case 'code': {
         const t = tok as Tokens.Code
-        const content = t.text ? [s.text(t.text)] : []
+        // marked keeps the last line's newline in an indented block that ends
+        // the file ("    a\n" → "a\n"); the serializer adds its own before
+        // the fence, so the block grew a blank line on every save.
+        const text = t.codeBlockStyle === 'indented' ? t.text.replace(/\n+$/, '') : t.text
+        const content = text ? [s.text(text)] : []
         out.push(s.node('code_block', { lang: t.lang ?? '' }, content))
         break
       }
@@ -336,11 +352,23 @@ function blockNodes(tokens: Token[]): Node[] {
   return out
 }
 
+// YAML (`---`) or TOML (`+++`) front matter: the metadata block at the top of
+// a page that site generators (Jekyll, Hugo, Docusaurus, MkDocs) read and
+// markdown doesn't know. Lexed as markdown, `---` is a rule and the lines up to
+// the closing `---` a setext heading, which the serializer wrote back as
+// `## title: …`. Kept verbatim instead. A first line that is blank means a rule
+// followed by a paragraph, not front matter.
+const FRONT_MATTER = /^\uFEFF?(?:---\n(?![ \t]*\n)(?:[\s\S]*?\n)?(?:---|\.\.\.)|\+\+\+\n(?![ \t]*\n)(?:[\s\S]*?\n)?\+\+\+)[ \t]*(?:\n|$)/
+
 export function parseMarkdown(md: string): Node {
+  // marked normalizes line endings itself; the front matter match needs them too.
+  const src = md.replace(/\r\n?/g, '\n')
+  const fm = FRONT_MATTER.exec(src)
   // Use a fresh Lexer instance — markdown-render.ts configures the module-level
   // `marked` singleton with footnote/stamp extensions we don't want here.
-  const tokens = new Lexer({ gfm: true }).lex(md)
+  const tokens = new Lexer({ gfm: true }).lex(fm ? src.slice(fm[0].length) : src)
   const blocks = blockNodes(tokens)
+  if (fm) blocks.unshift(s.node('passthrough', { raw: fm[0] }))
   if (blocks.length === 0) blocks.push(s.node('paragraph'))
   return s.node('doc', null, blocks)
 }
@@ -380,13 +408,18 @@ function fmtTitle(title: unknown): string {
 // Escape only what would actually change parse meaning. CommonMark: `*` can
 // flank anywhere; `_` only flanks at word boundaries (intraword `change_id` is
 // safe, `_word_` and `__dunder__` are not). `[` starts a link, `]` alone is
-// inert. `~~` (GFM strike) only when doubled.
+// inert — but ends a link's text early, so inside one it is escaped too. A
+// footnote reference `[^1]` (markdown-render's, and GitHub's) is left as it is:
+// escaped, it is no longer one. `~~` (GFM strike) only when doubled.
 const WORD = /[A-Za-z0-9]/
-function escapeInline(text: string, atLineStart: boolean): string {
+const FOOTNOTE = /^\[\^[^\]\s]+\](?![([])/
+function escapeInline(text: string, atLineStart: boolean, inLink = false): string {
   let t = ''
   for (let i = 0; i < text.length; i++) {
     const c = text[i]
-    if (c === '\\' || c === '`' || c === '*' || c === '[') {
+    if (c === '[' && FOOTNOTE.test(text.slice(i))) {
+      t += c
+    } else if (c === '\\' || c === '`' || c === '*' || c === '[' || (c === ']' && inLink)) {
       t += '\\' + c
     } else if (c === '_') {
       const intraword = WORD.test(text[i - 1] ?? '') && WORD.test(text[i + 1] ?? '')
@@ -397,8 +430,21 @@ function escapeInline(text: string, atLineStart: boolean): string {
       t += c
     }
   }
-  if (atLineStart) t = t.replace(/^([#>+-]|\d+[.)])(\s)/, '\\$1$2')
-  return t
+  // Every line of the text, not just the paragraph's first: a soft line break
+  // (or a hard break, see serializeInline) puts the next line at the start too.
+  return t.split('\n').map((ln, i) => (i > 0 || atLineStart ? escapeLineStart(ln) : ln)).join('\n')
+}
+
+// A line that would open a block when the paragraph is read again: an ATX
+// heading, a block quote, a list item, or a setext underline or thematic break
+// (`*`, `_`, `` ` `` and `~~` are escaped wherever they are). The escape goes on
+// punctuation — `\1.` is not an escape, it is a literal backslash.
+function escapeLineStart(line: string): string {
+  const [, indent, rest] = /^( {0,3})([\s\S]*)$/.exec(line)!
+  if (/^(?:#{1,6}(?:[ \t]|$)|>|[-+](?:[ \t]|$)|(?:=+|-+)[ \t]*$)/.test(rest)) return indent + '\\' + rest
+  const ordered = /^\d{1,9}(?=[.)](?:[ \t]|$))/.exec(rest)
+  if (ordered) return indent + ordered[0] + '\\' + rest.slice(ordered[0].length)
+  return line
 }
 
 function serializeInline(parent: Node): string {
@@ -417,7 +463,7 @@ function serializeInline(parent: Node): string {
   const guardBang = () => {
     if (out.endsWith('!') && !out.endsWith('\\!')) out = out.slice(0, -1) + '\\!'
   }
-  parent.forEach((child, _offset, index) => {
+  parent.forEach((child) => {
     if (child.type.name === 'hard_break') {
       close(0)
       out += '\\\n'
@@ -442,8 +488,10 @@ function serializeInline(parent: Node): string {
       return
     }
     const isCode = marks.some((m) => m.type.name === 'code')
+    const inLink = marks.some((m) => m.type.name === 'link')
     const text = child.text ?? ''
-    out += isCode ? text : escapeInline(text, index === 0 && out === '')
+    // At the start of the block, or of a line after a hard break.
+    out += isCode ? text : escapeInline(text, out === '' || out.endsWith('\n'), inLink)
   })
   close(0)
   return out
@@ -454,12 +502,24 @@ function prefixLines(text: string, first: string, rest: string): string {
   return lines.map((ln, i) => (i === 0 ? first : rest) + ln).join('\n')
 }
 
-function serializeBlock(node: Node): string {
+// alt: the block directly follows a list of its own kind. Two such lists are
+// two lists only while their markers differ (`-` then `*`, `.` then `)`);
+// written the same, they read back as one.
+function serializeBlock(node: Node, alt = false): string {
   switch (node.type.name) {
     case 'paragraph':
       return serializeInline(node)
-    case 'heading':
-      return '#'.repeat(node.attrs.level) + ' ' + serializeInline(node)
+    case 'heading': {
+      const level = node.attrs.level as number
+      const inner = serializeInline(node)
+      // A setext heading can span lines; an ATX one ends at its line, so the
+      // rest would become a paragraph. Levels 1–2 keep setext form; deeper
+      // ones (only an edit puts a newline there) join the lines.
+      if (inner.includes('\n') && level <= 2) return inner + '\n' + (level === 1 ? '===' : '---')
+      // A trailing run of `#` after a space is the optional closing sequence
+      // that a re-read strips from the text: escape it.
+      return '#'.repeat(level) + ' ' + inner.replace(/\n/g, ' ').replace(/(^|[ \t])(#+[ \t]*)$/, '$1\\$2')
+    }
     case 'blockquote': {
       const inner = serializeBlocks(node)
       return prefixLines(inner, '> ', '> ')
@@ -500,10 +560,9 @@ function serializeBlock(node: Node): string {
       const tight = node.attrs.tight !== false
       const parts: string[] = []
       node.forEach((item, _off, i) => {
-        const marker =
-          (ordered ? `${start + i}. ` : '- ') +
-          (item.attrs.task ? (item.attrs.checked ? '[x] ' : '[ ] ') : '')
-        const indent = ' '.repeat(ordered ? `${start + i}. `.length : 2)
+        const bullet = ordered ? `${start + i}${alt ? ')' : '.'} ` : alt ? '* ' : '- '
+        const marker = bullet + (item.attrs.task ? (item.attrs.checked ? '[x] ' : '[ ] ') : '')
+        const indent = ' '.repeat(bullet.length)
         const inner = serializeBlocks(item, tight ? '\n' : '\n\n')
         parts.push(prefixLines(inner, marker, indent))
       })
@@ -518,7 +577,14 @@ function serializeBlock(node: Node): string {
 
 function serializeBlocks(parent: Node, sep = '\n\n'): string {
   const parts: string[] = []
-  parent.forEach((child) => parts.push(serializeBlock(child)))
+  let prev: Node | null = null
+  let alt = false
+  parent.forEach((child) => {
+    const list = child.type.name === 'bullet_list' || child.type.name === 'ordered_list'
+    alt = list && prev?.type === child.type ? !alt : false
+    parts.push(serializeBlock(child, alt))
+    prev = child
+  })
   return parts.join(sep)
 }
 

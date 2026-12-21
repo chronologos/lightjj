@@ -170,10 +170,13 @@ describe('pm-schema unit', () => {
   it('paragraph starting N) escapes so it does not become a list', () => {
     // Can't test via rt() — markdown source `1) foo` IS a list. Build the PM
     // doc directly to simulate the user typing `1) foo` in WYSIWYG.
+    // The escape goes on the `)`: `\1)` is no escape, and read back as a
+    // literal backslash in the text.
     const p = docSchema.node('paragraph', null, [docSchema.text('1) not a list')])
     const out = serializeMarkdown(docSchema.node('doc', null, [p]))
-    expect(out).toBe('\\1) not a list\n')
+    expect(out).toBe('1\\) not a list\n')
     expect(parseMarkdown(out).firstChild?.type.name).toBe('paragraph')
+    expect(parseMarkdown(out).textContent).toBe('1) not a list')
   })
 
   it('hr', () => {
@@ -201,6 +204,78 @@ describe('pm-schema unit', () => {
     const doc = parseMarkdown('# H\n\n- a\n  - b\n\n```js\nx\n```\n')
     expect(() => doc.check()).not.toThrow()
     expect(doc.type).toBe(docSchema.nodes.doc)
+  })
+})
+
+// The import notice promises a save only normalizes formatting ("no content
+// change"). Each of these read back as a different document: front matter
+// became a rule and a heading, footnotes stopped being footnotes, an indented
+// code block grew a line per save, an escaped line start turned the line into
+// a heading, a quote or a list, two lists merged into one.
+describe('pm-schema: a save keeps what the document says', () => {
+  const json = (md: string) => JSON.stringify(parseMarkdown(md).toJSON())
+
+  it.each([
+    ['YAML front matter', '---\ntitle: Guide\ntags: [a, b]\n---\n\n# Guide\n\nBody *text*.\n'],
+    ['YAML front matter closed by ...', '---\ntitle: x\n...\n\nBody\n'],
+    ['empty front matter', '---\n---\n\nBody\n'],
+    ['TOML front matter', '+++\ntitle = "x_y *z*"\n+++\n\nBody\n'],
+    ['front matter after a byte order mark', '\uFEFF---\ntitle: x\n---\n\nBody\n'],
+    ['a footnote and its definition', 'Text with a note[^1].\n\n[^1]: The footnote.\n'],
+    ['a named footnote', 'See[^my-note] here.\n\n[^my-note]: Body.\n'],
+    ['a footnote whose text is one word (a link definition to marked)', 'A[^n].\n\n[^n]: Word.\n'],
+    ['a footnote whose text is a URL', 'A[^n].\n\n[^n]: https://example.com\n'],
+  ])('%s: byte for byte', (_, md) => {
+    expect(rt(md)).toBe(md)
+  })
+
+  it('front matter survives an edit to the body, whatever the line endings', () => {
+    const doc = parseMarkdown('---\r\ntitle: x\r\n---\r\n\r\nBody\r\n')
+    expect(doc.firstChild!.type.name).toBe('passthrough')
+    const edited = docSchema.node('doc', null, [doc.firstChild!, docSchema.node('paragraph', null, [docSchema.text('Bodies')])])
+    expect(serializeMarkdown(edited)).toBe('---\ntitle: x\n---\n\nBodies\n')
+  })
+
+  it('front matter with no blank line after it only gains one', () => {
+    expect(rt('---\ntitle: x\n---\n# H\n')).toBe('---\ntitle: x\n---\n\n# H\n')
+  })
+
+  it('a rule followed by a blank line is still a rule', () => {
+    const md = '---\n\nIntro.\n\n---\n\nMore.\n'
+    expect(parseMarkdown(md).firstChild!.type.name).toBe('horizontal_rule')
+    expect(rt(md)).toBe(md)
+  })
+
+  it.each([
+    ['an indented code block that ends the file', 'para\n\n    code line\n'],
+    ['two indented blocks joined by a blank line, ending the file', '    a\n\n    b\n'],
+    ['an escaped # starting a wrapped line', 'The value is\n\\# not a heading\n'],
+    ['an escaped > starting a wrapped line', 'A\n\\> not a quote\n'],
+    ['an escaped - after a hard break', 'a\\\n\\- not a list\n'],
+    ['an escaped 1. starting a wrapped line', 'We shipped\n1\\. that day\n'],
+    ['an escaped === under a line', 'Not a title\n\\===\n'],
+    ['an escaped --- paragraph', 'para\n\n\\---\n'],
+    ['an escaped # alone', '\\#\n'],
+    ['a quote marker with no space', '\\>quoted\n'],
+    ['a heading ending in an escaped #', '# Use \\#\n'],
+    ['a heading that is only hashes', '## \\##\n'],
+    ['a two-line setext heading', 'Title\nmore\n=====\n\ntext\n'],
+    ['a ] in link text', '[a\\]b](https://x.com)\n'],
+    ['two lists with different markers', '- a\n- b\n\n* c\n* d\n'],
+    ['two ordered lists', '1. a\n2. b\n\n1) c\n2) d\n'],
+    ['three bullet lists', '- a\n\n* b\n\n- c\n'],
+  ])('%s: reads back as the same document, and saving again changes nothing', (_, md) => {
+    const once = rt(md)
+    expect(json(once)).toBe(json(md))
+    expect(rt(once)).toBe(once)
+  })
+
+  it('a typed line that looks like a block opener stays text', () => {
+    for (const text of ['# heading?', '#', '> quote?', '>x', '- item?', '-', '+ item?', '2024. a year', '---', '===', '- - -']) {
+      const doc = docSchema.node('doc', null, [docSchema.node('paragraph', null, [docSchema.text(text)])])
+      const out = serializeMarkdown(doc)
+      expect(json(out), `${text} → ${out}`).toBe(JSON.stringify(doc.toJSON()))
+    }
   })
 })
 
