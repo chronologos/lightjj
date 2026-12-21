@@ -369,19 +369,26 @@ func TestHandleRestore(t *testing.T) {
 // jj exits 0 when a path matches nothing, with only a warning. That's never
 // what the client asked for, so it isn't a success: 409 paths_unmatched, and
 // the message says whether anything changed.
+//
+// The warning can be the last thing jj prints (a restore into a revision
+// with no descendants), so a path that ends the list also ends stderr: its
+// trailing space, or the whole of a path that is a space, must survive.
 func TestHandleRestore_UnmatchedPath(t *testing.T) {
 	for _, c := range []struct {
-		stderr, want string
+		file, stderr, want string
 	}{
-		{"Warning: No matching entries for paths: nomatch\nNothing changed.", "no file matches nomatch; nothing changed"},
-		{"Warning: No matching entries for paths: gone\nWorking copy  (@) now at: xyz 123abc\nAdded 0 files, modified 1 files, removed 0 files",
+		{"nomatch", "Warning: No matching entries for paths: nomatch\nNothing changed.", "no file matches nomatch; nothing changed"},
+		{"gone", "Warning: No matching entries for paths: gone\nWorking copy  (@) now at: xyz 123abc\nAdded 0 files, modified 1 files, removed 0 files",
 			"no file matches gone; jj ran the command without it (undo reverts that)"},
+		{"z ", "Warning: No matching entries for paths: z \n", `no file matches "z "; jj ran the command without it (undo reverts that)`},
+		{" ", "Warning: No matching entries for paths:  \n", `no file matches " "; jj ran the command without it (undo reverts that)`},
+		{"nl\n", "Warning: No matching entries for paths: nl\n\n", `no file matches "nl\n"; jj ran the command without it (undo reverts that)`},
 	} {
 		runner := testutil.NewMockRunner(t)
 		expectVisible(runner, "abc")
-		runner.Expect(jj.Restore("abc", []string{"a.go", "nomatch"})).SetStderr([]byte(c.stderr))
+		runner.Expect(jj.Restore("abc", []string{"a.go", c.file})).SetStderr([]byte(c.stderr))
 		srv := newTestServer(runner)
-		body, _ := json.Marshal(restoreRequest{Revision: "abc", Files: []string{"a.go", "nomatch"}})
+		body, _ := json.Marshal(restoreRequest{Revision: "abc", Files: []string{"a.go", c.file}})
 		w := httptest.NewRecorder()
 		srv.Mux.ServeHTTP(w, jsonPost("/api/restore", body))
 		runner.Verify()
@@ -396,7 +403,7 @@ func TestHandleRestore_UnmatchedPath(t *testing.T) {
 
 // jj prints each unmatched path raw, so one holding a newline runs onto the
 // next lines: the message reads the paths back as the ones requested, whole,
-// and escapes a path holding a control character.
+// and escapes a path holding a control character or a space at its edge.
 func TestUnmatchedPaths(t *testing.T) {
 	const w = "Warning: No matching entries for paths: "
 	for _, c := range []struct {
@@ -416,6 +423,10 @@ func TestUnmatchedPaths(t *testing.T) {
 		// A requested path that ends another is no match for it.
 		{"a path that ends another", []string{"a.txt", "sub/a.txt"}, w + "sub/a.txt\nNothing changed.", "sub/a.txt"},
 		{"a character that doesn't print", []string{"rtl\u202ex"}, w + "rtl\u202ex\n", `"rtl\u202ex"`},
+		// A space at either edge of a path would be invisible in the list.
+		{"a trailing space", []string{"a.go", "z "}, w + "z \n", `"z "`},
+		{"only a space", []string{" ", "b"}, w + " , b\n", `" ", b`},
+		{"a leading space", []string{" lead"}, w + " lead\nNothing changed.", `" lead"`},
 		// Not the requested paths, as jj shows them in SSH mode (relative to
 		// its working directory) or on Windows: the first line, as jj wrote it.
 		{"relative to another directory", []string{"nl\nnone", "b"}, w + "repo/nl\nnone, repo/b\nNothing changed.", "repo/nl"},

@@ -275,6 +275,40 @@ func TestIntegrationMutation_UnmatchedPath(t *testing.T) {
 	assert.NotContains(t, jjExec("file", "list", "-r", "@-"), "a.txt", "the deletion moved into the parent")
 }
 
+// A restore into a revision with no descendants prints jj's warning as its
+// last line, so a path that ends the list ends stderr too. A trailing space
+// is part of the path, and a path that is a space is still one that matches
+// nothing.
+func TestIntegrationMutation_UnmatchedPathEndsStderr(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct{ path, want string }{
+		{"z ", `no file matches "z "; jj ran the command without it (undo reverts that)`},
+		{" ", `no file matches " "; jj ran the command without it (undo reverts that)`},
+	} {
+		t.Run(fmt.Sprintf("%q", c.path), func(t *testing.T) {
+			r, jjExec := jjTestRepo(t)
+			t.Parallel()
+
+			writeFile(t, r.RepoDir, "a.txt", "a\n")
+			jjExec("commit", "-m", "base")
+			writeFile(t, r.RepoDir, "a.txt", "A\n")
+			jjExec("describe", "-m", "side")
+			side := jjExec("log", "--no-graph", "-r", "@", "-T", "change_id")
+			jjExec("new", "@-") // side is now a leaf beside @
+			srv := NewServer(r, "")
+			tree := func() string { return jjExec("diff", "--summary", "-r", side) }
+
+			w := apiPost(t, srv, "/api/restore", restoreRequest{Revision: side, Files: []string{"a.txt", c.path}})
+			require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+			var resp map[string]string
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+			assert.Equal(t, codePathsUnmatched, resp["code"])
+			assert.Equal(t, c.want, resp["error"])
+			assert.Empty(t, tree(), "jj restored a.txt")
+		})
+	}
+}
+
 func TestIntegrationLogWithRevset(t *testing.T) {
 	r, jjExec := jjTestRepo(t)
 	t.Parallel()

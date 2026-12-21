@@ -645,10 +645,14 @@ func (s *Server) runMutationReporting(w http.ResponseWriter, r *http.Request, ar
 	// A path the client named that matches nothing is a client bug (a
 	// misread diff header, a stale file list), never what it asked for, and
 	// jj only warns: restore then changes nothing, split makes an empty
-	// commit. Exit 0 must not read as success.
-	if paths, ok := unmatchedPaths(args, errOut); ok {
+	// commit. Exit 0 must not read as success. Read from stderr as jj wrote
+	// it: the warning can be its last line (a restore into a revision with
+	// no descendants), and trimming would take a trailing space off the last
+	// path, or the whole of a path that is only spaces, and with it the
+	// warning's own ": ".
+	if paths, ok := unmatchedPaths(args, string(stderr)); ok {
 		msg := "no file matches " + paths
-		if hasLine(errOut, "Nothing changed.") {
+		if hasLine(string(stderr), "Nothing changed.") {
 			msg += "; nothing changed"
 		} else {
 			msg += "; jj ran the command without it (undo reverts that)"
@@ -680,8 +684,10 @@ func hasWarningLine(s string) bool {
 //
 // jj prints each path raw, so one holding a newline runs onto the next lines:
 // the paths are read back as the ones requested (listedPaths) and shown
-// escaped when they hold a character that doesn't print. A listing that
-// can't be read that way (SSH mode, say) is shown as its first line.
+// escaped when they hold a character that doesn't print, or begin or end
+// with a space (a reader can't see one at the edge of a list item). A
+// listing that can't be read that way (SSH mode, say) is shown as its first
+// line. stderr must be untrimmed: the list can end with a space.
 func unmatchedPaths(args []string, stderr string) (string, bool) {
 	if len(args) == 0 || (args[0] != "restore" && args[0] != "split") {
 		return "", false
@@ -697,7 +703,8 @@ func unmatchedPaths(args []string, stderr string) (string, bool) {
 	rest := stderr[i+len(warning):]
 	if paths := listedPaths(rest, requestedPaths(args)); paths != nil {
 		for i, p := range paths {
-			if strings.ContainsFunc(p, func(r rune) bool { return !strconv.IsPrint(r) }) {
+			if strings.ContainsFunc(p, func(r rune) bool { return !strconv.IsPrint(r) }) ||
+				strings.TrimSpace(p) != p {
 				paths[i] = strconv.Quote(p)
 			}
 		}
