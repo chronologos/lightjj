@@ -23,12 +23,6 @@ jobs:
       # SSH mode's shell, locale and write tests, which run under each shell
       # installed (see the per-shell step below).
       SHELL_TESTS: '^TestSSHRunner_(LoginShells|RemoteSh|LegacyLocales|WriteFile_.*)$'
-      # For the Linux apt steps: retry a failed download (a mirror hiccup
-      # otherwise fails the job), and never stop at dpkg's prompt about a
-      # config file the image already has (DEBIAN_FRONTEND=noninteractive
-      # doesn't cover that prompt); keep the image's copy. DEBIAN_FRONTEND
-      # goes on sudo's command line: sudo's env_reset would drop it from env.
-      APT_OPTS: -o Acquire::Retries=3 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold
     strategy:
       fail-fast: false
       matrix:
@@ -104,8 +98,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           if [ ! -e /usr/share/i18n/charmaps/GB18030.gz ]; then
-            sudo apt-get update -qq $APT_OPTS
-            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $APT_OPTS locales
+            .github/scripts/apt-install.sh locales
           fi
           sudo localedef -i zh_CN -f GB18030 zh_CN.GB18030
           sudo localedef -i zh_CN -f GBK zh_CN.GBK
@@ -127,8 +120,7 @@ jobs:
       - name: Install remote shells
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update -qq $APT_OPTS
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $APT_OPTS \
+          .github/scripts/apt-install.sh \
             zsh ksh mksh posh busybox-static yash fish tcsh csh elvish
           for s in dash bash zsh ksh mksh posh busybox yash fish tcsh csh elvish; do
             p="$(command -v "$s")" || { echo "::error::$s is not installed"; exit 1; }
