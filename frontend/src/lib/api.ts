@@ -263,9 +263,11 @@ export function onRestartRefused(callback: (partway: boolean) => void): () => vo
 // Which user action a request belongs to: how many keydowns and pointerdowns the
 // page had seen when the request was sent (trackUserInput). The steps of one flow
 // (a Keep plan, the SSH conflict fallback's edit and write, update-all's loop)
-// share a number: one step is sent in the same task as the previous one's answer
+// share a number: each step is sent in the same task as the previous one's answer
 // lands, so an input can arrive only while a step is in flight, and input then
-// doesn't count. Nor does a modifier pressed alone (Cmd+Tab to the terminal that
+// doesn't count. (A flow that reads between two writes — add-workspace refreshes
+// the list before opening the tab — counts input during that read: a refusal
+// after it says "didn't run".) Nor does a modifier pressed alone (Cmd+Tab to the terminal that
 // relaunches lightjj). actionWrote is the latest number a write the user made has
 // gone through for: a refusal sent under that number interrupted an action that
 // had already done something.
@@ -789,14 +791,13 @@ async function streamPost(
 ): Promise<MutationResult> {
   const full = tabScoped(url)
   const action = userInputs
-  // In flight until the stream starts: a push can take minutes, and what the user
-  // does meanwhile is another action.
-  const settled = userWriteSent(false)
+  // Not counted in flight (userWriteSent): every stream is an action of one step,
+  // and what the user does during a push that takes minutes is another action.
   const res = await fetch(full, withRun({
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
-  })).finally(settled)
+  }))
   if (!res.ok) {
     // Pre-stream rejection (400 validation) — still JSON, not NDJSON.
     const data = await res.json().catch(() => null) as { error?: string; code?: string } | null

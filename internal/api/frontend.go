@@ -19,8 +19,9 @@ const RunMetaPlaceholder = `<meta name="lightjj-run" content="">`
 // (TabManager.Run) in the page at "/". The page is a per-run document, so it is
 // sent no-store: a cached copy would carry an earlier run's token. That copy
 // would only be refused, never act on another workspace, but each refusal costs
-// the user a retry. (no-store also keeps the page out of the back/forward cache:
-// going back to it loads it afresh rather than restoring an earlier run's page.)
+// the user a retry. (no-store may also keep the page out of a browser's
+// back/forward cache; a page restored from it carries its own run's token and is
+// refused by a later run like any other.)
 // Everything else (hashed assets, icons, the manifest) is served from files as
 // is, and so is everything when files has no index.html.
 func ServeFrontend(files fs.FS, run string) http.Handler {
