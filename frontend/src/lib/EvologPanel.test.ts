@@ -48,6 +48,26 @@ describe('EvologPanel', () => {
     })
   })
 
+  describe('selection follows the version across reloads', () => {
+    it('a newer version listed on top keeps the selected version selected', async () => {
+      const entries = [makeEntry('bbb', ['ccc'], 'DIFF-B'), makeEntry('ccc', [])]
+      const { container, rerender } = render(EvologPanel, { props: defaultProps({ entries }) })
+      await fireEvent.click(container.querySelectorAll('.evolog-entry')[1])  // ccc
+      // A snapshot of @ (or the restore itself) lists a new current version.
+      await rerender(defaultProps({ entries: [makeEntry('aaa', ['bbb']), ...entries] }))
+      const selected = container.querySelector('.evolog-entry.selected')
+      expect(selected?.querySelector('.entry-id')?.textContent).toBe('ccc')
+    })
+
+    it('a selected version no longer listed leaves nothing selected', async () => {
+      const entries = [makeEntry('bbb', ['ccc']), makeEntry('ccc', [])]
+      const { container, rerender } = render(EvologPanel, { props: defaultProps({ entries }) })
+      await fireEvent.click(container.querySelectorAll('.evolog-entry')[1])
+      await rerender(defaultProps({ entries: [makeEntry('ddd', [])] }))
+      expect(container.querySelector('.evolog-entry.selected')).toBeNull()
+    })
+  })
+
   describe('keyboard navigation', () => {
     const entries = [
       makeEntry('aaa', ['bbb']),

@@ -280,7 +280,7 @@ func (s *Server) routes() {
 	reg("POST /api/undo", s.handleUndo)                  // refuses another workspace's operation or a snapshot (undo.go)
 	reg("POST /api/op/undo", s.opMutation(jj.OpRevert))
 	reg("POST /api/op/restore", s.opMutation(jj.OpRestore))
-	reg("POST /api/restore-from", mutation(s, restoreFromRequest.validate, restoreFromRequest.build))
+	reg("POST /api/restore-from", s.handleRestoreFrom)
 	reg("POST /api/snapshot", s.handleSnapshot)          // snapshot-pause check + clearStale
 	reg("POST /api/workspace/add", s.handleWorkspaceAdd) // build needs Server state (repoStorePath)
 	// forget carries the cross-tab guard (409 when the workspace is open as a

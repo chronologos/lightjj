@@ -4624,6 +4624,73 @@ func TestHandleRestoreFrom(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code)
 }
 
+// same_parents (the evolog's restore): `jj restore` copies the version's whole
+// tree, which is its change only on parents holding what the target's hold now.
+func TestHandleRestoreFrom_SameParents(t *testing.T) {
+	const old, cur = "0123456789ab", "abcdefabcdef"
+	parents := func(commit string, ps ...string) []byte {
+		b, _ := json.Marshal(jj.ParentsRow{CommitId: commit, Parents: ps})
+		return append(b, '\n')
+	}
+	post := func(srv *Server) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		srv.Mux.ServeHTTP(w, jsonPost("/api/restore-from", []byte(`{"from":"`+old+`","to":"zzz","same_parents":true}`)))
+		return w
+	}
+	code := func(w *httptest.ResponseRecorder) string {
+		var m map[string]string
+		_ = json.Unmarshal(w.Body.Bytes(), &m)
+		return m["code"]
+	}
+	setup := func(t *testing.T, fromParents, toParents []string) *testutil.MockRunner {
+		runner := testutil.NewMockRunner(t)
+		runner.Expect(jj.Parents(old)).SetOutput(parents(old, fromParents...))
+		runner.Expect(jj.Parents("zzz")).SetOutput(parents(cur, toParents...))
+		return runner
+	}
+
+	t.Run("same parents: restores", func(t *testing.T) {
+		runner := setup(t, []string{"p1"}, []string{"p1"})
+		expectVisible(runner, "zzz")
+		runner.Expect(jj.RestoreFromTo(old, "zzz")).SetOutput(nil)
+		defer runner.Verify()
+		assert.Equal(t, http.StatusOK, post(newTestServer(runner)).Code)
+	})
+	t.Run("parent rewritten, same tree (reworded): restores", func(t *testing.T) {
+		runner := setup(t, []string{"p1"}, []string{"p2"})
+		runner.Expect(jj.DiffNames("p1", "p2")).SetOutput(nil)
+		expectVisible(runner, "zzz")
+		runner.Expect(jj.RestoreFromTo(old, "zzz")).SetOutput(nil)
+		defer runner.Verify()
+		assert.Equal(t, http.StatusOK, post(newTestServer(runner)).Code)
+	})
+	t.Run("rebased onto other content: refused, nothing restored", func(t *testing.T) {
+		runner := setup(t, []string{"p1"}, []string{"p2"})
+		runner.Expect(jj.DiffNames("p1", "p2")).SetOutput([]byte("a\n"))
+		defer runner.Verify() // an unexpected `jj restore` fails the test
+		w := post(newTestServer(runner))
+		assert.Equal(t, http.StatusConflict, w.Code)
+		assert.Equal(t, codeParentsChanged, code(w))
+		assert.Contains(t, w.Body.String(), "jj restore --from "+old+" --to zzz")
+	})
+	t.Run("other merge parents: refused without a diff", func(t *testing.T) {
+		runner := setup(t, []string{"p1", "p2"}, []string{"p1", "p3"})
+		defer runner.Verify()
+		w := post(newTestServer(runner))
+		assert.Equal(t, http.StatusConflict, w.Code)
+		assert.Equal(t, codeParentsChanged, code(w))
+	})
+	t.Run("a revision that doesn't resolve: jj's error", func(t *testing.T) {
+		runner := testutil.NewMockRunner(t)
+		runner.Expect(jj.Parents(old)).SetOutput(parents(old, "p1"))
+		runner.Expect(jj.Parents("zzz")).SetError(errors.New("Revision `zzz` doesn't exist"))
+		defer runner.Verify()
+		w := post(newTestServer(runner))
+		assert.Equal(t, http.StatusInternalServerError, w.Code)
+		assert.Contains(t, w.Body.String(), "doesn't exist")
+	})
+}
+
 func TestHandleRestoreFrom_Empty(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
 	defer runner.Verify()
