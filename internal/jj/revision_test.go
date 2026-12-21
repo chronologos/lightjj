@@ -111,6 +111,7 @@ func TestBuilders_PinRevisionIds(t *testing.T) {
 		"Identity":               {Identity(cmt), []string{pm}},
 		"Lineage":                {Lineage(cmt), []string{pm}},
 		"ExpectedIdentities":     {ExpectedIdentities([]Expectation{{chg, "fedcba987654"}, {cmt, "fedcba987654"}}), []string{pc, pm}},
+		"HiddenAmong":            {HiddenAmong([]string{cmt, chg}, false), []string{pm, pc}},
 	}
 	for _, name := range builderNames(t) {
 		_, pinned := cases[name]

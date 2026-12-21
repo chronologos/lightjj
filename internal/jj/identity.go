@@ -44,6 +44,39 @@ func Lineage(revision string) CommandArgs {
 // what it became), and one with another change id was split or squashed off.
 const lineageTemplate = `'{"commit_id":' ++ json(commit.commit_id().short()) ++ ',"change_id":' ++ json(commit.change_id().short()) ++ ',"hidden":' ++ json(commit.hidden()) ++ "}\n"`
 
+// HiddenAmong resolves the revisions and lists any hidden commit among them
+// (one at most: --limit 1), as identity rows (ParseIdentities reads them). A
+// rebase or squash destination given by commit id, or typed as a revset, can
+// name a hidden commit — jj resolves a commit id, and any prefix of one, to
+// hidden commits too — and jj would bring it back. visible_heads() doesn't grow
+// to take in a hidden commit the revset names, as all() does (jj 0.40–0.48).
+// snapshot false adds --ignore-working-copy, for a caller that has just taken
+// one.
+func HiddenAmong(revs []string, snapshot bool) CommandArgs {
+	terms := make([]string, len(revs))
+	for i, r := range revs {
+		terms[i] = "(" + PinRevision(r) + ")"
+	}
+	args := []string{"log", "-r", "(" + strings.Join(terms, " | ") + ") ~ ::visible_heads()", "--limit", "1",
+		"--no-graph", "--color", "never", "-T", identityTemplate}
+	if !snapshot {
+		args = append(args, "--ignore-working-copy")
+	}
+	return args
+}
+
+// MayNameHidden reports whether any of revs could name a hidden commit, which
+// is all but a change id as lightjj sends it: PinRevision makes that
+// change_id(…), which names visible commits only.
+func MayNameHidden(revs []string) bool {
+	for _, r := range revs {
+		if !changeIdShape.MatchString(r) {
+			return true
+		}
+	}
+	return false
+}
+
 // Expectation is a revision the client looked at, and the commit it saw there.
 type Expectation struct{ Rev, CommitId string }
 

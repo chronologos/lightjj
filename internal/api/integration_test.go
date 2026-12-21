@@ -637,6 +637,78 @@ func TestIntegrationMutation_TypedDestinationNotOneRevision(t *testing.T) {
 	assert.Equal(t, src.Commit.CommitId, findRow(t, getLogRows(t, srv, ""), "src").Commit.CommitId)
 }
 
+// A rebase or squash destination can name a hidden commit — an earlier version
+// of a change, or an abandoned one — by its commit id, which the backend pins
+// to exactly(commit_id(…), 1), or by a shorter prefix, passed as written (a
+// destination typed in the / box, or a hidden row the log shows): jj resolves
+// both to the hidden commit. Squash into one brings it back as a divergent
+// copy of its change; rebasing onto an old version of the source's own child
+// makes jj panic ("graph has cycle"), a 500. checkOnto refuses both first.
+func TestIntegrationMutation_HiddenDestination(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	writeFile(t, r.RepoDir, "a.txt", "a\n")
+	jjExec("describe", "-m", "src")
+	jjExec("new", "-m", "c")
+	jjExec("new", "root()", "-m", "y")
+	srv := NewServer(r, "")
+	rows := getLogRows(t, srv, "")
+	src, old, y := findRow(t, rows, "src").Commit, findRow(t, rows, "c").Commit, findRow(t, rows, "y").Commit
+	jjExec("describe", "-r", old.ChangeId, "-m", "c2")
+	cur := findRow(t, getLogRows(t, srv, ""), "c2").Commit
+	require.Len(t, old.CommitId, 12)
+	require.NotEqual(t, old.CommitId, cur.CommitId)
+
+	type req struct {
+		path   string
+		body   map[string]any
+		expect string
+	}
+	onto := func(dest string) []req {
+		return []req{
+			{"/api/rebase", map[string]any{"revisions": []string{src.ChangeId}, "destination": dest, "source_mode": "-r", "target_mode": "-d"}, ""},
+			{"/api/squash", map[string]any{"revisions": []string{src.ChangeId}, "destination": dest}, ""},
+			// After an expect check, which took the snapshot.
+			{"/api/squash", map[string]any{"revisions": []string{src.ChangeId}, "destination": dest}, src.ChangeId + "=" + src.CommitId},
+		}
+	}
+	// Its commit id, a prefix of it, and its change id's offset form (c/1: the
+	// version before the current one, jj 0.37+).
+	reqs := append(append(onto(old.CommitId), onto(old.CommitId[:8])...), onto(old.ChangeId+"/1")...)
+	// Several destinations (the megamerge's parent set), one of them hidden.
+	reqs = append(reqs, req{"/api/rebase", map[string]any{"revisions": []string{y.ChangeId}, "destinations": []string{src.ChangeId, old.CommitId[:8]}}, ""})
+	for _, q := range reqs {
+		data, err := json.Marshal(q.body)
+		require.NoError(t, err)
+		hr := httptest.NewRequest("POST", q.path, bytes.NewReader(data))
+		hr.Header.Set("Content-Type", "application/json")
+		if q.expect != "" {
+			hr.Header.Set(expectHeader, q.expect)
+		}
+		w := httptest.NewRecorder()
+		srv.Mux.ServeHTTP(w, hr)
+		require.Equal(t, http.StatusConflict, w.Code, "%s %v: %s", q.path, q.body, w.Body.String())
+		var body map[string]string
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+		assert.Equal(t, codeHiddenDestination, body["code"], "%s %v", q.path, q.body)
+		assert.Contains(t, body["error"], old.CommitId)
+	}
+	// Nothing moved, and nothing came back.
+	after := getLogRows(t, srv, "")
+	assert.Equal(t, src.CommitId, findRow(t, after, "src").Commit.CommitId)
+	assert.Equal(t, cur.CommitId, findRow(t, after, "c2").Commit.CommitId)
+	assert.Equal(t, y.CommitId, findRow(t, after, "y").Commit.CommitId)
+	assert.Empty(t, strings.TrimSpace(jjExec("log", "--no-graph", "-r", "divergent()", "-T", "commit_id")))
+
+	// A visible commit named by its id still goes: the current c.
+	w := apiPost(t, srv, "/api/rebase", map[string]any{
+		"revisions": []string{y.ChangeId}, "destinations": []string{cur.CommitId, src.CommitId[:8]}, "source_mode": "-r", "target_mode": "-d",
+	})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.ElementsMatch(t, []string{cur.CommitId, src.CommitId}, findRow(t, getLogRows(t, srv, ""), "y").Commit.ParentIds)
+}
+
 func TestIntegrationRebase(t *testing.T) {
 	r, jjExec := jjTestRepo(t)
 	t.Parallel()
@@ -2665,12 +2737,22 @@ func TestIntegration_RebaseDivergentOperandRewrittenOutside(t *testing.T) {
 		require.Equal(t, http.StatusOK, rebase(srv, seen, other, "").Code)
 		assert.Equal(t, 3, copiesOfX(jjExec), "jj no longer revives a hidden commit named by id — revisit the rebase mode's expect")
 	})
-	t.Run("premise: unguarded, the hidden destination comes back", func(t *testing.T) {
+	t.Run("premise: jj itself brings a hidden destination back", func(t *testing.T) {
+		_, jjExec, copies, other := setup(t)
+		dest := copies[1].Commit.CommitId
+		jjExec("describe", "-r", jj.PinRevision(dest), "-m", "x two, rewritten outside")
+		jjExec("rebase", "-r", other, "-d", jj.PinRevision(dest))
+		assert.Equal(t, 3, copiesOfX(jjExec), "jj no longer revives a hidden destination — revisit checkOnto")
+	})
+	// So a destination is checked even unguarded (checkOnto).
+	t.Run("unguarded, a hidden destination is refused anyway", func(t *testing.T) {
 		srv, jjExec, copies, other := setup(t)
 		dest := copies[1].Commit.CommitId
 		jjExec("describe", "-r", jj.PinRevision(dest), "-m", "x two, rewritten outside")
-		require.Equal(t, http.StatusOK, rebase(srv, other, dest, "").Code)
-		assert.Equal(t, 3, copiesOfX(jjExec))
+		w := rebase(srv, other, dest, "")
+		require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+		assert.Contains(t, w.Body.String(), codeHiddenDestination)
+		assert.Equal(t, 2, copiesOfX(jjExec))
 	})
 	t.Run("source rewritten outside: refused", func(t *testing.T) {
 		srv, jjExec, copies, other := setup(t)
@@ -2721,24 +2803,25 @@ func TestIntegration_DivergentOneShotRewrittenOutside(t *testing.T) {
 		body       func(seen, other string) map[string]any
 		revives    bool // unguarded, the hidden commit (or a rewrite of it) is a copy of x again; abandon instead does nothing
 		localFS    bool
+		onto       bool // the hidden commit is a destination: refused even unguarded (checkOnto)
 	}{
-		{"new", "/api/new", func(seen, _ string) map[string]any { return map[string]any{"revisions": []string{seen}} }, true, false},
-		{"edit", "/api/edit", func(seen, _ string) map[string]any { return map[string]any{"revision": seen} }, true, false},
+		{"new", "/api/new", func(seen, _ string) map[string]any { return map[string]any{"revisions": []string{seen}} }, true, false, false},
+		{"edit", "/api/edit", func(seen, _ string) map[string]any { return map[string]any{"revision": seen} }, true, false, false},
 		{"describe", "/api/describe", func(seen, _ string) map[string]any {
 			return map[string]any{"revision": seen, "description": "x one, described in the UI"}
-		}, true, false},
-		{"bookmark set", "/api/bookmark/set", func(seen, _ string) map[string]any { return map[string]any{"revision": seen, "name": "bm"} }, true, false},
-		{"split identity", "/api/metaedit-change-id", func(seen, _ string) map[string]any { return map[string]any{"revision": seen} }, true, false},
+		}, true, false, false},
+		{"bookmark set", "/api/bookmark/set", func(seen, _ string) map[string]any { return map[string]any{"revision": seen, "name": "bm"} }, true, false, false},
+		{"split identity", "/api/metaedit-change-id", func(seen, _ string) map[string]any { return map[string]any{"revision": seen} }, true, false, false},
 		{"squash into", "/api/squash", func(seen, other string) map[string]any {
 			return map[string]any{"revisions": []string{other}, "destination": seen}
-		}, true, false},
-		{"workspace add", "/api/workspace/add", func(seen, _ string) map[string]any { return map[string]any{"name": "ws", "revision": seen} }, true, true},
-		{"abandon", "/api/abandon", func(seen, _ string) map[string]any { return map[string]any{"revisions": []string{seen}} }, false, false},
+		}, true, false, true},
+		{"workspace add", "/api/workspace/add", func(seen, _ string) map[string]any { return map[string]any{"name": "ws", "revision": seen} }, true, true, false},
+		{"abandon", "/api/abandon", func(seen, _ string) map[string]any { return map[string]any{"revisions": []string{seen}} }, false, false, false},
 		// The diff panel's Discard and the evolog's restore (its target).
 		{"restore", "/api/restore", func(seen, _ string) map[string]any {
 			return map[string]any{"revision": seen, "files": []string{"x.txt"}}
-		}, true, false},
-		{"restore from", "/api/restore-from", func(seen, other string) map[string]any { return map[string]any{"from": other, "to": seen} }, true, false},
+		}, true, false, false},
+		{"restore from", "/api/restore-from", func(seen, other string) map[string]any { return map[string]any{"from": other, "to": seen} }, true, false, false},
 	}
 	hidden := func(jjExec func(...string) string, id string) string {
 		return strings.TrimSpace(jjExec("log", "--no-graph", "--ignore-working-copy", "-r", jj.PinRevision(id), "-T", "self.hidden()"))
@@ -2757,7 +2840,21 @@ func TestIntegration_DivergentOneShotRewrittenOutside(t *testing.T) {
 				srv, jjExec, seen, other := setup(t, a.localFS)
 				jjExec("describe", "-r", jj.PinRevision(seen), "-m", "x one, rewritten outside")
 				require.Equal(t, "true", hidden(jjExec, seen))
+				if a.onto {
+					// jj itself would act on it; the server refuses it even
+					// unguarded (checkOnto).
+					_, jjExecRaw, seenRaw, otherRaw := setup(t, a.localFS)
+					jjExecRaw("describe", "-r", jj.PinRevision(seenRaw), "-m", "x one, rewritten outside")
+					jjExecRaw("squash", "--from", jj.PinRevision(otherRaw), "--into", jj.PinRevision(seenRaw), "--use-destination-message")
+					assert.Equal(t, 3, copiesOfX(jjExecRaw), "jj no longer revives a hidden destination — revisit checkOnto")
+				}
 				w := post(srv, a.path, a.body(seen, other), "")
+				if a.onto {
+					require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+					assert.Contains(t, w.Body.String(), codeHiddenDestination)
+					assert.Equal(t, 2, copiesOfX(jjExec))
+					return
+				}
 				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 				if a.revives { // the commit itself, or a rewrite of it: one more copy of x
 					assert.Equal(t, 3, copiesOfX(jjExec), "jj no longer acts on a hidden commit named by id — revisit idOperandsExpect")
