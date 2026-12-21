@@ -111,7 +111,7 @@ func candidateTabs(s sessionInfo) []sessionTab {
 	}
 	out := make([]sessionTab, 0, len(s.Tabs))
 	for _, t := range s.Tabs {
-		if n, err := strconv.Atoi(t.ID); err != nil || n < 0 || strconv.Itoa(n) != t.ID {
+		if n, err := strconv.ParseInt(t.ID, 10, 64); err != nil || n < 0 || strconv.FormatInt(n, 10) != t.ID {
 			continue
 		}
 		out = append(out, t)

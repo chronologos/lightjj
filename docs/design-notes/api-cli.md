@@ -167,7 +167,9 @@ the v2 rule safe: after discovery has matched a tab (see Discovery step 5),
 break, and it retires the v1 footgun where an unprefixed `/api/...` fell
 through to the SPA `/` catch-all and returned **HTML, not a 404**. An explicit
 `/tab/N/...` (or any non-`/api` path such as `/tabs`) is sent verbatim: the
-caller chose. When the matched tab is not the launch tab, one stderr line
+caller chose. Only tab 0 has a fixed id: the others start from the server's start
+time in microseconds (`TabManager.next`), so an id never names another workspace
+after a restart — a stale one is a 404. The examples below write them small. When the matched tab is not the launch tab, one stderr line
 announces it —
 
 ```
