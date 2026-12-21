@@ -269,12 +269,12 @@ func (s *Server) checkFileWrite(ctx context.Context, w http.ResponseWriter, req 
 // from commit before commit was revived goes on listing it once a snapshot or
 // a save rewrites the revived one, and which of the two commit became can't be
 // told. The evolog is read only when at isn't commit itself, and the other
-// copies' only when it lists commit.
+// copies' only when it lists commit. Any of these that jj can't read refuses.
 func (s *Server) inLineage(ctx context.Context, at jj.RevIdentity, commit string) bool {
 	if at.CommitId == commit {
 		return true
 	}
-	if !s.lists(ctx, at, commit) {
+	if listed, err := s.lists(ctx, at, commit); err != nil || !listed {
 		return false
 	}
 	out, err := s.Runner.Run(ctx, jj.Identity(jj.ChangeCopiesRevset(at.ChangeId)))
@@ -282,7 +282,10 @@ func (s *Server) inLineage(ctx context.Context, at jj.RevIdentity, commit string
 		return false
 	}
 	for _, copy := range jj.ParseIdentities(string(out)) {
-		if copy.CommitId != at.CommitId && s.lists(ctx, copy, commit) {
+		if copy.CommitId == at.CommitId {
+			continue
+		}
+		if listed, err := s.lists(ctx, copy, commit); err != nil || listed {
 			return false
 		}
 	}
@@ -291,17 +294,17 @@ func (s *Server) inLineage(ctx context.Context, at jj.RevIdentity, commit string
 
 // lists reports whether at's evolog holds commit as a version of at's change
 // that at replaced: hidden, and of at's change.
-func (s *Server) lists(ctx context.Context, at jj.RevIdentity, commit string) bool {
+func (s *Server) lists(ctx context.Context, at jj.RevIdentity, commit string) (bool, error) {
 	out, err := s.Runner.Run(ctx, jj.Lineage(at.CommitId))
 	if err != nil {
-		return false
+		return false, err
 	}
 	for _, id := range jj.ParseIdentities(string(out)) {
 		if id.CommitId == commit {
-			return id.Hidden && id.ChangeId == at.ChangeId
+			return id.Hidden && id.ChangeId == at.ChangeId, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // fileUnchanged reports whether path holds the same bytes at rev as at base.

@@ -588,7 +588,9 @@
    *  from: the text stays in the editor (FileEditor's wording). */
   const docMovedMessage = (path: string, changeId: string, divergent: boolean) => divergent
     // jj refuses `jj edit <change id>` for a divergent change: name no command.
-    ? `Not saved — the working copy is no longer the copy of ${changeId} (a divergent change) that ${path} was opened in. Your text is still here; jj edit that copy to save it.`
+    // The server also refuses when another copy came from the version read
+    // (expect.go inLineage), with @ still on this copy: reopening rebinds.
+    ? `Not saved — lightjj can't tell that the working copy is still the copy of ${changeId} (a divergent change) that ${path} was opened in. Your text is still here; to save it, jj edit that copy, or copy your text and reopen ${path}.`
     : `Not saved — the working copy is no longer ${changeId}, the change ${path} was opened in. Your text is still here; jj edit ${changeId} to save it.`
 
   async function handleDocCommit() {

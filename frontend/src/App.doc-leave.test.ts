@@ -323,7 +323,8 @@ describe('the working copy moved since the document was opened', () => {
     doc.commit = 'moved'
     await fireEvent.click(button('.doc-mode-header', 'Save')!)
     await waitFor(() => messageText().includes('Not saved'))
-    expect(messageText()).toContain('no longer the copy of kwcchangeidx (a divergent change) that d.md was opened in')
+    expect(messageText()).toContain("can't tell that the working copy is still the copy of kwcchangeidx (a divergent change) that d.md was opened in")
+    expect(messageText()).toContain('reopen d.md')
     expect(messageText()).not.toContain('jj edit kwcchangeidx')
   })
 

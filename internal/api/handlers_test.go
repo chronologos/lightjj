@@ -4113,6 +4113,13 @@ func TestHandleFileWrite_ExpectCommitId(t *testing.T) {
 		defer r.Verify()
 		require.Equal(t, http.StatusOK, post(t, r).Code)
 	})
+	t.Run("another copy's evolog can't be read: refused", func(t *testing.T) {
+		r := &replyRunner{MockRunner: testutil.NewMockRunner(t), replies: []runReply{ident("c2s"), lineage("c2s", "c2", "c0"), copies("b1", "c2s"), {err: errors.New("boom")}, op}}
+		w := post(t, r)
+		assert.Equal(t, http.StatusConflict, w.Code)
+		assert.Contains(t, w.Body.String(), codeWCMoved)
+		assert.NoFileExists(t, filepath.Join(r.WriteDir, "f.txt"))
+	})
 	t.Run("the change's copies can't be listed: refused", func(t *testing.T) {
 		r := &replyRunner{MockRunner: testutil.NewMockRunner(t), replies: []runReply{ident("c2s"), lineage("c2s", "c2", "c0"), {err: errors.New("boom")}, op}}
 		assert.Equal(t, http.StatusConflict, post(t, r).Code)
