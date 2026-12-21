@@ -15,7 +15,7 @@
 // ConflictRegion/ConflictSide shape DiffFileView consumes.
 
 import type { DiffLine } from './diff-parser'
-import { createConflictScanner, extractSideLabel } from './conflict-markers'
+import { createConflictScanner, extractSideLabel, fileMarkerLen } from './conflict-markers'
 
 export interface ConflictSide {
   type: 'diff' | 'snapshot'
@@ -38,7 +38,9 @@ export function findConflicts(lines: DiffLine[]): ConflictRegion[] {
   const regions: ConflictRegion[] = []
   let current: ConflictRegion | null = null
   let currentSide: ConflictSide | null = null
-  const scanner = createConflictScanner()
+  // Width from every added line: the markers are all added (the conflicted file
+  // holds them), and a lookalike added outside a region is text.
+  const scanner = createConflictScanner(fileMarkerLen(lines.filter(l => l.type === 'add').map(l => l.content.slice(1))))
 
   // Flush the in-progress region ending at `endIdx` (malformed restart / EOF).
   // Pushes the partial region so the UI at least shows something.

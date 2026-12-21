@@ -11,6 +11,13 @@
 //      content jj escalated to protect; a longer run is content too.
 // Fixed `{7}` / sloppy `{7,}` regexes (the pre-unification approaches) misfire
 // on both, e.g. a `-------` markdown HR inside a snapshot section.
+//
+// Escalation is per FILE, so a lookalike OUTSIDE every region (a `<<<<<<<` line
+// the file holds as text, above its first conflict) would open a region of its
+// own if the start marker discovered the width line by line. Consumers that see
+// the whole marker stream pass `markerLen` (fileMarkerLen): every real marker
+// is exactly as long as the longest `<<<<<<<` run, since jj makes its markers
+// longer than every lookalike in the file.
 
 /** Marker classification for one scanned line. */
 export type MarkerEvent =
@@ -61,7 +68,23 @@ function matchMarker(line: string, ch: string, len: number): string | null {
   return line.slice(len + 1).trim()
 }
 
-export function createConflictScanner(): ConflictScanner {
+/** The file's conflict-marker width: the longest `<<<<<<<` start-marker run
+ *  among `lines` (raw marker lines), or 0 when there is none. jj makes every
+ *  marker of a file one longer than the longest lookalike in it, so the real
+ *  start markers are exactly the longest runs. */
+export function fileMarkerLen(lines: Iterable<string>): number {
+  let len = 0
+  for (const line of lines) {
+    const m = line.match(M_START)
+    if (m && m[1].length > len) len = m[1].length
+  }
+  return len
+}
+
+/** `markerLen` (from fileMarkerLen over the whole file): only a `<` run of that
+ *  exact width opens a region; any other is content. Without it the width is
+ *  discovered per region, from the first `<<<<<<<` run outside one. */
+export function createConflictScanner(markerLen = 0): ConflictScanner {
   let inRegion = false
   // Marker length for the CURRENT region, discovered from the <<<<<<< width.
   // All jj markers in one region use the same length (escalation is per-file).
@@ -86,7 +109,7 @@ export function createConflictScanner(): ConflictScanner {
 
   function next(line: string): MarkerEvent | null {
     const m = line.match(M_START)
-    if (m) {
+    if (m && (markerLen === 0 || m[1].length === markerLen)) {
       const label = (m[2] ?? '').trim()
       if (!inRegion) {
         openRegion(m[1].length)

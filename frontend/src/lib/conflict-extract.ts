@@ -11,7 +11,7 @@
 // reconstruction policy: routing content lines into base/ours/theirs, side
 // labels/refs, and parse-time blocks.
 
-import { createConflictScanner, extractSideLabel } from './conflict-markers'
+import { createConflictScanner, extractSideLabel, fileMarkerLen } from './conflict-markers'
 import type { ChangeBlock } from './merge-diff'
 import { detectEol } from './eol'
 
@@ -110,7 +110,8 @@ export function reconstructSides(raw: string): MergeSides | null {
     else if (sideNum === 2) theirs.push(s)
   }
 
-  const scanner = createConflictScanner()
+  // Width from the whole file: a lookalike above the first conflict is text.
+  const scanner = createConflictScanner(fileMarkerLen(lines))
 
   for (const line of lines) {
     const ev = scanner.next(line)
