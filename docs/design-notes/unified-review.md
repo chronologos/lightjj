@@ -96,7 +96,7 @@ The Go `Annotation` struct gains optional `Resolution string \`json:"resolution,
 
 ### Store
 
-Per-App-instance factory — **not** a module singleton. Tabs are separate repos mounted via `{#key activeTabId}` remount; a module-level `mode` would make ⇧C in repo-A flip repo-B's doc mode.
+Per-App-instance factory — **not** a module singleton. Tabs are separate repos mounted via the per-tab `{#key}` remount; a module-level `mode` would make ⇧C in repo-A flip repo-B's doc mode.
 
 ```ts
 createCommentVisibility() → {

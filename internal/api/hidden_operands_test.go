@@ -68,6 +68,18 @@ func TestMutationRoutes_RefuseHiddenOperands(t *testing.T) {
 	const hidden = "0123456789ab"
 	const src = "kqrstuvwxyzk" // a change id: never looked at
 	hiddenRow := []byte(`{"commit_id":"` + hidden + `","change_id":"kxyzwvutsrqp","hidden":true}` + "\n")
+	// Routes whose look isn't checkHidden's (their rows' look is nil): what they
+	// ask jj, and how they refuse.
+	type ownLook struct {
+		args    jj.CommandArgs
+		refusal string
+	}
+	remoteTarget := ownLook{jj.RemoteBookmarkTargets("b", "origin", true),
+		"b@origin is at " + hidden + ", a hidden commit (rewritten or abandoned), and jj would bring it back"}
+	ownLooks := map[string]ownLook{
+		"POST /api/bookmark/track":         remoteTarget,
+		"POST /api/bookmark/set-to-remote": remoteTarget,
+	}
 
 	type row struct {
 		route string
@@ -91,9 +103,9 @@ func TestMutationRoutes_RefuseHiddenOperands(t *testing.T) {
 		{"POST /api/bookmark/advance", bookmarkRevisionRequest{Revision: hidden, Name: "b"}, []string{hidden}},
 		// The revision a --change puts its push bookmark on.
 		{"POST /api/git/push", gitFlagsRequest{Flags: []string{"--change", hidden, "--remote", "origin"}}, []string{hidden}},
-		// The remote bookmark's target, where the local one lands.
-		{"POST /api/bookmark/track", bookmarkRemoteRequest{Name: "b", Remote: "origin"}, []string{`"b"@"origin"`}},
-		{"POST /api/bookmark/set-to-remote", bookmarkRemoteRequest{Name: "b", Remote: "origin"}, []string{`"b"@"origin"`}},
+		// The remote bookmark's target, where the local one lands (checkRemoteTarget).
+		{"POST /api/bookmark/track", bookmarkRemoteRequest{Name: "b", Remote: "origin"}, nil},
+		{"POST /api/bookmark/set-to-remote", bookmarkRemoteRequest{Name: "b", Remote: "origin"}, nil},
 		// Sources, a destination, several destinations.
 		{"POST /api/rebase", rebaseRequest{Revisions: []string{"01234567", src}, Destination: "kmnopqrstuvw", SourceMode: "-s"}, []string{"01234567"}},
 		{"POST /api/rebase", rebaseRequest{Revisions: []string{src}, Destination: hidden}, []string{hidden}},
@@ -132,7 +144,12 @@ func TestMutationRoutes_RefuseHiddenOperands(t *testing.T) {
 		method, path, _ := strings.Cut(row.route, " ")
 		t.Run(row.route, func(t *testing.T) {
 			runner := testutil.NewMockRunner(t)
-			runner.Expect(jj.HiddenAmong(row.look, true)).SetOutput(hiddenRow)
+			look, refusal := jj.HiddenAmong(row.look, true), hidden+" is a hidden commit (rewritten or abandoned), and jj would bring it back"
+			if own, ok := ownLooks[row.route]; ok {
+				require.Nil(t, row.look, "%s asks its own look (ownLooks)", row.route)
+				look, refusal = own.args, own.refusal
+			}
+			runner.Expect(look).SetOutput(hiddenRow)
 			srv := newServer(runner)
 			body, err := json.Marshal(row.body)
 			require.NoError(t, err)
@@ -145,7 +162,7 @@ func TestMutationRoutes_RefuseHiddenOperands(t *testing.T) {
 			var m map[string]string
 			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &m))
 			assert.Equal(t, codeHiddenRevision, m["code"])
-			assert.Equal(t, hidden+" is a hidden commit (rewritten or abandoned), and jj would bring it back", m["error"])
+			assert.Equal(t, refusal, m["error"])
 		})
 	}
 }

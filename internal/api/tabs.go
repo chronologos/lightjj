@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"encoding/json"
 	"log"
 	"net/http"
@@ -37,10 +38,17 @@ type Tab struct {
 	// keeps the wire compact for solo/fresh tabs.
 	WsName string `json:"wsName,omitempty"`
 	Stale  bool   `json:"stale,omitempty"`
+	// Host is the manager's Host (the --remote user@host; empty locally), so a
+	// page can tell the same path on two hosts apart across a restart.
+	Host string `json:"host,omitempty"`
 
 	srv     *Server
 	handler http.Handler
 }
+
+// LaunchTabID is the id of the first tab added, the repo lightjj was started
+// on (-R): /tab/0/ in every run. It can't be closed.
+const LaunchTabID = "0"
 
 // TabFactory constructs a Server for a new repo tab. Path is the resolved
 // workspace root (output of TabResolve); the factory need not re-resolve.
@@ -68,7 +76,13 @@ type TabManager struct {
 
 	mu   sync.RWMutex
 	tabs map[string]*Tab
-	next int
+	// next is the id of the next tab after the launch tab, which is always "0".
+	// It starts at the start time in microseconds, so no tab id is ever handed out
+	// twice across runs: a page still holding an id from an earlier run on this
+	// address gets 404 rather than whatever workspace has that number now. That
+	// holds while the clock doesn't step back, since a run spends far more than a
+	// microsecond on each tab it opens.
+	next int64
 
 	newTab  TabFactory
 	resolve TabResolve
@@ -162,6 +176,7 @@ func NewTabManager(newTab TabFactory, resolve TabResolve) *TabManager {
 		newTab:     newTab,
 		resolve:    resolve,
 		ShutdownCh: make(chan struct{}),
+		next:       time.Now().UnixMicro(),
 	}
 	m.tabsRev.Store(time.Now().UnixMilli())
 	m.Mux.HandleFunc("GET /tabs", m.handleList)
@@ -192,14 +207,18 @@ func (m *TabManager) AddTab(srv *Server, path string) *Tab {
 }
 
 func (m *TabManager) addLocked(srv *Server, path string) *Tab {
-	id := strconv.Itoa(m.next)
-	m.next++
+	id := LaunchTabID
+	if _, ok := m.tabs[LaunchTabID]; ok {
+		id = strconv.FormatInt(m.next, 10)
+		m.next++
+	}
 	t := &Tab{
 		ID:       id,
 		Kind:     "repo",
 		Name:     filepath.Base(path),
 		Path:     path,
 		RepoRoot: srv.repoRoot(),
+		Host:     m.Host,
 		srv:      srv,
 		handler:  http.StripPrefix("/tab/"+id, srv.Mux),
 	}
@@ -297,17 +316,18 @@ func (m *TabManager) handleDispatch(w http.ResponseWriter, r *http.Request) {
 }
 
 // sortedTabs returns all tabs in numeric ID order (= open order — IDs are
-// monotonic via m.next++). Map iteration is random. Called under m.mu RLock.
+// monotonic via m.next++, after the launch tab's 0). Map iteration is random.
+// Called under m.mu RLock.
 func (m *TabManager) sortedTabs() []*Tab {
 	out := make([]*Tab, 0, len(m.tabs))
 	for _, t := range m.tabs {
 		out = append(out, t)
 	}
-	// Atoi ignores errors: IDs are strconv.Itoa output, round-trip is exact.
+	// Errors ignored: IDs are FormatInt output, round-trip is exact.
 	slices.SortFunc(out, func(a, b *Tab) int {
-		ai, _ := strconv.Atoi(a.ID)
-		bi, _ := strconv.Atoi(b.ID)
-		return ai - bi
+		ai, _ := strconv.ParseInt(a.ID, 10, 64)
+		bi, _ := strconv.ParseInt(b.ID, 10, 64)
+		return cmp.Compare(ai, bi)
 	})
 	return out
 }
@@ -325,7 +345,7 @@ func (m *TabManager) handleList(w http.ResponseWriter, r *http.Request) {
 	for i, t := range src {
 		v := Tab{
 			ID: t.ID, Kind: t.Kind, Name: t.Name, Path: t.Path,
-			RepoRoot: t.RepoRoot,
+			RepoRoot: t.RepoRoot, Host: t.Host,
 		}
 		if t.srv != nil {
 			v.WsName = t.srv.wsNameCached()
@@ -429,7 +449,7 @@ func (m *TabManager) TabRefs() []TabRef {
 // blocks the HTTP response (callers invoke this AFTER writing their
 // response). Mode=="" (tests) → skip entirely.
 func (m *TabManager) persistTab(t *Tab, write func(PersistedTab) error) {
-	if m.Mode == "" || t.ID == "0" {
+	if m.Mode == "" || t.ID == LaunchTabID {
 		return
 	}
 	if err := write(PersistedTab{Path: t.Path, Mode: m.Mode, Host: m.Host}); err != nil {
@@ -504,7 +524,7 @@ func (m *TabManager) handleClose(w http.ResponseWriter, r *http.Request) {
 	// Tab 0 is the -R startup tab — always present, never closeable.
 	// persistTab() excludes it from state; closing it would break the
 	// "startup anchor" invariant and leave restored tabs with no primary.
-	if id == "0" {
+	if id == LaunchTabID {
 		writeJSONError(w, http.StatusBadRequest, "cannot close the startup tab")
 		return
 	}

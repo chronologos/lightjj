@@ -146,6 +146,38 @@ func (s *Server) checkHidden(ctx context.Context, w http.ResponseWriter, revs []
 	return false
 }
 
+// checkRemoteTarget is checkHidden for a command that lands the local bookmark
+// on the remote bookmark name@remote's target (track, set-to-remote:
+// bookmarkRemoteTargetMutation), in one look that also says whether the remote
+// bookmark exists (jj.RemoteBookmarkTargets). Its refusals name the remote
+// bookmark, since the user picked that, not the commit: 409 hidden_revision
+// when a target is hidden, and 404 when there is no such remote bookmark and
+// mustExist (set-to-remote, where jj fails "Revision … doesn't exist"; a
+// remote bookmark a fetch deleted since the log was loaded is the usual case).
+// Snapshots as checkHidden does, unless checkExpect has. A look jj fails goes
+// on to the command, as there. On failure it has written the response.
+func (s *Server) checkRemoteTarget(ctx context.Context, w http.ResponseWriter, name, remote string, mustExist bool, expected []jj.Expectation) bool {
+	out, err := s.Runner.Run(ctx, jj.RemoteBookmarkTargets(name, remote, len(expected) == 0))
+	if err != nil {
+		return true
+	}
+	targets := jj.ParseIdentities(string(out))
+	ref := name + "@" + remote
+	if len(targets) == 0 && mustExist {
+		s.refreshOpId() // the snapshot may have advanced it
+		s.writeError(w, http.StatusNotFound, fmt.Sprintf("there is no remote bookmark %s (fetch to see what %s has now)", ref, remote))
+		return false
+	}
+	i := slices.IndexFunc(targets, func(id jj.RevIdentity) bool { return id.Hidden })
+	if i < 0 {
+		return true
+	}
+	s.refreshOpId()
+	s.writeConflict(w, codeHiddenRevision, fmt.Sprintf(
+		"%s is at %s, a hidden commit (rewritten or abandoned), and jj would bring it back", ref, targets[i].CommitId))
+	return false
+}
+
 // expectationsHold runs one ExpectedIdentities call: every rev still resolves
 // to its commit, visible, and each expected commit id came back whole (the log
 // showed it so; commit_id() matches a prefix).

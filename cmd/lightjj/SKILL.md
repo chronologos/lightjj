@@ -34,7 +34,8 @@ lightjj api [flags] METHOD PATH [BODY]
   METHOD   GET | POST | PUT | DELETE | PATCH
   PATH     /tab/{N}/api/... (sent as written) or /api/... (aimed at the
            tab whose repo contains your cwd). Root-only: /tabs, /api/config.
-           Tab 0 is the launch repo.
+           Tab 0 is the launch repo; other tab ids are long numbers that
+           change whenever lightjj restarts, so let /api/... find them.
   BODY     literal JSON | @file | "-" for stdin
 ```
 
@@ -207,7 +208,7 @@ contain `&`, `+`, `#`, or spaces.
 Discovery matches the agent's cwd against every open tab of each session (not
 just the launch repo). Inside any repo lightjj has open, `lightjj api ...`
 just works — and a tab-relative `/api/...` path is aimed at the matched tab
-for you (`/tab/2/api/log` if your cwd is tab 2's repo; stderr names the tab
+for you (`/tab/N/api/log` if your cwd is tab N's repo; stderr names the tab
 when it isn't tab 0). An explicit `/tab/N/...` is sent as written. A stderr
 `warning: ... one of them is stale` means the running server and this binary
 are different lightjj versions. If nothing matches:

@@ -106,6 +106,7 @@ func TestBuilders_AcceptedByInstalledJJ(t *testing.T) {
 		"Lineage":                {Lineage("@"), Lineage(cmt)},
 		"ExpectedIdentities":     {ExpectedIdentities([]Expectation{{"@", cmt}, {chg, cmt}, {cmt, cmt}})},
 		"HiddenAmong":            {HiddenAmong([]string{"@", cmt, chg}, true), HiddenAmong([]string{"@-"}, false)},
+		"RemoteBookmarkTargets":  {RemoteBookmarkTargets("b", "origin", true), RemoteBookmarkTargets(`we"ird|x`, "a@b", false)},
 	}
 
 	for _, name := range builderNames(t) {

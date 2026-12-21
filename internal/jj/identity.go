@@ -65,6 +65,21 @@ func HiddenAmong(revs []string, snapshot bool) CommandArgs {
 	return args
 }
 
+// RemoteBookmarkTargets lists the commits the remote bookmark name@remote
+// points to, as identity rows (ParseIdentities reads them): none when there is
+// no such remote bookmark (present()), more than one when it is conflicted. A
+// target can be hidden — a pushed commit rewritten or abandoned here — which a
+// command landing a local bookmark on it would bring back (checkRemoteTarget,
+// internal/api). snapshot false adds --ignore-working-copy, as HiddenAmong.
+func RemoteBookmarkTargets(name, remote string, snapshot bool) CommandArgs {
+	args := []string{"log", "-r", "present(" + RemoteBookmark(name, remote) + ")",
+		"--no-graph", "--color", "never", "-T", identityTemplate}
+	if !snapshot {
+		args = append(args, "--ignore-working-copy")
+	}
+	return args
+}
+
 // MayNameHidden reports whether any of revs could name a hidden commit, which
 // is all but a change id as lightjj sends it: PinRevision makes that
 // change_id(…), which names visible commits only.
