@@ -797,7 +797,7 @@
       <button class="btn btn-sm" onclick={(e: MouseEvent) => { e.stopPropagation(); onpreview(filePath) }} title={isExcalidraw ? 'Render diagram' : isImage ? 'Render image' : 'Render markdown (mermaid diagrams supported)'}>{previewContent !== undefined ? 'Source' : 'Preview'}</button>
     {/if}
     {#if onopendoc && isMarkdown && !editing && fileStats?.type !== 'D'}
-      <button class="btn btn-sm" class:has-doc-comments={docCommentCount > 0} onclick={(e: MouseEvent) => { e.stopPropagation(); onopendoc(filePath) }} title="Open as document (rich editor + comments){docCommentCount ? ` — ${docCommentCount} open` : ''}">
+      <button class="btn btn-sm" class:has-doc-comments={docCommentCount > 0} onclick={(e: MouseEvent) => { e.stopPropagation(); onopendoc(filePath) }} title="Open the working copy's version as a document (rich editor + comments){docCommentCount ? ` — ${docCommentCount} open` : ''}">
         Doc{#if docCommentCount > 0}&nbsp;<span class="doc-count-badge">{docCommentCount}</span>{/if}
       </button>
     {/if}

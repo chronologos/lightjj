@@ -584,10 +584,23 @@
     docCommentDraft = null
   }
 
+  /** A save refused because @ is no longer the change the document was read
+   *  from: the text stays in the editor (FileEditor's wording). */
+  const docMovedMessage = (path: string, changeId: string, divergent: boolean) => divergent
+    // jj refuses `jj edit <change id>` for a divergent change: name no command.
+    // The server also refuses when another copy came from the version read
+    // (expect.go inLineage), with @ still on this copy: reopening rebinds.
+    ? `Not saved — lightjj can't tell that the working copy is still the copy of ${changeId} (a divergent change) that ${path} was opened in. Your text is still here; to save it, jj edit that copy, or copy your text and reopen ${path}.`
+    : `Not saved — the working copy is no longer ${changeId}, the change ${path} was opened in. Your text is still here; jj edit ${changeId} to save it.`
+
   async function handleDocCommit() {
     if (!docSession) return
+    const path = docFilePath ?? docSession.filePath
+    const changeId = docSession.boundChangeId
+    const divergent = docSession.boundDivergent
     const result = await withMutation(() => docSession!.commitBack()).catch(showError)
     if (result === 'stale') docStale = true
+    else if (result === 'moved') setMessage({ kind: 'error', text: docMovedMessage(path, changeId, divergent) })
     else if (result === 'ok') {
       setMessage({ kind: 'success', text: `Saved ${docFilePath}` })
       // Explicit reload (DiffPanel.onfilesaved precedent) — withMutation doesn't
@@ -599,10 +612,14 @@
 
   async function handleDocOverwrite() {
     if (!docSession) return
+    const path = docFilePath ?? docSession.filePath
+    const changeId = docSession.boundChangeId
+    const divergent = docSession.boundDivergent
     // undefined = blocked by another mutation (already reported) or failed: the
-    // file was NOT written, so keep the banner.
-    const ok = await withMutation(async () => { await docSession!.overwrite(); return true }).catch(showError)
-    if (!ok) return
+    // file was NOT written, so keep the banner. So does 'moved'.
+    const result = await withMutation(() => docSession!.overwrite()).catch(showError)
+    if (result === 'moved') setMessage({ kind: 'error', text: docMovedMessage(path, changeId, divergent) })
+    if (result !== 'ok') return
     docStale = false
     setMessage({ kind: 'success', text: `Saved ${docFilePath} (overwrote external change)` })
     void logSync.refresh()
@@ -632,7 +649,7 @@
     docAgentPopover = false
     docFocusedComment = null
     docCommentDraft = null
-    docSession = createDocSession(path, () => workingCopyEntry?.commit.commit_id)
+    docSession = createDocSession(path, () => workingCopyEntry?.commit)
     void docSession.import_().catch(e => setMessage(errorMessage(e)))
   }
 
@@ -4231,6 +4248,11 @@
           <div class="doc-mode-layout">
             <div class="doc-mode-header panel-header">
               <span class="doc-mode-path truncate" title={docFilePath}>{docFilePath}{#if docSession.dirty}<span class="doc-dirty"> ●</span>{/if}</span>
+              {#if docSession.boundChangeId}
+                <!-- Doc mode reads and saves the working copy, whichever revision's Doc
+                     button opened it: say which change that is. -->
+                <span class="doc-mode-change" title="The working copy's version of this file, read from change {docSession.boundChangeId}{docSession.boundDivergent ? ' (one copy of it: the change is divergent). Saves go into that copy only.' : '. Saves go into that change only.'}">saves to {docSession.boundChangeId}</span>
+              {/if}
               <div class="seg">
                 <button class="seg-btn" class:active={!docEditable} onclick={() => docEditable = false}>View</button>
                 <button class="seg-btn" class:active={docEditable} onclick={() => docEditable = true}>Edit</button>
@@ -4922,6 +4944,12 @@
     font-size: var(--fs-sm);
     color: var(--subtext1);
     min-width: 0;
+  }
+  .doc-mode-change {
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    color: var(--text-faint);
+    white-space: nowrap;
   }
   .doc-mode-actions {
     margin-left: auto;
