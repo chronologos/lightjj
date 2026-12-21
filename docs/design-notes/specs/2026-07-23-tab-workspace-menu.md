@@ -77,7 +77,7 @@ menu as the absence of a marker, not a false "fresh."
 ### Ownership: AppShell hosts the tab/workspace menu
 
 The icon and right-click surfaces live on `TabBar`, whose component instance is
-owned by **AppShell** (it lives outside the `{#key activeTabId}` remount).
+owned by **AppShell** (it lives outside the per-tab `{#key}` remount).
 Everything the menu needs — the tab list, `wsByRepo`, `switchTab`, `handleOpen`,
 `handleClose` — is AppShell state. So AppShell gets its **own single
 `<ContextMenu>` instance** for tab/workspace surfaces, distinct from App's single

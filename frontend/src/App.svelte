@@ -1,5 +1,5 @@
 <script module lang="ts">
-  // Module-scope: survives the {#key activeTabId} remount in AppShell.
+  // Module-scope: survives the per-tab {#key} remount in AppShell.
   // Without this guard, switching tabs re-runs the welcome check and re-opens
   // the modal if tutorialVersion hasn't been persisted yet (user hasn't clicked).
   let welcomeCheckDone = false
@@ -64,9 +64,9 @@
     return inlineMode
   }
 
-  // initialState is passed inside {#key activeTabId} — it never changes
-  // mid-lifetime (key change = remount). untrack() silences Svelte's
-  // state_referenced_locally warning; we DO want the mount-time snapshot.
+  // initialState is read once, at mount: AppShell remounts App ({#key}) for
+  // every tab it shows. untrack() silences Svelte's state_referenced_locally
+  // warning; we DO want the mount-time snapshot.
   const init = untrack(() => initialState)
 
   import { api, effectiveId, idRevset, pinRevision, prLabel, prNoun, multiRevset, computeConnectedCommitIds, getCached, prefetchRevision, onStale, onStaleWC, onPollFail, onSSEState, onNavigate, wireAutoRefresh, clearAllCaches, bookmarkPushFlags, agentBaseURL, type LogEntry, type FileChange, type OpEntry, type EvologEntry, type Workspace, type Alias, type PullRequest, type DiffTarget, type Bookmark, type MutationResult, type RemotesResponse, type RevsetSymbols, type StaleImmutableGroup, type NavigatePayload, type TabInfo, type Expect, commitIdOperandsExpect, idOperandsExpect } from './lib/api'
