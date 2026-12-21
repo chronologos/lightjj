@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -3631,6 +3632,116 @@ func TestHandleRunAlias_RunnerError(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(lines[len(lines)-1]), &done))
 	assert.Equal(t, true, done["done"])
 	assert.Equal(t, "Error: no remote configured", done["error"])
+}
+
+// A long stream's done frame repeats only the end of its output (every line
+// already went out in a frame of its own), so neither the server nor a client
+// holds the whole output to read it: jj's error, at the end, is kept, and so
+// is an early warning, which the frame must still report.
+func TestStreamMutation_DoneFrameBounded(t *testing.T) {
+	var big strings.Builder
+	big.WriteString("Warning: early\n")
+	for i := 0; big.Len() < 3*doneOutputMax; i++ {
+		fmt.Fprintf(&big, "line %d %s\n", i, strings.Repeat("x", 100))
+	}
+	for _, tc := range []struct {
+		name, last string
+		err        error
+		field      string
+	}{
+		{"failed", "Error: boom", errors.New("exit status 1"), "error"},
+		{"succeeded with a warning", "Done.", nil, "warnings"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := testutil.NewMockRunner(t)
+			runner.Expect(jj.ConfigListAliases()).SetOutput([]byte(`{"key":"aliases.noisy","value":["util","exec"]}` + "\n"))
+			runner.Expect([]string{"noisy"}).SetOutput([]byte(big.String() + tc.last + "\n")).SetError(tc.err)
+			defer runner.Verify()
+			srv := newTestServer(runner)
+			body, _ := json.Marshal(runAliasRequest{Name: "noisy"})
+			w := httptest.NewRecorder()
+			srv.Mux.ServeHTTP(w, jsonPost("/api/alias", body))
+			require.Equal(t, http.StatusOK, w.Code)
+
+			out := strings.TrimRight(w.Body.String(), "\n")
+			frame := out[strings.LastIndexByte(out, '\n')+1:]
+			assert.Less(t, len(frame), doneOutputMax+doneOutputMax/50, "of a %d-byte output", big.Len())
+			var done map[string]any
+			require.NoError(t, json.Unmarshal([]byte(frame), &done))
+			assert.Equal(t, true, done["done"])
+			text, _ := done[tc.field].(string)
+			assert.True(t, strings.HasSuffix(text, "\n"+tc.last), "ends with the last line")
+			assert.True(t, strings.HasPrefix(text, "Warning: early\n["), "the first warning, then what was left out: %.80q", text)
+			assert.Regexp(t, `^Warning: early\n\[\d+ bytes of earlier output not repeated here\]\nline \d+ x`, text)
+			assert.True(t, hasWarningLine(text))
+		})
+	}
+}
+
+// outputTail against the whole output it was given, over random lines: the
+// done frame's text is that output, trailing newlines trimmed, while it fits;
+// past that, whole lines from its end (the last line alone when it is longer
+// than the bound) after a line counting the bytes before them.
+func TestOutputTail(t *testing.T) {
+	rng := rand.New(rand.NewPCG(1, 2))
+	var wholeN, trimmed, lastAlone, warnKept int
+	defer func() {
+		// Each shape came up, so none of the checks below passes vacuously.
+		assert.Positive(t, wholeN)
+		assert.Positive(t, trimmed)
+		assert.Positive(t, lastAlone)
+		assert.Positive(t, warnKept)
+	}()
+	for range 60 {
+		var o outputTail
+		var all strings.Builder
+		var lines []string
+		for n := rng.IntN(40); len(lines) < n; {
+			var line string
+			switch rng.IntN(8) {
+			case 0:
+				line = ""
+			case 1:
+				line = "Warning: " + strings.Repeat("w", rng.IntN(10))
+			case 2:
+				line = strings.Repeat("L", rng.IntN(doneOutputMax+doneOutputMax/2))
+			default:
+				line = strings.Repeat("s", rng.IntN(doneOutputMax/4))
+			}
+			lines = append(lines, line)
+			o.add(line)
+			all.WriteString(line + "\n")
+		}
+		whole := all.String()
+		got := o.String()
+		if o.dropped == 0 {
+			require.LessOrEqual(t, len(whole), 2*doneOutputMax)
+			require.Equal(t, strings.TrimRight(whole, "\n"), got)
+			wholeN++
+			continue
+		}
+		trimmed++
+		require.Equal(t, byte('\n'), whole[o.dropped-1], "kept whole lines")
+		last := len(lines[len(lines)-1]) + 1
+		require.True(t, len(whole)-o.dropped <= doneOutputMax || len(whole)-o.dropped == last, "within the bound, or the last line alone")
+		if len(whole)-o.dropped > doneOutputMax {
+			lastAlone++
+		}
+		kept := strings.TrimRight(whole[o.dropped:], "\n")
+		head := fmt.Sprintf("[%d bytes of earlier output not repeated here]", o.dropped)
+		at := 0
+		for _, line := range lines {
+			if strings.HasPrefix(line, "Warning:") {
+				if at < o.dropped {
+					head = line + "\n" + head
+					warnKept++
+				}
+				break
+			}
+			at += len(line) + 1
+		}
+		require.Equal(t, head+"\n"+kept, got)
+	}
 }
 
 func TestHandleRunAlias_InvalidName(t *testing.T) {
