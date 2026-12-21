@@ -152,6 +152,14 @@ func discoverSession(dir, repoPath string) (sessionInfo, sessionTab, error) {
 		}
 	}
 
+	// The jj workspace the cwd is in: the nearest directory holding a .jj. A
+	// tab above it holds another workspace or repo (a `jj workspace add` made
+	// inside the repo, a nested repo), whose @ and files aren't the agent's,
+	// so it doesn't match — containment alone sent the agent's requests there.
+	// "" (no .jj above the cwd) leaves containment to decide.
+	wsRoot := enclosingWorkspace(resolvedCwd)
+	var outer []candidate // tabs skipped for being above wsRoot, for the error
+
 	var alive []sessionInfo // for the zero-match error message (incl. SSH)
 	var matches []candidate // at most one per session: its deepest matching tab
 
@@ -186,6 +194,10 @@ func discoverSession(dir, repoPath string) (sessionInfo, sessionTab, error) {
 			if !ok || !containsPath(resolved, resolvedCwd) {
 				continue
 			}
+			if wsRoot != "" && !containsPath(wsRoot, resolved) {
+				outer = append(outer, candidate{sess: s, tab: tab, resolved: resolved})
+				continue
+			}
 			if best == nil || len(resolved) > len(best.resolved) {
 				best = &candidate{sess: s, tab: tab, resolved: resolved}
 			}
@@ -199,6 +211,11 @@ func discoverSession(dir, repoPath string) (sessionInfo, sessionTab, error) {
 	if len(matches) == 0 {
 		var b strings.Builder
 		fmt.Fprintf(&b, "no running lightjj session matches %s", repoPath)
+		if len(outer) > 0 {
+			fmt.Fprintf(&b, "\n%s is its own jj workspace, which no lightjj tab has open; tab %s of pid %d has %s, which contains it, open",
+				wsRoot, outer[0].tab.ID, outer[0].sess.PID, outer[0].resolved)
+			b.WriteString("\nopen the workspace in lightjj (it opens as a tab), or pass --repo or --addr to name a tab")
+		}
 		if len(alive) > 0 {
 			b.WriteString("\nrunning sessions:")
 			for _, s := range alive {
@@ -236,6 +253,22 @@ func discoverSession(dir, repoPath string) (sessionInfo, sessionTab, error) {
 		return sessionInfo{}, sessionTab{}, errors.New(b.String())
 	}
 	return best.sess, best.tab, nil
+}
+
+// enclosingWorkspace returns the nearest directory at or above dir (resolved)
+// that holds a .jj directory — the root of the jj workspace dir is in — or ""
+// if none does. Every jj workspace, secondary ones included, has its own .jj.
+func enclosingWorkspace(dir string) string {
+	for {
+		if fi, err := os.Stat(filepath.Join(dir, ".jj")); err == nil && fi.IsDir() {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
 }
 
 // resolveTabPath applies the discovered tab to a caller-supplied request

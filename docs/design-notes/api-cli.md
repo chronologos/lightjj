@@ -255,6 +255,16 @@ not create directories. `verifyOwnedDir` failure is a hard error (Security §1).
    resolved `RepoDir` ≠ `/`** — a symlink-to-root would slip past the step-1
    pre-filter (which sees the unresolved string).
 
+   **A tab above the cwd's own jj workspace doesn't match.** The workspace is
+   the nearest directory at or above the resolved cwd that holds a `.jj`
+   (every workspace has one, secondary ones included). A tab above it holds
+   another workspace or repo — a `jj workspace add ./ws` made inside the repo,
+   an agent's workspace under it, a nested repo — whose `@` and files aren't
+   the agent's: containment alone sent its requests there (`@` named the
+   enclosing workspace's commit). If that leaves no match, the error names
+   the workspace and the tab that contains it. No `.jj` above the cwd leaves
+   containment to decide.
+
    Predicate, component-aware (not byte-prefix — `/a/..foo` is *inside* `/a`):
 
    ```go

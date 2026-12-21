@@ -210,7 +210,10 @@ just works — and a tab-relative `/api/...` path is aimed at the matched tab
 for you (`/tab/2/api/log` if your cwd is tab 2's repo; stderr names the tab
 when it isn't tab 0). An explicit `/tab/N/...` is sent as written. A stderr
 `warning: ... one of them is stale` means the running server and this binary
-are different lightjj versions. If nothing matches:
+are different lightjj versions. A jj workspace of your own inside an open
+repo's directory (made with `jj workspace add` there) doesn't match that
+repo's tab, whose `@` isn't yours: until the user opens your workspace in
+lightjj, discovery says so instead. If nothing matches:
 
 ```bash
 lightjj sessions                              # see what's running
