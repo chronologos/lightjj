@@ -9,10 +9,12 @@
 // by hand found three bugs neither half's tests could see.
 //
 // Every shape checks:
+//   - jj reports exactly the copies the shape names (no more, no fewer);
 //   - the selected half (the split's first commit) holds exactly the files,
-//     contents and executable bits the shape says;
+//     contents, executable bits and link targets the shape says;
 //   - the change as a whole is untouched: the second commit's tree is the
-//     original commit's, file for file and mode for mode.
+//     original commit's, file for file and mode for mode;
+//   - the file outside the repo that the symlink shapes point at is unchanged.
 //
 // Skipped unless LIGHTJJ_BIN names a lightjj binary (`go build ./cmd/lightjj`),
 // with `jj` on PATH the version under test. CI runs it beside
@@ -135,11 +137,11 @@ async function review(s: Shape) {
     const c = bindTab(api, server.url + '/tab/0')
     // As executeHunkReview: types from the file list, lefts at the parent.
     const parsed = parseDiffContent((await c.diff(commitId)).diff)
-    // A shape names the jj report it tests; a shape jj no longer reports so
-    // would pass without testing it.
-    for (const [from, to] of s.copies ?? []) {
-      expect(parsed.find(f => f.filePath === to)?.copySource, `jj reports ${to} as a copy`).toBe(from)
-    }
+    // A shape names the copies jj reports: one jj no longer reports would
+    // pass without testing it, and the planner leaves a copy out by deleting
+    // it, which is right only because jj reports a copy for an added file
+    // alone (the overwrite shape below pins that).
+    expect(parsed.filter(f => f.copySource).map(f => [f.copySource, f.filePath]), 'the copies jj reports').toEqual(s.copies ?? [])
     const files = await c.files(commitId)
     const selected = new Set<string>()
     for (const f of parsed) f.hunks.forEach((_, i) => { if (s.pick(f.filePath, i)) selected.add(hunkKey(f.filePath, i)) })
@@ -218,6 +220,11 @@ const shapes: Shape[] = [
   { name: 'a copied file, partly selected', before: { 'src.txt': base }, copies: [['src.txt', 'cp.txt']],
     after: { 'src.txt': edit(base, { 10: 'SRC 10' }), 'cp.txt': both }, pick: (p, i) => p === 'src.txt' || i === 0,
     first: { 'src.txt': edit(base, { 10: 'SRC 10' }), 'cp.txt': firstEdit } },
+  // A file overwritten with the content of a file the commit edits: jj reports
+  // it as modified, not as a copy, so leaving it out restores it.
+  { name: 'a file overwritten with an edited file\'s content, left out', before: { 'src.txt': base, 'g.txt': lines(30, i => `g ${i}`) },
+    after: { 'src.txt': both, 'g.txt': edit(base, { 10: 'G 10' }) }, pick: (p, i) => p === 'src.txt' && i === 0,
+    first: { 'src.txt': firstEdit, 'g.txt': lines(30, i => `g ${i}`) } },
   // A symlink in $right, left out: removed or put back as $left had it.
   // Its target outside the repo is never written through.
   { name: 'a symlink retargeted, left out', before: { l: { link: 't1' }, 'f.txt': base }, after: { l: { link: outside }, 'f.txt': both },

@@ -412,12 +412,13 @@ func TestApplyHunkSpec_SymlinkInRightLeftOut(t *testing.T) {
 		left   func(leftDir string) // $left's entry at "l"; nil = absent
 		action string
 		check  func(t *testing.T, right string)
+		toDir  bool // the link points at the victim's directory, not the file
 	}{
 		{"added link, delete", nil, "delete", func(t *testing.T, right string) {
 			if _, err := os.Lstat(right); !os.IsNotExist(err) {
 				t.Fatalf("link still there: %v", err)
 			}
-		}},
+		}, false},
 		{"file turned into a link, revert", func(l string) {
 			os.WriteFile(filepath.Join(l, "l"), []byte("a file\n"), 0644)
 		}, "revert", func(t *testing.T, right string) {
@@ -427,14 +428,26 @@ func TestApplyHunkSpec_SymlinkInRightLeftOut(t *testing.T) {
 			if got := readFile(t, right); got != "a file\n" {
 				t.Errorf("l = %q", got)
 			}
-		}},
+		}, false},
 		{"retargeted link, revert", func(l string) {
 			os.Symlink("old-target", filepath.Join(l, "l"))
 		}, "revert", func(t *testing.T, right string) {
 			if got, err := os.Readlink(right); err != nil || got != "old-target" {
 				t.Errorf("l → %q (%v), want old-target", got, err)
 			}
-		}},
+		}, false},
+		{"added link to a directory, delete", nil, "delete", func(t *testing.T, right string) {
+			if _, err := os.Lstat(right); !os.IsNotExist(err) {
+				t.Fatalf("link still there: %v", err)
+			}
+		}, true},
+		{"file turned into a link to a directory, revert", func(l string) {
+			os.WriteFile(filepath.Join(l, "l"), []byte("a file\n"), 0644)
+		}, "revert", func(t *testing.T, right string) {
+			if got := readFile(t, right); got != "a file\n" {
+				t.Errorf("l = %q", got)
+			}
+		}, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -444,10 +457,15 @@ func TestApplyHunkSpec_SymlinkInRightLeftOut(t *testing.T) {
 			if c.left != nil {
 				c.left(leftDir)
 			}
-			// $right's link points outside $right, at a file that must survive.
+			// $right's link points outside $right, at a file (or its
+			// directory) that must survive with its content and mode.
 			victim := filepath.Join(t.TempDir(), "victim")
 			os.WriteFile(victim, []byte("original"), 0644)
-			if err := os.Symlink(victim, filepath.Join(rightDir, "l")); err != nil {
+			target := victim
+			if c.toDir {
+				target = filepath.Dir(victim)
+			}
+			if err := os.Symlink(target, filepath.Join(rightDir, "l")); err != nil {
 				t.Skip("symlinks unavailable:", err)
 			}
 			spec := writeSpec(t, []hunkSpecFile{{Path: "l", Action: c.action}})
@@ -457,6 +475,9 @@ func TestApplyHunkSpec_SymlinkInRightLeftOut(t *testing.T) {
 			c.check(t, filepath.Join(rightDir, "l"))
 			if got := readFile(t, victim); got != "original" {
 				t.Errorf("link target modified: %q", got)
+			}
+			if fi, err := os.Stat(victim); err != nil || fi.Mode().Perm() != 0644 {
+				t.Errorf("link target's mode changed: %v %v", fi.Mode(), err)
 			}
 		})
 	}
