@@ -17,11 +17,15 @@
     oneditparents: () => void
     /** Open the full-tree browser for this revision (issue #39). */
     onbrowsefiles?: () => void
+    /** An inline mode (rebase, squash, split, Edit parents) is open: the buttons
+     *  that start an operation (Describe, Edit parents, Divergence, a bookmark)
+     *  are disabled, as the row menu's are. Files only reads. */
+    locked?: boolean
   }
 
   let {
     revision, fullDescription, descEdit, prByBookmark, onstartdescribe, ondescribe, oncanceldescribe,
-    ondraftchange, onbookmarkclick, onresolveDivergence, oneditparents, onbrowsefiles,
+    ondraftchange, onbookmarkclick, onresolveDivergence, oneditparents, onbrowsefiles, locked = false,
   }: Props = $props()
 
   // descExpanded resets on navigation via {#key} in App.svelte (component
@@ -52,16 +56,16 @@
           Files
         </button>
       {/if}
-      <button class="btn" onclick={onstartdescribe} title="Edit description (e)">
+      <button class="btn describe-btn" onclick={onstartdescribe} disabled={locked} title="Edit description (e)">
         Describe
       </button>
       {#if !revision.commit.immutable}
-        <button class="btn edit-parents-btn" onclick={oneditparents} title="Edit parents — add/remove this commit's parents (M)">
+        <button class="btn edit-parents-btn" onclick={oneditparents} disabled={locked} title="Edit parents — add/remove this commit's parents (M)">
           Edit parents
         </button>
       {/if}
       {#if revision.commit.divergent}
-        <button class="btn btn-danger" onclick={onresolveDivergence} title="Resolve divergent commit">
+        <button class="btn btn-danger" onclick={onresolveDivergence} disabled={locked} title="Resolve divergent commit">
           Divergence
         </button>
       {/if}
@@ -80,7 +84,7 @@
           </a>
         {:else}
           <button class="detail-bookmark-badge" class:conflicted={bm.conflict}
-             onclick={() => onbookmarkclick(bm.name)}
+             onclick={() => onbookmarkclick(bm.name)} disabled={locked}
              title={bm.conflict ? 'Conflicted — this bookmark points at multiple commits'
                   : bm.unsynced ? 'Out of sync with tracked remote' : undefined}
              >⑂ {bm.name}{#if bm.conflict}<span class="conflict-marker">??</span>{:else if bm.unsynced}<span class="sync-marker">*</span>{/if}</button>
@@ -184,6 +188,10 @@
     letter-spacing: 0.02em;
     cursor: pointer;
     font-family: inherit;
+  }
+
+  .detail-bookmark-badge:disabled {
+    cursor: default;
   }
 
   .detail-pr-badge {

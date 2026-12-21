@@ -2160,6 +2160,31 @@ describe('App unsaved edits', () => {
       expect(modeBadge()).not.toBeNull()
     })
 
+    // The header above the diff named the CURSOR's row (change id, bookmarks,
+    // buttons) over the source's diff and description, so in squash its
+    // Describe opened the destination's description and saved it there.
+    it.each(frozen)('%s: the diff header names the source, not the cursor, and starts nothing', async (_, key) => {
+      await enterModeOnMid(key)
+      await jumpToWorkingCopy()
+      await waitFor(() => selectedEntry() === '0')
+      await sleep(100)
+      expect(qs('.detail-change-id')?.textContent).toBe('cmid')
+      expect(qs('.detail-description-inline')?.textContent).toBe('feature work')
+      expect((qs('.describe-btn') as HTMLButtonElement).disabled).toBe(true)
+      expect((qs('.edit-parents-btn') as HTMLButtonElement).disabled).toBe(true)
+    })
+
+    it('rebase: the header follows the cursor with the diff, and starts nothing either', async () => {
+      await enterModeOnMid('R')
+      await jumpToWorkingCopy()
+      await waitFor(() => line('wcline') !== undefined)
+      expect(qs('.detail-change-id')?.textContent).toBe('cwc')
+      expect((qs('.describe-btn') as HTMLButtonElement).disabled).toBe(true)
+      await press('Escape')
+      await waitFor(() => modeBadge() === null)
+      expect((qs('.describe-btn') as HTMLButtonElement).disabled).toBe(false)
+    })
+
     // Control: in rebase the diff follows the cursor (it previews the
     // destination), and so does the jump.
     it('rebase: the palette jump to @ moves the diff with the cursor', async () => {

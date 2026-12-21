@@ -879,6 +879,18 @@
       : null
   )
 
+  // The revision the diff header names: the one whose diff is shown. A frozen
+  // mode (squash, split, Edit parents) keeps the diff on its source while j/k
+  // or a click moves the cursor to a destination, so there it is the source's
+  // row, not the cursor's. Taking the cursor's put the destination's change id,
+  // bookmarks and buttons over the source's diff and description, and Describe
+  // then rewrote the destination. null (no header) rather than another row.
+  let headerRevision: LogEntry | null = $derived.by(() => {
+    if (!diffFrozen) return selectedRevision
+    const t = loadedTarget
+    return t?.kind === 'single' ? revisions.find(r => r.commit.commit_id === t.commitId) ?? null : null
+  })
+
   // The editor as rendered: only over its own target, only where its header slot
   // exists (log view, single-revision diff).
   let descEditVisible = $derived(
@@ -4401,14 +4413,16 @@
                    Replaces the manual previous-value reset effect that Svelte
                    5.50+ flags as state_referenced_locally.
                    Guard: loadedTarget.kind==='single' renders this, but
-                   selectedRevision (cursor) can be null when a custom revset
-                   excludes @ → workingCopyIndex=-1. Key on loadedTarget.changeId
+                   headerRevision can be null (the cursor when a custom revset
+                   excludes @ → workingCopyIndex=-1). Key on loadedTarget.changeId
                    (what's actually displayed) so the remount tracks the DIFF,
-                   not the cursor. -->
-              {#if selectedRevision}
+                   not the cursor. `locked`: no operation starts from the header
+                   while an inline mode is open, as from the row menu. -->
+              {#if headerRevision}
               {#key loadedTarget?.kind === 'single' ? loadedTarget.changeId : ''}
               <RevisionHeader
-                revision={selectedRevision}
+                revision={headerRevision}
+                locked={inlineMode}
                 {fullDescription}
                 descEdit={descEditVisible}
                 {prByBookmark}
