@@ -1946,51 +1946,12 @@ func TestHandleAbandon_RunnerError(t *testing.T) {
 }
 
 // checkHidden: a revision a mutation acts on, builds on or lands on that names
-// a hidden commit is refused before jj brings it back.
+// a hidden commit is refused before jj brings it back — every route's refusal
+// is in TestMutationRoutes_RefuseHiddenOperands; here, what it skips and a
+// look that fails.
 func TestCheckHidden(t *testing.T) {
-	hiddenRow := []byte(`{"commit_id":"0123456789ab","change_id":"kxyzwvutsrqp","hidden":true}` + "\n")
 	const src = "kqrstuvwxyzk" // a change id: never looked at
 	revs := jj.FromIDs([]string{src})
-
-	t.Run("hidden: refused, nothing runs", func(t *testing.T) {
-		for _, req := range []struct {
-			path string
-			body any
-			look []string
-		}{
-			// Destinations.
-			{"/api/rebase", rebaseRequest{Revisions: []string{src}, Destination: "0123456789ab"}, []string{"0123456789ab"}},
-			{"/api/rebase", rebaseRequest{Revisions: []string{src}, Destinations: []string{"kmnopqrstuvw", "01234567"}}, []string{"01234567"}},
-			{"/api/squash", squashRequest{Revisions: []string{src}, Destination: "01234567"}, []string{"01234567"}},
-			// What it acts on or builds on.
-			{"/api/rebase", rebaseRequest{Revisions: []string{"01234567", src}, Destination: "kmnopqrstuvw", SourceMode: "-s"}, []string{"01234567"}},
-			{"/api/squash", squashRequest{Revisions: []string{"0123456789ab"}, Destination: "@"}, []string{"0123456789ab", "@"}},
-			{"/api/new", newRequest{Revisions: []string{src, "0123456789ab"}}, []string{"0123456789ab"}},
-			{"/api/edit", editRequest{Revision: "0123456789ab"}, []string{"0123456789ab"}},
-			{"/api/describe", describeRequest{Revision: "0123456789ab", Description: "d"}, []string{"0123456789ab"}},
-			{"/api/metaedit-change-id", metaeditChangeIdRequest{Revision: "0123456789ab"}, []string{"0123456789ab"}},
-			{"/api/restore", restoreRequest{Revision: "0123456789ab", Files: []string{"f"}}, []string{"0123456789ab"}},
-			{"/api/restore-from", restoreFromRequest{From: src, To: "0123456789ab"}, []string{"0123456789ab"}},
-			{"/api/split", splitRequest{Revision: "0123456789ab", Files: []string{"f"}}, []string{"0123456789ab"}},
-			{"/api/resolve", resolveRequest{Revision: "0123456789ab", File: "f", Tool: ":ours"}, []string{"0123456789ab"}},
-			{"/api/bookmark/set", bookmarkRevisionRequest{Revision: "0123456789ab", Name: "b"}, []string{"0123456789ab"}},
-			{"/api/bookmark/move", bookmarkRevisionRequest{Revision: "0123456789ab", Name: "b"}, []string{"0123456789ab"}},
-			{"/api/bookmark/advance", bookmarkRevisionRequest{Revision: "0123456789ab", Name: "b"}, []string{"0123456789ab"}},
-		} {
-			runner := testutil.NewMockRunner(t)
-			runner.Expect(jj.HiddenAmong(req.look, true)).SetOutput(hiddenRow)
-			srv := newTestServer(runner)
-			body, _ := json.Marshal(req.body)
-			w := httptest.NewRecorder()
-			srv.Mux.ServeHTTP(w, jsonPost(req.path, body))
-			runner.Verify()
-			assert.Equal(t, http.StatusConflict, w.Code, "%s %s", req.path, body)
-			var m map[string]string
-			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &m))
-			assert.Equal(t, codeHiddenRevision, m["code"])
-			assert.Equal(t, "0123456789ab is a hidden commit (rewritten or abandoned), and jj would bring it back", m["error"])
-		}
-	})
 
 	t.Run("change ids: no look", func(t *testing.T) {
 		runner := testutil.NewMockRunner(t)
