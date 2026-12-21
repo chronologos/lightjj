@@ -13,7 +13,7 @@ cd frontend && pnpm check                            # svelte-check type-check (
 cd frontend && LIGHTJJ_BIN=<go build ./cmd/lightjj> pnpm exec vitest run src/lib/divergence-keep.jj.test.ts  # Keep planner on real jj (jj on PATH); run after changing divergence*.ts (CI: floor + newest jj)
 cd frontend && LIGHTJJ_BIN=<go build ./cmd/lightjj> pnpm exec vitest run src/lib/hunk-review.jj.test.ts  # hunk review (split by hunks) on real jj; run after changing hunk-apply.ts, diff-parser.ts or apply_hunks.go (CI: floor + newest jj)
 cd frontend && pnpm run bench                        # diff perf benchmarks (see docs/design-notes/diff-perf-benchmarks.md)
-cd frontend && pnpm exec vitest run --silent=false   # in an agent session (AI_AGENT, CLAUDECODE… set) vitest hides passing tests' console output, Svelte's dev warnings included; CI shows them
+cd frontend && pnpm exec vitest run --silent=false   # in an agent session (AI_AGENT, CLAUDECODE… set) vitest hides passing tests' console output; CI shows it. A Svelte dev warning fails its test anyway (vitest-setup.ts) — this shows its text
 go build -tags embed ./cmd/lightjj                   # build binary (needs frontend build first; no tag = stub)
 
 # Dev mode: two terminals
