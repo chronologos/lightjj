@@ -987,6 +987,38 @@ describe('DiffPanel', () => {
     })
   })
 
+  describe('file list of several checked revisions', () => {
+    // multiA adds g.txt and mf.txt; multiB deletes g.txt and appends to mf.txt.
+    // /api/files sums each revision's own changes (what squash moves); the
+    // diff shown is the combined one (jj 0.40/0.48 output below).
+    const multi: DiffTarget = { kind: 'multi', revset: 'connected(co-A|co-B)', commitIds: ['co-A', 'co-B'] }
+    const perCommit = [mkFile('g.txt', { type: 'D', additions: 1, deletions: 1 }), mkFile('mf.txt', { additions: 2 })]
+    const combined = 'diff --git a/mf.txt b/mf.txt\nnew file mode 100644\nindex 0000000000..b5692e52ea\n--- /dev/null\n+++ b/mf.txt\n@@ -0,0 +1,2 @@\n+m1\n+m2\n'
+    const tabs = (c: HTMLElement) => [...c.querySelectorAll('.file-tab')].map(t => t.textContent!.replace(/\s+/g, ' ').trim())
+
+    it('lists the files, kinds and counts of the combined diff it shows', async () => {
+      const { container } = render(DiffPanel, { props: props({ diffTarget: multi, changedFiles: perCommit, diffContent: combined }) })
+      await settle()
+      expect(tabs(container)).toEqual(['mf.txt +2'])
+      expect(container.querySelector('.file-list-label')!.textContent).toContain('(1)')
+      expect(container.querySelector('.file-tab .file-dot')!.classList.contains('dot-A')).toBe(true)
+      expect(container.querySelector('.total-stats')!.textContent!.replace(/\s+/g, '')).toBe('+2')
+      expect(container.querySelector('.diff-file-header .file-type-badge, .diff-file-header [class*="badge"]')?.textContent?.trim()).toBe('A')
+    })
+
+    it('lists nothing until the combined diff has loaded', async () => {
+      const { container } = render(DiffPanel, { props: props({ diffTarget: multi, changedFiles: perCommit, diffContent: '', diffContentKey: 'co-Z' }) })
+      await settle()
+      expect(tabs(container)).toEqual([])
+    })
+
+    it('a single revision keeps its own file list', async () => {
+      const { container } = render(DiffPanel, { props: props({ changedFiles: perCommit, diffContent: combined }) })
+      await settle()
+      expect(tabs(container)).toEqual(['g.txt +1 -1', 'mf.txt +2'])
+    })
+  })
+
   describe('stepHunk with context revealed', () => {
     // Three one-line changes at lines 10, 30 and 50 of a 60-line file.
     const changed = [10, 30, 50]
