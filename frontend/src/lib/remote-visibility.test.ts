@@ -45,6 +45,19 @@ const mkBm = (name: string, remotes: string[]): Bookmark => ({
 })
 
 describe('buildVisibilityRevset', () => {
+  // The eyes add to the log the user gets with no filter: with a visible
+  // remote the working copy and local stacks used to drop out of the graph.
+  it('a base log revset is kept, the remote bookmarks added to it', () => {
+    const vis: RemoteVisibility = { origin: { visible: true } }
+    expect(buildVisibilityRevset(vis, [], 'builtin_log()'))
+      .toBe('(builtin_log()) | ancestors(remote_bookmarks(remote=exact:"origin"), 2)')
+    // operators in the base bind inside its parentheses
+    expect(buildVisibilityRevset(vis, [], 'present(@) | trunk()'))
+      .toBe('(present(@) | trunk()) | ancestors(remote_bookmarks(remote=exact:"origin"), 2)')
+    // nothing visible → '' (the plain log), base or not
+    expect(buildVisibilityRevset({ origin: { visible: false } }, [], 'builtin_log()')).toBe('')
+  })
+
   it('empty config → empty revset', () => {
     expect(buildVisibilityRevset({}, [])).toBe('')
   })

@@ -631,6 +631,41 @@ describe('DiffPanel', () => {
     })
   })
 
+  describe('conflicted file shown from the tree', () => {
+    // `jj file show` of conf.txt in a merge of two edits (jj 0.40/0.48, the
+    // default "diff" conflict style), newline-terminated like every file.
+    const content = [
+      'l1', '<<<<<<< conflict 1 of 1', '%%%%%%% diff from: base', '\\'.repeat(7) + '        to: sideA',
+      '-foo common', '+alpha common', '+++++++ sideB', 'beta common', '>>>>>>> conflict 1 of 1 ends', 'l3', '',
+    ].join('\n')
+    const conflictProps = () => props({
+      diffContent: '',
+      changedFiles: [mkFile('conf.txt', { conflict: true, conflict_sides: 2 })],
+    })
+
+    it('ends at the last line: a final newline adds no empty line', async () => {
+      mockFileShow.mockResolvedValue({ content })
+      const { container } = render(DiffPanel, { props: conflictProps() })
+      await settle()
+      const nums = [...container.querySelectorAll('.diff-line .line-num')].map(n => n.textContent).filter(Boolean)
+      expect(nums.at(-1)).toBe('10')
+      expect([...container.querySelectorAll('.diff-line')].at(-1)!.textContent).toContain('l3')
+    })
+
+    it('search marks the matched text, in its diff section too', async () => {
+      mockFileShow.mockResolvedValue({ content })
+      const { container, component } = render(DiffPanel, { props: conflictProps() })
+      await settle()
+      component.openSearch()
+      await settle()
+      const input = container.querySelector('.search-input') as HTMLInputElement
+      await fireEvent.input(input, { target: { value: 'common' } })
+      await settle()
+      const marks = [...container.querySelectorAll('.diff-line mark.search-match')].map(m => m.textContent)
+      expect(marks).toEqual(['common', 'common', 'common'])
+    })
+  })
+
   describe('auto-collapse by char count', () => {
     // Giant one-liner (minified JS, lockfile): 1 line but 20k+ chars.
     // Line-count triggers miss these; char-count catches them.
@@ -1022,6 +1057,38 @@ describe('DiffPanel', () => {
       component.stepFile(1)
       await raf()
       expect(scrolledPaths).toEqual([])
+    })
+  })
+
+  describe('file list of several checked revisions', () => {
+    // multiA adds g.txt and mf.txt; multiB deletes g.txt and appends to mf.txt.
+    // /api/files sums each revision's own changes (what squash moves); the
+    // diff shown is the combined one (jj 0.40/0.48 output below).
+    const multi: DiffTarget = { kind: 'multi', revset: 'connected(co-A|co-B)', commitIds: ['co-A', 'co-B'] }
+    const perCommit = [mkFile('g.txt', { type: 'D', additions: 1, deletions: 1 }), mkFile('mf.txt', { additions: 2 })]
+    const combined = 'diff --git a/mf.txt b/mf.txt\nnew file mode 100644\nindex 0000000000..b5692e52ea\n--- /dev/null\n+++ b/mf.txt\n@@ -0,0 +1,2 @@\n+m1\n+m2\n'
+    const tabs = (c: HTMLElement) => [...c.querySelectorAll('.file-tab')].map(t => t.textContent!.replace(/\s+/g, ' ').trim())
+
+    it('lists the files, kinds and counts of the combined diff it shows', async () => {
+      const { container } = render(DiffPanel, { props: props({ diffTarget: multi, changedFiles: perCommit, diffContent: combined }) })
+      await settle()
+      expect(tabs(container)).toEqual(['mf.txt +2'])
+      expect(container.querySelector('.file-list-label')!.textContent).toContain('(1)')
+      expect(container.querySelector('.file-tab .file-dot')!.classList.contains('dot-A')).toBe(true)
+      expect(container.querySelector('.total-stats')!.textContent!.replace(/\s+/g, '')).toBe('+2')
+      expect(container.querySelector('.diff-file-header .file-type-badge, .diff-file-header [class*="badge"]')?.textContent?.trim()).toBe('A')
+    })
+
+    it('lists nothing until the combined diff has loaded', async () => {
+      const { container } = render(DiffPanel, { props: props({ diffTarget: multi, changedFiles: perCommit, diffContent: '', diffContentKey: 'co-Z' }) })
+      await settle()
+      expect(tabs(container)).toEqual([])
+    })
+
+    it('a single revision keeps its own file list', async () => {
+      const { container } = render(DiffPanel, { props: props({ changedFiles: perCommit, diffContent: combined }) })
+      await settle()
+      expect(tabs(container)).toEqual(['g.txt +1 -1', 'mf.txt +2'])
     })
   })
 

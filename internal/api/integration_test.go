@@ -1924,6 +1924,36 @@ func TestIntegrationBookmarkMoveBackwards(t *testing.T) {
 		b.CommitId, commitA.Commit.CommitId)
 }
 
+// "Set bookmark here" on an existing bookmark moves it to the revision, as
+// the picker's "move → here" says, backwards and sideways included: jj ≤0.47
+// refused both without --allow-backwards ("Refusing to move bookmark
+// backwards or sideways"), while 0.48 moved it.
+func TestIntegrationBookmarkSetBackwardsAndSideways(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	writeFile(t, r.RepoDir, "a.txt", "a")
+	jjExec("describe", "-m", "commit A")
+	jjExec("new", "-m", "commit B")
+	jjExec("bookmark", "set", "movable", "-r", "@")
+	jjExec("new", "description(substring:\"commit A\")", "-m", "commit C")
+
+	srv := NewServer(r, "")
+	rows := getLogRows(t, srv, "revset=all()")
+	for _, target := range []string{"commit A", "commit C"} { // backwards, then sideways
+		row := findRow(t, rows, target)
+		w := apiPost(t, srv, "/api/bookmark/set", map[string]any{
+			"revision": row.Commit.ChangeId,
+			"name":     "movable",
+		})
+		require.Equal(t, http.StatusOK, w.Code, "%s: %s", target, w.Body.String())
+		b := findBookmark(t, getBookmarks(t, srv), "movable")
+		assert.True(t, strings.HasPrefix(row.Commit.CommitId, b.CommitId) ||
+			strings.HasPrefix(b.CommitId, row.Commit.CommitId),
+			"bookmark should point to %s (got %s, want %s)", target, b.CommitId, row.Commit.CommitId)
+	}
+}
+
 func TestIntegrationBookmarkForget(t *testing.T) {
 	r, jjExec := jjTestRepo(t)
 	t.Parallel()
@@ -1941,6 +1971,42 @@ func TestIntegrationBookmarkForget(t *testing.T) {
 
 	assert.False(t, hasBookmark(getBookmarks(t, srv), "forgettable"),
 		"bookmark should be forgotten")
+}
+
+// The Branches view's Forget on a row with no local bookmark: one only on a
+// remote (untracked), and one deleted locally whose deletion is not pushed
+// yet (tracked). A plain forget leaves the first as it was ("Nothing
+// changed.", exit 0) and only untracks the second; include_remotes forgets
+// both remote bookmarks.
+func TestIntegrationBookmarkForget_RemoteOnly(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+	src := t.TempDir()
+	for _, args := range [][]string{
+		{"init", "-q", "-b", "theirs"},
+		{"commit", "-q", "--allow-empty", "-m", "remote tip"},
+	} {
+		out, err := exec.Command("git", append([]string{"-C", src, "-c", "user.name=T", "-c", "user.email=t@t"}, args...)...).CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
+	jjExec("git", "remote", "add", "origin", src)
+	jjExec("git", "fetch")
+	jjExec("describe", "-m", "mine")
+	jjExec("bookmark", "create", "old", "-r", "@")
+	jjExec("git", "push", "--bookmark", "old")
+	jjExec("bookmark", "delete", "old")
+	srv := NewServer(r, "")
+	for _, name := range []string{"theirs", "old"} {
+		b := findBookmark(t, getBookmarks(t, srv), name)
+		require.Nil(t, b.Local, name)
+		require.Len(t, b.Remotes, 1, name)
+	}
+
+	for _, name := range []string{"theirs", "old"} {
+		w := apiPost(t, srv, "/api/bookmark/forget", bookmarkForgetRequest{Name: name, IncludeRemotes: true})
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.False(t, hasBookmark(getBookmarks(t, srv), name), "%s should be forgotten", name)
+	}
 }
 
 // ---------------------------------------------------------------------------

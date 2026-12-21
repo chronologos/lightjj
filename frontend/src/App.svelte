@@ -74,7 +74,7 @@
   import RevsetInput from './lib/RevsetInput.svelte'
   import { REVSET_FUNCTIONS, aliasDoc, type RevsetSources } from './lib/revset-complete'
   import { changeLink, findRevisionIndexByRef, isRevisionIdLike, locatorRevset } from './lib/url-intent'
-  import { canCreatePR, bookmarkCreatePREligibility, prCompareUrl } from './lib/bookmark-sync'
+  import { canCreatePR, bookmarkCreatePREligibility, prCompareUrl, forgetOp } from './lib/bookmark-sync'
   import MessageBar, { errorMessage, SUCCESS_CLEAR_MS, type Message } from './lib/MessageBar.svelte'
   import { clearDiffCaches, parseDiffCached } from './lib/diff-cache'
   import { withRenameSources } from './lib/diff-parser'
@@ -271,7 +271,11 @@
   // reads {} (no-remotes-visible) which is the feature's default anyway.
   let repoPath = $state('')
   let repoVisibility = $derived(config.remoteVisibility[repoPath] ?? {})
-  let visibilityRevset = $derived(buildVisibilityRevset(repoVisibility, bookmarksPanel.value))
+  // The eyes add remote bookmarks to the default log (revsets.log; jj's own
+  // default, the Default chip, until /api/info lands), never replace it.
+  // $derived.by thunk: configuredLogRevset and STATIC_PRESETS are declared below.
+  let visibilityRevset = $derived.by(() => buildVisibilityRevset(repoVisibility, bookmarksPanel.value,
+    configuredLogRevset || STATIC_PRESETS.find(p => p.key === 'default')!.revset))
 
   // Smart views — preset chips below the revset input. Click → applyRevsetExample.
   // Module-const: zero reactive deps, viewLabel loop adds no tracking.
@@ -879,11 +883,26 @@
       : null
   )
 
-  // The editor as rendered: only over its own target, only where its header slot
-  // exists (log view, single-revision diff).
+  // The revision the diff header names: the one whose diff is shown. A frozen
+  // mode (squash, split, Edit parents) keeps the diff on its source while j/k
+  // or a click moves the cursor to a destination, so there it is the source's
+  // row, not the cursor's. Taking the cursor's put the destination's change id,
+  // bookmarks and buttons over the source's diff and description, and Describe
+  // then rewrote the destination. null (no header) rather than another row.
+  let headerRevision: LogEntry | null = $derived.by(() => {
+    if (!diffFrozen) return selectedRevision
+    const t = loadedTarget
+    return t?.kind === 'single' ? revisions.find(r => r.commit.commit_id === t.commitId) ?? null : null
+  })
+
+  // The editor as rendered: only over its own target's header, only where that
+  // header exists (log view, single-revision diff). A dirty draft elsewhere
+  // stays in descEdit, hidden. Keyed to the cursor's row instead, a draft kept
+  // for the destination showed under the source's change id in squash, split
+  // or Edit parents, and saving it described the destination.
   let descEditVisible = $derived(
     descEdit && activeView === 'log' && checkedRevisions.size === 0
-      && selectedRevision && effectiveId(selectedRevision.commit) === descEdit.targetId
+      && headerRevision && effectiveId(headerRevision.commit) === descEdit.targetId
       ? descEdit : null
   )
 
@@ -1847,7 +1866,7 @@
       { label: delLabel, shortcut: 'd', danger: true, disabled: !actions.del && !pd[0],
         action: () => handleBookmarkOp(delOp) },
       { label: 'Forget', shortcut: 'f', danger: true,
-        action: () => handleBookmarkOp({ action: 'forget', bookmark: bm.name }) },
+        action: () => handleBookmarkOp(forgetOp(bm)) },
     )
     for (const t of actions.track) {
       items.push({
@@ -2438,7 +2457,7 @@
       move: () => api.bookmarkMove(op.bookmark, changeId, operandsExpect([changeId])),
       advance: () => api.bookmarkAdvance(op.bookmark, changeId, operandsExpect([changeId])),
       delete: () => api.bookmarkDelete(op.bookmark),
-      forget: () => api.bookmarkForget(op.bookmark),
+      forget: () => api.bookmarkForget(op.bookmark, op.includeRemotes),
       track: () => api.bookmarkTrack(op.bookmark, op.remote!),
       untrack: () => api.bookmarkUntrack(op.bookmark, op.remote!),
       'set-to-remote': () => api.bookmarkSetToRemote(op.bookmark, op.remote!),
@@ -3291,7 +3310,12 @@
     return handleRevsetSubmit()
   }
 
+  // With no filter applied there is nothing to clear: Escape (or `/` then
+  // Escape, to leave the input) only drops the draft. Submitting '' again
+  // would reload as a new revset does — cursor to @, checks cleared, message
+  // dismissed — for the same log.
   function clearRevsetFilter() {
+    if (revsetFilter === '') { revsetDraft = ''; return }
     userRevsetSubmit('')
   }
 
@@ -4431,14 +4455,16 @@
                    Replaces the manual previous-value reset effect that Svelte
                    5.50+ flags as state_referenced_locally.
                    Guard: loadedTarget.kind==='single' renders this, but
-                   selectedRevision (cursor) can be null when a custom revset
-                   excludes @ → workingCopyIndex=-1. Key on loadedTarget.changeId
+                   headerRevision can be null (the cursor when a custom revset
+                   excludes @ → workingCopyIndex=-1). Key on loadedTarget.changeId
                    (what's actually displayed) so the remount tracks the DIFF,
-                   not the cursor. -->
-              {#if selectedRevision}
+                   not the cursor. `locked`: no operation starts from the header
+                   while an inline mode is open, as from the row menu. -->
+              {#if headerRevision}
               {#key loadedTarget?.kind === 'single' ? loadedTarget.changeId : ''}
               <RevisionHeader
-                revision={selectedRevision}
+                revision={headerRevision}
+                locked={inlineMode}
                 {fullDescription}
                 descEdit={descEditVisible}
                 {prByBookmark}
@@ -4447,7 +4473,7 @@
                 oncanceldescribe={cancelDescEdit}
                 ondraftchange={(v) => { if (descEdit) descEdit.draft = v }}
                 onbookmarkclick={openBookmarkModal}
-                onresolveDivergence={() => { if (selectedRevision) openDivergence(selectedRevision.commit.change_id) }}
+                onresolveDivergence={() => { if (headerRevision) openDivergence(headerRevision.commit.change_id) }}
                 oneditparents={() => enterMegamergeMode()}
                 onbrowsefiles={openFileTree}
               />

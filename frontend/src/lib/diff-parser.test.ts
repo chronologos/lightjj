@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { parseDiffContent, filePathFromHeader, newSideAddedLines, expandTabs, hunkIndexForLine, oldCount, withRenameSources } from './diff-parser'
+import { parseDiffContent, filePathFromHeader, newSideAddedLines, expandTabs, hunkIndexForLine, oldCount, withRenameSources, fileChangesOf } from './diff-parser'
 
 describe('expandTabs', () => {
   it('passes through tab-free strings unchanged', () => {
@@ -934,5 +934,45 @@ describe('withRenameSources', () => {
   it('does not pull in a source that is its own entry in the diff', () => {
     const both = [...files, { ...files[1], filePath: 'old.ts', sourcePath: undefined }]
     expect(withRenameSources(['new.ts'], both)).toEqual(['new.ts'])
+  })
+})
+
+describe('fileChangesOf', () => {
+  // jj 0.40/0.48 `diff --git` output, one file of each kind.
+  const raw = [
+    'diff --git a/added.txt b/added.txt', 'new file mode 100644', 'index 0000000000..3e757656cf', '--- /dev/null', '+++ b/added.txt', '@@ -0,0 +1,2 @@', '+new', '+line',
+    'diff --git a/blob.bin b/blob.bin', 'index 677273046b..e59aa70e7c 100644', 'Binary files a/blob.bin and b/blob.bin differ',
+    'diff --git a/copysrc.txt b/copied.txt', 'copy from copysrc.txt', 'copy to copied.txt',
+    'diff --git a/del.txt b/del.txt', 'deleted file mode 100644', 'index 286c5f5776..0000000000', '--- a/del.txt', '+++ /dev/null', '@@ -1,1 +0,0 @@', '-gone',
+    'diff --git a/empty.txt b/empty.txt', 'new file mode 100644', 'index 0000000000..e69de29bb2',
+    'diff --git a/mode.sh b/mode.sh', 'old mode 100644', 'new mode 100755',
+    'diff --git a/mid.txt b/mid.txt', 'index 190423f88f..05669bd84d 100644', '--- a/mid.txt', '+++ b/mid.txt', '@@ -1,3 +1,3 @@', ' 1', '-2', '+two', ' 3',
+    'diff --git a/ren.txt b/ren2.txt', 'rename from ren.txt', 'rename to ren2.txt', '',
+  ].join('\n')
+  const mk = (path: string, type: string, additions: number, deletions: number, conflict = false) =>
+    ({ type, path, additions, deletions, conflict, conflict_sides: conflict ? 2 : 0 })
+
+  it('reads status from the header and counts from the hunks, as jj diff --stat does', () => {
+    expect(fileChangesOf(parseDiffContent(raw), [])).toEqual([
+      mk('added.txt', 'A', 2, 0), mk('blob.bin', 'M', 0, 0), mk('copied.txt', 'C', 0, 0), mk('del.txt', 'D', 0, 1),
+      mk('empty.txt', 'A', 0, 0), mk('mode.sh', 'M', 0, 0), mk('mid.txt', 'M', 1, 1), mk('ren2.txt', 'R', 0, 0),
+    ])
+  })
+
+  it('lists only what the diff holds: a per-commit file list summed over several revisions does not', () => {
+    // multiA adds g.txt and mf.txt; multiB deletes g.txt and edits mf.txt.
+    // /api/files over both lists g.txt, and mf.txt as modified (+2) from multiB.
+    const combined = [
+      'diff --git a/mf.txt b/mf.txt', 'new file mode 100644', 'index 0000000000..b5692e52ea', '--- /dev/null', '+++ b/mf.txt', '@@ -0,0 +1,2 @@', '+m1', '+m2', '',
+    ].join('\n')
+    const perCommit = [mk('g.txt', 'D', 1, 1), mk('mf.txt', 'M', 2, 0)]
+    expect(fileChangesOf(parseDiffContent(combined), perCommit)).toEqual([mk('mf.txt', 'A', 2, 0)])
+  })
+
+  it('keeps conflict state, and conflicted files the diff does not hold, after the rest', () => {
+    const known = [mk('conf.txt', 'M', 0, 0, true), mk('mid.txt', 'M', 9, 9, true)]
+    const got = fileChangesOf(parseDiffContent(raw), known)
+    expect(got.find(f => f.path === 'mid.txt')).toEqual(mk('mid.txt', 'M', 1, 1, true))
+    expect(got.at(-1)).toEqual(known[0])
   })
 })

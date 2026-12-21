@@ -13,6 +13,9 @@
     action: 'move' | 'advance' | 'delete' | 'forget' | 'track' | 'untrack' | 'push' | 'push-delete' | 'set-to-remote'
     bookmark: string
     remote?: string
+    /** forget only: also forget the remote bookmarks — set for a bookmark
+     *  with no local ref, where a plain forget changes nothing or only untracks. */
+    includeRemotes?: boolean
   }
 
   interface Props {
