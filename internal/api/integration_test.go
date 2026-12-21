@@ -1133,6 +1133,14 @@ func TestIntegrationUndo_FileEditsSinceLastOperation(t *testing.T) {
 	assert.Equal(t, "changed description", desc["description"])
 }
 
+// saveAt saves path in lightjj as the UI does: bound to @'s change.
+func saveAt(t *testing.T, srv *Server, jjExec func(args ...string) string, path, content string) {
+	t.Helper()
+	change := strings.TrimSpace(jjExec("log", "--ignore-working-copy", "--no-graph", "-r", "@", "-T", "change_id.short()"))
+	w := apiPost(t, srv, "/api/file-write", map[string]any{"path": path, "content": content, "expect_change_id": change})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+}
+
 // A save made in lightjj (the file editor, a conflict resolution) is recorded
 // as a snapshot too, but it is the user's action: `u` undoes it, one save per
 // press, while a snapshot of an edit made outside is still refused.
@@ -1143,10 +1151,8 @@ func TestIntegrationUndo_SaveInLightjj(t *testing.T) {
 	jjExec("describe", "-m", "base")
 
 	srv := NewServer(r, r.RepoDir)
-	for _, v := range []string{"v2", "v3"} {
-		w := apiPost(t, srv, "/api/file-write", map[string]any{"path": "f.txt", "content": v})
-		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-	}
+	saveAt(t, srv, jjExec, "f.txt", "v2")
+	saveAt(t, srv, jjExec, "f.txt", "v3")
 	for _, want := range []string{"v2", "v1"} {
 		w := apiPost(t, srv, "/api/undo", map[string]any{})
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
@@ -1155,12 +1161,33 @@ func TestIntegrationUndo_SaveInLightjj(t *testing.T) {
 		assert.Equal(t, want, string(got))
 	}
 
-	w := apiPost(t, srv, "/api/file-write", map[string]any{"path": "f.txt", "content": "saved"})
-	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	saveAt(t, srv, jjExec, "f.txt", "saved")
 	writeFile(t, r.RepoDir, "other.txt", "edited outside")
-	w = apiPost(t, srv, "/api/undo", map[string]any{})
+	w := apiPost(t, srv, "/api/undo", map[string]any{})
 	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
 	assert.Contains(t, w.Body.String(), "this working copy")
+}
+
+// Save with nothing changed (Save on a clean buffer, Ctrl/Cmd+S) records no
+// operation. The newest one is then whatever came before it, here a snapshot
+// of edits made outside lightjj, and `u` must not take that for the save:
+// it would delete outside.txt.
+func TestIntegrationUndo_UnchangedSaveAfterOutsideEdit(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+	writeFile(t, r.RepoDir, "f.txt", "v1")
+	jjExec("describe", "-m", "base")
+
+	srv := NewServer(r, r.RepoDir)
+	writeFile(t, r.RepoDir, "outside.txt", "edited outside")
+	require.Equal(t, http.StatusOK, apiPost(t, srv, "/api/snapshot", map[string]any{}).Code) // the snapshot loop's tick
+	saveAt(t, srv, jjExec, "f.txt", "v1")                                                    // same bytes
+
+	w := apiPost(t, srv, "/api/undo", map[string]any{})
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), codeUndoSnapshot)
+	_, err := os.Stat(filepath.Join(r.RepoDir, "outside.txt"))
+	assert.NoError(t, err, "the outside edit must stay on disk")
 }
 
 // Repeated undo walks back through this workspace's own operations, as

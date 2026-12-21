@@ -111,7 +111,7 @@ func TestHandleUndo_RefusesSnapshot(t *testing.T) {
 	w, resp := postUndo(t, newTestServer(runner))
 	assert.Equal(t, http.StatusConflict, w.Code)
 	assert.Equal(t, codeUndoSnapshot, resp["code"])
-	assert.Contains(t, resp["error"], "take those changes off disk")
+	assert.Contains(t, resp["error"], "take them off disk")
 }
 
 // After an undo, `jj undo` undoes the operation that undo restored to, so

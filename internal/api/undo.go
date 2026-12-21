@@ -41,8 +41,9 @@ const (
 //
 // It snapshots first, so the operation it inspects is the one `jj undo` will
 // see: undo's own snapshot then has nothing new to record. What remains is the
-// moment between the inspection and jj taking its lock (one op log read; the
-// workspace name is resolved before the snapshot to keep it short). An
+// moment between the inspection and jj taking its lock (one op log read, two
+// after an undo; the workspace name is resolved before the snapshot to keep
+// it short). An
 // operation landing there, say another tab's snapshot, is undone instead
 // (jj 0.48 still refuses one from another workspace).
 func (s *Server) handleUndo(w http.ResponseWriter, r *http.Request) {
@@ -107,8 +108,8 @@ func (s *Server) undoRefusal(target jj.OpInfo, ours string) (code, msg string) {
 	what := fmt.Sprintf("%s (%s)", shortID(target.ID), firstLine(target.Description))
 	if target.Workspace != "" && ours != "" && ours != target.Workspace {
 		return codeUndoOtherWorkspace, fmt.Sprintf(
-			"Undo would reverse %s, made in workspace %q, not this one, so nothing was undone. "+
-				"Undo it from that workspace's tab, or choose an operation to undo in the op log.",
+			"Undo would reverse %s, made in workspace %q, not your last action here, so nothing was undone. "+
+				"To undo your own action, find it in the op log (4) and choose Undo this operation.",
 			what, target.Workspace)
 	}
 	if target.Snapshot && !s.isSave(target.ID) {
@@ -117,8 +118,9 @@ func (s *Server) undoRefusal(target jj.OpInfo, ours string) (code, msg string) {
 			where = fmt.Sprintf("workspace %q", target.Workspace)
 		}
 		return codeUndoSnapshot, fmt.Sprintf(
-			"Undo would reverse %s, a snapshot of files changed in %s, and take those "+
-				"changes off disk, so nothing was undone. To undo an earlier operation, choose it in the op log.",
+			"Undo would reverse %s: files changed in %s after your last action, and undoing it would take "+
+				"them off disk, so nothing was undone. To undo your last action and keep the files, "+
+				"choose Undo this operation on it in the op log (4).",
 			what, where)
 	}
 	return "", ""

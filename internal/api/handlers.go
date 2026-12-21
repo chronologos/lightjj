@@ -1964,9 +1964,15 @@ func (s *Server) handleFileWrite(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// The tab's own snapshot loop waits, so the snapshots on either side of
+	// the write are this save's and the op-id read after it names the save's
+	// operation (rememberSave).
+	resume := s.pauseSnapshot()
+	defer resume()
 	ctx, cancel := mutationContext(r)
 	defer cancel()
-	if !s.checkFileWrite(ctx, w, req, filepath.ToSlash(cleaned)) {
+	before, ok := s.checkFileWrite(ctx, w, req, filepath.ToSlash(cleaned))
+	if !ok {
 		return
 	}
 	if err := s.Runner.WriteFile(ctx, cleaned, []byte(req.Content)); err != nil {
@@ -1984,10 +1990,17 @@ func (s *Server) handleFileWrite(w http.ResponseWriter, r *http.Request) {
 	// Not trySnapshot: the returned commit_id must include this write.
 	// The commit this write produced = the base for the client's next one.
 	out, err := s.Runner.Run(ctx, jj.SnapshotIdentity("@"))
-	s.rememberSave(s.refreshOpId())
+	opId := s.refreshOpId()
 	if err == nil {
 		if id, ok := jj.ParseIdentity(string(out)); ok {
 			resp["commit_id"] = id.CommitId
+			// Only a save that changed @ made an operation of its own. An
+			// unchanged one (Save on a clean buffer) made none, and opId is
+			// whatever came before: an outside edit's snapshot, maybe, which
+			// undo must not take for the user's.
+			if before.CommitId != "" && id.CommitId != before.CommitId {
+				s.rememberSave(opId)
+			}
 		}
 	}
 	// Standard MutationResult envelope — see handleNavigate.
