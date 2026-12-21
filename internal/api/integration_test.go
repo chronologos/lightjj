@@ -792,6 +792,54 @@ func TestIntegrationMutation_HiddenOperand(t *testing.T) {
 	assert.Empty(t, strings.TrimSpace(jjExec("log", "--no-graph", "-r", "change_id("+l.ChangeId+")", "-T", "commit_id")))
 }
 
+// git push --change creates a push bookmark on the revision it names, and on a
+// hidden commit that brings it back as one more copy of its change (jj 0.40,
+// 0.48). The server refuses it before the push starts, for a commit id, a
+// prefix of one and a change id's offset form, in either spelling of the flag.
+func TestIntegrationGitPush_HiddenChange(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	remote := t.TempDir()
+	out, err := exec.Command("git", "init", "-q", "--bare", remote).CombinedOutput()
+	require.NoError(t, err, string(out))
+	jjExec("git", "remote", "add", "origin", remote)
+	writeFile(t, r.RepoDir, "a.txt", "a\n")
+	jjExec("describe", "-m", "c")
+	srv := NewServer(r, r.RepoDir)
+	old := findRow(t, getLogRows(t, srv, ""), "c").Commit
+	jjExec("describe", "-m", "c2")
+	cur := findRow(t, getLogRows(t, srv, ""), "c2").Commit
+	require.NotEqual(t, old.CommitId, cur.CommitId)
+	bookmarks := func() string {
+		return jjExec("bookmark", "list", "--all-remotes", "--ignore-working-copy", "-T", `name ++ "@" ++ remote ++ "\n"`)
+	}
+	before := bookmarks()
+
+	for _, flags := range [][]string{
+		{"--change", old.CommitId, "--remote", "origin"},
+		{"--change=" + old.CommitId[:8]},
+		{"--change", old.ChangeId + "/1"},
+		{"--dry-run", "--change", cur.ChangeId, "--change", old.CommitId},
+	} {
+		w := apiPost(t, srv, "/api/git/push", gitFlagsRequest{Flags: flags})
+		require.Equal(t, http.StatusConflict, w.Code, "%q: %s", flags, w.Body.String())
+		var resp map[string]string
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		assert.Equal(t, codeHiddenRevision, resp["code"], "%q", flags)
+	}
+	// Nothing pushed, nothing came back.
+	assert.Equal(t, before, bookmarks())
+	assert.Empty(t, strings.TrimSpace(jjExec("log", "--no-graph", "-r", "divergent()", "-T", "commit_id")))
+
+	// The current version, named by its commit id, still goes.
+	w := apiPost(t, srv, "/api/git/push", gitFlagsRequest{Flags: []string{"--change", cur.CommitId, "--remote", "origin"}})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.NotContains(t, w.Body.String(), `"error"`)
+	assert.Contains(t, bookmarks(), "push-"+cur.ChangeId+"@origin")
+	assert.Empty(t, strings.TrimSpace(jjExec("log", "--no-graph", "-r", "divergent()", "-T", "commit_id")))
+}
+
 func TestIntegrationRebase(t *testing.T) {
 	r, jjExec := jjTestRepo(t)
 	t.Parallel()

@@ -475,20 +475,43 @@ func GitFetch(flags ...string) CommandArgs {
 // PinRevision: a bare change id would push whatever tag or bookmark carries
 // that name instead of the revision the user picked.
 func GitPush(flags ...string) CommandArgs {
-	args := []string{"git", "push"}
+	return append([]string{"git", "push"}, mapGitPushRevisions(flags, func(_, rev string) string { return PinRevision(rev) })...)
+}
+
+// GitPushChanges returns the revisions git push's --change/-c flags name, read
+// as GitPush reads them. jj creates a push bookmark on each, and on a hidden
+// commit that brings it back as one more copy of its change (jj 0.40, 0.48), so
+// the server refuses a hidden one (checkHidden). --revisions/-r is not one: it
+// pushes the bookmarks already on a revision, and a hidden commit has none.
+func GitPushChanges(flags []string) []string {
+	revs := []string{}
+	mapGitPushRevisions(flags, func(flag, rev string) string {
+		if flag == "--change" || flag == "-c" {
+			revs = append(revs, rev)
+		}
+		return rev
+	})
+	return revs
+}
+
+// mapGitPushRevisions returns flags with each value a revision flag names
+// (`--change x`, `--change=x`, `-c x`, and the same for --revisions/-r)
+// replaced by fn(flag, value).
+func mapGitPushRevisions(flags []string, fn func(flag, rev string) string) []string {
+	out := make([]string, 0, len(flags))
 	for i := 0; i < len(flags); i++ {
 		f := flags[i]
 		if gitPushRevisionFlags[f] && i+1 < len(flags) {
-			args = append(args, f, PinRevision(flags[i+1]))
+			out = append(out, f, fn(f, flags[i+1]))
 			i++
 			continue
 		}
 		if flag, value, ok := strings.Cut(f, "="); ok && gitPushRevisionFlags[flag] {
-			f = flag + "=" + PinRevision(value)
+			f = flag + "=" + fn(flag, value)
 		}
-		args = append(args, f)
+		out = append(out, f)
 	}
-	return args
+	return out
 }
 
 var gitPushRevisionFlags = map[string]bool{"--change": true, "-c": true, "--revisions": true, "-r": true}
