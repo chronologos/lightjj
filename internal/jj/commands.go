@@ -184,8 +184,28 @@ func SetDescription(revision string, description string) (CommandArgs, string) {
 	return []string{"describe", "-r", PinRevision(revision), "--stdin"}, description
 }
 
+// GetDescription reads one revision's description as a json() record, so it
+// comes back byte for byte: the runner trims trailing newlines from what jj
+// prints, which took a bare description's trailing blank lines with them.
+// ParseDescription reads it.
 func GetDescription(revision string) CommandArgs {
-	return []string{"log", "-r", PinRevision(revision), "--template", "description", "--no-graph", "--ignore-working-copy", "--color", "never", "--quiet"}
+	return []string{"log", "-r", PinRevision(revision), "--template", `'{"description":' ++ json(description) ++ "}\n"`, "--no-graph", "--ignore-working-copy", "--color", "never", "--quiet"}
+}
+
+// ParseDescription reads GetDescription's output: ok only for exactly one record.
+func ParseDescription(output string) (string, bool) {
+	var descs []string
+	for rec := range decodeLines[struct {
+		Description *string `json:"description"`
+	}](output) {
+		if rec.Description != nil {
+			descs = append(descs, *rec.Description)
+		}
+	}
+	if len(descs) != 1 {
+		return "", false
+	}
+	return descs[0], true
 }
 
 // MetaeditUpdateChangeId gives one commit a fresh change_id — the jj-guide

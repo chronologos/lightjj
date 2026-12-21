@@ -302,13 +302,17 @@ func (s *Server) handleGetDescription(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	args := jj.GetDescription(revision)
-	output, err := s.Runner.Run(r.Context(), args)
+	output, err := s.Runner.Run(r.Context(), jj.GetDescription(revision))
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.writeJSON(w, r, http.StatusOK, map[string]string{"description": string(output)})
+	desc, ok := jj.ParseDescription(string(output))
+	if !ok {
+		s.writeError(w, http.StatusInternalServerError, "unexpected description output for "+revision)
+		return
+	}
+	s.writeJSON(w, r, http.StatusOK, map[string]string{"description": desc})
 }
 
 // remoteListOutput runs `jj git remote list` with a `git remote -v` fallback.
@@ -1008,7 +1012,11 @@ func (s *Server) composeSquashMessage(ctx context.Context, mode, destination str
 		if err != nil {
 			return "", err
 		}
-		if d := strings.TrimRight(string(out), "\n"); d != "" {
+		desc, ok := jj.ParseDescription(string(out))
+		if !ok {
+			return "", fmt.Errorf("%s does not name exactly one revision", rev)
+		}
+		if d := strings.TrimRight(desc, "\n"); d != "" {
 			parts = append(parts, d)
 		}
 	}

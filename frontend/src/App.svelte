@@ -2778,8 +2778,9 @@
   // file that landed meanwhile would be moved though the list never showed it.
   // Every source is sent: the server takes as many as the log can show.
   let squashExpect: Expect = {}
+  let squashEntryGen = 0
 
-  function enterSquashMode() {
+  async function enterSquashMode() {
     const revs = effectiveRevisions
     if (revs.length === 0) return
     // Checked revisions with others between them: the diff, and so the file
@@ -2790,6 +2791,28 @@
       const n = impliedCommitIds.size
       setMessage({ kind: 'warning', text: `The diff also shows ${n} unchecked revision${n === 1 ? '' : 's'} between the checked ones, which squash wouldn't move: check ${n === 1 ? 'it' : 'them'} too, or squash in parts` })
       return
+    }
+    // impliedCommitIds walks the log's rows, so it misses a revision between
+    // checked ones that the revset hides: jj, which fills the diff's gaps, is
+    // asked instead. A key or check landing meanwhile wins.
+    const ids = checkedCommitIds
+    if (ids.length > 1) {
+      const gen = ++squashEntryGen
+      const view = activeView
+      const movedOn = () => gen !== squashEntryGen || destroyed || inlineMode || mutating || anyModalOpen
+        || activeView !== view || checkedCommitIds.join() !== ids.join()
+      let hidden: boolean
+      try {
+        hidden = (await bindTab(api).log(`${multiRevset(ids)} ~ (${ids.map(idRevset).join('|')})`, 1)).length > 0
+      } catch (e) {
+        if (!movedOn()) showError(e)
+        return
+      }
+      if (movedOn()) return
+      if (hidden) {
+        setMessage({ kind: 'warning', text: "The diff also shows revisions between the checked ones that the revset hides, which squash wouldn't move: show and check them too, or squash in parts" })
+        return
+      }
     }
     cancelInlineModes()
     if (!filesReady()) return
@@ -2804,10 +2827,11 @@
     // destination. Not the row under it: that is the parent only in a straight
     // line, and under a branch it is a sibling, another branch's commit or the
     // other copy of a divergent change. A parent outside the log leaves the
-    // cursor where it is, for the user to pick.
+    // cursor where it is, for the user to pick, and so does a merge: it has no
+    // such destination (jj refuses to squash one without --into).
     const lowest = revisions.findLastIndex(r => revs.includes(effectiveId(r.commit)))
-    const parent = revisions[lowest]?.commit.parent_ids?.[0]
-    const parentIdx = parent ? revisions.findIndex(r => r.commit.commit_id === parent) : -1
+    const parents = revisions[lowest]?.commit.parent_ids ?? []
+    const parentIdx = parents.length === 1 ? revisions.findIndex(r => r.commit.commit_id === parents[0]) : -1
     if (parentIdx >= 0) selectRevisionCursorOnly(parentIdx)
   }
 

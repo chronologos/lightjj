@@ -455,7 +455,25 @@ func TestIntegrationDescription(t *testing.T) {
 	w := apiGet(t, srv, "/api/description?revision=@")
 	var resp map[string]string
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
-	assert.Equal(t, "test description with special chars: <>&\"", resp["description"])
+	assert.Equal(t, "test description with special chars: <>&\"\n", resp["description"])
+}
+
+// /api/description gives the description as jj holds it, as /api/revision-meta
+// does, trailing blank lines included: the runner trims trailing newlines from
+// jj's output, and a split sends this text back for the half that stays.
+func TestIntegrationDescription_TrailingBlankLines(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	jjExec("describe", "--message=subj\n\nbody\n\n\n\n")
+	srv := NewServer(r, "")
+	cid := findRow(t, getLogRows(t, srv, ""), "subj").Commit.CommitId
+
+	var desc, meta map[string]any
+	require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/description?revision="+cid).Body.Bytes(), &desc))
+	require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/revision-meta?revision="+cid).Body.Bytes(), &meta))
+	assert.Equal(t, "subj\n\nbody\n\n\n\n", desc["description"])
+	assert.Equal(t, meta["description"], desc["description"])
 }
 
 func TestIntegrationOplog(t *testing.T) {
@@ -681,7 +699,7 @@ func TestIntegrationDescribePost(t *testing.T) {
 	gw := apiGet(t, srv, "/api/description?revision=@")
 	var resp map[string]string
 	require.NoError(t, json.Unmarshal(gw.Body.Bytes(), &resp))
-	assert.Equal(t, "described via API", resp["description"])
+	assert.Equal(t, "described via API\n", resp["description"])
 }
 
 func TestIntegrationEdit(t *testing.T) {
@@ -1577,7 +1595,7 @@ func TestIntegration_MessagesStartingWithDash(t *testing.T) {
 	gw := apiGet(t, srv, "/api/description?revision=@-")
 	var resp map[string]string
 	require.NoError(t, json.Unmarshal(gw.Body.Bytes(), &resp))
-	assert.Equal(t, "- fix typo\n- add test", resp["description"])
+	assert.Equal(t, "- fix typo\n- add test\n", resp["description"])
 
 	// Squash in "source" mode passes the source's description as the message.
 	writeFile(t, r.RepoDir, "b.txt", "bbb")
@@ -1593,7 +1611,7 @@ func TestIntegration_MessagesStartingWithDash(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	gw = apiGet(t, srv, "/api/description?revision="+parent.Commit.ChangeId)
 	require.NoError(t, json.Unmarshal(gw.Body.Bytes(), &resp))
-	assert.Equal(t, "- child bullet", resp["description"])
+	assert.Equal(t, "- child bullet\n", resp["description"])
 }
 
 func TestIntegrationUndo(t *testing.T) {
@@ -1619,7 +1637,7 @@ func TestIntegrationUndo(t *testing.T) {
 	gw := apiGet(t, srv, "/api/description?revision=@")
 	var resp map[string]string
 	require.NoError(t, json.Unmarshal(gw.Body.Bytes(), &resp))
-	assert.Equal(t, "original description", resp["description"])
+	assert.Equal(t, "original description\n", resp["description"])
 }
 
 // lightjj snapshots a background workspace tab now and then, and an agent may
@@ -1650,7 +1668,7 @@ func TestIntegrationUndo_OtherWorkspaceOperation(t *testing.T) {
 
 	desc := map[string]string{}
 	require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/description?revision=@").Body.Bytes(), &desc))
-	assert.Equal(t, "changed description", desc["description"], "nothing was undone")
+	assert.Equal(t, "changed description\n", desc["description"], "nothing was undone")
 	got, err := os.ReadFile(filepath.Join(twoDir, "agent.txt"))
 	require.NoError(t, err)
 	assert.Equal(t, "agent's work", string(got))
@@ -1683,7 +1701,7 @@ func TestIntegrationUndo_FileEditsSinceLastOperation(t *testing.T) {
 	assert.Equal(t, "unsaved to jj", string(got))
 	desc := map[string]string{}
 	require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/description?revision=@").Body.Bytes(), &desc))
-	assert.Equal(t, "changed description", desc["description"])
+	assert.Equal(t, "changed description\n", desc["description"])
 }
 
 // saveAt saves path in lightjj as the UI does: bound to @'s change.
@@ -1763,7 +1781,7 @@ func TestIntegrationUndo_Repeated(t *testing.T) {
 		assert.Contains(t, resp["undone"], "describe commit")
 		desc := map[string]string{}
 		require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/description?revision=@").Body.Bytes(), &desc))
-		assert.Equal(t, want, desc["description"])
+		assert.Equal(t, want+"\n", desc["description"])
 	}
 }
 
@@ -2311,7 +2329,7 @@ func TestJourneyDescribeMultiline(t *testing.T) {
 	gw := apiGet(t, srv, "/api/description?revision=@")
 	var resp map[string]string
 	require.NoError(t, json.Unmarshal(gw.Body.Bytes(), &resp))
-	assert.Equal(t, multiline, resp["description"])
+	assert.Equal(t, multiline+"\n", resp["description"]) // jj ends a description with a newline
 
 	// Log should show only the first line.
 	rows := getLogRows(t, srv, "revset=@")
@@ -4444,7 +4462,7 @@ func TestIntegration_IdShadowedByTagOrBookmark(t *testing.T) {
 		w := apiGet(t, srv, "/api/description?revision="+id)
 		var desc map[string]string
 		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &desc))
-		assert.Equal(t, "target", desc["description"], id)
+		assert.Equal(t, "target\n", desc["description"], id)
 		assert.Contains(t, apiGet(t, srv, "/api/diff?revision="+id).Body.String(), "+target", id)
 		w = apiGet(t, srv, "/api/file-show?revision="+id+"&path=f.txt")
 		assert.Contains(t, w.Body.String(), `"content":"target\n"`, id)

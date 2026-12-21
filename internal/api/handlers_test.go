@@ -565,8 +565,8 @@ func TestHandleSquash_CombineDescriptions(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
 	expectVisible(runner, "abc", "def")
 	revs := jj.FromIDs([]string{"abc"})
-	runner.Expect(jj.GetDescription("def")).SetOutput([]byte("dest desc\n"))
-	runner.Expect(jj.GetDescription("abc")).SetOutput([]byte("source desc\n"))
+	runner.Expect(jj.GetDescription("def")).SetOutput(descRecord("dest desc\n"))
+	runner.Expect(jj.GetDescription("abc")).SetOutput(descRecord("source desc\n"))
 	runner.Expect(jj.Squash(revs, "def", nil, false, false, "dest desc\n\nsource desc")).SetOutput([]byte(""))
 	defer runner.Verify()
 
@@ -584,9 +584,9 @@ func TestHandleSquash_CombineMultiSource(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
 	expectVisible(runner, "abc", "xyz", "def")
 	revs := jj.FromIDs([]string{"abc", "xyz"})
-	runner.Expect(jj.GetDescription("def")).SetOutput([]byte("dest\n"))
-	runner.Expect(jj.GetDescription("abc")).SetOutput([]byte("first\n"))
-	runner.Expect(jj.GetDescription("xyz")).SetOutput([]byte("\n")) // empty → skipped
+	runner.Expect(jj.GetDescription("def")).SetOutput(descRecord("dest\n"))
+	runner.Expect(jj.GetDescription("abc")).SetOutput(descRecord("first\n"))
+	runner.Expect(jj.GetDescription("xyz")).SetOutput(descRecord("\n")) // empty → skipped
 	runner.Expect(jj.Squash(revs, "def", nil, false, false, "dest\n\nfirst")).SetOutput([]byte(""))
 	defer runner.Verify()
 
@@ -602,7 +602,7 @@ func TestHandleSquash_SourceDescription(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
 	expectVisible(runner, "abc", "def")
 	revs := jj.FromIDs([]string{"abc"})
-	runner.Expect(jj.GetDescription("abc")).SetOutput([]byte("source desc\n"))
+	runner.Expect(jj.GetDescription("abc")).SetOutput(descRecord("source desc\n"))
 	runner.Expect(jj.Squash(revs, "def", nil, false, false, "source desc")).SetOutput([]byte(""))
 	defer runner.Verify()
 
@@ -619,7 +619,7 @@ func TestHandleSquash_EmptyChosenDescriptionFallsBack(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
 	expectVisible(runner, "abc", "def")
 	revs := jj.FromIDs([]string{"abc"})
-	runner.Expect(jj.GetDescription("abc")).SetOutput([]byte("\n"))
+	runner.Expect(jj.GetDescription("abc")).SetOutput(descRecord("\n"))
 	runner.Expect(jj.Squash(revs, "def", nil, false, false, "")).SetOutput([]byte(""))
 	defer runner.Verify()
 
@@ -1511,9 +1511,15 @@ func TestValidateFlags(t *testing.T) {
 	assert.Contains(t, err.Error(), "flag not allowed: --force")
 }
 
+// descRecord is GetDescription's output for one description.
+func descRecord(desc string) []byte {
+	b, _ := json.Marshal(map[string]string{"description": desc})
+	return append(b, '\n')
+}
+
 func TestHandleGetDescription(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
-	runner.Expect(jj.GetDescription("abc")).SetOutput([]byte("my commit message"))
+	runner.Expect(jj.GetDescription("abc")).SetOutput(descRecord("my commit message"))
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -1525,6 +1531,32 @@ func TestHandleGetDescription(t *testing.T) {
 	var resp map[string]string
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	assert.Equal(t, "my commit message", resp["description"])
+}
+
+// The description comes back as jj holds it, trailing blank lines included:
+// the split sends it back as the description of the half that stays.
+func TestHandleGetDescription_KeepsTrailingBlankLines(t *testing.T) {
+	runner := testutil.NewMockRunner(t)
+	runner.Expect(jj.GetDescription("abc")).SetOutput(descRecord("subj\n\nbody\n\n\n"))
+	defer runner.Verify()
+
+	w := httptest.NewRecorder()
+	newTestServer(runner).Mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/description?revision=abc", nil))
+
+	require.Equal(t, http.StatusOK, w.Code)
+	var resp map[string]string
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, "subj\n\nbody\n\n\n", resp["description"])
+}
+
+func TestHandleGetDescription_UnreadableOutput(t *testing.T) {
+	runner := testutil.NewMockRunner(t)
+	runner.Expect(jj.GetDescription("abc")).SetOutput([]byte("not a record"))
+	defer runner.Verify()
+
+	w := httptest.NewRecorder()
+	newTestServer(runner).Mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/description?revision=abc", nil))
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
 }
 
 func TestHandleGetDescription_MissingRevision(t *testing.T) {
@@ -2478,8 +2510,8 @@ func TestHandleDescribeCommit_BaseCommitId(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name+": same description (only the tree moved) writes", func(t *testing.T) {
 			runner := testutil.NewMockRunner(t)
-			runner.Expect(jj.GetDescription(c.rev)).SetOutput([]byte("theirs\n"))
-			runner.Expect(jj.GetDescription("c1")).SetOutput([]byte("theirs\n"))
+			runner.Expect(jj.GetDescription(c.rev)).SetOutput(descRecord("theirs\n"))
+			runner.Expect(jj.GetDescription("c1")).SetOutput(descRecord("theirs\n"))
 			runner.Expect(c.write).SetExpectedStdin(c.stdin).SetOutput([]byte(""))
 			if c.path == "/api/describe" {
 				expectVisible(runner, c.rev)
@@ -2490,8 +2522,8 @@ func TestHandleDescribeCommit_BaseCommitId(t *testing.T) {
 		})
 		t.Run(c.name+": changed outside is refused, nothing written", func(t *testing.T) {
 			runner := testutil.NewMockRunner(t)
-			runner.Expect(jj.GetDescription(c.rev)).SetOutput([]byte("written outside\n"))
-			runner.Expect(jj.GetDescription("c1")).SetOutput([]byte("theirs\n"))
+			runner.Expect(jj.GetDescription(c.rev)).SetOutput(descRecord("written outside\n"))
+			runner.Expect(jj.GetDescription("c1")).SetOutput(descRecord("theirs\n"))
 			defer runner.Verify() // and the write was never expected: MockRunner fails on it
 			w := post(newTestServer(runner), c.path, c.body)
 			assert.Equal(t, http.StatusConflict, w.Code)
