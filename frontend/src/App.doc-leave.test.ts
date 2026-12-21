@@ -5,7 +5,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, fireEvent, cleanup } from '@testing-library/svelte'
 
 const doc = vi.hoisted(() => ({
-  dirty: true, sessions: 0, commit: 'ok' as 'ok' | 'stale', reloads: 0,
+  dirty: true, sessions: 0, commit: 'ok' as 'ok' | 'stale' | 'moved', overwrite: 'ok' as 'ok' | 'moved', reloads: 0, divergent: false,
   ranges: [] as [number, number][], added: [] as [number, number, string][],
 }))
 vi.mock('./lib/api', async (orig) => {
@@ -18,8 +18,8 @@ vi.mock('./lib/doc-session.svelte', () => ({
     doc.sessions++
     return {
       doc: null, comments: [], openComments: [], orphanedComments: [], saving: false, error: '', busy: false,
-      normalizationDiff: null, baseCommitId: '', get dirty() { return doc.dirty },
-      import_: async () => {}, refreshComments: async () => {}, commitBack: async () => doc.commit, overwrite: async () => {},
+      normalizationDiff: null, baseCommitId: '', boundChangeId: 'kwcchangeidx', get boundDivergent() { return doc.divergent }, get dirty() { return doc.dirty },
+      import_: async () => {}, refreshComments: async () => {}, commitBack: async () => doc.commit, overwrite: async () => doc.overwrite,
       reload: async () => { doc.reloads++ },
       // Not reactive, so a fixed range: the real session maps it through edits.
       commentRange: { from: 5, to: 9 },
@@ -45,7 +45,7 @@ const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 let confirmSpy: ReturnType<typeof vi.spyOn>
 beforeEach(async () => {
   resetMockApi(); cleanup()
-  doc.dirty = true; doc.sessions = 0; doc.commit = 'ok'; doc.reloads = 0; doc.ranges = []; doc.added = []
+  doc.dirty = true; doc.sessions = 0; doc.commit = 'ok'; doc.overwrite = 'ok'; doc.reloads = 0; doc.ranges = []; doc.added = []; doc.divergent = false
   confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false) as never
 })
 afterEach(() => confirmSpy.mockRestore())
@@ -296,4 +296,54 @@ describe('agent hint', () => {
     expect(hint()).toBeNull()
     expect(inDoc()).toBe(true)
   })
+})
+
+// The document belongs to the change it was read from (doc-session binds the
+// write to it). When @ has moved to another change since, the save is refused
+// and the text stays: it used to be written into whatever @ had become.
+describe('the working copy moved since the document was opened', () => {
+  const messageText = () => qs('.message-text')?.textContent ?? ''
+
+  it('Save says so and keeps the document open with its edits', async () => {
+    await openDoc()
+    doc.commit = 'moved'
+    await fireEvent.click(button('.doc-mode-header', 'Save')!)
+    await waitFor(() => messageText().includes('Not saved'))
+    expect(messageText()).toContain('no longer kwcchangeidx, the change d.md was opened in')
+    expect(messageText()).toContain('jj edit kwcchangeidx')
+    expect(button('.doc-banner', 'Overwrite anyway')).toBeUndefined()
+    expect(inDoc()).toBe(true)
+  })
+
+  // jj refuses `jj edit <change id>` when the change is divergent: the message
+  // must not tell the user to run it.
+  it('for a copy of a divergent change, names no command jj would refuse', async () => {
+    doc.divergent = true
+    await openDoc()
+    doc.commit = 'moved'
+    await fireEvent.click(button('.doc-mode-header', 'Save')!)
+    await waitFor(() => messageText().includes('Not saved'))
+    expect(messageText()).toContain("can't tell that the working copy is still the copy of kwcchangeidx (a divergent change) that d.md was opened in")
+    expect(messageText()).toContain('reopen d.md')
+    expect(messageText()).not.toContain('jj edit kwcchangeidx')
+  })
+
+  it('Overwrite anyway says so and keeps the banner', async () => {
+    await openDoc()
+    doc.commit = 'stale'
+    await fireEvent.click(button('.doc-mode-header', 'Save')!)
+    await waitFor(() => button('.doc-banner', 'Overwrite anyway') !== undefined)
+    doc.overwrite = 'moved'
+    await fireEvent.click(button('.doc-banner', 'Overwrite anyway')!)
+    await waitFor(() => messageText().includes('Not saved'))
+    expect(button('.doc-banner', 'Overwrite anyway')).toBeDefined()
+  })
+})
+
+// Doc mode reads and saves the working copy's file, whichever revision's Doc
+// button opened it; the header names the change, which is the only one a save
+// goes into (and stays true once @ has moved, which "@ <change>" didn't).
+it('the header names the change the document was read from', async () => {
+  await openDoc()
+  expect(qs('.doc-mode-change')?.textContent).toBe('saves to kwcchangeidx')
 })

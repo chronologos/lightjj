@@ -3005,6 +3005,29 @@ func TestIntegration_FileWriteRevivedCopy(t *testing.T) {
 		assert.Contains(t, show(jjExec, "X"), "<<<<<<<")
 		assert.Contains(t, show(jjExec, "X1"), "<<<<<<<")
 	})
+	// Once a snapshot (or a save) rewrites the revived X, X is hidden, and X1's
+	// evolog lists it as the new version's does: neither is told from the
+	// other as what X became, so the write is refused on both. Before, X1
+	// passed, and the write landed in it.
+	t.Run("opened the earlier version, rewritten since, @ moved outside to the later one: refused", func(t *testing.T) {
+		srv, jjExec, x, x1 := setup(t)
+		writeFile(t, srv.RepoDir, "other.txt", "x\n")
+		jjExec("util", "snapshot")
+		require.NotEqual(t, x.CommitId, copyOf(t, jjExec, "X").CommitId, "the snapshot hid X")
+		jjExec("edit", jj.PinRevision(x1.CommitId))
+		w := write(t, srv, x)
+		assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+		assert.Contains(t, w.Body.String(), codeWCMoved)
+		assert.Contains(t, show(jjExec, "X1"), "<<<<<<<", "X1 is untouched")
+	})
+	t.Run("opened the earlier version, rewritten since, @ still on it: refused too", func(t *testing.T) {
+		srv, jjExec, x, _ := setup(t)
+		writeFile(t, srv.RepoDir, "other.txt", "x\n")
+		jjExec("util", "snapshot")
+		w := write(t, srv, x)
+		assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+		assert.Contains(t, show(jjExec, "X"), "<<<<<<<")
+	})
 }
 
 // copyOf is the one visible commit described desc. The last line: jj's first
