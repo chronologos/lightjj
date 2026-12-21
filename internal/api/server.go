@@ -298,9 +298,9 @@ func (s *Server) routes() {
 	}))
 	reg("POST /api/bookmark/advance", s.bookmarkRevMutation(jj.BookmarkAdvance))
 	reg("POST /api/bookmark/forget", s.bookmarkMutation(jj.BookmarkForget))
-	reg("POST /api/bookmark/track", s.bookmarkRemoteTargetMutation(jj.BookmarkTrack))
+	reg("POST /api/bookmark/track", s.bookmarkRemoteTargetMutation(jj.BookmarkTrack, false))
 	reg("POST /api/bookmark/untrack", s.bookmarkRemoteMutation(jj.BookmarkUntrack))
-	reg("POST /api/bookmark/set-to-remote", s.bookmarkRemoteTargetMutation(jj.BookmarkSetToRemote))
+	reg("POST /api/bookmark/set-to-remote", s.bookmarkRemoteTargetMutation(jj.BookmarkSetToRemote, true))
 
 	reg("GET /api/aliases", s.handleAliases)
 	reg("GET /api/revset-symbols", s.handleRevsetSymbols)
@@ -525,7 +525,23 @@ func (s *Server) runMutation(w http.ResponseWriter, r *http.Request, args []stri
 // on revs: none of them may name a hidden commit (checkHidden, after the
 // expect). The mutation() factory calls it with a request's operands().
 func (s *Server) runMutationOn(w http.ResponseWriter, r *http.Request, args []string, revs []string) bool {
-	return s.runMutationReporting(w, r, args, "", revs, nil)
+	return s.runMutationReporting(w, r, args, "", s.hiddenOperands(revs), nil)
+}
+
+// precondition checks a mutation against the repository before it runs: after
+// checkExpect (expected is what it proved visible), under the snapshot pause, in
+// the mutation's detached context. On failure it has written the response.
+type precondition func(ctx context.Context, w http.ResponseWriter, expected []jj.Expectation) bool
+
+// hiddenOperands is the precondition of a command that acts on, builds on or
+// lands on revs (checkHidden); nil when there are none.
+func (s *Server) hiddenOperands(revs []string) precondition {
+	if len(revs) == 0 {
+		return nil
+	}
+	return func(ctx context.Context, w http.ResponseWriter, expected []jj.Expectation) bool {
+		return s.checkHidden(ctx, w, revs, expected)
+	}
 }
 
 // runMutationWithInput is runMutationOn for commands that need stdin (describe).
@@ -537,13 +553,14 @@ func (s *Server) runMutationOn(w http.ResponseWriter, r *http.Request, args []st
 // containing a "Warning:" line is returned as "warnings"; otherwise it's merged
 // into "output" so the MessageBar shows success but details are still expandable.
 func (s *Server) runMutationWithInput(w http.ResponseWriter, r *http.Request, args []string, stdin string, revs []string) bool {
-	return s.runMutationReporting(w, r, args, stdin, revs, nil)
+	return s.runMutationReporting(w, r, args, stdin, s.hiddenOperands(revs), nil)
 }
 
 // runMutationReporting is runMutationWithInput whose success response also
 // carries what report returns (merge-resolve's commit_id). report runs after the
-// command, in its context, before the op-id refresh. revs: runMutationOn.
-func (s *Server) runMutationReporting(w http.ResponseWriter, r *http.Request, args []string, stdin string, revs []string, report func(context.Context) map[string]string) bool {
+// command, in its context, before the op-id refresh. check, when not nil, runs
+// before the command (hiddenOperands for runMutationOn's revs).
+func (s *Server) runMutationReporting(w http.ResponseWriter, r *http.Request, args []string, stdin string, check precondition, report func(context.Context) map[string]string) bool {
 	resume := s.pauseSnapshot()
 	defer resume()
 	ctx, cancel := mutationContext(r)
@@ -552,7 +569,7 @@ func (s *Server) runMutationReporting(w http.ResponseWriter, r *http.Request, ar
 	if !ok {
 		return false
 	}
-	if len(revs) > 0 && !s.checkHidden(ctx, w, revs, expected) {
+	if check != nil && !check(ctx, w, expected) {
 		return false
 	}
 	stdout, stderr, err := s.Runner.RunForMutation(ctx, args, stdin)
