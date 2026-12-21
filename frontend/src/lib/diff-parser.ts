@@ -37,8 +37,9 @@ export interface DiffFile {
   // a copy of it: `copy from`/`copy to`, with hunks numbered against the
   // source. Unlike a rename the source stays, with its own diff entry, so this
   // is NOT sourcePath: Discard and file-level split take the destination
-  // alone. Read only by hunk review's planner (hunk-apply.ts), for the left
-  // content of a partly selected copy.
+  // alone. Read by hunk review's planner (hunk-apply.ts), for the left
+  // content of a partly selected copy, and by DiffFileView, for ImageDiff's
+  // before side.
   copySource?: string
   hunks: DiffHunk[]
   // True when the file has 0 hunks and the header carries a binary marker

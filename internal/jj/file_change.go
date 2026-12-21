@@ -5,7 +5,7 @@ import "slices"
 // FileChange represents a file affected by a revision, with per-file stats and
 // conflict info. Populated by ParseFilesTemplate from structured template output.
 type FileChange struct {
-	Type          string `json:"type"` // A (added), M (modified), D (deleted), R (renamed)
+	Type          string `json:"type"` // A (added), M (modified), D (deleted), R (renamed), C (copied)
 	Path          string `json:"path"`
 	Additions     int    `json:"additions"`
 	Deletions     int    `json:"deletions"`

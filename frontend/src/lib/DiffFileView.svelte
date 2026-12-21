@@ -222,19 +222,23 @@
   // `rename from/to` lines — no Binary marker, so isBinary is false and the
   // hunk-less body used to render empty. A binary rename-with-edits arrives
   // as R + `rename from` + the Binary marker → the isBinary arm, before side
-  // at sourcePath. Drives both the ImageDiff body and hiding the text-only
-  // header actions (Preview/Edit).
-  let imageOnly = $derived(isImage && file.hunks.length === 0 && (file.isBinary || fileStats?.type === 'R'))
+  // at sourcePath. A copy jj reports with no hunks (C — an unchanged copy of
+  // a file the commit edits; jj 0.40–0.48 detect copies of text only, so an
+  // SVG, never a PNG) is the same shape as a pure rename. Drives both the
+  // ImageDiff body and hiding the text-only header actions (Preview/Edit).
+  let imageOnly = $derived(isImage && file.hunks.length === 0
+    && (file.isBinary || fileStats?.type === 'R' || fileStats?.type === 'C'))
   // Sources wait for fileStats: diff and file-list load independently, and
   // guessing "both sides" in the undefined window would fire a doomed parent
   // fetch for an Added image (wasted jj subprocess + a flash of the
   // unavailable note) before remounting with the right shape. Added has no
   // before, Deleted no after; R reads the before side at the parser's
-  // sourcePath. A side that still 404s is dropped by ImageDiff's onerror.
+  // sourcePath and C at its copySource, the file jj diffs the copy against.
+  // A side that still 404s is dropped by ImageDiff's onerror.
   let imageAfterSrc = $derived(
     fileStats && fileStats.type !== 'D' && imageRevision ? api.fileRawUrl(imageRevision, filePath) : undefined)
   let imageBeforeSrc = $derived(
-    fileStats && fileStats.type !== 'A' && imageBaseRevision ? api.fileRawUrl(imageBaseRevision, file.sourcePath ?? filePath) : undefined)
+    fileStats && fileStats.type !== 'A' && imageBaseRevision ? api.fileRawUrl(imageBaseRevision, file.sourcePath ?? file.copySource ?? filePath) : undefined)
   // Tri-state: 'pending' = image context provided but stats not loaded yet
   // (render nothing — not the binary placeholder, which would flash).
   let imageDiffState = $derived(
