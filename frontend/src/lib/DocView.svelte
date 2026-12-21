@@ -119,8 +119,14 @@
     }
   })
 
+  // Read `editable` here, not only in the closure. When the document arrives
+  // after mount, `view` is undefined on this effect's first run, so a read
+  // inside the closure alone left the effect with no dependency: Edit never
+  // reached the view, and the document stayed read-only until some
+  // transaction happened to re-read the prop.
   $effect(() => {
-    view?.setProps({ editable: () => editable })
+    const e = editable
+    view?.setProps({ editable: () => e })
   })
 
   $effect(() => {
