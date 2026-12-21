@@ -41,23 +41,12 @@ jobs:
             { echo '### Regenerated flake.nix hashes'; echo '```diff'; git diff -- flake.nix; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      # A blip at cache.nixos.org must not fail the build. Nix probes the
-      # cache's nix-cache-info once, with no retry (filetransfer-retry-attempts
-      # doesn't cover that probe), and on a timeout it prints "disabling binary
-      # cache ... for 60 seconds" and plans to build the whole toolchain from
-      # source, which cannot work: stage0-posix's sources come only from the
-      # cache. So when a failed build says the cache was disabled, wait out
-      # that window and build again, twice at most. Any other failure (a stale
-      # hash, a compile error) fails at once.
+      # A blip at cache.nixos.org must not fail the build: the helper builds
+      # again, twice at most, when a failed attempt says Nix disabled the
+      # binary cache (see the script). Any other failure (a stale hash, a
+      # compile error) fails at once. build.log holds the last attempt.
       - name: Build flake package
-        shell: bash # -o pipefail: the build's status, not tee's
-        run: |
-          for attempt in 1 2 3; do
-            nix build --print-build-logs .# 2>&1 | tee "$RUNNER_TEMP/build.log" && exit 0
-            grep -q 'disabling binary cache' "$RUNNER_TEMP/build.log" && [ "$attempt" -lt 3 ] || exit 1
-            echo "::warning title=Nix binary cache unreachable::Attempt $attempt could not reach the binary cache; building again in 75 seconds."
-            sleep 75
-          done
+        run: .github/scripts/nix-build-retry.sh "$RUNNER_TEMP/build.log" --print-build-logs .#
 
       # Outside pull requests the build above fails, as it should, when a
       # dependency merge left the hashes stale. Say so, and where the green
