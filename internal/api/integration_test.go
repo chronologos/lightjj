@@ -1162,6 +1162,128 @@ func TestIntegrationMutation_HiddenOperand(t *testing.T) {
 	assert.Empty(t, strings.TrimSpace(jjExec("log", "--no-graph", "-r", "change_id("+l.ChangeId+")", "-T", "commit_id")))
 }
 
+// checkHidden's look resolves against a fresh snapshot, as the command will
+// (jj 0.40, 0.48). Over unsnapshotted edits, @'s commit id as the log showed
+// it names the commit that snapshot hides: without the snapshot the look
+// would find it visible, and new/squash would bring it back as a divergent
+// copy of @'s change. Refused alike when the look takes the snapshot itself
+// and when an expect check took it first.
+func TestIntegrationMutation_HiddenOperandDirtyWorkingCopy(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	jjExec("describe", "-m", "src")
+	writeFile(t, r.RepoDir, "s.txt", "s\n")
+	jjExec("new", "root()", "-m", "wc")
+	srv := NewServer(r, "")
+	src := findRow(t, getLogRows(t, srv, ""), "src").Commit
+	visibleIds := func() string {
+		return jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "all()", "-T", `commit_id ++ "\n"`)
+	}
+
+	for _, tc := range []struct {
+		name, path string
+		body       any
+		expect     string
+	}{
+		{"new on it", "/api/new", nil, ""},
+		{"squash into it, after an expect check", "/api/squash", nil, "src"},
+	} {
+		// The log's @, then an edit no jj command has snapshotted yet.
+		wc := findRow(t, getLogRows(t, srv, ""), "wc").Commit
+		writeFile(t, r.RepoDir, "w.txt", tc.name+"\n")
+		require.Contains(t, visibleIds(), wc.CommitId, "%s: unsnapshotted, the log's @ is still visible", tc.name)
+
+		body := any(newRequest{Revisions: []string{wc.CommitId}})
+		if tc.path == "/api/squash" {
+			body = squashRequest{Revisions: []string{src.ChangeId}, Destination: wc.CommitId}
+		}
+		data, err := json.Marshal(body)
+		require.NoError(t, err)
+		req := httptest.NewRequest("POST", tc.path, bytes.NewReader(data))
+		req.Header.Set("Content-Type", "application/json")
+		if tc.expect != "" {
+			req.Header.Set(expectHeader, src.ChangeId+"="+src.CommitId)
+		}
+		w := httptest.NewRecorder()
+		srv.Mux.ServeHTTP(w, req)
+		require.Equal(t, http.StatusConflict, w.Code, "%s: %s", tc.name, w.Body.String())
+		var resp map[string]string
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		assert.Equal(t, codeHiddenRevision, resp["code"], tc.name)
+		assert.Contains(t, resp["error"], wc.CommitId, tc.name)
+		assert.NotEmpty(t, w.Header().Get("X-JJ-Op-Id"), tc.name)
+
+		// The look snapshotted the edit: @ moved on, and its old commit stayed hidden.
+		ids := visibleIds()
+		assert.NotContains(t, ids, wc.CommitId, tc.name)
+		assert.Contains(t, jjExec("file", "list", "--ignore-working-copy", "-r", "@"), "w.txt", tc.name)
+		assert.Empty(t, strings.TrimSpace(jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "divergent()", "-T", "commit_id")), tc.name)
+		assert.Equal(t, src.CommitId, findRow(t, getLogRows(t, srv, ""), "src").Commit.CommitId, tc.name)
+	}
+
+	// @'s current commit id, named the same way, still goes.
+	wc := findRow(t, getLogRows(t, srv, ""), "wc").Commit
+	w := apiPost(t, srv, "/api/new", newRequest{Revisions: []string{wc.CommitId}})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Empty(t, strings.TrimSpace(jjExec("log", "--no-graph", "-r", "divergent()", "-T", "commit_id")))
+}
+
+// A look jj fails goes on to the command, which refuses the same operand with
+// its own error (jj 0.40, 0.48): a revision that doesn't exist is jj's error,
+// an id pinned to exactly one commit that names none is not_one_revision, and
+// a stale working copy, which fails the look's snapshot, is the command's
+// stale error. Nothing ran in any of them.
+func TestIntegrationMutation_HiddenOperandLookFails(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	jjExec("describe", "-m", "src")
+	jjExec("new", "root()", "-m", "wc")
+	srv := NewServer(r, "")
+	src := findRow(t, getLogRows(t, srv, ""), "src").Commit
+	state := func() string {
+		return jjExec("op", "log", "--no-graph", "--ignore-working-copy", "--limit", "1", "-T", "id")
+	}
+
+	for _, tc := range []struct {
+		dest, code, msg string
+		status          int
+	}{
+		{"nosuch", "", "doesn't exist", http.StatusInternalServerError},
+		{"fedcbafedcba", codeNotOneRevision, "", http.StatusConflict},
+	} {
+		before := state()
+		w := apiPost(t, srv, "/api/rebase", rebaseRequest{Revisions: []string{src.ChangeId}, Destination: tc.dest, SourceMode: "-r", TargetMode: "-d"})
+		require.Equal(t, tc.status, w.Code, "%s: %s", tc.dest, w.Body.String())
+		var resp map[string]string
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		assert.Equal(t, tc.code, resp["code"], tc.dest)
+		assert.Contains(t, resp["error"], tc.msg, tc.dest)
+		assert.Equal(t, before, state(), tc.dest)
+	}
+
+	// A stale working copy: another workspace rewrote this one's @. The look
+	// snapshots, so it fails; the command, which snapshots too, fails the
+	// same way, even with a hidden commit as its operand.
+	old := src.CommitId
+	jjExec("describe", "-r", src.ChangeId, "-m", "src2")
+	ws2 := filepath.Join(t.TempDir(), "ws2")
+	jjExec("workspace", "add", "--name", "ws2", ws2)
+	writeFile(t, r.RepoDir, "w.txt", "w\n")
+	jjExec("status") // snapshot it
+	jj2 := exec.Command("jj", "restore", "--from", "root()", "--into", "default@")
+	jj2.Dir = ws2
+	out, err := jj2.CombinedOutput()
+	require.NoError(t, err, string(out))
+	before := state()
+	w := apiPost(t, srv, "/api/new", newRequest{Revisions: []string{old}})
+	assert.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "The working copy is stale")
+	assert.Equal(t, before, state())
+	assert.NotContains(t, jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "all()", "-T", `commit_id ++ "\n"`), old)
+}
+
 // A bookmark pushed and then rewritten here: `b@origin` still names the old
 // version, which is hidden. Putting the local bookmark back on it
 // (set-to-remote), or tracking it again once the local bookmark is gone,
@@ -2805,6 +2927,43 @@ func TestIntegrationSplit(t *testing.T) {
 	}
 	assert.Contains(t, paths, "keep.txt", "original should keep keep.txt")
 	assert.NotContains(t, paths, "move.txt", "move.txt should be in the new revision")
+}
+
+// The revision that keeps the listed files keeps its change id, so it keeps its
+// description too, as jj's own editor pre-fills it; the split-off commit has
+// the original as well. `-m ""` left the revision that stayed with none.
+func TestIntegrationSplit_KeepsDescription(t *testing.T) {
+	for _, parallel := range []bool{false, true} {
+		t.Run(fmt.Sprintf("parallel=%v", parallel), func(t *testing.T) {
+			r, jjExec := jjTestRepo(t)
+			writeFile(t, r.RepoDir, "keep.txt", "keep me")
+			writeFile(t, r.RepoDir, "move.txt", "move me")
+			jjExec("describe", "--message=- feat: split me\n\nbody")
+
+			srv := NewServer(r, "")
+			rev := findRow(t, getLogRows(t, srv, ""), "- feat: split me")
+			w := apiPost(t, srv, "/api/split", map[string]any{
+				"revision":    rev.Commit.ChangeId,
+				"files":       []string{"keep.txt"},
+				"parallel":    parallel,
+				"description": "- feat: split me\n\nbody\n",
+			})
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+			out := jjExec("log", "--no-graph", "-r", "mutable()", "-T",
+				`change_id ++ "|" ++ json(description) ++ "|" ++ self.diff().files().map(|f| f.path()).join(",") ++ "\n"`)
+			byFiles := map[string][]string{}
+			for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+				p := strings.SplitN(line, "|", 3)
+				byFiles[p[2]] = p[:2]
+			}
+			require.Contains(t, byFiles, "keep.txt", out)
+			require.Contains(t, byFiles, "move.txt", out)
+			assert.True(t, strings.HasPrefix(byFiles["keep.txt"][0], rev.Commit.ChangeId), "the revision that stayed keeps the change id")
+			assert.Equal(t, `"- feat: split me\n\nbody\n"`, byFiles["keep.txt"][1])
+			assert.Equal(t, `"- feat: split me\n\nbody\n"`, byFiles["move.txt"][1])
+		})
+	}
 }
 
 func TestIntegrationSplit_Parallel(t *testing.T) {

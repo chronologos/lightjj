@@ -101,14 +101,14 @@ describe('refind', () => {
         // size: 'max' — fast-check's default size caps a string near
         // minLength + 70 whatever maxLength says, so without it nothing past
         // ~130 chars is ever generated. The selection can start anywhere in
-        // the text, so a long text puts it far from either end.
-        fc.string({ minLength: 60, maxLength: 400, size: 'max' }),
-        fc.nat(399),
-        fc.integer({ min: 3, max: 30 }),
-        (text, offset, len) => {
-          const from = Math.min(offset, text.length - 1)
-          const to = Math.min(from + len, text.length)
-          if (from >= to) return true // degenerate after clamping; skip
+        // the text, so a long text puts it far from either end. It is drawn
+        // within the text, so it is never cut short: an offset clamped to the
+        // end left ~41% of the runs a one-character selection there.
+        fc.string({ minLength: 60, maxLength: 400, size: 'max' }).chain(text =>
+          fc.integer({ min: 3, max: 30 }).chain(len =>
+            fc.tuple(fc.constant(text), fc.nat(text.length - len), fc.constant(len)))),
+        ([text, from, len]) => {
+          const to = from + len
           const a = captureAnchor(text, from, to)
           const r = refind(a, text)
           // On unchanged text, refind MUST return the original range.

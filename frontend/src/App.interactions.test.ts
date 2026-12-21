@@ -1252,6 +1252,26 @@ describe('App write targets', () => {
     expect(qs('.statusbar.squash-active')?.textContent).toContain('1/2')
   })
 
+  // jj split --message sets the first commit's description: the one that keeps
+  // the change id and the checked files. Sent empty, the revision that stayed
+  // lost its description (only the split-off child had it).
+  it('split keeps the source\'s description on the commit that stays, wherever the cursor went', async () => {
+    const f = defaultFixtures()
+    setFixtures({ files: { ...f.files, kmid: [mkFileChange({ path: 'a.ts' }), mkFileChange({ path: 'b.ts' })] } })
+    await mountApp()
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await sleep(120)
+    await press('s')
+    await waitFor(() => qs('.statusbar.split-active') !== null)
+    await fireEvent.click(document.querySelectorAll('.file-select-row')[0])
+    await fireEvent.click(row(0)) // the cursor moves, the split stays on cmid
+    await waitFor(() => selectedEntry() === '0')
+    await press('Enter')
+    await waitFor(() => writes().length === 1)
+    expect(writes()[0].args).toEqual(['cmid', ['b.ts'], undefined, { cmid: 'kmid' }, 'feature work'])
+  })
+
   it('split sends the commit it was opened on; revision_changed cancels the mode and refreshes', async () => {
     const f = defaultFixtures()
     setFixtures({ files: { ...f.files, kmid: [mkFileChange({ path: 'a.ts' }), mkFileChange({ path: 'b.ts' })] } })

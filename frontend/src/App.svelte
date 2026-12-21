@@ -1471,6 +1471,10 @@
     const filter = revsetFilter
     const landed = { focus: null as Element | null }
     const ok = await log.load(filter || undefined, landed)
+    // A tab switch remounted App while the log was out: this instance's deriveds
+    // are dead, its diff and evolog are gone, and the focus now belongs to the
+    // new instance. Nothing below is ours to do.
+    if (destroyed) return false
     if (ok) appliedRevset = filter
     // Only focus the reload's own re-render moved onto an empty input: from the
     // response to here only microtasks run (among them the apply and its
@@ -2989,7 +2993,9 @@
         const kept = fileSel.set.size
         const files = withRenameSources([...fileSel.set], parseDiffCached(diffContent))
         const revision = split.revision
-        const result = await api.split(revision, files, split.parallel || undefined, splitExpect)
+        // The diff is frozen on the source, so this is its description, which
+        // the commit that keeps its change id and the checked files keeps.
+        const result = await api.split(revision, files, split.parallel || undefined, splitExpect, fullDescription)
         cancelInlineModes()
         setMessage(mutationMessage(`Split ${revision.slice(0, 8)} (${kept} files stay)`, result))
         clearChecks()
@@ -3033,7 +3039,7 @@
       if (!mayLeaveFrozenMode()) return
       return withMutation(async () => {
         try {
-          const result = await api.split(revision, withRenameSources(acceptedPaths, reviewParsedDiff), undefined, splitExpect)
+          const result = await api.split(revision, withRenameSources(acceptedPaths, reviewParsedDiff), undefined, splitExpect, sourceDesc)
           cancelInlineModes()
           setMessage(mutationMessage(`Reviewed ${revision.slice(0, 8)} (${accepted}/${total} hunks)`, result))
           clearChecks()

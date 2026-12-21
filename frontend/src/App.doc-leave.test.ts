@@ -212,6 +212,7 @@ describe('Reload from disk', () => {
     await fireEvent.click(button('.doc-mode-header', 'Save')!)
     await waitFor(() => button('.doc-banner', 'Reload from disk') !== undefined)
     if (comment !== undefined) {
+      await waitFor(() => qs('.doc-add-comment') !== null) // as openComment does
       await fireEvent.click(qs('.doc-add-comment')!)
       await waitFor(() => box() !== null)
       box()!.value = comment; await fireEvent.input(box()!)

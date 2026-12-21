@@ -1644,6 +1644,9 @@ type splitRequest struct {
 	Revision string   `json:"revision"`
 	Files    []string `json:"files"`
 	Parallel bool     `json:"parallel"`
+	// The revision's description, for the commit that keeps the listed files
+	// (jj.Split). Absent = empty, as before.
+	Description string `json:"description"`
 }
 
 func (q splitRequest) validate() error {
@@ -1657,7 +1660,7 @@ func (q splitRequest) validate() error {
 }
 
 func (q splitRequest) build() (jj.CommandArgs, error) {
-	return jj.Split(q.Revision, q.Files, q.Parallel), nil
+	return jj.Split(q.Revision, q.Files, q.Parallel, q.Description), nil
 }
 
 func (q splitRequest) operands() []string { return []string{q.Revision} }

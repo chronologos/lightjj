@@ -94,7 +94,7 @@ func TestBuilders_PinRevisionIds(t *testing.T) {
 	}{
 		"New":                    {New(revs), []string{pc, pm}},
 		"Edit":                   {Edit(chg, false), []string{pc}},
-		"Split":                  {Split(chg, nil, false), []string{pc}},
+		"Split":                  {Split(chg, nil, false, ""), []string{pc}},
 		"SplitWithTool":          {SplitWithTool(chg, "cfg", "m"), []string{pc}},
 		"SetDescription":         {describe, []string{pc}},
 		"GetDescription":         {GetDescription(cmt), []string{pm}},
