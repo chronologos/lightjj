@@ -3327,6 +3327,35 @@ func TestIntegration_IdShadowedByTagOrBookmark(t *testing.T) {
 	}
 }
 
+// GitModal's "Push current change" by a change id that a tag also names: the
+// pushed bookmark must land on the selected revision, not the tag's.
+func TestIntegration_PushChangeShadowedByTag(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+	remote := t.TempDir()
+	out, err := exec.Command("git", "init", "--bare", remote).CombinedOutput()
+	require.NoError(t, err, string(out))
+	jjExec("git", "remote", "add", "origin", remote)
+
+	writeFile(t, r.RepoDir, "f.txt", "target\n")
+	jjExec("describe", "-m", "target")
+	jjExec("new", "root()", "-m", "other")
+	writeFile(t, r.RepoDir, "f.txt", "other\n")
+	jjExec("new", "root()", "-m", "child")
+
+	srv := NewServer(r, "")
+	rows := getLogRows(t, srv, "revset=all()")
+	target, other := findRow(t, rows, "target").Commit, findRow(t, rows, "other").Commit
+	jjExec("tag", "set", "-r", other.CommitId, target.ChangeId)
+
+	w := apiPost(t, srv, "/api/git/push", map[string]any{"flags": []string{"--change", target.ChangeId, "--remote", "origin"}})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), `"done":true`)
+	require.NotContains(t, w.Body.String(), `"error"`, w.Body.String())
+	pushed := jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "remote_bookmarks(remote=origin)", "-T", `commit_id.short() ++ "\n"`)
+	assert.Equal(t, target.CommitId+"\n", pushed)
+}
+
 // "Abandon anyway" on the dropped copy's work, with more work on top. x is
 // divergent on a trunk T ("x one" kept, "x two" dropped); D, the work on
 // "x two", is the descendant the confirm lists; W, a merge of D and a branch

@@ -2103,6 +2103,22 @@ func TestHandleGitPush_PlainRemoteNames(t *testing.T) {
 	}
 }
 
+// GitModal's "Push current change" sends the selected revision's id bare;
+// jj would read it as a symbol, and a tag or bookmark named like that id would
+// be pushed in its place. The argv is written out, not built with jj.GitPush,
+// so the test doesn't use the builder as its own oracle.
+func TestHandleGitPush_PinsChangeId(t *testing.T) {
+	runner := testutil.NewMockRunner(t)
+	runner.Expect([]string{"git", "push", "--change", "exactly(change_id(kxyzwvutsrqp), 1)", "--remote", "origin"}).
+		SetOutput([]byte("Creating bookmark push-kxyzwvutsrqp for revision kxyzwvutsrqp\n"))
+	defer runner.Verify()
+	srv := newTestServer(runner)
+	body, _ := json.Marshal(gitFlagsRequest{Flags: []string{"--change", "kxyzwvutsrqp", "--remote", "origin"}})
+	w := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(w, jsonPost("/api/git/push", body))
+	assert.Equal(t, http.StatusOK, w.Code)
+}
+
 func TestHandleGitPush_RunnerError(t *testing.T) {
 	// Real-world failure: jj writes "Error: ..." to stderr (streamed as a line),
 	// then exits non-zero (surfaces on Close). streamMutation echoes the streamed

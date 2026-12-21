@@ -30,7 +30,7 @@ function makeBookmark(overrides: Partial<Bookmark> = {}): Bookmark {
 function defaultProps(overrides: Record<string, unknown> = {}) {
   return {
     open: true,
-    currentChangeId: null as string | null,
+    currentRevisionId: null as string | null,
     currentBookmarks: [] as string[],
     onexecute: vi.fn(),
     ...overrides,
@@ -131,7 +131,7 @@ describe('GitModal', () => {
     it('with changeId → shows --change push op', async () => {
       mockBookmarks.mockResolvedValue([])
       mockRemotes.mockResolvedValue({ remotes: ['origin'], github_repo: '', forge: '', repo_url: '' })
-      const { container } = render(GitModal, { props: defaultProps({ currentChangeId: 'abcdefghijklmnop' }) })
+      const { container } = render(GitModal, { props: defaultProps({ currentRevisionId: 'abcdefghijklmnop' }) })
 
       const cmds = await waitForCmds(container)
       // Raw command uses full changeId (what actually executes); short form is in the chip
@@ -142,7 +142,7 @@ describe('GitModal', () => {
     it('without changeId → no --change push op', async () => {
       mockBookmarks.mockResolvedValue([])
       mockRemotes.mockResolvedValue({ remotes: ['origin'], github_repo: '', forge: '', repo_url: '' })
-      const { container } = render(GitModal, { props: defaultProps({ currentChangeId: null }) })
+      const { container } = render(GitModal, { props: defaultProps({ currentRevisionId: null }) })
 
       const cmds = await waitForCmds(container)
       expect(cmds.every(c => !c.includes('--change'))).toBe(true)
@@ -185,7 +185,7 @@ describe('GitModal', () => {
     it('common ops sort above per-bookmark pushes, scoped/rare ops below', async () => {
       mockBookmarks.mockResolvedValue([localBm('feat'), localBm('other')])
       mockRemotes.mockResolvedValue({ remotes: ['origin', 'upstream'], github_repo: '', forge: '', repo_url: '' })
-      const { container } = render(GitModal, { props: defaultProps({ currentChangeId: 'abcdefghijklmnop' }) })
+      const { container } = render(GitModal, { props: defaultProps({ currentRevisionId: 'abcdefghijklmnop' }) })
 
       const cmds = await waitForCmds(container)
       const firstBookmarkIdx = cmds.findIndex(c => c.includes('--bookmark'))

@@ -18,7 +18,7 @@
     bookmark?: string  // → badge (mirrors RevisionGraph's .bookmark-badge)
     here?: boolean     // bookmark sits on the selected revision → sorts first, gets ▸ marker
     scope?: 'all' | 'deleted' | 'tracked' | 'all-remotes'  // → chip
-    changeId?: string  // short form, for the --change entry
+    revisionId?: string  // short form, for the --change entry
     flags: string[]
   }
 
@@ -30,12 +30,15 @@
 
   interface Props {
     open: boolean
-    currentChangeId: string | null
+    /** What "Push current change" pushes: the selected row's effectiveId (its
+     *  change id, or its commit id when divergent), null for none or a hidden row
+     *  (pushing one revives it as a divergent copy). Sent bare; the server pins it. */
+    currentRevisionId: string | null
     currentBookmarks?: string[]
     onexecute: (type: 'push' | 'fetch', flags: string[]) => void
   }
 
-  let { open = $bindable(false), currentChangeId, currentBookmarks = [], onexecute }: Props = $props()
+  let { open = $bindable(false), currentRevisionId, currentBookmarks = [], onexecute }: Props = $props()
 
   let query: string = $state('')
   // null = "use default" (remotes[0]); set on user cycle/click. Derived
@@ -54,7 +57,7 @@
   let remotes = $derived(data.value[1].remotes)
   let selectedRemote = $derived(remoteOverride ?? remotes[0] ?? 'origin')
 
-  function buildOps(bms: Bookmark[], remote: string, allRemotes: string[], changeId: string | null, here: ReadonlySet<string>): GitOp[] {
+  function buildOps(bms: Bookmark[], remote: string, allRemotes: string[], revisionId: string | null, here: ReadonlySet<string>): GitOp[] {
     const ops: GitOp[] = []
     // Push sends the name bare: jj 0.40 reads push's --remote as a plain name
     // and rejects exact:"…", while 0.46+ reads a pattern. A plain symbol is
@@ -69,9 +72,9 @@
     // ["upstream","origin"]; forcing --remote <selected> here would silently
     // drop upstream. The pill selector scopes PUSH ops only.
     ops.push({ type: 'fetch', group: 'common', title: 'Fetch', hotkey: 'f', flags: [] })
-    if (changeId) {
-      const short = changeId.slice(0, 8)
-      ops.push({ type: 'push', group: 'common', title: 'Push current change', hotkey: 'c', changeId: short, flags: ['--change', changeId, ...r] })
+    if (revisionId) {
+      const short = revisionId.slice(0, 8)
+      ops.push({ type: 'push', group: 'common', title: 'Push current change', hotkey: 'c', revisionId: short, flags: ['--change', revisionId, ...r] })
     }
     ops.push({ type: 'push', group: 'common', title: 'Push tracking bookmarks in current revset', hotkey: 'p', flags: r })
     ops.push({ type: 'push', group: 'common', title: 'Push all bookmarks (incl. new + deleted)', hotkey: 'a', scope: 'all', flags: ['--all', ...r] })
@@ -102,7 +105,7 @@
     return ops
   }
 
-  let allOps = $derived(buildOps(bookmarks, selectedRemote, remotes, currentChangeId, new Set(currentBookmarks)))
+  let allOps = $derived(buildOps(bookmarks, selectedRemote, remotes, currentRevisionId, new Set(currentBookmarks)))
   let hotkeyMap = $derived(new Map(allOps.filter(o => o.hotkey).map(o => [o.hotkey!, o])))
 
   let filtered = $derived.by(() => {
@@ -287,7 +290,7 @@
                 {op.title}
                 {#if op.here}<span class="git-here" title="on selected revision" aria-label="on selected revision">▸</span>{/if}
                 {#if op.bookmark}<span class="git-bm-badge">⑂ {op.bookmark}</span>{/if}
-                {#if op.changeId}<span class="git-change-chip">{op.changeId}</span>{/if}
+                {#if op.revisionId}<span class="git-change-chip">{op.revisionId}</span>{/if}
                 {#if op.scope}<span class="git-scope-chip">{op.scope}</span>{/if}
                 {#if op.hotkey}<kbd class="git-hotkey">{op.hotkey}</kbd>{/if}
               </div>
