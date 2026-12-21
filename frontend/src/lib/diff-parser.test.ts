@@ -363,6 +363,36 @@ index 804fcd6fc6..6d509b8f6d 100644
     expect(files[1].sourcePath).toBeUndefined()
   })
 
+  it('parses copySource for a copy, not sourcePath (real jj 0.40/0.48 shape)', () => {
+    // Captured from `jj diff --git` on jj 0.48.0 (0.40.0 identical): h.txt is
+    // new and resembles f.txt, which the same commit edits. The copy's hunks
+    // are numbered against the source; the source keeps its own entry.
+    const raw = `diff --git a/f.txt b/f.txt
+index e8823e1766..018f76918e 100644
+--- a/f.txt
++++ b/f.txt
+@@ -5,1 +5,1 @@
+-5
++X
+diff --git a/f.txt b/h.txt
+copy from f.txt
+copy to h.txt
+index e8823e1766..d7d5d43e0c 100644
+--- a/f.txt
++++ b/h.txt
+@@ -9,1 +9,1 @@
+-9
++Y
+`
+    const files = parseDiffContent(raw)
+    expect(files.map(f => f.filePath)).toEqual(['f.txt', 'h.txt'])
+    expect(files[1].copySource).toBe('f.txt')
+    // Not a rename: Discard and file-level split must not touch the source.
+    expect(files[1].sourcePath).toBeUndefined()
+    expect(files[1].hunks).toHaveLength(1)
+    expect(files[0].copySource).toBeUndefined()
+  })
+
   it('keeps raw (unquoted) rename paths with spaces, quotes and non-ASCII', () => {
     // jj does not C-quote paths the way git does — verified on jj 0.45.1.
     const raw = `diff --git a/dir with space/ünï cödé.txt b/dir with space/rënamed "fïle".txt

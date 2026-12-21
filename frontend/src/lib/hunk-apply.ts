@@ -22,10 +22,11 @@ export function hunkKey(filePath: string, idx: number): string {
 
 export type SelectionState = 'all' | 'none' | 'some'
 
-/** `hunks.length === 0` → 'all'. Binary files, pure renames, mode-only changes
- *  all parse to zero hunks — they're atomic, so "all selected" is the only
- *  coherent default. File-header click can still flip to 'none' (→ revert),
- *  but there's no per-hunk granularity to offer. */
+/** `hunks.length === 0` → 'all'. Binary files, pure renames and copies,
+ *  mode-only changes all parse to zero hunks — they're atomic, so "all
+ *  selected" is the only coherent default. A file-header click has no hunks
+ *  to toggle, so hunk review always keeps them in the selected half; a
+ *  file-level split can leave them out. */
 export function fileSelectionState(
   file: DiffFile,
   selected: ReadonlySet<string>,
@@ -123,8 +124,8 @@ export interface HunkPlan {
   /** Fully-resolved revert/delete actions. */
   resolved: SpecAction[]
   /** Files needing synthesis. leftContent='' for additions (no $left/file).
-   *  `leftPath` is where the left content lives: the rename's source for a
-   *  renamed file (its hunks are numbered against that file), else `path`. */
+   *  `leftPath` is where the left content lives: the source of a renamed or
+   *  copied file (its hunks are numbered against that file), else `path`. */
   partials: Array<{ path: string; leftPath: string; accepted: DiffHunk[]; leftIsEmpty: boolean }>
 }
 
@@ -142,9 +143,13 @@ export function planHunkSpec(
 
     const ft = typeOf(file.filePath)
 
-    // A rename (with edits — a pure rename has no hunks, so it's 'all'): $left
-    // has only the source path, $right only the destination.
-    const source = file.sourcePath && file.sourcePath !== file.filePath ? file.sourcePath : undefined
+    // A rename or a copy (with edits — without, it has no hunks, so it's
+    // 'all'): the destination is new, absent from $left, and its hunks are
+    // numbered against the source. A rename's source is gone from $right; a
+    // copy's stays, with its own diff entry and its own selection.
+    const renamedFrom = file.sourcePath && file.sourcePath !== file.filePath ? file.sourcePath : undefined
+    const copiedFrom = file.copySource && file.copySource !== file.filePath ? file.copySource : undefined
+    const source = renamedFrom ?? copiedFrom
 
     if (state === 'none') {
       // D + none is the "undo a deletion" case: $right lacks the file
@@ -152,20 +157,20 @@ export function planHunkSpec(
       // A + none is "don't add this file": $right has it, $left doesn't
       // → delete removes. M + none is a plain revert. A rename + none undoes
       // the rename: the source comes back from $left, the destination goes.
-      if (source) {
-        resolved.push({ path: source, action: 'revert' }, { path: file.filePath, action: 'delete' })
-      } else {
-        resolved.push(ft === 'A' ? { path: file.filePath, action: 'delete' }
-                                 : { path: file.filePath, action: 'revert' })
-      }
+      // A copy + none drops the new file only (jj reports a copy only for an
+      // added path: a file overwritten with another's content stays M).
+      if (renamedFrom) resolved.push({ path: renamedFrom, action: 'revert' })
+      resolved.push(ft === 'A' || source ? { path: file.filePath, action: 'delete' }
+                                         : { path: file.filePath, action: 'revert' })
       continue
     }
 
     // state === 'some'. D can't reach here (deletion is one hunk → no 'some').
-    // A's left side is empty; M's needs a fetch — a rename's, of its source.
-    // The rename itself stays in the selected half, with the accepted edits.
+    // A's left side is empty; M's needs a fetch — a rename's or a copy's, of
+    // its source. The rename or copy itself stays in the selected half, with
+    // the accepted edits.
     const accepted = file.hunks.filter((_, i) => selected.has(hunkKey(file.filePath, i)))
-    partials.push({ path: file.filePath, leftPath: source ?? file.filePath, accepted, leftIsEmpty: ft === 'A' })
+    partials.push({ path: file.filePath, leftPath: source ?? file.filePath, accepted, leftIsEmpty: ft === 'A' && !source })
   }
 
   return { resolved, partials }

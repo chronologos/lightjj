@@ -394,6 +394,34 @@ describe('planHunkSpec — decision table', () => {
     })
   })
 
+  // A copy with edits: the destination is new (absent from $left), its hunks
+  // are numbered against the source, and the source stays in both trees with
+  // its own entry. jj's file list types it 'C', which normalizes to 'M'.
+  describe('copy with edits', () => {
+    const copied = (): DiffFile => ({ ...df('cp.ts', [h(1, 1, '-a\n+A'), h(5, 5, '-e\n+E')]), copySource: 'src.ts' })
+    it('none → only the destination goes; the source is left to its own entry', () => {
+      for (const ft of ['M', 'A'] as const) {
+        const plan = planHunkSpec([copied()], sel(), () => ft)
+        expect(plan.resolved).toEqual([{ path: 'cp.ts', action: 'delete' }])
+        expect(plan.partials).toEqual([])
+      }
+    })
+    it('some → the destination is written from the source\'s content', () => {
+      for (const ft of ['M', 'A'] as const) {
+        const plan = planHunkSpec([copied()], sel('cp.ts#1'), () => ft)
+        expect(plan.partials).toEqual([expect.objectContaining({ path: 'cp.ts', leftPath: 'src.ts', leftIsEmpty: false })])
+        const spec = resolvePlan(plan, new Map([['src.ts', 'a\nb\nc\nd\ne\n']]))
+        expect(spec.files).toEqual([{ path: 'cp.ts', action: 'write', content: 'a\nb\nc\nd\nE\n' }])
+      }
+    })
+    it('the source, partly selected beside it, reads and writes its own path', () => {
+      const src = df('src.ts', [h(1, 1, '-a\n+S'), h(5, 5, '-e\n+T')])
+      const plan = planHunkSpec([src, copied()], sel('src.ts#0'), () => 'M')
+      expect(plan.resolved).toEqual([{ path: 'cp.ts', action: 'delete' }])
+      expect(plan.partials).toEqual([expect.objectContaining({ path: 'src.ts', leftPath: 'src.ts' })])
+    })
+  })
+
   it('zero-hunk file (binary) → always omitted (state is always all)', () => {
     const plan = planHunkSpec([df('bin', [])], sel(), () => 'M')
     expect(plan.resolved).toEqual([])

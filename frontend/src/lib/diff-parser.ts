@@ -23,13 +23,23 @@ export interface DiffFile {
   // Source path of a rename (from `rename from <path>` in the git-diff header).
   // jj emits it for pure renames AND rename-with-edits (verified on jj 0.45:
   // `rename from/to` then `index`/`---`/`+++`/hunks); a rewrite too dissimilar
-  // to be detected as a rename decomposes into separate D+A entries instead.
+  // to be detected as a rename decomposes into separate D+A entries instead,
+  // and a new file resembling one that stays is a copy (copySource below).
   // Paths are raw (jj does not C-quote spaces/quotes/tabs/non-ASCII). Display
   // + write-back only — filePath (the destination) stays the identity. Used by
-  // the header's `old → new` and by Discard to pass BOTH paths to `jj restore
-  // -c`: dest-only would delete the new path without restoring the source,
-  // turning the rename into a delete.
+  // the header's `old → new`, by hunk review's planner (hunk-apply.ts: the
+  // left content lives at the source), and by Discard to pass BOTH paths to
+  // `jj restore -c`: dest-only would delete the new path without restoring the
+  // source, turning the rename into a delete.
   sourcePath?: string
+  // Source path of a copy (from `copy from <path>`). jj (0.40 through 0.48)
+  // reports an ADDED file that resembles a file modified in the same commit as
+  // a copy of it: `copy from`/`copy to`, with hunks numbered against the
+  // source. Unlike a rename the source stays, with its own diff entry, so this
+  // is NOT sourcePath: Discard and file-level split take the destination
+  // alone. Read only by hunk review's planner (hunk-apply.ts), for the left
+  // content of a partly selected copy.
+  copySource?: string
   hunks: DiffHunk[]
   // True when the file has 0 hunks and the header carries a binary marker
   // (jj-style "Binary file differs" or git-style "Binary files a/x and b/x
@@ -112,6 +122,9 @@ export function parseDiffContent(raw: string): DiffFile[] {
       }
     } else if (currentFile && line.startsWith('rename from ')) {
       currentFile.sourcePath = line.slice('rename from '.length)
+      currentFile.header += '\n' + line
+    } else if (currentFile && line.startsWith('copy from ')) {
+      currentFile.copySource = line.slice('copy from '.length)
       currentFile.header += '\n' + line
     } else if (line.startsWith('\\')) {
       // `\ No newline at end of file` — metadata, not a content line. Would
