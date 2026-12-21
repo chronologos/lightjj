@@ -180,3 +180,34 @@ func ParseIdentity(output string) (RevIdentity, bool) {
 	}
 	return id, json.Unmarshal([]byte(line), &id) == nil && id.CommitId != ""
 }
+
+// ParentsRow is one revision's commit and its parents' commits (full ids).
+type ParentsRow struct {
+	CommitId string   `json:"commit_id"`
+	Parents  []string `json:"parents"`
+}
+
+const parentsTemplate = `'{"commit_id":' ++ json(commit_id) ++ ',"parents":[' ++ parents.map(|p| json(p.commit_id())).join(",") ++ "]}\n"`
+
+// Parents resolves one revision, hidden or not, to its commit and its parents'.
+func Parents(revision string) CommandArgs {
+	return []string{"log", "-r", PinRevision(revision), "--no-graph", "--color", "never", "--ignore-working-copy", "-T", parentsTemplate}
+}
+
+// ParseParents reads Parents' output: ok only for exactly one row with a commit id.
+func ParseParents(output string) (ParentsRow, bool) {
+	var rows []ParentsRow
+	for row := range decodeLines[ParentsRow](output) {
+		rows = append(rows, row)
+	}
+	if len(rows) != 1 || rows[0].CommitId == "" {
+		return ParentsRow{}, false
+	}
+	return rows[0], true
+}
+
+// DiffNames lists the paths whose content differs between two revisions' trees,
+// one per line: empty output means the trees are the same.
+func DiffNames(from, to string) CommandArgs {
+	return []string{"diff", "--from", PinRevision(from), "--to", PinRevision(to), "--name-only", "--color", "never", "--ignore-working-copy"}
+}

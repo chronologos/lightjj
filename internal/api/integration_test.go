@@ -523,6 +523,61 @@ func TestIntegrationEvolog(t *testing.T) {
 	assert.Empty(t, entries[len(entries)-1].PredecessorIds)
 }
 
+// The evolog's restore (same_parents) of a version from before a rebase: jj
+// restore would copy its whole tree, undoing inside the change what the new
+// parent brought (a: "up" back to "base"). Refused; a version on the same
+// parents, or on a parent that was only reworded since, restores.
+func TestIntegrationRestoreFrom_SameParents(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+	logId := func(rev, tmpl string) string {
+		return strings.TrimSpace(jjExec("log", "-r", rev, "--no-graph", "--ignore-working-copy", "-T", tmpl))
+	}
+	fileAt := func(rev, path string) string {
+		return jjExec("file", "show", "-r", rev, "--ignore-working-copy", path)
+	}
+
+	writeFile(t, r.RepoDir, "a", "base\n")
+	jjExec("commit", "-m", "base")
+	writeFile(t, r.RepoDir, "f", "v1\n")
+	jjExec("describe", "-m", "work")
+	work := logId("@", "change_id.short()")
+	v1 := logId("@", "commit_id.short()")
+	writeFile(t, r.RepoDir, "f", "v2\n")
+	jjExec("util", "snapshot")
+	// A reworded parent: same tree, new commit.
+	jjExec("describe", "-r", "@-", "-m", "base, reworded")
+	reworded := logId(work, "commit_id.short()")
+	writeFile(t, r.RepoDir, "f", "v3\n")
+	jjExec("util", "snapshot")
+
+	srv := NewServer(r, "")
+	w := apiPost(t, srv, "/api/restore-from", restoreFromRequest{From: reworded, To: work, SameParents: true})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, "v2\n", fileAt(work, "f"))
+	w = apiPost(t, srv, "/api/restore-from", restoreFromRequest{From: v1, To: work, SameParents: true})
+	require.Equal(t, http.StatusOK, w.Code, "a parent only reworded since: %s", w.Body.String())
+	assert.Equal(t, "v1\n", fileAt(work, "f"))
+
+	// The parent's content moves on: `work` is rebased onto a commit that changes a.
+	jjExec("new", "-r", work+"-", "-m", "upstream")
+	writeFile(t, r.RepoDir, "a", "up\n")
+	jjExec("util", "snapshot")
+	jjExec("rebase", "-r", work, "-d", "@")
+	before := logId(work, "commit_id")
+
+	w = apiPost(t, srv, "/api/restore-from", restoreFromRequest{From: v1, To: work, SameParents: true})
+	assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), codeParentsChanged)
+	assert.Equal(t, before, logId(work, "commit_id"), "nothing restored")
+	assert.Equal(t, "up\n", fileAt(work, "a"))
+
+	// Without same_parents (an agent asking for the tree copy) it still restores the whole tree.
+	w = apiPost(t, srv, "/api/restore-from", restoreFromRequest{From: v1, To: work})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, "base\n", fileAt(work, "a"))
+}
+
 func TestIntegrationWorkspaces(t *testing.T) {
 	r, _ := jjTestRepo(t)
 	t.Parallel()

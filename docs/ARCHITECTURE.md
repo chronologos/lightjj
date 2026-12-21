@@ -92,7 +92,7 @@ flowchart TD
 | POST | `/api/metaedit-change-id` | Assign fresh change-id (divergence "split identity") |
 | POST | `/api/describe` | Set description (stdin via `RunWithInput`); optional `base_commit_id` refuses it if the description changed since (409 `content_changed`) |
 | POST | `/api/restore` | Reset listed files to parent content |
-| POST | `/api/restore-from` | Restore content from one revision into another |
+| POST | `/api/restore-from` | Restore content from one revision into another (its whole tree). Optional `same_parents` (the evolog's restore) → 409 `parents_changed` unless `from`'s parents hold what `to`'s hold now (same parent commits, or one parent each with the same tree) |
 | POST | `/api/rebase` | Rebase (`-r`/`-s`/`-b` × `-d`/`--insert-after`/`--insert-before`); `destination` (single) or `destinations[]` (megamerge edit-parents — repeated `-d` per parent); a source or destination naming a hidden commit is 409 `hidden_revision` |
 | POST | `/api/squash` | Squash selected files into a target revision; `description_mode` (destination/source/combine) picks which description survives; a source or destination naming a hidden commit is 409 `hidden_revision` |
 | POST | `/api/split` | Split revision by file selection |

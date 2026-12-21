@@ -1148,6 +1148,12 @@ func (s *Server) bookmarkRemoteTargetMutation(build func(name, remote string) jj
 type restoreFromRequest struct {
 	From string `json:"from"`
 	To   string `json:"to"`
+	// SameParents (the evolog's restore): refuse, 409 parents_changed, unless
+	// From was made on parents with the content To's parents have now
+	// (checkSameParents). `jj restore` copies From's whole tree, so a version
+	// from before a rebase would also undo, inside To, every change the new
+	// parents brought.
+	SameParents bool `json:"same_parents,omitempty"`
 }
 
 func (q restoreFromRequest) validate() error {
@@ -1164,6 +1170,23 @@ func (q restoreFromRequest) build() (jj.CommandArgs, error) {
 // operands is To only: From is read, and the evolog restores old versions,
 // which are hidden.
 func (q restoreFromRequest) operands() []string { return []string{q.To} }
+
+func (s *Server) handleRestoreFrom(w http.ResponseWriter, r *http.Request) {
+	var req restoreFromRequest
+	if err := decodeBody(w, r, &req); err != nil {
+		s.writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := req.validate(); err != nil {
+		s.writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.SameParents && !s.checkSameParents(r.Context(), w, req.From, req.To) {
+		return
+	}
+	args, _ := req.build()
+	s.runMutationOn(w, r, args, req.operands())
+}
 
 // handleSnapshot asks jj to observe the working copy on demand. Called by the
 // frontend on tab focus so users don't wait up to 5s for the periodic loop

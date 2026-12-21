@@ -104,6 +104,8 @@ func TestBuilders_AcceptedByInstalledJJ(t *testing.T) {
 		"ResolveCommitId":        {ResolveCommitId("@"), ResolveCommitId(chg)},
 		"SnapshotIdentity":       {SnapshotIdentity("@"), SnapshotIdentity(chg)},
 		"Identity":               {Identity("@"), Identity(chg)},
+		"Parents":                {Parents("@"), Parents(cmt)},
+		"DiffNames":              {DiffNames("@-", "@"), DiffNames(cmt, chg)},
 		"Lineage":                {Lineage("@"), Lineage(cmt)},
 		"ExpectedIdentities":     {ExpectedIdentities([]Expectation{{"@", cmt}, {chg, cmt}, {cmt, cmt}})},
 		"HiddenAmong":            {HiddenAmong([]string{"@", cmt, chg}, true), HiddenAmong([]string{"@-"}, false)},
