@@ -198,5 +198,21 @@ describe('OplogPanel', () => {
       expect(items[0].label).toBe('Show details')
       expect(items[0].shortcut).toBe('Enter')
     })
+
+    // `u` refuses another workspace's operation and a snapshot of file edits,
+    // and sends the user here; the newest operation may be exactly that one.
+    it('offers Undo this operation on the current operation, not Restore to here', async () => {
+      const oncontextmenu = vi.fn()
+      const onopundo = vi.fn()
+      const { container } = render(OplogPanel, { props: defaultProps({ entries, oncontextmenu, onopundo, onoprestore: vi.fn() }) })
+      const current = [...container.querySelectorAll('.oplog-entry')][entries.findIndex(e => e.is_current)]
+      await fireEvent.contextMenu(current, { clientX: 10, clientY: 20 })
+      const [items] = oncontextmenu.mock.calls[0]
+      const undo = items.find((i: { label?: string }) => i.label === 'Undo this operation')
+      expect(undo.disabled).toBe(false)
+      undo.action()
+      expect(onopundo).toHaveBeenCalledWith(entries.find(e => e.is_current)!.id)
+      expect(items.find((i: { label?: string }) => i.label === 'Restore to here').disabled).toBe(true)
+    })
   })
 })
