@@ -1156,6 +1156,60 @@ describe('App write targets', () => {
     expect(writes()[0].args[2]).toMatchObject({ files: ['old.ts', 'new.ts'] })
   })
 
+  // jj squash's destination is the parent. The cursor used to start on the row
+  // under the source, which is the parent only in a straight line: here a
+  // sibling branch's commit, so S Enter squashed into the other branch.
+  it('squash starts on the source\'s parent, not on the row under it', async () => {
+    const f = defaultFixtures()
+    const side = mkRevision({ change_id: 'cside', commit_id: 'kside', description: 'side branch', parent_ids: ['ktrunk'] })
+    setFixtures({ revisions: [f.revisions[0], side, f.revisions[1], f.revisions[2]], files: { ...f.files, kside: [mkFileChange({ path: 's.ts' })] } })
+    render(App)
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 4)
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await sleep(120)
+    await press('S')
+    await waitFor(() => qs('.statusbar.squash-active') !== null)
+    await waitFor(() => selectedEntry() === '3')
+    await press('Enter')
+    await waitFor(() => writes().length === 1)
+    expect(writes()[0].args.slice(0, 2)).toEqual([['cside'], 'ctrunk'])
+  })
+
+  // Checks with a revision between them: the diff fills the gap (connected()),
+  // so the file list offered the middle revision's files "to move", but squash
+  // sends only the checked revisions, and those files stayed.
+  it('squash refuses checked revisions with an unchecked one between them', async () => {
+    const trunk = defaultFixtures().revisions[2]
+    const low = mkRevision({ change_id: 'clow', commit_id: 'klow', description: 'low', parent_ids: ['ktrunk'] })
+    const mid = mkRevision({ change_id: 'cmid', commit_id: 'kmid', description: 'mid', parent_ids: ['klow'] })
+    const top = mkRevision({ change_id: 'ctop', commit_id: 'ktop', description: 'top', parent_ids: ['kmid'] })
+    const wc = mkRevision({ change_id: 'cwc', commit_id: 'kwc', is_working_copy: true, parent_ids: ['ktop'] })
+    setFixtures({ revisions: [wc, top, mid, low, trunk] })
+    render(App)
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 5)
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await press(' ')
+    await fireEvent.click(row(3))
+    await waitFor(() => selectedEntry() === '3')
+    await press(' ')
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row.checked').length === 2)
+    await sleep(120)
+    await press('S')
+    await waitFor(() => qs('.message-bar.kind-warning') !== null)
+    expect(qs('.message-text')?.textContent).toContain('1 unchecked revision between the checked ones')
+    expect(qs('.statusbar.squash-active')).toBeNull()
+    // Checking the one between makes it a squash of all three.
+    await fireEvent.click(row(2))
+    await waitFor(() => selectedEntry() === '2')
+    await press(' ')
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row.checked').length === 3)
+    await sleep(120)
+    await press('S')
+    await waitFor(() => qs('.statusbar.squash-active') !== null)
+  })
+
   it('squash sends the commits it was opened on; revision_changed cancels the mode and refreshes', async () => {
     // The file list is a snapshot of the source; a file landing in it while the
     // mode is open (an editor save, a CLI command) must not be moved unseen.
@@ -1321,8 +1375,11 @@ describe('App write targets', () => {
 
   it('squash into a divergent row sends its commit with the sources', async () => {
     await mountDivergent()
-    await press('S') // the working copy, into the row under it: cmid as kmid2
+    await press('S') // the working copy; its parent kmid isn't in the log, so the cursor stays
     await waitFor(() => qs('.statusbar.squash-active') !== null)
+    await sleep(50)
+    expect(selectedEntry()).toBe('0')
+    await press('j') // into the row under it: cmid as kmid2
     await waitFor(() => selectedEntry() === '1')
     await press('Enter')
     await waitFor(() => calls.some(c => c.method === 'squash'))
