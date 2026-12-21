@@ -247,6 +247,15 @@ describe('pm-schema: a save keeps what the document says', () => {
     ['YAML front matter with a flow list closed at the line start', '---\ntags: [\n  "a",\n  "b"\n]\n---\n\nBody\n'],
     ['YAML front matter whose first key holds a colon', '---\nog:image: /x.png\ntitle: x\n---\n\nBody\n'],
     ['TOML front matter with a multi-line string', '+++\ndescription = """\nHow to use *this*\n- with [links](x)\n---\n"""\n"my key" = 1\n+++\n\nBody\n'],
+    ['YAML front matter with an indented first key', '---\n  title: x\n---\n\nBody\n'],
+    ['YAML front matter with a block scalar', '---\ntitle: x\ndescription: |\n  Some *text*\n  - not a list\n---\n\nBody\n'],
+    ['a link around a code span', 'See [`jj rebase`](docs/x.md) now.\n'],
+    ['a link holding emphasis', '[a *b* c](u)\n'],
+    ['a link opening with bold', '[**bold** link](u)\n'],
+    ['a link holding a code span', '[a `b` c](u)\n'],
+    ['a link holding a hard break', 'a [b\\\nc](u) d\n'],
+    ['emphasis holding a hard break', '*a\\\nb*\n'],
+    ['a < that opens nothing', 'a<b and List<T is open\n'],
   ])('%s: byte for byte', (_, md) => {
     expect(rt(md)).toBe(md)
   })
@@ -264,11 +273,17 @@ describe('pm-schema: a save keeps what the document says', () => {
 
   // Read as front matter, the first swallowed a heading into a raw block; the
   // second ended at the `---` inside the code block, which left its closing
-  // fence to open a block that ran to the end of the file and gained a fence.
+  // fence to open a block that ran to the end of the file and gained a fence;
+  // the ones after it hid a link definition from the rest of the page, or
+  // ended inside an indented fence.
   it.each([
     ['a rule, then a setext heading', '---\nIntro text\n---\n\nBody\n', ['horizontal_rule', 'heading', 'paragraph']],
     ['a rule, then prose and a code block holding ---', '---\nIntro.\n\n```yaml\na: 1\n---\nb: 2\n```\n\nTail *text*.\n', ['horizontal_rule', 'paragraph', 'code_block', 'paragraph']],
     ['YAML opened with --- and closed with +++', '---\ntitle: x\n+++\n\nBody\n', ['horizontal_rule', 'paragraph', 'paragraph']],
+    ['a rule, a heading and a link definition', '---\n# Release notes\n\nSee [the docs][d] first.\n\n[d]: https://example.com/docs\n\n---\n\nRead [the docs][d].\n', ['horizontal_rule', 'heading', 'paragraph', 'passthrough', 'horizontal_rule', 'paragraph']],
+    ['a rule, a task and a link definition', '---\n- [x] done\n---\n\nBody [l][d]\n\n[d]: u\n', ['horizontal_rule', 'bullet_list', 'horizontal_rule', 'paragraph', 'passthrough']],
+    ['a rule, then a key-like line and an indented fence holding ---', '---\nNote: example\n ```\n---\n ```\n\nMore *text*.\n', ['horizontal_rule', 'paragraph', 'code_block', 'paragraph']],
+    ['a rule, a comment-like heading and a rule', '---\n# Title\n---\n\nBody\n', ['horizontal_rule', 'heading', 'horizontal_rule', 'paragraph']],
   ])('%s is markdown, not front matter', (_, md, types) => {
     const doc = parseMarkdown(md)
     expect(doc.children.map((n) => n.type.name)).toEqual(types)
