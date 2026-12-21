@@ -32,7 +32,7 @@ happened" is the only signal that they might have changed.
 | 1 | `cache` (response) | api.ts module | `diff:${cid}` · `files:${cid}` · `desc:${cid}` · `diff:${id}:${file}:ctx${n}` · `range:${from}\x1F${to}\x1F${sortedFiles}` | commit_id | `MAX_CACHE_SIZE` | self-invalidating |
 | 2 | `_remotes`/`_aliases`/`_info` | api.ts module | promise memo | repo identity | single-slot | `clearSessionMemos()` on tab-switch / hard-refresh; `_remotes`/`_aliases` (NOT `_info`) also dropped on op-id change |
 | 3 | Browser HTTP disk cache | browser | `/api/revision-meta?...&immutable=1` URL | commit_id | browser-managed | `Cache-Control: immutable` — never |
-| 4 | `derivedCache` | diff-cache.ts | `diffTargetKey(t)` = commit_id OR `connected(a\|b\|c)` | commit_id-embedding | `DERIVED_CACHE_SIZE` | self-invalidating · `clearDiffCaches()` on hard-refresh |
+| 4 | `derivedCache` | diff-cache.ts | `diffTargetKey(t)` = commit_id OR multiRevset's `roots(…)-..heads(…)` | commit_id-embedding | `DERIVED_CACHE_SIZE` | self-invalidating · `clearDiffCaches()` on hard-refresh |
 | 5 | `parsedDiffCache` | diff-cache.ts | raw diff string | content | `DERIVED_CACHE_SIZE` | self-invalidating (same content → same parse) · `clearDiffCaches()` |
 | 6 | `collapseStateCache` | diff-cache.ts | **change_id** | change_id | `COLLAPSE_CACHE_SIZE` | none — preferences intentionally survive rewrites · `clearDiffCaches()` |
 
