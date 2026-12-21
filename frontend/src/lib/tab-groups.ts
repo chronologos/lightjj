@@ -61,3 +61,19 @@ export function groupTabs(tabs: TabInfo[]): TabGroup[] {
     }
   })
 }
+
+/** The tab ids of `prev` that no longer name the workspace they did in `next`,
+ *  each mapped to the id its path has now, or null when `next` doesn't have it
+ *  open. Tab ids are one server run's numbering: a lightjj restarted on the same
+ *  address (a fixed `--addr`, a port-forward, a reverse proxy) numbers the tabs
+ *  it restores afresh, so a page left open across the restart would otherwise
+ *  go on sending its tab's requests to whatever workspace now has that number. */
+export function renumberedTabs(prev: readonly TabInfo[], next: readonly TabInfo[]): Map<string, string | null> {
+  const pathOf = new Map(next.map(t => [t.id, t.path]))
+  const idOf = new Map(next.map(t => [t.path, t.id]))
+  const out = new Map<string, string | null>()
+  for (const t of prev) {
+    if (pathOf.get(t.id) !== t.path) out.set(t.id, idOf.get(t.path) ?? null)
+  }
+  return out
+}

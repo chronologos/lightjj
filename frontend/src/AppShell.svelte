@@ -9,7 +9,7 @@
     workspacesForTab, workspaceAddForTab, workspaceUpdateStaleForTab, updateStaleWorkspaceForTab,
     type TabInfo, type WorkspacesResponse,
   } from './lib/api'
-  import { LAUNCH_TAB_ID, groupTabs, isClosableTab, tabGroupKey, type TabGroup } from './lib/tab-groups'
+  import { LAUNCH_TAB_ID, groupTabs, isClosableTab, renumberedTabs, tabGroupKey, type TabGroup } from './lib/tab-groups'
   import { workspaceSectionItems, tabMenuItems, type WorkspaceSectionOpts } from './lib/workspace-menu'
   import { planRecoverAll, recoverAllMessage } from './lib/workspace-recovery'
   import { parseUrlIntent, stripUrlIntent } from './lib/url-intent'
@@ -66,9 +66,48 @@
   let tabsGen = 0
   function refetchTabs() {
     const gen = ++tabsGen
-    listTabs().then(t => { if (gen === tabsGen) tabs = t }).catch(() => {})
+    listTabs().then(t => { if (gen === tabsGen) applyTabs(t) }).catch(() => {})
   }
   refetchTabs()
+
+  // Remounts the App without a change of tab (followActiveTab, when the active
+  // tab's own id now names another workspace).
+  let mountGen = $state(0)
+
+  // A server list can number the open tabs differently from the last one: a
+  // lightjj restarted on the same address numbers the tabs it restores afresh,
+  // and a tab closed from another window is gone. Saved views follow their
+  // workspace to its new id, and so does the page, which would otherwise keep
+  // sending the active tab's requests to whatever workspace has its number now.
+  function applyTabs(next: TabInfo[]) {
+    const before = tabs
+    const moved = renumberedTabs(before, next)
+    tabs = next
+    if (moved.size === 0) return
+    // All moves at once: two tabs can trade ids.
+    const views = [...moved].map(([from, to]) => [to, tabState.get(from)] as const)
+    for (const from of moved.keys()) tabState.delete(from)
+    for (const [to, view] of views) if (to !== null && view) tabState.set(to, view)
+    const to = moved.get(activeTabId)
+    if (to !== undefined) followActiveTab(before.find(t => t.id === activeTabId)!.path, to)
+  }
+
+  function followActiveTab(path: string, to: string | null) {
+    const lost = `lightjj no longer has ${path} open`
+    // The remount destroys every buffer in the App: as for a switch, the user
+    // may keep them, but must hear where the page is pointing now.
+    if (appRef && !appRef.confirmLeaveTab()) {
+      const now = tabs.find(t => t.id === activeTabId)?.path
+      setShellMessage({ kind: 'warning', text: `${to === null ? lost : `${path} moved to another tab`}; this tab now shows ${now ?? 'nothing'}. Copy your unsaved work, then switch tabs.` })
+      return
+    }
+    const id = to ?? LAUNCH_TAB_ID
+    if (to !== null && appRef) tabState.set(id, appRef.getState())
+    setActiveTab(id)
+    activeTabId = id
+    mountGen++
+    if (to === null) setShellMessage({ kind: 'warning', text: `${lost}; open it again with +` })
+  }
 
   // Per-tab stale/wsName come from GET /tabs. The active tab's stream says when the
   // list may have changed, for background tabs too.
@@ -286,7 +325,7 @@
   />
 {/snippet}
 
-{#key activeTabId}
+{#key `${activeTabId}#${mountGen}`}
   <App
     bind:this={appRef}
     {tabBar}

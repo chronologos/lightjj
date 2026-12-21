@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { groupTabs, tabGroupKey, colorFor } from './tab-groups'
+import { groupTabs, tabGroupKey, colorFor, renumberedTabs } from './tab-groups'
 import type { TabInfo } from './api'
 
 const t = (id: string, extra: Partial<TabInfo> = {}): TabInfo =>
@@ -56,5 +56,29 @@ describe('colorFor', () => {
     expect(colorFor('/r')).toBe(colorFor('/r'))
     expect(colorFor('/x')).toBeGreaterThanOrEqual(0)
     expect(colorFor('/x')).toBeLessThan(8)
+  })
+})
+
+describe('renumberedTabs', () => {
+  const tab = (id: string, path: string): TabInfo => ({ id, kind: 'repo', name: 'x', path })
+
+  it('is empty while every id still names its path', () => {
+    const tabs = [tab('0', '/r'), tab('2', '/r-b')]
+    expect(renumberedTabs(tabs, [...tabs, tab('3', '/r-c')]).size).toBe(0)
+  })
+
+  // A restart restores the persisted tabs in order from 1: with tab 1 closed
+  // before it, b moves from 2 to 1 and c from 3 to 2.
+  it('maps each id whose path moved to its new id', () => {
+    const before = [tab('0', '/r'), tab('2', '/r-b'), tab('3', '/r-c')]
+    const after = [tab('0', '/r'), tab('1', '/r-b'), tab('2', '/r-c')]
+    expect([...renumberedTabs(before, after)]).toEqual([['2', '1'], ['3', '2']])
+  })
+
+  it('maps an id to null when its path is no longer open', () => {
+    const before = [tab('0', '/r'), tab('1', '/r-a'), tab('2', '/r-b')]
+    expect([...renumberedTabs(before, [tab('0', '/r'), tab('1', '/r-b')])]).toEqual([['1', null], ['2', '1']])
+    // The launch tab of a restart with another -R
+    expect([...renumberedTabs([tab('0', '/r')], [tab('0', '/other')])]).toEqual([['0', null]])
   })
 })

@@ -523,6 +523,10 @@ export function wireAutoRefresh(): () => void {
       es.close()
       es = null
       if (!sawEventThisConn) closesWithoutEvent++
+      // Refused after it had served events: the tab is gone — closed elsewhere, or
+      // lightjj restarted and numbered its tabs afresh. Its id has no state event
+      // to carry the news, so prompt the tab list check here.
+      if (everSawEvent && !sawEventThisConn) for (const cb of tabsChangedCallbacks) cb()
       // handleEvents sends the state immediately on connect. Never seeing it means
       // the watcher isn't wired. `everSawEvent` covers first-connect; the counter
       // covers backend-restarted-with-watcher-disabled (3 consecutive 204s).
