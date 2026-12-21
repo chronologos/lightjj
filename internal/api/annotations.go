@@ -129,9 +129,11 @@ func annotationsPath(changeId string) (string, error) {
 // A change id of 12 or more characters is cut to 12 without asking jj: every
 // request the UI makes for a change that isn't divergent. A shorter change id
 // prefix, or a commit id or prefix of one (hidden commits too), is looked up,
-// and refused when it names no change or begins more than one id. 0 status on
-// success.
-func (s *Server) annotationKey(ctx context.Context, id string) (string, int, error) {
+// and refused when it names no change or begins more than one id. write says
+// the request writes (POST, DELETE): its fold moves a corrupt change file
+// aside, as the write would, and a fold that fails fails the request. 0 status
+// on success.
+func (s *Server) annotationKey(ctx context.Context, id string, write bool) (string, int, error) {
 	if id == "" {
 		return "", http.StatusBadRequest, errors.New("changeId required")
 	}
@@ -163,10 +165,14 @@ func (s *Server) annotationKey(ctx context.Context, id string) (string, int, err
 	// Only an id of 12 or more characters: a shorter change id prefix can come
 	// to name another change than the one it named when its file was written
 	// (change_id() sees visible commits only, so abandoning that change frees
-	// the prefix), and its file stays where it is. A fold that fails is logged,
-	// and the request goes on with the change's own file.
+	// the prefix), and its file stays where it is. A read whose fold fails is
+	// logged and goes on with the change's own file; a write fails with it, so
+	// it can't clear or amend comments the fold didn't bring in.
 	if id != key && len(id) >= 12 {
-		if err := annotationStore.Fold(id, key, func(a *Annotation) { a.ChangeId = key }); err != nil {
+		if err := annotationStore.Fold(id, key, func(a *Annotation) { a.ChangeId = key }, write); err != nil {
+			if write {
+				return "", storeErrStatus(err), err
+			}
 			log.Printf("annotations: moving %s.json into %s.json: %v", id, key, err)
 		}
 	}
@@ -175,7 +181,7 @@ func (s *Server) annotationKey(ctx context.Context, id string) (string, int, err
 
 // GET /api/annotations?changeId=X
 func (s *Server) handleAnnotationsGet(w http.ResponseWriter, r *http.Request) {
-	changeId, status, err := s.annotationKey(r.Context(), r.URL.Query().Get("changeId"))
+	changeId, status, err := s.annotationKey(r.Context(), r.URL.Query().Get("changeId"), false)
 	if err != nil {
 		s.writeError(w, status, err.Error())
 		return
@@ -200,7 +206,7 @@ func (s *Server) handleAnnotationsPost(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "changeId and id required")
 		return
 	}
-	changeId, status, err := s.annotationKey(r.Context(), ann.ChangeId)
+	changeId, status, err := s.annotationKey(r.Context(), ann.ChangeId, true)
 	if err != nil {
 		s.writeError(w, status, err.Error())
 		return
@@ -217,7 +223,7 @@ func (s *Server) handleAnnotationsPost(w http.ResponseWriter, r *http.Request) {
 // DELETE /api/annotations?changeId=X&id=Y — remove by ID. If id is omitted,
 // the entire file is deleted (clear all for this change).
 func (s *Server) handleAnnotationsDelete(w http.ResponseWriter, r *http.Request) {
-	changeId, status, err := s.annotationKey(r.Context(), r.URL.Query().Get("changeId"))
+	changeId, status, err := s.annotationKey(r.Context(), r.URL.Query().Get("changeId"), true)
 	if err != nil {
 		s.writeError(w, status, err.Error())
 		return

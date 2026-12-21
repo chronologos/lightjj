@@ -231,6 +231,71 @@ func TestAnnotations_OldFileLeftAlone(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, code, "still reported by its own id")
 	assert.True(t, exists(keyPath), "not moved aside")
 	assert.True(t, exists(locked), "the old file waits for a readable change file")
+
+	// An old file that can't be removed (immutable, a sticky directory, held
+	// open): what moved is taken back, so a Delete of the change's copy holds.
+	require.NoError(t, atomicWriteJSON(keyPath, []Annotation{{ID: "mine", ChangeId: change, Comment: "mine"}}))
+	orig := removeFile
+	removeFile = func(string) error { return os.ErrPermission }
+	t.Cleanup(func() { removeFile = orig })
+	code, anns = get(full)
+	assert.Equal(t, http.StatusOK, code)
+	require.Len(t, anns, 1)
+	assert.Equal(t, "mine", anns[0].ID)
+	assert.True(t, exists(locked))
+	removeFile = orig
+	require.NoError(t, os.Remove(keyPath))
+	removeFile = func(string) error { return os.ErrPermission }
+	code, anns = get(full)
+	assert.Equal(t, http.StatusOK, code)
+	assert.Empty(t, anns, "nothing was there before the fold")
+	assert.False(t, exists(keyPath), "so nothing is left")
+}
+
+// A write by an old file's id folds it even when the change's file is corrupt
+// (moved aside, as the write itself would): skipping the fold let a Clear by
+// that id leave the comments to come back, and an amend miss the record whose
+// resolution it must keep.
+func TestAnnotations_WriteFoldsPastACorruptChangeFile(t *testing.T) {
+	const change, full = "kmzvwtqpslny", "kmzvwtqpslnyxwvutsrqponmlkzyxwvu"
+	srv, _ := newAnnotationsServerRunner(t)
+	keyPath := must(annotationsPath(change))
+	setup := func() {
+		t.Helper()
+		require.NoError(t, os.MkdirAll(filepath.Dir(keyPath), 0o755))
+		require.NoError(t, atomicWriteJSON(must(annotationsPath(full)), []Annotation{{ID: "a", ChangeId: full, Comment: "A", Resolution: "accepted", CreatedAt: 111}}))
+		require.NoError(t, os.WriteFile(keyPath, []byte("{not json"), 0o644))
+	}
+	do := func(req *http.Request) *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		srv.Mux.ServeHTTP(w, req)
+		return w
+	}
+	list := func(id string) []Annotation {
+		t.Helper()
+		w := do(httptest.NewRequest("GET", "/api/annotations?changeId="+id, nil))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var anns []Annotation
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &anns))
+		return anns
+	}
+
+	setup()
+	w := do(httptest.NewRequest("DELETE", "/api/annotations?changeId="+full, nil))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Empty(t, list(full), "cleared, and nothing comes back")
+	backups, _ := filepath.Glob(keyPath + ".corrupt-*")
+	assert.Len(t, backups, 1, "the corrupt file is kept aside")
+
+	setup()
+	w = do(jsonPost("/api/annotations", must(json.Marshal(Annotation{ID: "a", ChangeId: full, Comment: "A amended"}))))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	anns := list(change)
+	require.Len(t, anns, 1)
+	assert.Equal(t, "A amended", anns[0].Comment)
+	assert.Equal(t, "accepted", anns[0].Resolution, "the resolution is kept")
+	assert.Equal(t, int64(111), anns[0].CreatedAt)
 }
 
 func must[T any](v T, err error) T {

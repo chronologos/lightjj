@@ -306,7 +306,9 @@ divergent. An id that names no change, or a prefix too short to name one
 (jj calls it ambiguous), is a `400`: give more of it. A change id of 12 or
 more characters is taken as given, without a lookup. Comments an earlier
 lightjj stored under a full id or a commit id join the change's the next time
-you read by that id; ones stored under a shorter prefix stay in their old file.
+you read or write by that id. Ones stored under a shorter prefix are no longer
+read: the prefix may name another change by now. They stay on disk, in
+`annotations/<prefix>.json` under lightjj's config folder.
 
 `severity` is a closed vocabulary — values outside the list above store fine
 but render with no color and are filtered out of the per-severity chip bar.

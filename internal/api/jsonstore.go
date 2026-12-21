@@ -211,14 +211,15 @@ func (c *jsonCollection[T]) DeleteAll(key string) error {
 
 // Fold moves the items stored under from into to's file, then removes from's
 // file: records a key once held that now belong to another. An item whose ID
-// to already holds stays as to has it (an earlier Fold that wrote to but
-// couldn't remove from leaves both, and to's may have been edited since). fix
-// runs on each item moved. A from file that is missing, write-protected,
-// unreadable or unparseable is left where it is, and nothing moves: items
-// moved out of a file that stays would come back after each Delete. A to file
-// that can't be read is an error, and is left as it is: a corrupt one is moved
-// aside only by a write a client asked for, never by a read that folds.
-func (c *jsonCollection[T]) Fold(from, to string, fix func(*T)) error {
+// to already holds stays as to has it (to's may have been edited since a fold
+// that a crash cut short). fix runs on each item moved. A from file that is
+// missing, write-protected, unreadable or unparseable, or that can't be
+// removed, is left where it is, and nothing moves (what was written to to is
+// taken back): items moved out of a file that stays would come back after each
+// Delete. write says the fold is part of a write a client asked for, which
+// moves a corrupt to file aside (readForWrite) as the write itself would; a
+// read never does, and a to file it can't read is an error.
+func (c *jsonCollection[T]) Fold(from, to string, fix func(*T), write bool) error {
 	fromPath, err := c.path(from)
 	if err != nil {
 		return err
@@ -231,14 +232,22 @@ func (c *jsonCollection[T]) Fold(from, to string, fix func(*T)) error {
 		return err
 	}
 	defer unlock()
-	if writeProtected(fromPath) != nil {
+	leave := func(why error) error {
+		log.Printf("%s left where it is: %v", fromPath, why)
 		return nil
+	}
+	if err := writeProtected(fromPath); err != nil {
+		return leave(err)
 	}
 	moved, err := readJSONStore[T](fromPath)
 	if err != nil {
-		return nil
+		return leave(err)
 	}
-	items, err := readJSONStore[T](toPath)
+	read := readJSONStore[T]
+	if write {
+		read = readForWrite[T]
+	}
+	items, err := read(toPath)
 	if err != nil {
 		return err
 	}
@@ -254,7 +263,23 @@ func (c *jsonCollection[T]) Fold(from, to string, fix func(*T)) error {
 			return &storeError{http.StatusInternalServerError, "write failed: " + err.Error()}
 		}
 	}
-	return removeStoreFile(fromPath)
+	// Refused by what writeProtected can't see: an immutable or locked file, a
+	// sticky directory, a file another program holds open.
+	if err := removeFile(fromPath); err != nil && !os.IsNotExist(err) {
+		if len(items) > n {
+			var undo error
+			if n == 0 {
+				undo = os.Remove(toPath)
+			} else {
+				undo = atomicWriteJSON(toPath, items[:n])
+			}
+			if undo != nil {
+				return &storeError{http.StatusInternalServerError, "remove failed, and taking back what moved failed: " + undo.Error()}
+			}
+		}
+		return leave(err)
+	}
+	return nil
 }
 
 func removeStoreFile(path string) error {
@@ -383,6 +408,10 @@ var syncFile = (*os.File).Sync
 // renameFile is os.Rename; a var so tests can refuse the rename, which takes
 // root (chattr +i) or a second user (a sticky directory) to refuse for real.
 var renameFile = os.Rename
+
+// removeFile is os.Remove; a var so tests can refuse the removal, for the
+// same reason.
+var removeFile = os.Remove
 
 // syncDir makes a rename in dir durable. Best-effort: the rename has already
 // happened, so the write is reported as done either way. Windows has no
