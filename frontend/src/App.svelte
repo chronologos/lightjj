@@ -114,7 +114,7 @@
   import { FEATURES, type TutorialFeature } from './lib/tutorial-content'
   import WelcomeModal from './lib/WelcomeModal.svelte'
   import ConfigModal from './lib/ConfigModal.svelte'
-  import { buildVisibilityRevset, revsetQuote, syncVisibility } from './lib/remote-visibility'
+  import { bookmarkRevset, buildVisibilityRevset, syncVisibility } from './lib/remote-visibility'
   import ConflictQueue from './lib/ConflictQueue.svelte'
   import FileHistoryPanel from './lib/FileHistoryPanel.svelte'
   import FileTreePanel from './lib/FileTreePanel.svelte'
@@ -305,15 +305,15 @@
   ] as const
 
   // The only dynamic preset. Empty list → '' (chip hidden by {#if}, never
-  // hits jj). revsetQuote escapes revset operators in bookmark names.
+  // hits jj). bookmarkRevset names the bookmark (not a tag of its name).
   // $derived.by thunk sidesteps TDZ (pullRequests declared at ~:286).
-  // present() wraps each — a PR can outlive its local bookmark (deleted
-  // after merge, or the bookmark only exists @origin). Without present(),
-  // one missing bookmark → "Revision X doesn't exist" → whole chip errors.
+  // A PR can outlive its local bookmark (deleted after merge, or the
+  // bookmark only exists @origin): bookmarks() of a missing one is empty,
+  // where a symbol would fail the whole chip ("Revision X doesn't exist").
   const prsRevset = $derived.by(() =>
     myPullRequests.length === 0
       ? ''
-      : `ancestors(${myPullRequests.map(p => `present(${revsetQuote(p.bookmark)})`).join(' | ')}, 3) | @`
+      : `ancestors(${myPullRequests.map(p => bookmarkRevset(p.bookmark)).join(' | ')}, 3) | @`
   )
 
   // Label for RevisionGraph's header badge. null = default log (no badge).
@@ -1885,10 +1885,11 @@
     if (!unsaved.confirmDiscard('selection')) return
     // Not loaded: reload with a context-preserving revset. | @ keeps the
     // working copy visible for @-jump-back. A commit_id goes through idRevset
-    // (a tag named like it must not stand in); bookmark names can contain
-    // revset operators (@ in git refs) → revsetQuote.
+    // (a tag named like it must not stand in); a bookmark goes by
+    // bookmarkRevset, so neither a tag of its name nor revset operators in it
+    // (@ in git refs) can stand in.
     pendingSelect = { ref: commitId, widen: false }
-    const target = (bm.local && !overrideCommitId) ? revsetQuote(bm.name) : idRevset(commitId)
+    const target = (bm.local && !overrideCommitId) ? bookmarkRevset(bm.name) : idRevset(commitId)
     setRevset(`ancestors(${target}, 20) | @`)
     handleRevsetSubmit()
   }
@@ -2532,7 +2533,7 @@
 
   /** Whether a destination typed into the `/` picker names one of the mode's
    *  sources. The text is a revset — a change_id or commit_id prefix, a full
-   *  id, a quoted bookmark, `@` — so matching it as text against the sources'
+   *  id, a picked bookmark's exactly(bookmarks(…), 1), `@` — so matching it as text against the sources'
    *  effectiveIds caught only the exact spelling: any other let a squash into
    *  its own source run (jj answers "Nothing changed.") and report success.
    *  Resolve it to the revision it names and compare identities. Text that
@@ -2571,7 +2572,7 @@
   // typed destination is checked against the sources by what it resolves to
   // (typedDestIsSource): jj refuses -r/-s onto a source, but takes -b and
   // --insert-after/--insert-before onto one as a no-op and exits 0.
-  async function executeRebase(typedDest?: string) {
+  async function executeRebase(typedDest?: string, destLabel?: string) {
     if (rebase.sources.length === 0) return
     if (refuseWhileMutating()) return
     if (!typedDest && !selectedRevision) return
@@ -2601,8 +2602,8 @@
           expect,
         })
         const msg = sources.length > 1
-          ? `Rebased ${sources.length} revisions ${modeLabel} ${destination.slice(0, 8)}`
-          : `Rebased ${sources[0].slice(0, 8)} ${modeLabel} ${destination.slice(0, 8)}`
+          ? `Rebased ${sources.length} revisions ${modeLabel} ${destLabel ?? destination.slice(0, 8)}`
+          : `Rebased ${sources[0].slice(0, 8)} ${modeLabel} ${destLabel ?? destination.slice(0, 8)}`
         setMessage(mutationMessage(msg, result))
         clearChecks()
         await logSync.refresh()
@@ -2765,7 +2766,7 @@
     }
   }
 
-  async function executeSquash(typedDest?: string) {
+  async function executeSquash(typedDest?: string, destLabel?: string) {
     if (squash.sources.length === 0) return
     if (refuseWhileMutating()) return
     if (!typedDest && !selectedRevision) return
@@ -2817,8 +2818,8 @@
         // W1: only exit mode after successful API call
         cancelInlineModes()
         const msg = sources.length > 1
-          ? `Squashed ${sources.length} revisions into ${destination.slice(0, 8)}`
-          : `Squashed ${sources[0].slice(0, 8)} into ${destination.slice(0, 8)}`
+          ? `Squashed ${sources.length} revisions into ${destLabel ?? destination.slice(0, 8)}`
+          : `Squashed ${sources[0].slice(0, 8)} into ${destLabel ?? destination.slice(0, 8)}`
         setMessage(mutationMessage(msg, result))
         clearChecks()
         await logSync.refresh()
@@ -3436,8 +3437,9 @@
   // Kind-keyed execute dispatch — Enter (handleInlineCommit) and the
   // DestinationInput submit both route through this instead of re-spelling
   // `split.active ? executeSplit : squash.active ? ...` chains. executeSplit
-  // ignores the typedDest arg (split has no destination).
-  const executeInlineMode: Record<ModeKind, (typedDest?: string) => unknown> = {
+  // ignores the typedDest arg (split has no destination). destLabel names a
+  // picked bookmark in the success message (typedDest is then its revset).
+  const executeInlineMode: Record<ModeKind, (typedDest?: string, destLabel?: string) => unknown> = {
     rebase: executeRebase,
     squash: executeSquash,
     split: executeSplit,
@@ -4483,7 +4485,7 @@
   <DestinationInput
     bind:open={destInputOpen}
     verb={activeInlineMode ? destinationVerb[activeInlineMode.kind]() : ''}
-    onsubmit={(dest) => { if (activeInlineMode) executeInlineMode[activeInlineMode.kind](dest) }}
+    onsubmit={(dest, label) => { if (activeInlineMode) executeInlineMode[activeInlineMode.kind](dest, label) }}
   />
 
   <BookmarkModal

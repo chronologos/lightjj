@@ -35,7 +35,8 @@ const (
 	codeRevisionChanged = "revision_changed"
 	codeWCMoved         = "wc_moved"
 	codeContentChanged  = "content_changed"
-	// A pinned id names no visible revision, or more than one (runMutation).
+	// A pinned id names no visible revision, or more than one (runMutation);
+	// or set-to-remote's remote bookmark is conflicted (checkRemoteTarget).
 	codeNotOneRevision = "not_one_revision"
 	// A revision a mutation acts on, builds on or lands on names a hidden
 	// commit (checkHidden).
@@ -151,9 +152,10 @@ func (s *Server) checkHidden(ctx context.Context, w http.ResponseWriter, revs []
 // bookmarkRemoteTargetMutation), in one look that also says whether the remote
 // bookmark exists (jj.RemoteBookmarkTargets). Its refusals name the remote
 // bookmark, since the user picked that, not the commit: 409 hidden_revision
-// when a target is hidden, and 404 when there is no such remote bookmark and
-// mustExist (set-to-remote, where jj fails "Revision … doesn't exist"; a
-// remote bookmark a fetch deleted since the log was loaded is the usual case).
+// when a target is hidden. With mustExist (set-to-remote, which needs exactly
+// one target, or jj fails the revset), also 404 when there is no such remote
+// bookmark (a fetch deleted it since the log was loaded is the usual case),
+// and 409 not_one_revision when it is conflicted (more than one target).
 // Snapshots as checkHidden does, unless checkExpect has. A look jj fails goes
 // on to the command, as there. On failure it has written the response.
 func (s *Server) checkRemoteTarget(ctx context.Context, w http.ResponseWriter, name, remote string, mustExist bool, expected []jj.Expectation) bool {
@@ -166,6 +168,12 @@ func (s *Server) checkRemoteTarget(ctx context.Context, w http.ResponseWriter, n
 	if len(targets) == 0 && mustExist {
 		s.refreshOpId() // the snapshot may have advanced it
 		s.writeError(w, http.StatusNotFound, fmt.Sprintf("there is no remote bookmark %s (fetch to see what %s has now)", ref, remote))
+		return false
+	}
+	if len(targets) > 1 && mustExist {
+		s.refreshOpId()
+		s.writeConflict(w, codeNotOneRevision, fmt.Sprintf(
+			"%s is conflicted: it points to %d commits, and the bookmark can be set to one only (a fetch from %s usually settles it)", ref, len(targets), remote))
 		return false
 	}
 	i := slices.IndexFunc(targets, func(id jj.RevIdentity) bool { return id.Hidden })
