@@ -69,6 +69,8 @@
     selectionFiles?: FileChange[]
     /** Revisions a multi-check diff takes in besides the checked ones. */
     pulledInCount?: number
+    /** jj couldn't say how many: the count is of the checked ones alone. */
+    pulledInFailed?: boolean
     selectedFiles: SvelteSet<string>
     ontogglefile: (path: string) => void
     /** Hunk-level review state. When non-null the diff IS the selection UI:
@@ -114,7 +116,7 @@
   }
 
   let {
-    diffContent, changedFiles, diffTarget, selectionFiles, pulledInCount = 0,
+    diffContent, changedFiles, diffTarget, selectionFiles, pulledInCount = 0, pulledInFailed = false,
     diffLoading, diffPending = false, diffContentKey, splitView = $bindable(false), vis, header,
     fileSelectionMode, selectedFiles, ontogglefile, hunkReview = null,
     onfilesaved, onjjmutation, onrevisionchanged, onleftbehind, oncontextmenu, onopenfile, onfilehistory, onopendoc,
@@ -842,8 +844,8 @@
   let fileStatsMap = $derived(new Map(listedFiles.map(f => [f.path, f])))
 
   // Rename destination → source (issue #44), from the parser's `rename from`
-  // header — the file list (FileChange) only carries the destination path.
-  // Display-only: file-tab tooltip + FileSelectionPanel's `old →` prefix.
+  // header: the diff shown can hold other renames than changedFiles' revisions
+  // do one by one (FileChange.renamed_from). Display-only: file-tab tooltip.
   // Empty until the diff loads (diff and file-list load independently).
   let renameSources = $derived.by(() => {
     const m = new Map<string, string>()
@@ -1876,6 +1878,8 @@
         <span class="header-change-id">{diffTarget.commitIds.length === 1 ? diffTarget.commitIds[0].slice(0, 12) : `${diffTarget.commitIds.length} checked revisions`}</span>
         {#if pulledInCount > 0}
           <span title="Marked ◌ in the graph: those between the checked ones, and what a checked merge brings in">and {pulledInCount}{pulledInCount + diffTarget.commitIds.length >= MAX_RANGE_IDS ? '+' : ''} other{pulledInCount === 1 ? '' : 's'}</span>
+        {:else if pulledInFailed}
+          <span title="jj couldn't be asked which other revisions this diff takes in: those between the checked ones, and what a checked merge brings in">and maybe others</span>
         {/if}
       </span>
     </div>
@@ -1885,7 +1889,7 @@
     </div>
   {/if}
   {#if fileSelectionMode}
-    <FileSelectionPanel mode={fileSelectionMode} files={selectionFiles ?? changedFiles} selected={selectedFiles} ontoggle={ontogglefile} {oncontextmenu} {renameSources} />
+    <FileSelectionPanel mode={fileSelectionMode} files={selectionFiles ?? changedFiles} selected={selectedFiles} ontoggle={ontogglefile} {oncontextmenu} />
   {/if}
   {#if diffTarget && listedFiles.length > 0 && !fileSelectionMode}
     <div class="file-list-bar">

@@ -1441,7 +1441,7 @@ describe('App write targets', () => {
   it('squashing part of a commit with a rename moves both halves of the rename', async () => {
     const f = defaultFixtures()
     setFixtures({
-      files: { ...f.files, kmid: [mkFileChange({ path: 'new.ts', type: 'R' }), mkFileChange({ path: 'c.ts' })] },
+      files: { ...f.files, kmid: [mkFileChange({ path: 'new.ts', type: 'R', renamed_from: ['old.ts'] }), mkFileChange({ path: 'c.ts' })] },
       diffs: { ...f.diffs, kmid: 'diff --git a/old.ts b/new.ts\nrename from old.ts\nrename to new.ts\ndiff --git a/c.ts b/c.ts\n--- a/c.ts\n+++ b/c.ts\n@@ -1 +1 @@\n-a\n+b\n' },
     })
     await mountApp()
@@ -1455,6 +1455,165 @@ describe('App write targets', () => {
     await press('Enter')
     await waitFor(() => writes().length === 1)
     expect(writes()[0].args[2]).toMatchObject({ files: ['old.ts', 'new.ts'] })
+  })
+
+  // Checked together: one revision edits old.ts, the next renames it. The diff
+  // of the two shows only the rename, and old.ts went along though unticked.
+  // What jj then does is in squash-files.jj.test.ts.
+  it('squash leaves an unticked file where it is, though a ticked one was renamed from it', async () => {
+    const trunk = defaultFixtures().revisions[2]
+    const a = mkRevision({ change_id: 'ca', commit_id: 'ka', description: 'edits', parent_ids: ['ktrunk'] })
+    const b = mkRevision({ change_id: 'cb', commit_id: 'kb', description: 'renames', parent_ids: ['ka'] })
+    const wc = mkRevision({ change_id: 'cwc', commit_id: 'kwc', is_working_copy: true, parent_ids: ['kb'] })
+    const log = [wc, b, a, trunk]
+    const own = [mkFileChange({ path: 'new.ts', type: 'R', renamed_from: ['old.ts'] }), mkFileChange({ path: 'old.ts' }), mkFileChange({ path: 'a.ts' })]
+    setFixtures({
+      revisions: log, files: { [multiRevset(['kb', 'ka'])]: own, [ownFiles('kb', 'ka')]: own },
+      diffs: { [multiRevset(['kb', 'ka'])]: 'diff --git a/old.ts b/new.ts\nrename from old.ts\nrename to new.ts\n' },
+    })
+    setLogHandler(async revset => revset === gapQuery('kb', 'ka') ? [] : log)
+    render(App)
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 4)
+    for (const i of [1, 2]) {
+      await fireEvent.click(row(i))
+      await waitFor(() => selectedEntry() === String(i))
+      await press(' ')
+    }
+    await sleep(120)
+    await press('S')
+    await waitFor(() => qs('.statusbar.squash-active') !== null)
+    const rows = [...document.querySelectorAll('.file-select-row')]
+    expect(rows.map(r => r.querySelector('.file-select-path')!.textContent)).toEqual(['old.ts → new.ts', 'old.ts', 'a.ts'])
+    await fireEvent.click(rows[1])
+    await press('Enter')
+    await waitFor(() => writes().length === 1)
+    expect(writes()[0].args[2]).toMatchObject({ files: ['new.ts', 'a.ts'] })
+  })
+
+  // A merge deletes a file that only one parent has: squashed into a revision
+  // without it, the deletion has nothing to act on, and the file is back above.
+  describe('squash that drops a deletion', () => {
+    const FROM_B = 'diff --git a/f.ts b/f.ts\nnew file mode 100644\n--- /dev/null\n+++ b/f.ts\n@@ -0,0 +1 @@\n+f\n'
+    async function squashMerge(into: number, gone = ['f.ts']) {
+      const trunk = defaultFixtures().revisions[2]
+      const a = mkRevision({ change_id: 'ca', commit_id: 'ka', description: 'side a', parent_ids: ['ktrunk'] })
+      const b = mkRevision({ change_id: 'cb', commit_id: 'kb', description: 'side b', parent_ids: ['ktrunk'] })
+      const merge = mkRevision({ change_id: 'cm', commit_id: 'km', description: 'merge', parent_ids: ['ka', 'kb'] })
+      const top = mkRevision({ change_id: 'ctop', commit_id: 'ktop', is_working_copy: true, parent_ids: ['km'] })
+      const top2 = mkRevision({ change_id: 'ctop', commit_id: 'ktop2', is_working_copy: true, parent_ids: ['ka', 'kb'] })
+      const trunk2 = { ...trunk, commit: { ...trunk.commit, commit_id: 'ktrunk2' } }
+      setFixtures({ revisions: [top, merge, b, a, trunk], files: { km: [...gone.map(path => mkFileChange({ path, type: 'D' })), mkFileChange({ path: 'm.ts' })] } })
+      setLogHandler(async () => calls.some(c => c.method === 'undo') || !writes().length ? [top, merge, b, a, trunk] : [top2, b, a, trunk2])
+      render(App)
+      await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 5)
+      await fireEvent.click(row(1))
+      await waitFor(() => selectedEntry() === '1')
+      await sleep(120)
+      await press('S')
+      await waitFor(() => qs('.statusbar.squash-active') !== null)
+      await fireEvent.click(row(into))
+      await waitFor(() => selectedEntry() === String(into))
+    }
+    const asked = () => calls.filter(c => c.method === 'diffRange').map(c => c.args)
+    const text = () => qs('.message-text')?.textContent ?? ''
+
+    it('says that the file is back', async () => {
+      setApiHandler('diffRange', async () => ({ diff: FROM_B }))
+      await squashMerge(4)
+      await press('Enter')
+      await waitFor(() => qs('.message-bar.kind-warning') !== null)
+      expect(text()).toContain("Squashed cm into ctrunk, but f.ts is back in the revisions above: ctrunk doesn't have it")
+      expect(asked()).toEqual([['ktop', 'ktop2', ['f.ts']], ['ktrunk2', 'ktop2', ['f.ts']], ['ktrunk', 'ktop2', ['f.ts']]])
+    })
+
+    it('says nothing when it is not', async () => {
+      setApiHandler('diffRange', async () => ({ diff: '' }))
+      await squashMerge(4)
+      await press('Enter')
+      await waitFor(() => asked().length === 1)
+      await sleep(50)
+      expect(text()).toBe('Squashed cm into ctrunk')
+    })
+
+    it('asks nothing when the deletion is unticked', async () => {
+      await squashMerge(4)
+      await fireEvent.click([...document.querySelectorAll('.file-select-row')].find(r => r.textContent?.includes('f.ts'))!)
+      await press('Enter')
+      await waitFor(() => text() === 'Squashed cm into ctrunk')
+      await sleep(50)
+      expect(asked()).toEqual([])
+    })
+
+    // Another source on another branch adds it, say.
+    it('says nothing when the destination has the file afterwards', async () => {
+      setApiHandler('diffRange', async (from) => ({ diff: from === 'ktrunk2' ? '' : FROM_B }))
+      await squashMerge(4)
+      await press('Enter')
+      await waitFor(() => asked().length === 3)
+      await sleep(50)
+      expect(text()).toBe('Squashed cm into ctrunk')
+    })
+
+    // The destination had it, and a revision in between adds it again.
+    it('says so when a revision that stayed adds the file again', async () => {
+      setApiHandler('diffRange', async (from) => ({ diff: from === 'ktrunk' ? '' : FROM_B }))
+      await squashMerge(4)
+      await press('Enter')
+      await waitFor(() => qs('.message-bar.kind-warning') !== null)
+      expect(text()).toContain('but f.ts is back in the revisions above: a revision that stayed adds it. u undoes')
+    })
+
+    it('says "at least" when it did not ask about every file', async () => {
+      const gone = Array.from({ length: 60 }, (_, i) => `f${i + 10}.ts`)
+      setApiHandler('diffRange', async (_from, _to, files) => ({ diff: (files as string[]).map(f => FROM_B.replaceAll('f.ts', f)).join('') }))
+      await squashMerge(4, gone)
+      await press('Enter')
+      await waitFor(() => qs('.message-bar.kind-warning') !== null)
+      expect(text()).toContain("but f10.ts and at least 49 more are back in the revisions above: ctrunk doesn't have them")
+    })
+
+    // jj names every deletion of a partial squash as a path that matches nothing.
+    it('leaves out jj\'s warning about a deletion that moved', async () => {
+      setApiHandler('diffRange', async () => ({ diff: '' }))
+      setApiHandler('squash', async () => ({ output: '', warnings: 'Warning: No matching entries for paths: f.ts\nRebased 1 descendant commits.' }))
+      await squashMerge(4)
+      await fireEvent.click([...document.querySelectorAll('.file-select-row')].find(r => r.textContent?.includes('m.ts'))!)
+      await press('Enter')
+      await waitFor(() => asked().length === 1)
+      await sleep(50)
+      expect(text()).toBe('Squashed cm into ctrunk')
+      expect(qs('.message-bar.kind-warning')).toBeNull()
+    })
+
+    // A success message clears itself, so the bar being empty says nothing about
+    // what ran since; `u` would undo that instead.
+    it('says nothing once another operation has run', async () => {
+      const answers: ((v: unknown) => void)[] = []
+      setApiHandler('diffRange', () => new Promise(r => { answers.push(r) }))
+      await squashMerge(4)
+      await press('Enter')
+      await waitFor(() => answers.length === 1)
+      triggerStale('op-later')
+      answers[0]({ diff: FROM_B })
+      await waitFor(() => answers.length === 3)
+      answers.slice(1).forEach(answer => answer({ diff: FROM_B }))
+      await sleep(50)
+      expect(text()).not.toContain('is back')
+    })
+
+    it('says nothing once the squash is undone', async () => {
+      let answer!: (v: unknown) => void
+      setApiHandler('diffRange', () => new Promise(r => { answer = r }))
+      await squashMerge(4)
+      await press('Enter')
+      await waitFor(() => asked().length === 1)
+      await press('u')
+      await waitFor(() => calls.some(c => c.method === 'undo'))
+      await sleep(50)
+      answer({ diff: FROM_B })
+      await sleep(50)
+      expect(text()).not.toContain('is back')
+    })
   })
 
   // jj squash's destination is the parent. The cursor used to start on the row

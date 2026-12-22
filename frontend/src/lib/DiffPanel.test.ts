@@ -1226,6 +1226,8 @@ describe('DiffPanel', () => {
       expect(title(container)).toBe('Changes in 2 checked revisions and 1 other')
       await rerender(props({ ...base, pulledInCount: 998 })) // jj was asked for 1000 at most
       expect(title(container)).toBe('Changes in 2 checked revisions and 998+ others')
+      await rerender(props({ ...base, pulledInCount: 0, pulledInFailed: true }))
+      expect(title(container)).toBe('Changes in 2 checked revisions and maybe others')
     })
 
     it('a single revision keeps its own file list', async () => {
