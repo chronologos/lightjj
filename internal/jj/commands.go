@@ -35,10 +35,10 @@ func Version() CommandArgs {
 
 // EscapeFileName wraps a path as a jj fileset pattern. Uses root-file: (not
 // file:) — callers pass paths from diff/template output, which are workspace-
-// root-relative. file: is cwd-relative and breaks in secondary workspaces AND
-// SSH mode (wrapArgs uses -R, no cd → remote cwd is ~): jj walks .. →
-// "Invalid component '..' in repo-relative path". Not root: — that's
-// prefix-recursive (root:"a" matches a/ too), not exact-file.
+// root-relative. file: is cwd-relative, so it names the file only while jj runs
+// from the workspace root; from elsewhere (SSH mode once ran jj from the remote
+// home) jj walks .. → "Invalid component '..' in repo-relative path". Not
+// root: — that's prefix-recursive (root:"a" matches a/ too), not exact-file.
 func EscapeFileName(fileName string) string {
 	fileName = strings.ReplaceAll(fileName, "\\", "\\\\")
 	fileName = strings.ReplaceAll(fileName, "\"", "\\\"")
@@ -1012,7 +1012,7 @@ func WorkspaceUpdateStale() CommandArgs {
 // WorkspaceUpdateStaleAt returns `jj workspace update-stale` args scoped to
 // ANOTHER workspace via -R <path> (issue #21: recover a sibling workspace
 // without switching tabs). The caller MUST run this through RunRaw, prepending
-// "jj" — NOT Run/RunForMutation. Those inject the tab's own -R RepoDir
+// "jj" — NOT Run/RunForMutation. In SSH mode those inject the tab's own -R
 // (SSHRunner.wrapArgs), and jj rejects two --repository flags as a hard error;
 // RunRaw passes argv verbatim (local: cwd=RepoDir, the explicit -R overrides;
 // SSH: `cd RepoPath && <argv>`, the explicit -R targets the sibling).
