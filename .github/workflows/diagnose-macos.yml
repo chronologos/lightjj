@@ -4,106 +4,20 @@ on:
     branches: [claude/diagnose-macos-hang-229]
 permissions:
   contents: read
+  statuses: write
 jobs:
-  alias:
+  full:
+    name: full ${{ matrix.copy }}
     runs-on: macos-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-        with: { fetch-depth: 0 }
-      - uses: actions/setup-go@v7
-        with: { go-version-file: go.mod }
-      - name: Install jj
-        run: |
-          f=jj-v0.40.0-aarch64-apple-darwin.tar.gz
-          curl -fsSLO "https://github.com/jj-vcs/jj/releases/download/v0.40.0/$f"
-          echo "8a1d713103bb968c771617c9b2c48b0b5982193090ee74dec935bff710af2082  $f" | shasum -a 256 -c -
-          sudo tar xzf "$f" -C /usr/local/bin ./jj
-          jj --version; sh --version; awk --version; ls -l /bin/sh /bin/ps
-      - name: Cancel script by hand, dry
-        continue-on-error: true
-        timeout-minutes: 1
-        run: python3 .github/diag/dry.py dry
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: { name: diag-dry, path: 'diag-*.txt' }
-      - name: Cancel script by hand, real
-        continue-on-error: true
-        timeout-minutes: 1
-        run: python3 .github/diag/dry.py real
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: { name: diag-real, path: 'diag-*.txt' }
-      - name: Build the tests
-        run: go test -c -tags integration -o "$RUNNER_TEMP/api.test" ./internal/api
-      - name: Alias_NoEditor
-        continue-on-error: true
-        timeout-minutes: 2
-        working-directory: internal/api
-        run: '"$RUNNER_TEMP/api.test" -test.v -test.timeout 60s -test.run "^TestIntegration_Alias_NoEditor$"'
-      - name: Alias_PlainOutput
-        continue-on-error: true
-        timeout-minutes: 2
-        working-directory: internal/api
-        run: '"$RUNNER_TEMP/api.test" -test.v -test.timeout 60s -test.run "^TestIntegration_Alias_PlainOutput$"'
-      - name: Alias_CancelKillsFrozenJJ
-        continue-on-error: true
-        timeout-minutes: 2
-        working-directory: internal/api
-        run: '"$RUNNER_TEMP/api.test" -test.v -test.timeout 60s -test.run "^TestIntegration_Alias_CancelKillsFrozenJJ$"'
-      - name: Alias_CancelStubborn
-        continue-on-error: true
-        timeout-minutes: 2
-        working-directory: internal/api
-        run: '"$RUNNER_TEMP/api.test" -test.v -test.timeout 60s -test.run "^TestIntegration_Alias_CancelStubborn$"'
-      - name: Alias_CancelBlind
-        continue-on-error: true
-        timeout-minutes: 2
-        working-directory: internal/api
-        run: '"$RUNNER_TEMP/api.test" -test.v -test.timeout 60s -test.run "^TestIntegration_Alias_CancelBlind$"'
-      - name: Alias_CancelDetached
-        continue-on-error: true
-        timeout-minutes: 2
-        working-directory: internal/api
-        run: '"$RUNNER_TEMP/api.test" -test.v -test.timeout 60s -test.run "^TestIntegration_Alias_CancelDetached$"'
-      - name: Alias_CancelUnkillable
-        continue-on-error: true
-        timeout-minutes: 2
-        working-directory: internal/api
-        run: '"$RUNNER_TEMP/api.test" -test.v -test.timeout 60s -test.run "^TestIntegration_Alias_CancelUnkillable$"'
-      - name: Alias_ExpiredAfterClientLeft
-        continue-on-error: true
-        timeout-minutes: 2
-        working-directory: internal/api
-        run: '"$RUNNER_TEMP/api.test" -test.v -test.timeout 60s -test.run "^TestIntegration_Alias_ExpiredAfterClientLeft$"'
-      - name: Alias_Cancel
-        continue-on-error: true
-        timeout-minutes: 2
-        working-directory: internal/api
-        run: '"$RUNNER_TEMP/api.test" -test.v -test.timeout 60s -test.run "^TestIntegration_Alias_Cancel$"'
-      - name: Alias_CancelGitLockShell
-        continue-on-error: true
-        timeout-minutes: 2
-        working-directory: internal/api
-        run: '"$RUNNER_TEMP/api.test" -test.v -test.timeout 60s -test.run "^TestIntegration_Alias_CancelGitLockShell$"'
-      - name: Alias_CancelGitLock
-        continue-on-error: true
-        timeout-minutes: 2
-        working-directory: internal/api
-        run: '"$RUNNER_TEMP/api.test" -test.v -test.timeout 60s -test.run "^TestIntegration_Alias_CancelGitLock$"'
-      - name: Alias_CancelLateChild
-        continue-on-error: true
-        timeout-minutes: 2
-        working-directory: internal/api
-        run: '"$RUNNER_TEMP/api.test" -test.v -test.timeout 60s -test.run "^TestIntegration_Alias_CancelLateChild$"'
-  rest:
-    runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2]
     env:
-      SHELL_TESTS: '^TestSSHRunner_(LoginShells|RemoteSh|LegacyLocales|WriteFile_.*)$|^TestIntegration_Alias'
+      SHELL_TESTS: '^TestSSHRunner_(LoginShells|RemoteSh|LegacyLocales|WriteFile_.*)$'
     steps:
       - uses: actions/checkout@v7
-        with: { fetch-depth: 0 }
       - uses: actions/setup-go@v7
         with: { go-version-file: go.mod }
       - name: Install jj
@@ -112,13 +26,35 @@ jobs:
           curl -fsSLO "https://github.com/jj-vcs/jj/releases/download/v0.40.0/$f"
           echo "8a1d713103bb968c771617c9b2c48b0b5982193090ee74dec935bff710af2082  $f" | shasum -a 256 -c -
           sudo tar xzf "$f" -C /usr/local/bin ./jj
-          jj --version; sh --version; awk --version; ls -l /bin/sh /bin/ps
-      - name: All but the alias tests, on 37c456a
+          jj --version
+      - name: Cancel script by hand, only logging the signals
+        continue-on-error: true
+        timeout-minutes: 1
+        run: |
+          python3 .github/diag/dry.py dry
+          sort diag-dry-kills.txt | uniq -c
+          grep -E '^victim|^exit|sleep 300' diag-dry.txt | head -20
+      - name: Integration tests as CI runs them, 1
         continue-on-error: true
         timeout-minutes: 6
-        run: go test -count=1 -v -timeout 5m -tags integration -skip "$SHELL_TESTS" ./internal/...
-      - name: All, on 5cce594
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/diag/full.sh ${{ matrix.copy }}1
+      - name: Integration tests as CI runs them, 2
+        continue-on-error: true
         timeout-minutes: 6
-        run: |
-          git worktree add ../base 5cce594724ec5b71510714b4c792865fd621af73
-          cd ../base && go test -count=1 -v -timeout 5m -tags integration -skip "$SHELL_TESTS" ./internal/...
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/diag/full.sh ${{ matrix.copy }}2
+      - name: Integration tests as CI runs them, 3
+        continue-on-error: true
+        timeout-minutes: 6
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/diag/full.sh ${{ matrix.copy }}3
+      - name: Integration tests as CI runs them, 4
+        continue-on-error: true
+        timeout-minutes: 6
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/diag/full.sh ${{ matrix.copy }}4
