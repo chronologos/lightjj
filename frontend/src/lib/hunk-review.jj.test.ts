@@ -305,6 +305,59 @@ const shapes: Shape[] = [
     pick: f0, first: { 'f.txt': firstEdit } },
 ]
 
+// A merge that takes a file from one parent under a new name, when the other
+// parent renamed or deleted it. jj writes the two names in the `diff --git` line
+// and a new file under it, with no `rename from`, so only the header's end says
+// where one name stops and the other starts. Hunk review of a merge keeps or
+// leaves out whole files, by these names, through api.split.
+const merged: { name: string; from: string; to: string; deleted?: true; after?: string }[] = [
+  { name: 'ordinary names', from: 'old.txt', to: 'new.txt' },
+  { name: 'the old name in a directory "x b"', from: 'x b/old.txt', to: 'new.txt' },
+  { name: 'the new name in a directory "x b"', from: 'old.txt', to: 'x b/new.txt' },
+  { name: 'a newline in both names', from: 'o\nld', to: 'n\new' },
+  { name: 'a first line that also fits one file', from: 'q b/q b/q', to: 'q' },
+  { name: 'a binary file the other parent deleted', from: 'x b/old', to: 'x b/new', deleted: true, after: '\0\x01' + base },
+  // jj doesn't pair an empty file with an old name: only the first line has it.
+  { name: 'an empty file, the other parent deleted one', from: 'x b/old', to: 'x b/new', deleted: true, after: '' },
+]
+
+async function splitMerge(s: typeof merged[number]) {
+  const home = join(tmpRoot, String(n++))
+  const dir = join(home, 'repo')
+  mkdirSync(dir, { recursive: true })
+  const id = (rev: string) => jj(dir, 'log', '--no-graph', '-r', rev, '-T', 'commit_id.short()').trim()
+  const before = s.deleted ? s.after! : base
+  const after = s.after ?? both
+  jj(dir, 'git', 'init')
+  put(dir, { [s.from]: before, 'k.txt': 'k\n' })
+  const root = id('@')
+  jj(dir, 'new', root)
+  put(dir, { 'a.txt': 'a\n' })
+  const keeps = id('@')
+  jj(dir, 'new', root)
+  put(dir, { [s.from]: null, ...(s.deleted ? {} : { [s.to]: before }) })
+  const renames = id('@')
+  jj(dir, 'new', keeps, renames, '-m', 'target')
+  put(dir, { [s.to]: after, 'k.txt': 'k edited\n' })
+  const commitId = id('@')
+  const changeId = jj(dir, 'log', '--no-graph', '-r', '@', '-T', 'change_id.short()').trim()
+
+  const server = await serve(dir, home)
+  try {
+    const c = bindTab(api, server.url + '/tab/0')
+    const parsed = parseDiffContent((await c.diff(commitId)).diff)
+    const files = await c.files(commitId)
+    expect(parsed.map(f => f.filePath).sort(), 'the diff\'s names').toEqual(files.map(f => f.path).sort())
+    const file = parsed.find(f => f.filePath !== 'k.txt')!
+    expect(file.filePath).toBe(s.to)
+    await c.split(changeId, [file.filePath], undefined, { [changeId]: commitId }, 'target')
+  } finally {
+    server.proc.kill()
+  }
+  expect(tree(dir, changeId), 'the selected half').toEqual({ 'a.txt': 'a\n', 'k.txt': 'k\n', [s.to]: after })
+}
+
 describe.skipIf(!BIN)(`Hunk review on real jj (${JJ_VERSION})`, () => {
   for (const s of shapes) test(s.name, () => review(s), 60_000)
+  for (const s of merged) test(`a merge's file under a new name: ${s.name}`, () => splitMerge(s), 60_000)
 })

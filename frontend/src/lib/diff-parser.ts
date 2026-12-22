@@ -208,8 +208,15 @@ export function parseDiffContent(raw: string): DiffFile[] {
 // each appears twice:
 //   - a rename or copy: `diff --git a/S b/D`, then at once `rename from S` (or
 //     `copy from S`) and `rename to D` (`copy to D`);
+//   - a new file: `diff --git a/S b/D`, `new file mode`, `index`, then D once
+//     more to the header's end, `+++ b/D` (or `Binary files … and b/D differ`).
+//     S is D, except on a merge that takes a file from one parent under
+//     another name than that parent has, when another parent has renamed or
+//     deleted it: jj calls that a rename, but the old file S is already gone
+//     from the merged parents, so it writes a new file and no `rename from`;
 //   - any other file: `diff --git a/P b/P`, then a header line of jj's own
-//     (additions, deletions, mode changes and binaries name P on both sides).
+//     (deletions, mode changes, binaries, and an empty new file, which has no
+//     last line to read and which jj never calls a rename).
 // The backreferences pin each path where it repeats, across lines and with
 // " b/" in it. GIT_SAME_RE takes the shortest P followed by one of jj's header
 // lines, which tells `x b/x` + a second path line apart from a file `x`;
@@ -218,14 +225,18 @@ export function parseDiffContent(raw: string): DiffFile[] {
 // acts on (`diff --git `, `@@`, a jj-style `Modified ` header) still splits
 // the file: no line-based reading can tell it apart.
 const GIT_MOVED_RE = /^diff --git a\/([\s\S]*) b\/([\s\S]*)\n(?:similarity index \d+%\n)?(rename|copy) from \1\n\3 to \2(?:\n|$)/
+const GIT_NEW_RE = /^diff --git a\/[\s\S]* b\/([\s\S]*)\nnew file mode [0-7]+\nindex [0-9a-f]+\.\.[0-9a-f]+\n(?:--- \/dev\/null\n\+\+\+ b\/\1|Binary files \/dev\/null and b\/\1 differ)$/
 const GIT_SAME_RE = /^diff --git a\/([\s\S]*?) b\/\1(?:$|\n(?=(?:new file|deleted file|old) mode [0-7]+\n|index [0-9a-f]+\.\.[0-9a-f]+|Binary files a\/|--- (?:a\/|\/dev\/null)))/
 const GIT_SAME_ANY_RE = /^diff --git a\/([\s\S]*?) b\/\1(?:$|\n)/
 
-/** A git header's paths, or undefined when it fits neither shape above (the
- *  caller falls back to the first line alone). */
+/** A git header's paths, or undefined when it fits none of the shapes above (the
+ *  caller falls back to the first line alone). A new file's S isn't returned: it
+ *  is not in the merged parents, so nothing of it is there to restore with D. */
 function gitHeaderPaths(header: string): { path: string; renamedFrom?: string; copiedFrom?: string } | undefined {
   const moved = GIT_MOVED_RE.exec(header)
   if (moved) return moved[3] === 'rename' ? { path: moved[2], renamedFrom: moved[1] } : { path: moved[2], copiedFrom: moved[1] }
+  const added = GIT_NEW_RE.exec(header)
+  if (added) return { path: added[1] }
   const same = GIT_SAME_RE.exec(header) ?? GIT_SAME_ANY_RE.exec(header)
   if (same) return { path: same[1] }
   return undefined

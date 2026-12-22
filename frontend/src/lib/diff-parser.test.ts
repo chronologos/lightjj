@@ -658,6 +658,45 @@ rename to dir with space/rënamed "fïle".txt
       expect(filePathFromHeader('diff --git a/x\ny b/x\ny\nsome new line')).toBe('x\ny')
     })
   })
+
+  // A merge that takes a file from one parent under a new name, when another
+  // parent has renamed or deleted it: the old name is in the first line alone,
+  // and no `rename from` follows. The form of `jj diff --git` on such merges, jj
+  // 0.40.0 and 0.48.0 (0.40.0 differs only in the hunk headers' context text).
+  describe('a merge\'s new file under another name than its parent has', () => {
+    it.each([
+      ['ordinary names', 'old.txt', 'new.txt'],
+      ['spaces', 'old one', 'new one'],
+      ['the old name in a directory "x b"', 'x b/old.txt', 'new.txt'],
+      ['the new name in a directory "x b"', 'old.txt', 'x b/n t.txt'],
+      ['both in a directory "x b"', 'x b/old', 'x b/new'],
+      ['a line break in the old name', 'old\nname.txt', 'new.txt'],
+      ['a line break in the new name', 'old.txt', 'new\nname.txt'],
+      ['a line break in both', 'o\nld', 'n\new'],
+      ['a line in the new name like one of the header', 'old', 'n\nnew file mode 100644\nindex 1..2'],
+      ['a first line that also fits one file, "q b/q"', 'q b/q b/q', 'q'],
+    ])('%s', (_name, from, to) => {
+      const files = parseDiffContent(
+        `diff --git a/${from} b/${to}\nnew file mode 100644\nindex 0000000000..45b983be36\n--- /dev/null\n+++ b/${to}\n@@ -0,0 +1,1 @@ hi\n+hi\n` +
+        'diff --git a/z b/z\nindex 587be6b4c3..975fbec8e2 100644\n--- a/z\n+++ b/z\n@@ -1,1 +1,1 @@ y\n-x\n+y\n')
+      expect(files.map(f => f.filePath)).toEqual([to, 'z'])
+      expect(files[0].hunks).toHaveLength(1)
+      // Not in the merged parents: Discard has nothing to restore there.
+      expect(files[0].sourcePath).toBeUndefined()
+      expect(fileChangesOf(files, [])[0].type).toBe('A')
+    })
+
+    it('a binary file', () => {
+      const [f] = parseDiffContent('diff --git a/x b/old b/x b/n\new\nnew file mode 100644\nindex 0000000000..850e05ef50\nBinary files /dev/null and b/x b/n\new differ\n')
+      expect(f.filePath).toBe('x b/n\new')
+      expect(f.isBinary).toBe(true)
+    })
+
+    it('an empty file, which jj never pairs with an old name', () => {
+      const [f] = parseDiffContent('diff --git a/x b/n\new b/x b/n\new\nnew file mode 100644\nindex 0000000000..e69de29bb2\n')
+      expect(f.filePath).toBe('x b/n\new')
+    })
+  })
 })
 
 // Real `jj diff --tool :git` output captured from a scratch repo. Covers the
