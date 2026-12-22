@@ -4773,6 +4773,32 @@ describe('App hunk review across a tab change', () => {
   })
 })
 
+describe('App hunk review and file names', () => {
+  const oneHunk = (p: string) => `diff --git a/${p} b/${p}\n--- a/${p}\n+++ b/${p}\n@@ -1,1 +1,1 @@\n-a\n+b\n`
+  const open = async (diff: string, paths: string[]) => {
+    const f = defaultFixtures()
+    setFixtures({ diffs: { ...f.diffs, kwc: diff }, files: { ...f.files, kwc: paths.map(path => mkFileChange({ path })) } })
+    await mountApp()
+    await waitFor(() => qs('.diff-file') !== null)
+    await press('v')
+  }
+
+  it('keeps a file by the name the file list gives it, where the diff leaves it open', async () => {
+    await open(oneHunk('x.ts') + 'diff --git a/x b/e b/m/e\nnew file mode 100644\nindex 0000000000..e69de29bb2\n' + oneHunk('y.ts'), ['x.ts', 'm/e', 'y.ts'])
+    await press(' ') // leave out x.ts
+    await press('Enter')
+    await waitFor(() => calls.some(c => c.method === 'split'))
+    expect(calls.find(c => c.method === 'split')?.args[1]).toEqual(['m/e', 'y.ts'])
+  })
+
+  it('does not start on a diff that names a file the revision does not change', async () => {
+    await open(oneHunk('x.ts') + oneHunk('other.ts'), ['x.ts'])
+    expect(qs('.message-bar.kind-warning')?.textContent).toContain("Can't review by hunks")
+    await press('Enter')
+    expect(calls.some(c => c.method === 'split' || c.method === 'splitHunks')).toBe(false)
+  })
+})
+
 // ◀ Ours / Theirs ▶ reads the file, then writes the side picked. Leaving the
 // diff panel during the read (Branches here; a tab switch in AppShell.test)
 // unmounts it: the resolution still lands, on the revision clicked, and says so.
