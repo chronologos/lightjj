@@ -183,7 +183,7 @@ describe('an alias run', () => {
     await pick('wait')
     await waitFor(() => cancelButton() !== null)
     run.fail(new StreamError('Alias wait', 'x\n/r/.git/index.lock', 'alias_left_lock'))
-    await waitFor(() => barText() === 'Cancelled alias: wait. A Git lock file is there, and jj may fail until you delete it: /r/.git/index.lock')
+    await waitFor(() => barText() === 'Cancelled alias: wait. jj may fail until this Git lock file is gone; delete it once no Git or jj command is running: /r/.git/index.lock')
   })
 
   it('that could not be stopped says so', async () => {
