@@ -2402,8 +2402,7 @@
     // it yet, so the server checks again (409 wc_moved).
     const moved = () => setMessage({ kind: 'warning', text: `Not committed — the working copy is no longer at ${targetId.slice(0, 8)}. Your text is still here: choose Describe to save it there.` })
     if (!workingCopyEntry || effectiveId(workingCopyEntry.commit) !== targetId) return moved()
-    // A copy of a divergent change is named by its commit; targetId is that.
-    const at = workingCopyEntry.commit.divergent ? { expectCommitId: targetId } : { expectChangeId: targetId }
+    const at = shownWorkingCopy()
     return withMutation(async () => {
       try {
         const result = await api.commit(draft, baseCommitId, at)
@@ -2416,7 +2415,23 @@
     })
   }
 
+  // Which change @ is in the list, for a command that acts on whatever @ is by
+  // the time it runs: commit, and a push that names nothing (jj takes the
+  // bookmarks up to @). The list can be behind: until it reloads, and for as
+  // long as the palette or the Git dialog is open (opSyncGate). A copy of a
+  // divergent change is named by its commit. Undefined when @ isn't in the list:
+  // nothing on screen to hold the push to.
+  const shownWorkingCopy = () => {
+    const wc = workingCopyEntry?.commit
+    return wc && (wc.divergent ? { expectCommitId: wc.commit_id } : { expectChangeId: wc.change_id })
+  }
+
   const handleGitOp = (type: 'push' | 'fetch', flags: string[]) => {
+    // Flags that name at most the remote leave what to push to where @ is: the
+    // push is then refused once @ is another change than the list shows. That
+    // reloads the list, so the next press goes.
+    const upToWC = type === 'push' && flags.every((f, i) => f === '--remote' || flags[i - 1] === '--remote')
+    const at = upToWC ? shownWorkingCopy() : undefined
     // Stream progress to status bar. mutationProgress wins over "Working..."
     // in statusText; blank lines skipped so it doesn't flash empty. .finally()
     // clears it on both resolve and reject — runMutation's `after` only runs
@@ -2426,11 +2441,12 @@
     return runMutation(
       // Seeded inside the wrapped fn so a gate-rejected call leaves no stale line.
       () => { mutationProgress = `git ${type}…`
-              return (type === 'push' ? api.gitPush : api.gitFetch)(flags, onLine)
+              return (type === 'push' ? api.gitPush(flags, onLine, at) : api.gitFetch(flags, onLine))
               .finally(() => { mutationProgress = '' }) },
       `Git ${type} complete`,
       // We caused the change — refresh both immediately, bypassing the throttle.
-      { after: () => { void prsSync.refresh(); void staleImmSync.refresh() } },
+      { after: () => { void prsSync.refresh(); void staleImmSync.refresh() },
+        changedText: `Not pushed — the working copy is no longer at ${(at?.expectChangeId ?? at?.expectCommitId ?? '').slice(0, 8)}, and this pushes the bookmarks up to it. Push again to push from where it is now.` },
     )
   }
 
@@ -2996,12 +3012,13 @@
 
   /** For a mutation sent with the commits its mode was opened on (splitExpect,
    *  squashExpect, rebaseExpect) or the rows it was invoked on (runMutation,
-   *  operandsExpect): revision_changed ends the mode and reloads the log.
+   *  operandsExpect): revision_changed ends the mode and reloads the log, as
+   *  does wc_moved, for a push bound to where @ was (handleGitOp).
    *  Rebase mode closes before its request is sent, so by the answer another
    *  mode may be open, which isn't the rebase's to end: modeOpen false, as for
    *  every one-shot action. */
   function showChangedUnderneathError(e: unknown, { modeOpen = true, text = 'Cancelled — the revision changed underneath. Review it again.' }: { modeOpen?: boolean, text?: string } = {}) {
-    if (apiErrorCode(e) !== 'revision_changed') return showError(e)
+    if (!['revision_changed', 'wc_moved'].includes(apiErrorCode(e) ?? '')) return showError(e)
     if (modeOpen) cancelInlineModes()
     setMessage({ kind: 'warning', text })
     void logSync.refresh()

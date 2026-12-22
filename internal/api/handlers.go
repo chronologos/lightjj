@@ -1636,8 +1636,17 @@ type gitFlagsRequest struct {
 	Flags []string `json:"flags,omitempty"`
 }
 
+type gitPushRequest struct {
+	gitFlagsRequest
+	// ExpectChangeId / ExpectCommitId (optional): @ must still be that change,
+	// as for commit (checkWorkingCopy). A push that names no bookmark or
+	// revision takes the bookmarks up to @, wherever @ is when jj runs.
+	ExpectChangeId string `json:"expect_change_id,omitempty"`
+	ExpectCommitId string `json:"expect_commit_id,omitempty"`
+}
+
 func (s *Server) handleGitPush(w http.ResponseWriter, r *http.Request) {
-	var req gitFlagsRequest
+	var req gitPushRequest
 	if err := decodeBody(w, r, &req); err != nil {
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -1649,6 +1658,23 @@ func (s *Server) handleGitPush(w http.ResponseWriter, r *http.Request) {
 	if err := validatePushRemotes(req.Flags); err != nil {
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	for _, id := range []string{req.ExpectChangeId, req.ExpectCommitId} {
+		if id != "" && !expectIdRe.MatchString(id) {
+			s.writeError(w, http.StatusBadRequest, "invalid precondition id")
+			return
+		}
+	}
+	if req.ExpectChangeId != "" || req.ExpectCommitId != "" {
+		// Paused and detached from here on, as in streamMutationOn.
+		resume := s.pauseSnapshot()
+		defer resume()
+		ctx, cancel := mutationContext(r)
+		_, ok := s.checkWorkingCopy(ctx, w, req.ExpectChangeId, req.ExpectCommitId)
+		cancel()
+		if !ok {
+			return
+		}
 	}
 	// A --change on a hidden commit would bring it back (jj.GitPushChanges).
 	s.streamMutationOn(w, r, jj.GitPush(req.Flags...), jj.GitPushChanges(req.Flags))

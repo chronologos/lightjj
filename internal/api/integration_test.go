@@ -3785,6 +3785,47 @@ func TestIntegration_CommitExpectsWorkingCopy(t *testing.T) {
 	})
 }
 
+// A push that names nothing takes the bookmarks up to @, so it is refused once @
+// is another change. The repository has no remote: a push that gets past the
+// check fails in jj with nothing sent, and says so in its stream.
+func TestIntegration_PushExpectsWorkingCopy(t *testing.T) {
+	setup := func(t *testing.T) (*Server, func(...string) string, gitPushRequest) {
+		r, jjExec := jjTestRepo(t)
+		jjExec("describe", "-m", "other")
+		jjExec("new", "root()", "-m", "mine")
+		writeFile(t, r.RepoDir, "f.txt", "1\n")
+		jjExec("util", "snapshot")
+		opened, ok := jj.ParseIdentity(jjExec(jj.Identity("@")...))
+		require.True(t, ok)
+		return NewServer(r, r.RepoDir), jjExec, gitPushRequest{ExpectChangeId: opened.ChangeId}
+	}
+	for name, move := range map[string]func(func(...string) string){
+		"jj edit": func(jjExec func(...string) string) { jjExec("edit", `description(exact:"other\n")`) },
+		"jj new":  func(jjExec func(...string) string) { jjExec("new") },
+	} {
+		t.Run("@ moved by "+name+": refused", func(t *testing.T) {
+			srv, jjExec, req := setup(t)
+			move(jjExec)
+			w := apiPost(t, srv, "/api/git/push", req)
+			assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+			assert.Contains(t, w.Body.String(), codeWCMoved)
+		})
+	}
+	for name, rewrite := range map[string]func(*Server, func(...string) string){
+		"files changed, not snapshotted yet": func(srv *Server, _ func(...string) string) { writeFile(t, srv.RepoDir, "f.txt", "2\n") },
+		"described":                          func(_ *Server, jjExec func(...string) string) { jjExec("describe", "-m", "better") },
+	} {
+		t.Run(name+": goes on to jj", func(t *testing.T) {
+			srv, jjExec, req := setup(t)
+			rewrite(srv, jjExec)
+			w := apiPost(t, srv, "/api/git/push", req)
+			assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			assert.Contains(t, w.Body.String(), `"done":true`)
+			assert.Contains(t, w.Body.String(), "remote", "jj's own refusal: there is no remote")
+		})
+	}
+}
+
 func TestIntegration_ExpectHeader(t *testing.T) {
 	post := func(srv *Server, expect string, files ...string) *httptest.ResponseRecorder {
 		body, _ := json.Marshal(splitRequest{Revision: "@", Files: files})

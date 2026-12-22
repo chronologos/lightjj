@@ -125,7 +125,7 @@ A file path that restore or split by files names and that matches no file is 409
 | Method | Path | Purpose |
 |--------|------|---------|
 | GET | `/api/remotes` | Git remotes + the forge (`github`/`gitlab`) and web URL of the repo (empty if none) for PR/MR-compare URLs |
-| POST | `/api/git/push` | `jj git push` (streamed; flag-whitelisted); a `--change` naming a hidden commit is 409 `hidden_revision`, before the stream starts |
+| POST | `/api/git/push` | `jj git push` (streamed; flag-whitelisted); a `--change` naming a hidden commit is 409 `hidden_revision`, before the stream starts. Naming no bookmark or revision pushes the bookmarks up to `@`, so the UI then sends `expect_change_id` / `expect_commit_id` (which change `@` must still be) as for commit → 409 `wc_moved`, also before it |
 | POST | `/api/git/fetch` | `jj git fetch` (streamed; flag-whitelisted) |
 
 **Conflicts & merge**

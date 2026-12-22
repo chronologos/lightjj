@@ -3705,6 +3705,104 @@ describe('App message bar: notice order', () => {
   })
 })
 
+// A push that names nothing takes the bookmarks up to @, wherever @ is by then.
+// After `jj edit` in a terminal, before the list showed it, that was another
+// branch's bookmark. The page says which change @ was when the user looked.
+describe('a push that names nothing is bound to the working copy on screen', () => {
+  const pushes = () => calls.filter(c => c.method === 'gitPush').map(c => [c.args[0], c.args[2]])
+  const settled = () => waitFor(() => qs('.message-text')?.textContent?.includes('Git push complete') === true)
+  const openDialog = async () => {
+    await press('g')
+    await waitFor(() => qs('.modal .git-item') !== null)
+  }
+  const inDialog = (key: string) => fireEvent.keyDown(qs('.modal[aria-label="Git operations"]')!, { key })
+  const openPalette = async () => {
+    await fireEvent.keyDown(document.body, { key: 'k', metaKey: true })
+    await waitFor(() => qs('.palette-input') !== null)
+  }
+  const chooseInPalette = async () => {
+    const input = qs('.palette-input') as HTMLInputElement
+    input.value = 'Git push'
+    await fireEvent.input(input)
+    await waitFor(() => qs('.palette-item')?.textContent?.includes('Git push') === true)
+    await fireEvent.keyDown(input, { key: 'Enter' })
+  }
+  const WAYS = [
+    ['p', async () => {}, () => press('p'), []],
+    ['the palette', openPalette, chooseInPalette, []],
+    ['the Git dialog', openDialog, () => inDialog('p'), ['--remote', 'origin']],
+  ] as const
+  /** The list as it is once @ is on cmid. */
+  const moveTo = (id: string) => {
+    const { revisions } = defaultFixtures()
+    setFixtures({ revisions: revisions.map(r => ({ ...r, commit: { ...r.commit, is_working_copy: r.commit.change_id === id } })) })
+  }
+  const shown = () => qs('.graph-row.wc.node-row')?.getAttribute('data-entry')
+
+  it.each(WAYS)('%s: refused once @ moved; the list reloads and the next press goes', async (_, open, go, flags) => {
+    await mountApp()
+    moveTo('cmid') // the page hasn't heard
+    let refusals = 1
+    setApiHandler('gitPush', async () => {
+      if (refusals-- > 0) throw new ApiError('the working copy is no longer at cwc', 409, 'wc_moved')
+      return { output: '' }
+    })
+    await open()
+    await go()
+    await waitFor(() => qs('.message-text')?.textContent?.includes('Not pushed — the working copy is no longer at cwc') === true)
+    expect(pushes()).toEqual([[flags, { expectChangeId: 'cwc' }]])
+    await waitFor(() => shown() === '1')
+    await open()
+    await go()
+    await settled()
+    expect(pushes()[1]).toEqual([flags, { expectChangeId: 'cmid' }])
+  })
+
+  // The list doesn't reload beneath a dialog, however long that is open.
+  it.each(WAYS.slice(1))('%s: @ moves while it is open: names the one still shown', async (_, open, go, flags) => {
+    await mountApp()
+    await open()
+    moveTo('cmid')
+    triggerStale('op-moved-beneath')
+    await new Promise(r => setTimeout(r, 50))
+    expect(shown()).toBe('0')
+    await go()
+    await settled()
+    expect(pushes()).toEqual([[flags, { expectChangeId: 'cwc' }]])
+  })
+
+  it('a divergent @ goes by its commit', async () => {
+    const [wc, ...rest] = defaultFixtures().revisions
+    setFixtures({ revisions: [{ ...wc, commit: { ...wc.commit, divergent: true } }, ...rest] })
+    await mountApp()
+    await press('p')
+    await settled()
+    expect(pushes()).toEqual([[[], { expectCommitId: 'kwc' }]])
+  })
+
+  it('@ not in the list: nothing on screen to hold it to', async () => {
+    moveTo('none')
+    await mountApp()
+    await press('p')
+    await settled()
+    expect(pushes()).toEqual([[[], undefined]])
+  })
+
+  it.each([
+    ['a', ['--all']],
+    ['t', ['--tracked']],
+    ['c', ['--change', 'cwc']],
+    ['1', ['--bookmark', 'exact:"feat"']],
+  ])('dialog %s says what to push: it goes wherever @ is', async (key, flags) => {
+    setFixtures({ bookmarks: [{ name: 'feat', local: { is_tracked: false } } as never] })
+    await mountApp()
+    await openDialog()
+    await inDialog(key)
+    await settled()
+    expect(pushes()).toEqual([[[...flags, '--remote', 'origin'], undefined]])
+  })
+})
+
 // "Push current change" sends the row's effectiveId: a divergent row's change
 // id names every copy (jj refuses it), so its commit id goes instead. A hidden
 // row gets no entry: pushing it would revive it as a divergent copy, and its

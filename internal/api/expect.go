@@ -255,9 +255,10 @@ func (s *Server) checkFileWrite(ctx context.Context, w http.ResponseWriter, req 
 	return id, true
 }
 
-// checkWorkingCopy enforces the expect_change_id / expect_commit_id of the two
-// commands that act on whatever @ is, file-write and commit: @ must still be
-// that change, and that commit or a later version of the same copy (inLineage).
+// checkWorkingCopy enforces the expect_change_id / expect_commit_id of the
+// commands that act on whatever @ is (file-write, commit, a push that names
+// nothing to push): @ must still be that change, and that commit or a later
+// version of the same copy (inLineage).
 // It snapshots first, as the command will: in a colocated repo that is when jj
 // notices a `git commit` or `git checkout` made outside and moves @ off the
 // change. It returns @ after that snapshot; zero when jj's answer didn't parse,

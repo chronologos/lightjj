@@ -769,6 +769,10 @@ async function request<T>(url: string, init?: RequestInit, opts?: RequestOpts): 
 
 export interface FileWriteGuard { expectChangeId?: string; expectCommitId?: string; baseCommitId?: string }
 
+/** Which change @ must still be, for a command that acts on whatever @ is
+ *  (commit, a push that names nothing). */
+type WorkingCopyAt = Pick<FileWriteGuard, 'expectChangeId' | 'expectCommitId'>
+
 /** "These revisions must still be these commits": rev → commit_id. The server
  *  snapshots, checks, and 409s (code revision_changed) before mutating. */
 export type Expect = Record<string, string>
@@ -1642,7 +1646,7 @@ export const api = {
   /** baseCommitId: as for describe, for @'s description. `jj commit` takes
    *  whatever @ is, so `at` says which change that must be (409 wc_moved), as
    *  in fileWrite's guard. */
-  commit: (message: string = '', baseCommitId?: string, at?: Pick<FileWriteGuard, 'expectChangeId' | 'expectCommitId'>) =>
+  commit: (message: string = '', baseCommitId?: string, at?: WorkingCopyAt) =>
     post<MutationResult>('/api/commit', {
       message, base_commit_id: baseCommitId, expect_change_id: at?.expectChangeId, expect_commit_id: at?.expectCommitId,
     }),
@@ -1675,8 +1679,11 @@ export const api = {
   bookmarkUntrack: (name: string, remote: string) =>
     post<MutationResult>('/api/bookmark/untrack', { name, remote }),
 
-  gitPush: (flags: string[] | undefined, onLine: (line: string) => void) =>
-    streamPost('/api/git/push', { flags }, onLine),
+  /** A push whose flags name no bookmark or revision takes the bookmarks up to
+   *  @, wherever @ is by then, so `at` says which change that must be (409
+   *  wc_moved), as for commit. */
+  gitPush: (flags: string[] | undefined, onLine: (line: string) => void, at?: WorkingCopyAt) =>
+    streamPost('/api/git/push', { flags, expect_change_id: at?.expectChangeId, expect_commit_id: at?.expectCommitId }, onLine),
 
   gitFetch: (flags: string[] | undefined, onLine: (line: string) => void) =>
     streamPost('/api/git/fetch', { flags }, onLine),

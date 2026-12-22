@@ -2339,6 +2339,72 @@ func TestHandleGitPush_RefusesHiddenChange(t *testing.T) {
 	assert.Contains(t, w.Body.String(), `"done":true`)
 }
 
+// expect_change_id / expect_commit_id: a push that names no bookmark or revision
+// takes the bookmarks up to @, wherever @ is when jj runs. Moved in a terminal
+// before the client's log showed it, that was another branch's bookmark: refused
+// (409 wc_moved) before the stream starts.
+func TestHandleGitPush_ExpectWorkingCopy(t *testing.T) {
+	at := func(commit, change string) []byte {
+		return []byte(`{"commit_id":"` + commit + `","change_id":"` + change + `","hidden":false}` + "\n")
+	}
+	post := func(runner *testutil.MockRunner, req gitPushRequest) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(req)
+		w := httptest.NewRecorder()
+		newTestServer(runner).Mux.ServeHTTP(w, jsonPost("/api/git/push", b))
+		return w
+	}
+	remote := gitFlagsRequest{Flags: []string{"--remote", "origin"}}
+
+	for name, out := range map[string][]byte{
+		"@ is another change":      at("c9", "y9"),
+		"jj's answer didn't parse": []byte("?"),
+	} {
+		t.Run(name+": refused, nothing pushed", func(t *testing.T) {
+			runner := testutil.NewMockRunner(t)
+			defer runner.Verify()
+			runner.Expect(jj.SnapshotIdentity("@")).SetOutput(out)
+			w := post(runner, gitPushRequest{gitFlagsRequest: remote, ExpectChangeId: "z1"})
+			assert.Equal(t, http.StatusConflict, w.Code)
+			assert.JSONEq(t, `{"error":"the working copy is no longer at z1","code":"wc_moved"}`, w.Body.String())
+		})
+	}
+	// Files changed or the description was edited since: a new commit id, the
+	// same change. One look at @, then the push.
+	t.Run("@ was rewritten: pushed", func(t *testing.T) {
+		runner := testutil.NewMockRunner(t)
+		defer runner.Verify()
+		runner.Expect(jj.SnapshotIdentity("@")).SetOutput(at("c2", "z1"))
+		runner.Expect(jj.GitPush(remote.Flags...)).SetOutput([]byte("Nothing changed.\n"))
+		w := post(runner, gitPushRequest{gitFlagsRequest: remote, ExpectChangeId: "z1"})
+		assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.Contains(t, w.Body.String(), `"done":true`)
+	})
+	t.Run("a copy of a divergent change: its commit", func(t *testing.T) {
+		runner := testutil.NewMockRunner(t)
+		defer runner.Verify()
+		runner.Expect(jj.SnapshotIdentity("@")).SetOutput(at("c1", "z1"))
+		runner.Expect(jj.GitPush(remote.Flags...)).SetOutput([]byte("Nothing changed.\n"))
+		w := post(runner, gitPushRequest{gitFlagsRequest: remote, ExpectCommitId: "c1"})
+		assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	})
+	t.Run("a hidden --change is still refused", func(t *testing.T) {
+		const hidden = "0123456789ab"
+		runner := testutil.NewMockRunner(t)
+		defer runner.Verify()
+		runner.Expect(jj.SnapshotIdentity("@")).SetOutput(at("c1", "z1"))
+		runner.Expect(jj.HiddenAmong([]string{hidden}, true)).SetOutput([]byte(`{"commit_id":"` + hidden + `","change_id":"z2","hidden":true}` + "\n"))
+		w := post(runner, gitPushRequest{gitFlagsRequest: gitFlagsRequest{Flags: []string{"--change", hidden}}, ExpectChangeId: "z1"})
+		assert.Equal(t, http.StatusConflict, w.Code)
+		assert.Contains(t, w.Body.String(), codeHiddenRevision)
+	})
+	t.Run("ids only, never revset syntax", func(t *testing.T) {
+		runner := testutil.NewMockRunner(t)
+		defer runner.Verify()
+		assert.Equal(t, http.StatusBadRequest, post(runner, gitPushRequest{ExpectChangeId: "all()"}).Code)
+		assert.Equal(t, http.StatusBadRequest, post(runner, gitPushRequest{ExpectCommitId: "@-"}).Code)
+	})
+}
+
 func TestHandleGitPush_RunnerError(t *testing.T) {
 	// Real-world failure: jj writes "Error: ..." to stderr (streamed as a line),
 	// then exits non-zero (surfaces on Close). streamMutation echoes the streamed
