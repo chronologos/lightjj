@@ -11,6 +11,9 @@ type FileChange struct {
 	Deletions     int    `json:"deletions"`
 	Conflict      bool   `json:"conflict"`
 	ConflictSides int    `json:"conflict_sides"` // 2 for 2-sided, 3+ for N-way merges. 0 when not conflicted.
+	// The paths this file was renamed from and that the rename deletes, absent
+	// for any other file. Several when several revisions each renamed one to it.
+	RenamedFrom []string `json:"renamed_from,omitempty"`
 }
 
 // FilesTemplate returns a single jj log template call that emits file stats
@@ -22,14 +25,19 @@ type FileChange struct {
 //
 // One JSON object per commit (the json() template rule, CLAUDE.md):
 //
-//	{"files":[{"status","path","added","removed"},…],"conflicts":[{"path","sides"},…]}
+//	{"files":[{"status","path","added","removed"},…],"renames":[{"from","to"},…],"conflicts":[{"path","sides"},…]}
 //
 // A path can hold a newline or any control character (git and jj accept
 // them); the \x1F/\x1E/\x1D-delimited records this replaced turned such a
 // path into phantom conflicted files and dropped the files after it.
 //
 // DiffStatEntry.path() returns the DESTINATION path for renames — no brace
-// expansion needed.
+// expansion needed. It has no source, so renames come from TreeDiffEntry, only
+// those that delete their source: a merge that edits a file one parent had
+// renamed is "renamed" too (jj 0.40 through 0.48), from a path that is already
+// gone, which has no file type. A deletion is missing altogether, as it is from
+// jj diff, where a merge renames a file that its parents have under different
+// names (on 0.40 also under the same one).
 //
 // Multi-revision: `jj log -r 'X|Y'` runs the template PER-COMMIT (not
 // a net combined diff like `jj diff -r 'X|Y'`), one line each.
@@ -49,11 +57,14 @@ func RevisionMeta(revision string) CommandArgs {
 		"--ignore-working-copy", "-T", `'{"description":' ++ json(description) ++ ',' ++ ` + filesTemplateFields + ` ++ '}' ++ "\n"`}
 }
 
-// filesTemplateFields is the `"files":[…],"conflicts":[…]` part of a
+// filesTemplateFields is the `"files":[…],"renames":[…],"conflicts":[…]` part of a
 // FilesTemplate/RevisionMeta record; filesRecord's tags must match.
 const filesTemplateFields = `'"files":[' ++ self.diff().stat(200).files().map(|f| ` +
 	`'{"status":' ++ json(f.status_char()) ++ ',"path":' ++ json(f.path()) ++ ` +
 	`',"added":' ++ stringify(f.lines_added()) ++ ',"removed":' ++ stringify(f.lines_removed()) ++ '}'` +
+	`).join(",") ++ '],"renames":[' ++ ` +
+	`self.diff().files().filter(|f| f.status() == "renamed" && f.source().file_type()).map(|f| ` +
+	`'{"from":' ++ json(f.source().path()) ++ ',"to":' ++ json(f.path()) ++ '}'` +
 	`).join(",") ++ '],"conflicts":[' ++ ` +
 	`conflicted_files.map(|f| '{"path":' ++ json(f.path()) ++ ',"sides":' ++ stringify(f.conflict_side_count()) ++ '}').join(",") ++ ']'`
 
@@ -65,6 +76,10 @@ type filesRecord struct {
 		Added   int    `json:"added"`
 		Removed int    `json:"removed"`
 	} `json:"files"`
+	Renames []struct {
+		From string `json:"from"`
+		To   string `json:"to"`
+	} `json:"renames"`
 	Conflicts []struct {
 		Path  string `json:"path"`
 		Sides int    `json:"sides"`
@@ -110,6 +125,13 @@ func fileChanges(recs []filesRecord) []FileChange {
 			changes = append(changes, FileChange{
 				Type: f.Status, Path: f.Path, Additions: f.Added, Deletions: f.Removed,
 			})
+		}
+
+		for _, m := range rec.Renames {
+			idx, ok := byPath[m.To]
+			if ok && m.From != "" && !slices.Contains(changes[idx].RenamedFrom, m.From) {
+				changes[idx].RenamedFrom = append(changes[idx].RenamedFrom, m.From)
+			}
 		}
 
 		for _, c := range rec.Conflicts {

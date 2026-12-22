@@ -29,7 +29,7 @@ happened" is the only signal that they might have changed.
 
 | # | Cache | Location | Key format | Keyed by | Size | Invalidation |
 |---|---|---|---|---|---|---|
-| 1 | `cache` (response) | api.ts module | `diff:${cid}` · `files:${cid}` · `desc:${cid}` · `diff:${id}:${file}:ctx${n}` · `range:${from}\x1F${to}\x1F${sortedFiles}` | commit_id | `MAX_CACHE_SIZE` | self-invalidating |
+| 1 | `cache` (response) | api.ts module | `diff:${cid}` · `files:${cid}` · `desc:${cid}` · `diff:${id}:${file}:ctx${n}` · `range:${from}\x1F${to}\x1F${sortedFiles}` · `range:${multiRevset}` | commit_id | `MAX_CACHE_SIZE` | self-invalidating |
 | 2 | `_remotes`/`_aliases`/`_info` | api.ts module | promise memo | repo identity | single-slot | `clearSessionMemos()` on tab-switch / hard-refresh; `_remotes`/`_aliases` (NOT `_info`) also dropped on op-id change |
 | 3 | Browser HTTP disk cache | browser | `/api/revision-meta?...&immutable=1` URL | commit_id | browser-managed | `Cache-Control: immutable` — never |
 | 4 | `derivedCache` | diff-cache.ts | `diffTargetKey(t)` = commit_id OR multiRevset's `roots(…)-..heads(…)` | commit_id-embedding | `DERIVED_CACHE_SIZE` | self-invalidating · `clearDiffCaches()` on hard-refresh |
@@ -60,6 +60,7 @@ callers**:
 | `files:${cid}` | `api.files()`, `fetchRevisionMeta()` |
 | `desc:${cid}` | `api.description()`, `fetchRevisionMeta()` |
 | `range:${from}\x1F${to}\x1F...` | `api.diffRange()` — uses `\x1F` delimiter since paths can contain `:`; file list sorted via `[...files].sort()` so caller argument order doesn't matter |
+| `range:${multiRevset}` | `api.rangeCommitIds()` — the commit_ids that revset names, not the log rows they came in (bookmarks and flags change without a new commit_id). No `\x1F`, so it can't meet a `diffRange()` key |
 
 **Shape coherence.** `fetchRevisionMeta()` must seed each key with the shape the
 individual endpoint returns. If `/api/files` adds a field but

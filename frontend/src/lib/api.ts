@@ -854,7 +854,10 @@ async function streamPost(
   throw new Error('stream ended without completion marker')
 }
 
-async function cachedRequest<T>(cacheId: string, url: string): Promise<T> {
+async function cachedRequest<T>(cacheId: string, url: string): Promise<T>
+/** `keep` picks the part of the answer to cache and return. */
+async function cachedRequest<R, T>(cacheId: string, url: string, keep: (answer: R) => T): Promise<T>
+async function cachedRequest<T>(cacheId: string, url: string, keep = (answer: T) => answer): Promise<T> {
   if (cache.has(cacheId)) {
     // LRU bump: delete + re-insert moves entry to newest position.
     const v = cache.get(cacheId) as T
@@ -863,10 +866,11 @@ async function cachedRequest<T>(cacheId: string, url: string): Promise<T> {
     return v
   }
   return inFlight(url, async () => {
-    const result = await request<T>(url)
+    const answer = await request<T>(url)
     // request() gives undefined for a body it can't read. Every cacheable read
     // has one, so it was cut short: cached, it would fail every later try too.
-    if (result === undefined) throw new Error('The answer was cut short')
+    if (answer === undefined) throw new Error('The answer was cut short')
+    const result = keep(answer)
     storeInCache(cacheId, result)
     return result
   })
@@ -990,6 +994,9 @@ export interface FileChange {
   deletions: number
   conflict: boolean
   conflict_sides: number // 2 for 2-sided, 3+ for N-way. 0 if unknown.
+  /** The paths it was renamed from, where the rename deletes them. Absent for
+   *  any other file; several when several revisions each renamed one to it. */
+  renamed_from?: string[]
 }
 
 export const FILE_TYPE_LABELS: Record<string, string> = { A: 'Added', D: 'Deleted', M: 'Modified', R: 'Renamed', C: 'Copied' }
@@ -1349,11 +1356,10 @@ export const api = {
   /** The commit_ids a multi-check diff takes in: its revset's own, asked of jj,
    *  since the log on screen may hide some. Newest first, at most MAX_RANGE_IDS.
    *  Only the ids are cacheable (the revset names commit_ids), so only they are
-   *  returned: a row's bookmarks and flags can change. */
-  rangeCommitIds: async (revset: string) => {
+   *  kept: a row's bookmarks and flags can change. */
+  rangeCommitIds: (revset: string) => {
     const params = new URLSearchParams({ revset, limit: String(MAX_RANGE_IDS) })
-    const entries = await cachedRequest<LogEntry[]>('range:' + revset, `/api/log?${params}`)
-    return entries.map(e => e.commit.commit_id)
+    return cachedRequest('range:' + revset, `/api/log?${params}`, (rows: LogEntry[]) => rows.map(e => e.commit.commit_id))
   },
 
   bookmarks: (opts?: { revset?: string; local?: boolean }) => {

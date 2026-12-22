@@ -14,12 +14,9 @@
     selected: SvelteSet<string>
     ontoggle: (path: string) => void
     oncontextmenu?: ContextMenuHandler
-    /** Rename destination → source path (from the parsed diff). Display-only:
-     *  selection stays keyed by the destination path. */
-    renameSources?: ReadonlyMap<string, string>
   }
 
-  let { mode, files, selected, ontoggle, oncontextmenu, renameSources }: Props = $props()
+  let { mode, files, selected, ontoggle, oncontextmenu }: Props = $props()
 
   let listEl: HTMLElement | undefined = $state(undefined)
 
@@ -109,7 +106,8 @@
     onmouseleave={cursor.onRowsMouseLeave}
     bind:this={listEl}>
     {#each files as file, i (file.path)}
-      {@const renamedFrom = renameSources?.get(file.path)}
+      <!-- Display-only: selection stays keyed by the destination path. -->
+      {@const renamedFrom = file.renamed_from?.join(', ')}
       <!-- svelte-ignore a11y_click_events_have_key_events -->
       <div
         class="file-select-row"

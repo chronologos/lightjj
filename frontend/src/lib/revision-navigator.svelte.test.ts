@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { createRevisionNavigator } from './revision-navigator.svelte'
+import { createRevisionNavigator, RANGE_REST_MS } from './revision-navigator.svelte'
 import { api, fetchRevisionMeta, multiRevset, type FileChange, type LogEntry } from './api'
 
 vi.mock('./api', async (importOriginal) => {
@@ -25,6 +25,7 @@ const file = (path: string): FileChange => ({ type: 'M', path, additions: 1, del
 const multi = (...ids: string[]) => ({ kind: 'multi' as const, revset: multiRevset(ids), commitIds: ids })
 const noAbort = () => false
 const flush = () => new Promise(r => setTimeout(r, 0))
+const rested = () => new Promise(r => setTimeout(r, RANGE_REST_MS + 20))
 
 type Nav = ReturnType<typeof createRevisionNavigator>
 const mk = (onError = vi.fn()): Nav => createRevisionNavigator({ onError })
@@ -263,12 +264,14 @@ describe('pulledIn', () => {
     await nav.loadMulti(ab)
     // The file list doesn't wait for it.
     expect([nav.ready, nav.pulledIn.size]).toEqual([true, 0])
+    await rested()
     answers[ab.revset](['B', 'X', 'A'])
     await flush()
     expect([...nav.pulledIn]).toEqual(['X'])
     // Another check: the answer for the old set says nothing about the new one.
     await nav.loadMulti(abc)
     expect(nav.pulledIn.size).toBe(0)
+    await rested()
     answers[abc.revset](['C', 'Y', 'B', 'X', 'A'])
     await flush()
     expect([...nav.pulledIn]).toEqual(['Y', 'X'])
@@ -281,8 +284,30 @@ describe('pulledIn', () => {
     const onError = vi.fn()
     const nav = mk(onError)
     await nav.loadMulti(multi('A', 'B'))
-    await flush()
+    expect(nav.pulledInFailed).toBe(false)
+    await rested()
     expect([nav.ready, nav.pulledIn.size, onError.mock.calls.length]).toEqual([true, 0, 0])
+    // Said of that target only.
+    expect(nav.pulledInFailed).toBe(true)
+    await nav.loadMulti(multi('A', 'C'))
+    expect(nav.pulledInFailed).toBe(false)
+    nav.reset()
+  })
+
+  it('is asked once the checks have rested, and not after they are gone', async () => {
+    const nav = mk()
+    await nav.loadMulti(multi('A', 'B'))
+    await nav.loadMulti(multi('A', 'B', 'C'))
+    await nav.loadMulti(multi('A', 'B', 'C', 'D'))
+    expect(mockApi.rangeCommitIds).not.toHaveBeenCalled()
+    await rested()
+    expect(mockApi.rangeCommitIds.mock.calls).toEqual([[multi('A', 'B', 'C', 'D').revset]])
+    for (const leave of [() => nav.loadDiffAndFiles(mkCommit('A')), () => nav.cancelSchedule(), () => nav.reset()]) {
+      await nav.loadMulti(multi('A', 'E'))
+      await leave()
+      await rested()
+    }
+    expect(mockApi.rangeCommitIds).toHaveBeenCalledTimes(1)
   })
 })
 

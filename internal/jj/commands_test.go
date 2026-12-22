@@ -553,6 +553,17 @@ func TestParseFilesTemplate(t *testing.T) {
 			},
 		},
 		{
+			// Two revisions renamed files to one path, one of them twice over;
+			// a rename to a path the list doesn't hold is nobody's.
+			name: "rename sources, over several revisions",
+			input: `{"files":[{"status":"R","path":"new.go","added":1,"removed":0}],"renames":[{"from":"old.go","to":"new.go"},{"from":"x","to":"y"}],"conflicts":[]}` + "\n" +
+				`{"files":[{"status":"R","path":"new.go","added":0,"removed":0},{"status":"M","path":"old.go","added":2,"removed":0}],"renames":[{"from":"old.go","to":"new.go"},{"from":"older.go","to":"new.go"}],"conflicts":[]}`,
+			want: []FileChange{
+				{Type: "R", Path: "new.go", Additions: 1, RenamedFrom: []string{"old.go", "older.go"}},
+				{Type: "M", Path: "old.go", Additions: 2},
+			},
+		},
+		{
 			// Multi-commit: each commit produces its own record.
 			name:  "multi-commit — files from all commits visible",
 			input: `{"files":[{"status":"M","path":"foo.go","added":10,"removed":5}],"conflicts":[]}` + "\n" + `{"files":[{"status":"M","path":"bar.go","added":3,"removed":1}],"conflicts":[]}` + "\n",

@@ -85,6 +85,7 @@
   import MessageBar, { errorMessage, SUCCESS_CLEAR_MS, type Message } from './lib/MessageBar.svelte'
   import { clearDiffCaches, parseDiffCached } from './lib/diff-cache'
   import { withRenameSources } from './lib/diff-parser'
+  import { planReturnCheck, afterSquash, returnedFiles, withoutMovedDeletions, type ReturnCheck } from './lib/squash-returned'
   import { apiErrorCode, StreamError } from './lib/api-error'
   import { bindTab, getActiveBase } from './lib/tab-scope'
   import { aliasRunIn, trackAliasRun } from './lib/alias-runs.svelte'
@@ -2988,10 +2989,11 @@
     if (squash.sources.length === 0) return
     if (refuseWhileMutating()) return
     if (!typedDest && !selectedRevision) return
-    const destination = typedDest ?? effectiveId(selectedRevision!.commit)
+    const destCommit = typedDest ? undefined : selectedRevision!.commit
+    const destination = typedDest ?? effectiveId(destCommit!)
     // A destination picked on a row is bound to it when it goes by commit_id
     // (squashing into a hidden commit brings it back); a typed one goes as typed.
-    const expect = typedDest ? squashExpect : { ...squashExpect, ...commitIdOperandsExpect([selectedRevision!.commit]) }
+    const expect = typedDest ? squashExpect : { ...squashExpect, ...commitIdOperandsExpect([destCommit!]) }
     const tabApi = bindTab(api) // a typed destination makes this two requests
     const intoSource = typedDest
       ? await typedDestIsSource(tabApi, typedDest, squash)
@@ -3016,15 +3018,18 @@
       try {
         // W3: compare against snapshotted total, not live changedFiles
         const files = fileSel.set.size < fileSel.total
-          ? withRenameSources([...fileSel.set], parseDiffCached(diffContent))
+          ? withRenameSources([...fileSel.set], squashFiles)
           : undefined
+        // Not for a typed destination: the log may not hold it.
+        const returnCheck = destCommit && planReturnCheck(revisions, squash.sources, destCommit,
+          files ?? withRenameSources(squashFiles.map(f => f.path), squashFiles), squashFiles)
         const { sources, keepEmptied, ignoreImmutable, descMode } = squash
         // Order sources by graph position so multi-source "combine" composes a
         // DETERMINISTIC description — `sources` arrives in checkbox-click order,
         // which would otherwise make the combined message depend on click order.
         const orderedSources = [...sources].sort((a, b) =>
           revisions.findIndex(r => effectiveId(r.commit) === a) - revisions.findIndex(r => effectiveId(r.commit) === b))
-        const result = await tabApi.squash(orderedSources, destination, {
+        const result = withoutMovedDeletions(await tabApi.squash(orderedSources, destination, {
           files,
           expect,
           keepEmptied: keepEmptied || undefined,
@@ -3032,21 +3037,43 @@
           // Default 'destination' = jj's --use-destination-message; omit it so
           // the wire stays minimal and the backend default path is unchanged.
           descriptionMode: descMode !== 'destination' ? descMode : undefined,
-        })
+        }), files ?? [], squashFiles)
+        const op = currentOpId // the squash's own: its response brought it
         // W1: only exit mode after successful API call
         cancelInlineModes()
         const msg = sources.length > 1
           ? `Squashed ${sources.length} revisions into ${destLabel ?? destination.slice(0, 8)}`
           : `Squashed ${sources[0].slice(0, 8)} into ${destLabel ?? destination.slice(0, 8)}`
-        setMessage(mutationMessage(msg, result))
+        const shown = mutationMessage(msg, result)
+        setMessage(shown)
         clearChecks()
         await logSync.refresh()
+        // Not awaited: the squash is done, and a second one may start.
+        if (returnCheck) void warnReturnedFiles(tabApi, returnCheck, op, shown, msg, destination.slice(0, 8))
       } catch (e) {
         // W1: keep squash mode active so user can retry or Escape — unless a
         // source changed: then its file list is stale, and the mode ends.
         showChangedUnderneathError(e)
       }
     })
+  }
+
+  /** Says so when files the squash was to delete are back above it
+   *  (squash-returned.ts). Silent once another operation has run since `op`, the
+   *  squash's: `u` would undo that one, and after an undo of the squash the files
+   *  aren't back. Silent too when one is running, when another message is up, and
+   *  when jj can't be asked: the squash itself went through. */
+  async function warnReturnedFiles(tabApi: typeof api, check: ReturnCheck, op: string | null, shown: Message, msg: string, dest: string) {
+    const now = afterSquash(check, revisions)
+    if (!now) return
+    const { files, absent } = await returnedFiles(tabApi, check, now).catch(() => ({ files: [], absent: false }))
+    if (files.length === 0 || destroyed || mutating || currentOpId !== op || (message && message.text !== shown.text)) return
+    const one = files.length === 1 && !check.cut, them = one ? 'it' : 'them'
+    const more = files.length === 1 ? 'maybe others' : `${check.cut ? 'at least ' : ''}${files.length - 1} more`
+    const names = one ? files[0] : `${files[0]} and ${more}`
+    const why = absent ? `${dest} doesn't have ${them}, so there was nothing to delete there` : `a revision that stayed adds ${them}`
+    setMessage({ kind: 'warning', details: shown.details,
+      text: `${msg}, but ${names} ${one ? 'is' : 'are'} back in the revisions above: ${why}. u undoes the squash` })
   }
 
   // ── Hunk-level review support ────────────────────────────────────────────
@@ -3177,7 +3204,7 @@
     return withMutation(async () => {
       try {
         const kept = fileSel.set.size
-        const files = withRenameSources([...fileSel.set], parseDiffCached(diffContent))
+        const files = withRenameSources([...fileSel.set], changedFiles)
         const revision = split.revision
         // The diff is frozen on the source, so this is its description, which
         // the commit that keeps its change id and the checked files keeps.
@@ -3225,7 +3252,7 @@
       if (!mayLeaveFrozenMode()) return
       return withMutation(async () => {
         try {
-          const result = await api.split(revision, withRenameSources(acceptedPaths, reviewParsedDiff), undefined, splitExpect, sourceDesc)
+          const result = await api.split(revision, withRenameSources(acceptedPaths, changedFiles), undefined, splitExpect, sourceDesc)
           cancelInlineModes()
           setMessage(mutationMessage(`Reviewed ${revision.slice(0, 8)} (${accepted}/${total} hunks)`, result))
           clearChecks()
@@ -4621,6 +4648,7 @@
             fileSelectionMode={squash.active ? 'squash' : (split.active && !split.review) ? 'split' : false}
             selectionFiles={squash.active ? squashFiles : undefined}
             pulledInCount={impliedCommitIds.size}
+            pulledInFailed={nav.pulledInFailed}
             {hunkReview}
             selectedFiles={fileSel.set}
             ontogglefile={fileSel.toggle}
