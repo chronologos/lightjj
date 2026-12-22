@@ -560,8 +560,9 @@ describe('AppShell and an operation that outlives its tab', () => {
       await waitFor(() => theirs() !== undefined)
       await fireEvent.click(theirs()!)
     })
+    const { land } = read // the click's read: /b's panel may read the file too
     await switchToB()
-    read.land({ content: ['<<<<<<<', '+++++++ s1', 'OURS', '------- base', 'BASE', '+++++++ s2', 'THEIRS', '>>>>>>>'].join('\n') })
+    land({ content: ['<<<<<<<', '+++++++ s1', 'OURS', '------- base', 'BASE', '+++++++ s2', 'THEIRS', '>>>>>>>'].join('\n') })
     await waitFor(() => bar() !== null)
     expect(calls.find(c => c.method === 'fileWrite')?.args.slice(0, 2)).toEqual(['x.ts', 'THEIRS'])
     expect(qs('.message-bar.kind-success')?.textContent).toContain('In /a: Resolved x.ts')
