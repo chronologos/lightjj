@@ -136,12 +136,13 @@ func alive(pid int) bool {
 const waitAlias = `["util", "exec", "--", "sh", "-c", "sleep 60 & echo $!; wait"]`
 
 // sshTo returns an SSHRunner for the repo whose ssh runs the command with the
-// login shell, as sshd does, and like a real client leaves it running when it
-// is killed itself.
+// login shell in a process group of its own, as sshd does (set -m, which dash has
+// only at a terminal), and like a real client leaves it running when it is
+// killed itself.
 func sshTo(t *testing.T, repo string) *runner.SSHRunner {
 	t.Helper()
 	bin := t.TempDir()
-	script := "#!/bin/sh\nfor last; do :; done\nsh -c \"$last\" &\nwait $!\n"
+	script := "#!/usr/bin/env bash\nfor last; do :; done\nset -m\nsh -c \"$last\" &\nwait $!\n"
 	require.NoError(t, os.WriteFile(filepath.Join(bin, "ssh"), []byte(script), 0o755))
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	return runner.NewSSHRunner("host", repo)
@@ -279,7 +280,7 @@ func TestIntegration_Alias_CancelUnkillable(t *testing.T) {
 	t.Cleanup(hs.Close)
 	run, child, frames := startWaitingAlias(t, t.Context(), hs.URL)
 	// No system gives out a pid that high.
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "extra"), []byte("99999999 1 S sudo "+jj.AliasRunKey+"="+run+"\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "extra"), []byte("99999999 1 1 S sudo "+jj.AliasRunKey+"="+run+"\n"), 0o644))
 	require.Equal(t, http.StatusOK, apiPost(t, srv, "/api/alias/cancel", map[string]string{"run": run}).Code)
 	assert.False(t, alive(child))
 	var done map[string]any
@@ -318,7 +319,8 @@ func cancelWaiting(t *testing.T, dir string) (done map[string]any) {
 }
 
 // A script that ends with 0 when asked to end was cancelled all the same, also
-// while another program's lock file is there: jj isn't woken up to pass the 0 on.
+// while another program's lock file is there, and whether or not jj lives to pass
+// the 0 on.
 func TestIntegration_Alias_CancelGitLockScript(t *testing.T) {
 	r, _ := aliasRepo(t, map[string]string{"wait": `["util", "exec", "--", "sh", "-c", "trap 'exit 0' TERM; echo $$; while :; do sleep 0.05; done"]`})
 	lock := filepath.Join(r.RepoDir, ".git/index.lock")
@@ -328,10 +330,35 @@ func TestIntegration_Alias_CancelGitLockScript(t *testing.T) {
 	assert.FileExists(t, lock)
 }
 
-// Cancelled while it holds a Git lock, jj is woken up until it has let go of it,
-// wherever Git's directory is. If it doesn't let go, it is asked to end; if the
-// file is there even then, the page is told.
-// The stand-ins wait without a sleep: jj has nothing running under it then.
+// spin has a stand-in for jj wait with nothing running under it, as jj does while
+// it is at work itself: until the test program has gone, at the latest.
+const spin = "while kill -0 $PPID; do :; done"
+
+// holdLock is a stand-in for a jj that holds a Git lock, and says when it is asked to end.
+func holdLock(lock string) string {
+	return "trap ': > asked; exit 1' TERM\n: > '" + lock + "'\necho $$\n" + spin
+}
+
+// letGoLater has the stand-in (holdLock, in dir) let go of its lock while Cancel
+// waits for that. sh would need rm for it, a process under it.
+func letGoLater(t *testing.T, dir, lock string) {
+	t.Helper()
+	asked := filepath.Join(dir, "asked")
+	done := make(chan struct{})
+	time.AfterFunc(time.Second, func() {
+		defer close(done)
+		assert.NoFileExists(t, asked, "asked to end while it held the lock")
+		assert.NoError(t, os.Remove(lock))
+	})
+	t.Cleanup(func() {
+		<-done
+		assert.FileExists(t, asked)
+	})
+}
+
+// Cancelled while it holds a Git lock, jj isn't asked to end until it has let go
+// of it, wherever Git's directory is. If it doesn't let go, it is asked all the
+// same; if the file is there even then, the page is told.
 func TestIntegration_Alias_CancelGitLock(t *testing.T) {
 	r, jjExec := aliasRepo(t, map[string]string{"wait": waitAlias})
 	top := t.TempDir()
@@ -363,10 +390,8 @@ func TestIntegration_Alias_CancelGitLock(t *testing.T) {
 				t.Skip("this jj makes no worktree of a secondary workspace, so it has no index of its own")
 			}
 			require.NoError(t, os.MkdirAll(filepath.Dir(tt.lock), 0o755))
-			fakeJJ(t, "trap \"rm -f '"+tt.lock+"'\" CONT\n: > '"+tt.lock+"'\necho $$\nwhile :; do :; done")
-			done := cancelWaiting(t, tt.dir)
-			assert.NoFileExists(t, tt.lock)
-			assert.Equal(t, "alias_cancelled", done["code"])
+			letGoLater(t, fakeJJ(t, holdLock(tt.lock)), tt.lock)
+			assert.Equal(t, "alias_cancelled", cancelWaiting(t, tt.dir)["code"])
 		})
 	}
 	// It never blocks this workspace, and may be a live command's: not waited for, not named.
@@ -375,7 +400,7 @@ func TestIntegration_Alias_CancelGitLock(t *testing.T) {
 		require.NoError(t, os.MkdirAll(filepath.Dir(lock), 0o755))
 		require.NoError(t, os.WriteFile(lock, nil, 0o644))
 		defer os.Remove(lock)
-		fakeJJ(t, "echo $$\nwhile :; do :; done")
+		fakeJJ(t, "echo $$\n"+spin)
 		assert.Equal(t, "alias_cancelled", cancelWaiting(t, main)["code"])
 		assert.FileExists(t, lock)
 	})
@@ -388,7 +413,7 @@ func TestIntegration_Alias_CancelGitLock(t *testing.T) {
 			if tt.code == "alias_cancelled" {
 				tt.trap = "rm '" + lock + "'; " + tt.trap
 			}
-			fakeJJ(t, "trap \""+tt.trap+"\" TERM\n: > '"+lock+"'\necho $$\nwhile :; do :; done")
+			fakeJJ(t, "trap \""+tt.trap+"\" TERM\n: > '"+lock+"'\necho $$\n"+spin)
 			done := cancelWaiting(t, main)
 			assert.Equal(t, tt.code, done["code"])
 			if tt.code == "alias_cancelled" {
@@ -401,23 +426,39 @@ func TestIntegration_Alias_CancelGitLock(t *testing.T) {
 	}
 }
 
-// The login shell that waits for jj over ssh isn't woken up with it: fish would
-// end with 0 then, and the run be reported as a success.
+// The login shell that waits for jj over ssh holds the run's id too: it doesn't
+// make jj a program that something runs under.
 func TestIntegration_Alias_CancelGitLockShell(t *testing.T) {
 	r, _ := aliasRepo(t, map[string]string{"wait": waitAlias})
 	lock := filepath.Join(r.RepoDir, ".git/index.lock")
-	fakeJJ(t, "trap 'exit 0' CONT\nsh -c 'trap \"rm -f \\\"$0\\\"\" CONT; : > \"$0\"; echo $$; while :; do :; done' '"+lock+"' \"$@\" &\nwait")
+	dir := fakeJJ(t, "sh ./held \"$@\" &\nwait")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "held"), []byte(holdLock(lock)), 0o644))
+	letGoLater(t, dir, lock)
 	assert.Equal(t, "alias_cancelled", cancelWaiting(t, r.RepoDir)["code"])
-	assert.NoFileExists(t, lock)
 }
 
-// Without a lock jj isn't woken up to end: it could still start the alias's
-// command before it does.
-func TestIntegration_Alias_CancelKillsFrozenJJ(t *testing.T) {
+// A jj that is done once it has let go of its lock wasn't cancelled: it finished.
+func TestIntegration_Alias_CancelFinished(t *testing.T) {
 	r, _ := aliasRepo(t, map[string]string{"wait": waitAlias})
-	dir := fakeJJ(t, "trap ': > woken; exit 1' TERM\necho $$\nwhile :; do sleep 0.05; done")
-	assert.Equal(t, "alias_cancelled", cancelWaiting(t, r.RepoDir)["code"])
-	assert.NoFileExists(t, filepath.Join(dir, "woken"))
+	lock := filepath.Join(r.RepoDir, ".git/index.lock")
+	fakeJJ(t, ": > '"+lock+"'\necho $$\nwhile [ -e '"+lock+"' ]; do :; done")
+	time.AfterFunc(time.Second, func() { assert.NoError(t, os.Remove(lock)) })
+	done := cancelWaiting(t, r.RepoDir)
+	assert.NotContains(t, done, "error")
+	assert.NotContains(t, done, "code")
+}
+
+// Neither a process whose parent has gone nor one in another process group is missed.
+func TestIntegration_Alias_CancelStrays(t *testing.T) {
+	for _, tt := range []struct{ name, script string }{
+		{"parent gone", "sh -c 'sleep 60 & echo $!'; sleep 60"},
+		{"another group", "bash -c 'set -m; sleep 60 & echo $!; wait'"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r, _ := aliasRepo(t, map[string]string{"wait": `["util", "exec", "--", "sh", "-c", "` + tt.script + `"]`})
+			assert.Equal(t, "alias_cancelled", cancelWaiting(t, r.RepoDir)["code"])
+		})
+	}
 }
 
 // A ps that fails doesn't read as "nothing left".
@@ -426,8 +467,8 @@ func TestIntegration_Alias_CancelBlind(t *testing.T) {
 	dir := shimPs(t, "")
 	ps, err := os.ReadFile(filepath.Join(dir, "ps"))
 	require.NoError(t, err)
-	// It works while the script freezes the run, which takes three looks.
-	count := "#!/bin/sh\necho >> '" + dir + "/n'\n[ $(wc -l < '" + dir + "/n') -le 3 ] || exit 1\n"
+	// It works once: the script finds the run, and never learns that it ended.
+	count := "#!/bin/sh\necho >> '" + dir + "/n'\n[ $(wc -l < '" + dir + "/n') -le 1 ] || exit 1\n"
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "ps"), []byte(count+strings.TrimPrefix(string(ps), "#!/bin/sh\n")), 0o755))
 	assert.Equal(t, "alias_not_stopped", cancelWaiting(t, r.RepoDir)["code"])
 }

@@ -221,7 +221,7 @@ func (s *Server) handleOpenFile(w http.ResponseWriter, r *http.Request) {
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = s.RepoDir // empty in --remote mode → inherit cwd; editor doesn't care
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
-	detachProcess(cmd)
+	runner.OwnSession(cmd)
 	if err := cmd.Start(); err != nil {
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
