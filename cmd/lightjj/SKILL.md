@@ -247,9 +247,9 @@ but won't auto-match — its repo dir is a remote path. Use `--addr`.
   `::1`, or `localhost`. SSH tunnels: forward to a local port, then `--addr 127.0.0.1:N`.
 - **`multiple lightjj sessions match`** — two instances on the same repo.
   `lightjj sessions`, then pick one with `--addr`.
-- **HTTP 200 but the body is HTML** — the path fell through to the SPA:
-  with `--addr` or raw `curl` nothing is auto-prefixed, so an unprefixed
-  `/api/...` needs an explicit `/tab/0/api/...`; otherwise check for a typo.
+- **HTTP 404 `404 page not found`** — no such route. With `--addr` or raw
+  `curl` nothing is auto-prefixed, so an unprefixed `/api/...` needs an
+  explicit `/tab/0/api/...`; otherwise check for a typo.
 - **HTTP 400 `Content-Type must be application/json`** — only happens with
   `curl`; `lightjj api` sets it automatically when a body is present.
 - **HTTP 400 `changeId required`** — `/api/annotations` uses camelCase query

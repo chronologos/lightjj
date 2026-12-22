@@ -70,8 +70,8 @@ lightjj api GET '/tab/0/api/file-show?revision=@&path=docs/DESIGN.md'
 The only root-mounted routes are `GET|POST /tabs`, `DELETE /tabs/{id}`,
 `GET|POST /api/config` (and `/api/config/raw`), and
 `GET|POST /api/state/recent-actions`. Over raw HTTP (curl), an
-unprefixed `/api/...` path falls through to the SPA catch-all and returns
-**HTML, not a 404** — if you get HTML back, you forgot the `/tab/{N}/` prefix.
+unprefixed `/api/...` path returns a plain-text **404** (`404 page not
+found`) — if you get that, check that you didn't forget the `/tab/{N}/` prefix.
 (`lightjj api` adds the prefix for you.)
 
 lightjj only accepts requests with `Host: localhost` (DNS-rebinding
