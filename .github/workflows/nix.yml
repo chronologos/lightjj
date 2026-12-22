@@ -5,6 +5,7 @@ on:
   push:
     branches: [main]
   workflow_dispatch: # also dispatched by update-nix-hashes.yml after its commit
+  workflow_call: # macos-on-main.yml, when GitHub had no Mac for main's run
 
 permissions:
   contents: read

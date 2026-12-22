@@ -1,0 +1,53 @@
+name: macOS on main
+
+# Tests main's newest commit on macOS when GitHub had no Mac for it. GitHub is
+# short of macOS machines at times: it tries for 15 minutes to find one for a
+# job, then cancels the job before its first step, which turns the run red
+# with nothing tested (109 of 1,021 macOS jobs from 19 to 22 Dec 2026). The
+# next merge usually brings a new try; without one, main stays untested on
+# lightjj's main platform.
+#
+# So every few hours this looks for macOS jobs of main's newest commit that
+# never started, and runs their workflow again, whole. Jobs that passed in an
+# earlier try count, so the two jj versions needn't both get a Mac in the same
+# try.
+#
+# Green: every macOS job has passed on that commit, in this run or an earlier
+# one (or an earlier one still has it in progress; the log lists them all).
+# Red: one failed, or GitHub had no Mac again. The first run keeps its red
+# mark either way.
+
+on:
+  schedule:
+    - cron: '37 1-23/4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # list runs and their jobs
+    outputs:
+      test: ${{ steps.macos.outputs.test }}
+      nix: ${{ steps.macos.outputs.nix }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: macos
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/macos-on-main.sh "$GITHUB_REPOSITORY" "$GITHUB_SHA"
+
+  test:
+    needs: check
+    if: needs.check.outputs.test == 'true'
+    uses: ./.github/workflows/test.yml
+
+  nix:
+    needs: check
+    if: needs.check.outputs.nix == 'true'
+    uses: ./.github/workflows/nix.yml
