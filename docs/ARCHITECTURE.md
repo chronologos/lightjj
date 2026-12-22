@@ -94,7 +94,7 @@ flowchart TD
 | POST | `/api/restore` | Reset listed files to parent content |
 | POST | `/api/restore-from` | Restore content from one revision into another (its whole tree). Optional `own_changes` (the evolog's restore): `from`'s own changes on `to`'s current parents, keeping what they brought → 409 `parents_changed` where that needs a merge (a path both the parents and either version changed, or another number of parents) |
 | POST | `/api/rebase` | Rebase (`-r`/`-s`/`-b` × `-d`/`--insert-after`/`--insert-before`); `destination` (single) or `destinations[]` (megamerge edit-parents — repeated `-d` per parent); a source or destination naming a hidden commit is 409 `hidden_revision` |
-| POST | `/api/squash` | Squash selected files into a target revision; `description_mode` (destination/source/combine) picks which description survives; a source or destination naming a hidden commit is 409 `hidden_revision` |
+| POST | `/api/squash` | Squash selected files into a target revision; `description_mode` (destination/source/combine) picks which description survives; a source or destination naming a hidden commit is 409 `hidden_revision`; some files of several revisions, where jj would leave what is above on the old copies, is 409 `squash_splits_history` (`checkSquashSplit`) unless `keep_emptied` |
 | POST | `/api/split` | Split revision by file selection; `description` goes to the commit that keeps the listed files (and the change id) |
 | POST | `/api/split-hunks` | Hunk-level split via `jj split --tool` re-entry (local-only) |
 | POST | `/api/undo` | Undo the last operation; 409 when it is another workspace's or a working-copy snapshot (undo.go) |

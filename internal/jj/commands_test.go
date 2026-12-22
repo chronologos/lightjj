@@ -158,6 +158,19 @@ func TestSquash_Message(t *testing.T) {
 	assert.Equal(t, []string{"squash", "--from", "abc", "--into", "def", "--message=- fix typo\n- second"}, got)
 }
 
+// Each revision and file is written once, so that this look is about as long as
+// the squash it is for; TestIntegrationSquash_PartOfRevisionAndChild runs it.
+func TestSquashLeavesOldCopies(t *testing.T) {
+	got := SquashLeavesOldCopies(FromIDs([]string{"abc", "x|y"}), "def", []string{"a.go", `b"c`}, false)
+	assert.Equal(t, []string{"log", "-r", "lightjj_stranding & ::(lightjj_stranding:: ~ lightjj_moved)",
+		"--no-graph", "--color", "never", "-T", identityTemplate,
+		"--config", `fileset-aliases.lightjj_files=(root-file:"a.go"|root-file:"b\"c")`,
+		"--config", "revset-aliases.lightjj_into=(def)",
+		"--config", "revset-aliases.lightjj_from=(((abc)|(x|y)) ~ lightjj_into)"}, got[:14])
+	assert.Equal(t, "--ignore-working-copy", got[len(got)-1])
+	assert.Equal(t, got[:len(got)-1], SquashLeavesOldCopies(FromIDs([]string{"abc", "x|y"}), "def", []string{"a.go", `b"c`}, true))
+}
+
 func TestBookmarkSet(t *testing.T) {
 	got := BookmarkSet("abc", "main")
 	assert.Equal(t, []string{"bookmark", "set", "-r", "abc", `"main"`, "--allow-backwards"}, got)

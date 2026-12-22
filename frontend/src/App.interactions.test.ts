@@ -1557,6 +1557,34 @@ describe('App write targets', () => {
     expect(qs('.statusbar.squash-active')?.textContent).toContain('1/2')
   })
 
+  // Some files of a revision and its child, where jj would leave what is above
+  // on the old copies (checkSquashSplit, expect.go): the refusal says to press e
+  // and squash again, so the mode, its files and that key have to be there.
+  it('a squash refused as squash_splits_history goes through with e and Enter', async () => {
+    const f = defaultFixtures()
+    setFixtures({ files: { ...f.files, kmid: [mkFileChange({ path: 'a.ts' }), mkFileChange({ path: 'b.ts' })] } })
+    setMutationError('squash', new ApiError('Nothing was squashed: this would empty llllllll but only part of a revision below it', 409, 'squash_splits_history'))
+    await mountApp()
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await sleep(120)
+    await press('S')
+    await waitFor(() => qs('.statusbar.squash-active') !== null)
+    await fireEvent.click(document.querySelectorAll('.file-select-row')[0])
+    await waitFor(() => qs('.statusbar')?.textContent?.includes('1/2') === true)
+    await press('Enter')
+    await waitFor(() => qs('.message-text')?.textContent?.includes('Nothing was squashed') === true)
+    expect(qs('.statusbar.squash-active')?.textContent).toContain('1/2')
+    setMutationError('squash', null)
+    await press('e')
+    await press('Enter')
+    await waitFor(() => calls.filter(c => c.method === 'squash').length === 2)
+    const [refused, again] = calls.filter(c => c.method === 'squash').map(c => c.args)
+    expect(refused[2]).toMatchObject({ files: ['b.ts'], keepEmptied: undefined })
+    expect(again).toEqual([refused[0], refused[1], { ...(refused[2] as object), keepEmptied: true }])
+    await waitFor(() => qs('.statusbar.squash-active') === null)
+  })
+
   // jj split --message sets the first commit's description: the one that keeps
   // the change id and the checked files. Sent empty, the revision that stayed
   // lost its description (only the split-off child had it).

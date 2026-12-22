@@ -3502,6 +3502,8 @@ func TestHandleSquash_WithFiles(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
 	expectVisible(runner, "abc", "def")
 	revs := jj.NewSelectedRevisions(&jj.Commit{ChangeId: "abc"})
+	// "abc" isn't an id as lightjj sends them, so it may name several sources.
+	runner.Expect(jj.SquashLeavesOldCopies(revs, "def", []string{"a.go", "b.go"}, true)).SetOutput(nil)
 	runner.Expect(jj.Squash(revs, "def", []string{"a.go", "b.go"}, false, false, "")).SetOutput([]byte(""))
 	defer runner.Verify()
 
@@ -3512,6 +3514,76 @@ func TestHandleSquash_WithFiles(t *testing.T) {
 	srv.Mux.ServeHTTP(w, req)
 
 	assert.Equal(t, http.StatusOK, w.Code)
+}
+
+// checkSquashSplit's look at a squash of some files (jj.SquashLeavesOldCopies);
+// TestIntegrationSquash_PartOfRevisionAndChild says when it refuses, on real jj.
+func TestHandleSquash_SplitsHistory(t *testing.T) {
+	const a, b, dest = "kkkkkkkkkkkk", "llllllllllll", "mmmmmmmmmmmm" // change ids: no look for hidden ones
+	files := []string{"a.go"}
+	look := func(revs ...string) []string { return jj.SquashLeavesOldCopies(jj.FromIDs(revs), dest, files, true) }
+	squash := func(files []string, keep bool, revs ...string) []string {
+		return jj.Squash(jj.FromIDs(revs), dest, files, keep, false, "")
+	}
+	row := func(changeId string) string {
+		return `{"commit_id":"0123456789ab","change_id":"` + changeId + `","hidden":false}` + "\n"
+	}
+	post := func(t *testing.T, runner *testutil.MockRunner, req squashRequest) *httptest.ResponseRecorder {
+		t.Helper()
+		defer runner.Verify()
+		req.Destination = dest
+		body, _ := json.Marshal(req)
+		w := httptest.NewRecorder()
+		newTestServer(runner).Mux.ServeHTTP(w, jsonPost("/api/squash", body))
+		return w
+	}
+
+	t.Run("refused, naming what it would empty", func(t *testing.T) {
+		for _, tt := range []struct{ rows, want string }{
+			{row(b), "would empty llllllll but only part of a revision below it,"},
+			{row(b) + row(a), "would empty llllllll, kkkkkkkk but only part of a revision below them,"},
+			{row(b) + row(a) + row(b) + row(a) + row(a), "would empty llllllll, kkkkkkkk, llllllll and 2 more but only"},
+		} {
+			runner := testutil.NewMockRunner(t)
+			runner.Expect(look(a, b)).SetOutput([]byte(tt.rows))
+			w := post(t, runner, squashRequest{Revisions: []string{a, b}, Files: files})
+			assert.Equal(t, http.StatusConflict, w.Code)
+			var got map[string]string
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+			assert.Equal(t, codeSquashSplits, got["code"])
+			assert.Contains(t, got["error"], tt.want)
+		}
+	})
+	t.Run("a look that fails is no yes", func(t *testing.T) {
+		runner := testutil.NewMockRunner(t)
+		runner.Expect(look(a, b)).SetError(errors.New("argument list too long"))
+		w := post(t, runner, squashRequest{Revisions: []string{a, b}, Files: files})
+		assert.Equal(t, http.StatusInternalServerError, w.Code)
+		assert.Contains(t, w.Body.String(), "argument list too long")
+	})
+	t.Run("a revision that isn't one: the command's refusal", func(t *testing.T) {
+		gone := errors.New("exit code 1: Error: The revset has fewer than the expected 1 revisions")
+		runner := testutil.NewMockRunner(t)
+		runner.Expect(look(a, b)).SetError(gone)
+		runner.Expect(squash(files, false, a, b)).SetError(gone)
+		w := post(t, runner, squashRequest{Revisions: []string{a, b}, Files: files})
+		assert.Equal(t, http.StatusConflict, w.Code)
+		assert.Contains(t, w.Body.String(), codeNotOneRevision)
+	})
+	t.Run("no look for a squash that can't split", func(t *testing.T) {
+		for _, tt := range []struct {
+			req  squashRequest
+			args []string
+		}{
+			{squashRequest{Revisions: []string{a}, Files: files}, squash(files, false, a)},
+			{squashRequest{Revisions: []string{a, b}}, squash(nil, false, a, b)},
+			{squashRequest{Revisions: []string{a, b}, Files: files, KeepEmptied: true}, squash(files, true, a, b)},
+		} {
+			runner := testutil.NewMockRunner(t)
+			runner.Expect(tt.args).SetOutput(nil)
+			assert.Equal(t, http.StatusOK, post(t, runner, tt.req).Code)
+		}
+	})
 }
 
 func TestHandleSquash_Flags(t *testing.T) {

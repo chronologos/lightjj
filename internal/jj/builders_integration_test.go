@@ -63,6 +63,7 @@ func TestBuilders_AcceptedByInstalledJJ(t *testing.T) {
 		"BookmarkTrack":          {BookmarkTrack("b", "origin")},
 		"BookmarkUntrack":        {BookmarkUntrack("b", "origin")},
 		"Squash":                 {Squash(one, "@-", []string{file}, true, true, "m"), Squash(one, "@-", nil, false, false, ""), Squash(one, "@-", nil, false, false, "- m"), Squash(ids, chg, nil, false, false, "m")},
+		"SquashLeavesOldCopies":  {SquashLeavesOldCopies(ids, "@-", []string{file, `we"ird|)`}, true), SquashLeavesOldCopies(one, chg, []string{file}, false)},
 		"DiffRange":              {DiffRange("@-", "@", []string{file}), DiffRange(cmt, chg, nil)},
 		"BookmarkList":           {BookmarkList("@")},
 		"BookmarkListAll":        {BookmarkListAll()},

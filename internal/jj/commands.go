@@ -444,6 +444,65 @@ func Squash(from SelectedRevisions, destination string, files []string, keepEmpt
 	return args
 }
 
+// SquashLeavesOldCopies lists, as identity rows (ParseIdentities reads them),
+// the sources a squash of files would empty in the shape jj gets wrong (jj 0.40
+// through 0.48, the newest; https://github.com/jj-vcs/jj/issues/9785). None:
+// the squash is safe. --keep-emptied avoids it, as does one source at a time.
+//
+// jj rewrites every source that keeps something, abandons every one it empties,
+// then rebases what is above, parents first. To order that it follows a rewrite
+// one step only: a revision on an emptied source (gone, replaced by its parent)
+// isn't seen to depend on the new copy of that parent. It lands there before
+// the copy itself is rebased, and so stays on the old destination: the kept
+// source and the destination end up divergent, and in a straight line the
+// files that moved vanish from everything above, @ included. It takes
+//
+//   - a source that keeps part of itself (kept) and will itself be rebased: the
+//     destination or another source it changes is among its ancestors. A
+//     destination above a source is written after everything else has been
+//     rebased, so it doesn't count (moved);
+//   - on it, an emptied source, or several in a row (stranding). A source that
+//     changes nothing counts as emptied, whatever the files: jj abandons it;
+//   - above those, a revision that isn't a source.
+//
+// Without files every source is emptied and none is kept, so a whole squash is
+// never affected. One case is listed though jj happens to get it right: when
+// what is above can also be reached another way (a merge with the kept source
+// itself, an older branch off it), jj may visit the copy in time. That depends
+// on the order the commits were made in, which no revset tells.
+//
+// files() compares with the parents as squash does, and tells a rename as its
+// two paths, as squash's file arguments do. The parts are --config aliases, so
+// that each revision and file is written once: this command is about as long as
+// the squash itself. An alias's value isn't TOML (it begins with a parenthesis),
+// so jj takes it as the string it is. snapshot false adds
+// --ignore-working-copy, for a caller that has just taken one.
+func SquashLeavesOldCopies(from SelectedRevisions, destination string, files []string, snapshot bool) CommandArgs {
+	sources := make([]string, len(from.Revisions))
+	for i, rev := range from.Revisions {
+		sources[i] = "(" + PinRevision(rev.GetChangeId()) + ")"
+	}
+	args := []string{"log", "-r", "lightjj_stranding & ::(lightjj_stranding:: ~ lightjj_moved)",
+		"--no-graph", "--color", "never", "-T", identityTemplate,
+		"--config", "fileset-aliases.lightjj_files=(" + strings.Join(escapeFiles(files), "|") + ")"}
+	for _, alias := range [][2]string{
+		{"into", PinRevision(destination)},
+		{"from", "(" + strings.Join(sources, "|") + ") ~ lightjj_into"},
+		{"more", "lightjj_from & files(~lightjj_files)"}, // changes files that stay
+		{"emptied", "lightjj_from ~ lightjj_more"},
+		{"kept", "lightjj_more & files(lightjj_files)"},
+		{"moved", "lightjj_emptied | lightjj_kept | (lightjj_into ~ lightjj_from::)"},
+		{"rebased", "lightjj_kept & (lightjj_moved+)::"},
+		{"stranding", "reachable(lightjj_rebased+ & lightjj_emptied, lightjj_emptied) & lightjj_rebased::"},
+	} {
+		args = append(args, "--config", "revset-aliases.lightjj_"+alias[0]+"=("+alias[1]+")")
+	}
+	if !snapshot {
+		args = append(args, "--ignore-working-copy")
+	}
+	return args
+}
+
 // DiffRange builds args for `jj diff --from X --to Y` to compare two specific commits.
 func DiffRange(from, to string, files []string) CommandArgs {
 	args := []string{"diff", "--from", PinRevision(from), "--to", PinRevision(to), "--tool", ":git", "--color", "never", "--ignore-working-copy", "--config", pinGitDiffPrefix}

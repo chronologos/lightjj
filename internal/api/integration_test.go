@@ -1983,6 +1983,130 @@ func TestIntegrationSquash_MergeWithOneParent(t *testing.T) {
 	}
 }
 
+// Squashing some files of several revisions, where jj can leave everything above
+// on the old copies: refused before anything changes, exactly in that shape
+// (jj.SquashLeavesOldCopies), and the way the refusal names works. Every other
+// squash goes, with nothing divergent and the working copy's files as they were.
+func TestIntegrationSquash_PartOfRevisionAndChild(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	// base ─ a ─ b ─ m ─ empty ─ n ─ merge ─ last (@), and side: base ─ side ─ merge.
+	for i, rev := range []struct{ name, parents, files string }{
+		{"base", "", "base1"}, {"side", "base", "side1"}, {"a", "base", "a1 a2"}, {"b", "a", "b1 b2"},
+		{"m", "b", "m1 m2"}, {"empty", "m", ""}, {"n", "empty", "n1 n2"}, {"merge", "n side", "merge1 merge2"}, {"last", "merge", "last1"},
+	} {
+		if i > 0 {
+			jjExec(append([]string{"new"}, strings.Fields(rev.parents)...)...)
+		}
+		jjExec("describe", "-m", rev.name)
+		for _, f := range strings.Fields(rev.files) {
+			writeFile(t, r.RepoDir, f, f)
+		}
+		jjExec("bookmark", "create", rev.name, "-r", "@")
+	}
+	jjExec("status") // snapshots
+
+	for _, tt := range []struct {
+		name, from, into, files string
+		emptied                 string // what the refusal names; "" = the squash goes
+	}{
+		{"a revision and its child into the parent", "b m", "a", "b2 m1 m2", "m"},
+		{"into an ancestor further down", "b m", "base", "b2 m1 m2", "m"},
+		{"several emptied in a row", "b m empty n", "a", "b2 m1 m2 n1 n2", "n empty m"},
+		{"a child that was empty already", "m empty", "b", "m1", "empty"},
+		{"a merge and one of its parents", "n merge", "empty", "n1 merge1 merge2", "merge"},
+		{"into another branch, over another source", "a b m", "side", "a1 b1 m1 m2", "m"},
+		{"into a descendant, over another source", "a b m", "n", "a1 b1 m1 m2", "m"},
+
+		{"into another branch", "b m", "side", "b2 m1 m2", ""},
+		{"into a descendant", "b m", "n", "b2 m1 m2", ""},
+		{"the parent changes nothing", "b m", "a", "m1 m2", ""},
+		{"the parent is emptied, the child isn't", "b m", "a", "b1 b2 m1", ""},
+		{"none emptied", "b m", "a", "b1 m1", ""},
+		{"an unchecked revision between", "b empty", "a", "b1", ""},
+		{"nothing above", "merge last", "n", "merge1 last1", ""},
+		{"whole revisions", "b m", "a", "", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			require.NoError(t, os.CopyFS(dir, os.DirFS(r.RepoDir)))
+			run := runner.NewLocalRunner(dir)
+			srv := NewServer(run, "")
+			log := func() map[string]jj.Commit { // by description
+				got := map[string]jj.Commit{}
+				for _, row := range getLogRows(t, srv, "revset="+url.QueryEscape("all()")) {
+					assert.False(t, row.Commit.Divergent, "%s is divergent", row.Description)
+					got[row.Description] = row.Commit
+				}
+				return got
+			}
+			before := log()
+			ids := func(names string) (ids []string) {
+				for _, name := range strings.Fields(names) {
+					ids = append(ids, before[name].ChangeId)
+				}
+				return ids
+			}
+			sameFiles := func() {
+				t.Helper()
+				out, err := run.Run(t.Context(), []string{"diff", "--summary", "--from", before["last"].CommitId, "--to", "@"})
+				require.NoError(t, err)
+				assert.Empty(t, string(out), "the working copy's files changed")
+			}
+			req := squashRequest{Revisions: ids(tt.from), Destination: before[tt.into].ChangeId, Files: strings.Fields(tt.files)}
+
+			w := apiPost(t, srv, "/api/squash", req)
+			if tt.emptied == "" {
+				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+				assert.NotEqual(t, before[tt.into].CommitId, log()[tt.into].CommitId)
+				sameFiles()
+				return
+			}
+			require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+			assert.Contains(t, w.Body.String(), codeSquashSplits)
+			short := ids(tt.emptied)
+			for i := range short {
+				short[i] = short[i][:8]
+			}
+			assert.Contains(t, w.Body.String(), "would empty "+strings.Join(short, ", ")+" but")
+			assert.Equal(t, before, log(), "a refusal changes nothing")
+
+			// What the refusal says to do, and undo of each step.
+			req.KeepEmptied = true
+			w = apiPost(t, srv, "/api/squash", req)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			kept := log()
+			sameFiles()
+			w = apiPost(t, srv, "/api/abandon", abandonRequest{Revisions: ids(tt.emptied)})
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			assert.Len(t, log(), len(before)-len(short))
+			sameFiles()
+			for _, want := range []map[string]jj.Commit{kept, before} {
+				w = apiPost(t, srv, "/api/undo", nil)
+				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+				assert.Equal(t, want, log())
+			}
+
+			// The shape is refused because jj gets it wrong. Not a failure once a
+			// jj doesn't: then checkSquashSplit can go when MinVersion reaches it.
+			// In a copy of its own: jj refuses to write a commit it wrote within
+			// the same second and undid.
+			dir = t.TempDir()
+			require.NoError(t, os.CopyFS(dir, os.DirFS(r.RepoDir)))
+			raw := runner.NewLocalRunner(dir)
+			_, err := raw.Run(t.Context(), jj.Squash(jj.FromIDs(req.Revisions), req.Destination, req.Files, false, false, ""))
+			require.NoError(t, err)
+			out, err := raw.Run(t.Context(), []string{"log", "--no-graph", "-r", "divergent()", "-T", `"x"`})
+			require.NoError(t, err)
+			if len(out) == 0 {
+				t.Log("this jj squashes it correctly: checkSquashSplit isn't needed for it")
+			}
+		})
+	}
+}
+
 // A description that opens with a "- " bullet must survive every path that
 // hands it to jj as an option value; as a separate argument jj's parser reads
 // it as an option and refuses the whole command.
