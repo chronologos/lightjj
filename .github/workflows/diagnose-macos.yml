@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [two, three, four]
+        part: [two, three, four, five]
     env:
       GH_TOKEN: ${{ github.token }}
       SHELL_TESTS: '^TestSSHRunner_(LoginShells|RemoteSh|LegacyLocales|WriteFile_.*)$'
@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/checkout@v7
         with:
-          ref: ${{ matrix.part == 'two' && '37c456a1962dd5a237566d5e380f6ed017759181' || 'e02247066d69fb1a90ee5103cd78b12ad477b2ad' }}
+          ref: ${{ matrix.part == 'two' && '37c456a1962dd5a237566d5e380f6ed017759181' || '2168b65ac80560c4b3915852f2d44b512670a235' }}
           path: src
       - uses: actions/setup-go@v7
         with: { go-version-file: src/go.mod, cache-dependency-path: src/go.sum }
