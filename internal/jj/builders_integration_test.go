@@ -90,6 +90,7 @@ func TestBuilders_AcceptedByInstalledJJ(t *testing.T) {
 		"ResolveApply":           {ResolveApply("@", os.DevNull, os.DevNull, file), ResolveApply(chg, os.DevNull, os.DevNull, file)},
 		"Resolve":                {Resolve("@", file, ":ours"), Resolve(cmt, file, ":ours")},
 		"FileLog":                {FileLog(file, 5, false), FileLog(file, 5, true)},
+		"FileLogAt":              {FileLogAt(file, "@"), FileLogAt(file, cmt)},
 		"IndexChangedPaths":      {IndexChangedPaths()},
 		"ConflictList":           {ConflictList("")},
 		"WorkspaceAdd":           {WorkspaceAdd("ws", "ws", "@"), WorkspaceAdd("ws2", "ws2", ""), WorkspaceAdd("ws3", "-ws3", ""), WorkspaceAdd("ws4", "ws4", chg)},

@@ -1306,6 +1306,18 @@ func TestHandleFileHistory_Full(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code)
 }
 
+func TestHandleFileHistory_At(t *testing.T) {
+	runner := testutil.NewMockRunner(t)
+	runner.Expect(jj.FileLogAt("src/main.go", "0123456789ab")).SetOutput([]byte(""))
+	defer runner.Verify()
+
+	srv := newTestServer(runner)
+	req := httptest.NewRequest("GET", "/api/file-history?at=0123456789ab&path="+url.QueryEscape("src/main.go"), nil)
+	w := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusOK, w.Code)
+}
+
 func TestHandleFileHistory_RequiresPath(t *testing.T) {
 	srv := newTestServer(testutil.NewMockRunner(t))
 	req := httptest.NewRequest("GET", "/api/file-history", nil)

@@ -118,6 +118,7 @@ func TestBuilders_PinRevisionIds(t *testing.T) {
 		"WorkspaceAdd":           {WorkspaceAdd("dir", "ws", cmt), []string{pm}},
 		"FilesTemplate":          {FilesTemplate(cmt), []string{pm}},
 		"RevisionMeta":           {RevisionMeta(cmt), []string{pm}},
+		"FileLogAt":              {FileLogAt("f", cmt), []string{pm}},
 		"FileList":               {FileList(cmt), []string{pm}},
 		"ResolveCommitId":        {ResolveCommitId(chg), []string{pc}},
 		"SnapshotIdentity":       {SnapshotIdentity(cmt), []string{pm}},

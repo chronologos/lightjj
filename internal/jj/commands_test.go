@@ -934,6 +934,13 @@ func TestLogGraph_IgnoresUserGraphConfig(t *testing.T) {
 	}
 }
 
+func TestFileLogAt(t *testing.T) {
+	args := FileLogAt(`a"b.go`, "@-|x")
+	i := slices.Index(args, "-r")
+	require.GreaterOrEqual(t, i, 0)
+	assert.Equal(t, `heads(::(@-|x) & files(root-file:"a\"b.go"))`, args[i+1])
+}
+
 func TestFileLog_EscapesQuotes(t *testing.T) {
 	// Paths with " must be escaped to not break the revset string literal.
 	args := FileLog(`weird"name.go`, 10, false)

@@ -155,7 +155,7 @@ export function resetMockApi(): void {
   calls.length = 0
   _seq = 0
   _navCb = null
-  _staleCb = null
+  _staleCbs.clear()
   _logHandler = null
   _evologHandler = null
 }
@@ -223,7 +223,7 @@ export const mockApi = new Proxy({} as Record<string, (...args: unknown[]) => Pr
         case 'staleImmutable': return Promise.resolve([])
         case 'evolog': return _evologHandler ? _evologHandler(a0!) : Promise.resolve([])
         case 'oplog': return Promise.resolve([])
-        case 'fileHistory': return Promise.resolve([])
+        case 'fileHistory': case 'fileHistoryAt': return Promise.resolve([])
         default: return Promise.resolve(okMutation)
       }
       }
@@ -242,11 +242,11 @@ export function triggerNavigate(p: NavigatePayload): void {
   _navCb?.(p)
 }
 
-let _staleCb: ((opId: string) => void) | null = null
-/** Fire the op-id staleness handler App registered via `onStale(cb)` —
- *  simulates an external operation observed via SSE/header. */
+const _staleCbs = new Set<(opId: string) => void>()
+/** Fire the op-id staleness handlers registered via `onStale(cb)` (App's, and an
+ *  open file history's) — simulates an external operation observed via SSE/header. */
 export function triggerStale(opId: string): void {
-  _staleCb?.(opId)
+  for (const cb of _staleCbs) cb(opId)
 }
 
 /** Override map for `vi.mock('./lib/api')` — spread on top of importActual.
@@ -255,7 +255,7 @@ export function triggerStale(opId: string): void {
 export const netStubs = {
   api: mockApi,
   wireAutoRefresh: () => () => {},
-  onStale: (cb: (opId: string) => void) => { _staleCb = cb; return () => { _staleCb = null } },
+  onStale: (cb: (opId: string) => void) => { _staleCbs.add(cb); return () => { _staleCbs.delete(cb) } },
   onStaleWC: noopSub,
   onTabsChanged: noopSub,
   onPollFail: noopSub,
