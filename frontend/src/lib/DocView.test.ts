@@ -86,3 +86,38 @@ describe('DocView Edit toggle', () => {
     expect(editableAttr()).toBe('true')
   })
 })
+
+// Shift+Enter breaks the line within the paragraph, as in other rich editors.
+// It did nothing: no binding, and the browser's own line break never reached
+// the document. The break carries the marks at the cursor, which is how the
+// serializer keeps the next line in the same bold (pm-schema.test.ts).
+describe('DocView Shift+Enter', () => {
+  afterEach(() => cleanup())
+
+  function press(doc: ReturnType<typeof docSchema.node>) {
+    const onTransaction = vi.fn()
+    const session = { doc, comments: [], onTransaction } as unknown as DocSession
+    render(DocView, { props: { session, editable: true } })
+    const pm = document.querySelector('.ProseMirror') as HTMLElement
+    const ev = new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true, cancelable: true })
+    pm.dispatchEvent(ev)
+    expect(ev.defaultPrevented).toBe(true)
+    expect(onTransaction).toHaveBeenCalledOnce()
+    return onTransaction.mock.calls[0][1] as ReturnType<typeof docSchema.node>
+  }
+
+  it('inserts a hard break with the marks at the cursor', () => {
+    const bold = [docSchema.mark('strong')]
+    const after = press(docSchema.node('doc', null, [docSchema.node('paragraph', null, [docSchema.text('ab', bold)])]))
+    const p = after.firstChild!
+    expect(p.childCount).toBe(2)
+    expect(p.firstChild!.type.name).toBe('hard_break')
+    expect(p.firstChild!.marks.map((m) => m.type.name)).toEqual(['strong'])
+  })
+
+  it('types a newline in a code block', () => {
+    const after = press(docSchema.node('doc', null, [docSchema.node('code_block', null, [docSchema.text('ab')])]))
+    expect(after.firstChild!.type.name).toBe('code_block')
+    expect(after.firstChild!.textContent).toBe('\nab')
+  })
+})
