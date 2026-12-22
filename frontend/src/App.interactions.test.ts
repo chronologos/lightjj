@@ -1436,14 +1436,14 @@ describe('App write targets', () => {
   // without it, the deletion has nothing to act on, and the file is back above.
   describe('squash that drops a deletion', () => {
     const FROM_B = 'diff --git a/f.ts b/f.ts\nnew file mode 100644\n--- /dev/null\n+++ b/f.ts\n@@ -0,0 +1 @@\n+f\n'
-    async function squashMerge(into: number) {
+    async function squashMerge(into: number, gone = ['f.ts']) {
       const trunk = defaultFixtures().revisions[2]
       const a = mkRevision({ change_id: 'ca', commit_id: 'ka', description: 'side a', parent_ids: ['ktrunk'] })
       const b = mkRevision({ change_id: 'cb', commit_id: 'kb', description: 'side b', parent_ids: ['ktrunk'] })
       const merge = mkRevision({ change_id: 'cm', commit_id: 'km', description: 'merge', parent_ids: ['ka', 'kb'] })
       const top = mkRevision({ change_id: 'ctop', commit_id: 'ktop', is_working_copy: true, parent_ids: ['km'] })
       const top2 = mkRevision({ change_id: 'ctop', commit_id: 'ktop2', is_working_copy: true, parent_ids: ['ka', 'kb'] })
-      setFixtures({ revisions: [top, merge, b, a, trunk], files: { km: [mkFileChange({ path: 'f.ts', type: 'D' }), mkFileChange({ path: 'm.ts' })] } })
+      setFixtures({ revisions: [top, merge, b, a, trunk], files: { km: [...gone.map(path => mkFileChange({ path, type: 'D' })), mkFileChange({ path: 'm.ts' })] } })
       setLogHandler(async () => calls.some(c => c.method === 'undo') || !writes().length ? [top, merge, b, a, trunk] : [top2, b, a, trunk])
       render(App)
       await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 5)
@@ -1483,6 +1483,55 @@ describe('App write targets', () => {
       await waitFor(() => text() === 'Squashed cm into ctrunk')
       await sleep(50)
       expect(asked()).toEqual([])
+    })
+
+    // The destination had it, and a revision in between adds it again.
+    it('says so when a revision that stayed adds the file again', async () => {
+      setApiHandler('diffRange', async (from) => ({ diff: from === 'ktop' ? FROM_B : '' }))
+      await squashMerge(4)
+      await press('Enter')
+      await waitFor(() => qs('.message-bar.kind-warning') !== null)
+      expect(text()).toContain('but f.ts is back in the revisions above: a revision that stayed adds it. u undoes')
+    })
+
+    it('says "at least" when it did not ask about every file', async () => {
+      const gone = Array.from({ length: 60 }, (_, i) => `f${i + 10}.ts`)
+      setApiHandler('diffRange', async (_from, _to, files) => ({ diff: (files as string[]).map(f => FROM_B.replaceAll('f.ts', f)).join('') }))
+      await squashMerge(4, gone)
+      await press('Enter')
+      await waitFor(() => qs('.message-bar.kind-warning') !== null)
+      expect(text()).toContain("but f10.ts and at least 49 more are back in the revisions above: ctrunk doesn't have them")
+    })
+
+    // jj names every deletion of a partial squash as a path that matches nothing.
+    it('leaves out jj\'s warning about a deletion that moved', async () => {
+      setApiHandler('diffRange', async () => ({ diff: '' }))
+      setApiHandler('squash', async () => ({ output: '', warnings: 'Warning: No matching entries for paths: f.ts\nRebased 1 descendant commits.' }))
+      await squashMerge(4)
+      await fireEvent.click([...document.querySelectorAll('.file-select-row')].find(r => r.textContent?.includes('m.ts'))!)
+      await press('Enter')
+      await waitFor(() => asked().length === 1)
+      await sleep(50)
+      expect(text()).toBe('Squashed cm into ctrunk')
+      expect(qs('.message-bar.kind-warning')).toBeNull()
+    })
+
+    // A success message clears itself, so the bar being empty says nothing about
+    // what ran since; `u` would undo that instead.
+    it('says nothing once another operation has run', async () => {
+      let answer!: (v: unknown) => void
+      setApiHandler('diffRange', () => new Promise(r => { answer = r }))
+      await squashMerge(4)
+      await press('Enter')
+      await waitFor(() => asked().length === 1)
+      triggerStale('op-later')
+      await sleep(50)
+      answer({ diff: FROM_B })
+      await sleep(50)
+      answer({ diff: FROM_B })
+      await sleep(50)
+      expect(asked()).toHaveLength(2)
+      expect(text()).not.toContain('is back')
     })
 
     it('says nothing once the squash is undone', async () => {

@@ -19,7 +19,7 @@ import { join } from 'node:path'
 import { api, effectiveId, idRevset, type LogEntry } from './api'
 import { bindTab } from './tab-scope'
 import { withRenameSources } from './diff-parser'
-import { planReturnCheck, revisionAbove, returnedFiles } from './squash-returned'
+import { planReturnCheck, revisionAbove, returnedFiles, withoutMovedDeletions } from './squash-returned'
 
 declare const process: { env: Record<string, string | undefined> }
 const BIN = process.env.LIGHTJJ_BIN
@@ -45,6 +45,10 @@ interface Shape {
   after: Record<string, Files>
   /** The files said to be back; none unless given. */
   back?: string[]
+  /** They are back because a revision that stayed adds them again. */
+  readded?: true
+  /** jj says "No matching entries for paths", about deletions that do move. */
+  unmatched?: true
   /** The squash leaves a conflict. */
   conflicts?: true
   /** Nothing may be asked of jj for that. */
@@ -57,7 +61,7 @@ const edited = text + 'more\n'
 const shapes: Shape[] = [
   { name: 'a rename moves as a whole', revs: [
     { name: 'base', files: { 'old.txt': text } }, { name: 'x', files: { 'old.txt': null, 'new.txt': text, 'other.txt': 'o\n' } }],
-    from: ['x'], into: 'base', untick: ['other.txt'], list: ['old.txt → new.txt', 'other.txt'], free: true,
+    from: ['x'], into: 'base', untick: ['other.txt'], unmatched: true, list: ['old.txt → new.txt', 'other.txt'], free: true,
     after: { base: { 'old.txt': null, 'new.txt': text, 'other.txt': null }, x: { 'other.txt': 'o\n' } } },
   { name: 'an unticked file stays, though a ticked one was renamed from it', revs: [
     { name: 'base', files: { 'old.txt': text } }, { name: 'a', files: { 'old.txt': edited, 'a.txt': 'a\n' } },
@@ -112,6 +116,19 @@ const shapes: Shape[] = [
   { name: 'back: only the deletion ticked', revs: [
     { name: 'base', files: { 'k.txt': 'k\n' } }, { name: 'add', files: { 'f.txt': 'f\n' } }, { name: 'del', files: { 'f.txt': null, 'd.txt': 'd\n' } }],
     from: ['del'], into: 'base', untick: ['d.txt'], back: ['f.txt'], after: { del: { 'f.txt': 'f\n', 'd.txt': 'd\n' } } },
+  { name: 'back: the destination has the file, and revisions that stay delete it and add it again', revs: [
+    { name: 'base', files: { 'f.txt': 'f\n' } }, { name: 'gone', files: { 'f.txt': null } },
+    { name: 'again', files: { 'f.txt': 'f\n' } }, { name: 'del', files: { 'f.txt': null } }],
+    from: ['del'], into: 'base', back: ['f.txt'], readded: true, after: { base: { 'f.txt': null }, again: { 'f.txt': 'f\n' }, '@': { 'f.txt': 'f\n' } } },
+  { name: 'back: the destination has one of the files, and lacks the other', revs: [
+    { name: 'base', files: { 'f.txt': 'f\n' } }, { name: 'gone', files: { 'f.txt': null } },
+    { name: 'again', files: { 'f.txt': 'f\n', 'g.txt': 'g\n' } }, { name: 'del', files: { 'f.txt': null, 'g.txt': null } }],
+    from: ['del'], into: 'base', back: ['f.txt', 'g.txt'], readded: true, after: { base: { 'f.txt': null, 'g.txt': null }, '@': { 'f.txt': 'f\n', 'g.txt': 'g\n' } } },
+  { name: 'a deletion and a rename move, though jj says no path matches', unmatched: true, revs: [
+    { name: 'base', files: { 'f.txt': 'f\n', 'old.txt': text } },
+    { name: 'x', files: { 'f.txt': null, 'old.txt': null, 'new.txt': text, 'o.txt': 'o\n' } }],
+    from: ['x'], into: 'base', untick: ['o.txt'], free: true,
+    after: { base: { 'f.txt': null, 'old.txt': null, 'new.txt': text, 'o.txt': null }, x: { 'o.txt': 'o\n' } } },
   { name: 'not back: the deletion stays unticked', revs: [
     { name: 'base', files: { 'k.txt': 'k\n' } }, { name: 'add', files: { 'f.txt': 'f\n' } }, { name: 'del', files: { 'f.txt': null, 'd.txt': 'd\n' } }],
     from: ['del'], into: 'base', untick: ['f.txt'], free: true, after: { base: { 'd.txt': 'd\n' }, del: { 'f.txt': null } } },
@@ -190,7 +207,14 @@ async function check(s: Shape, i: number) {
     const sent = withRenameSources(ticked, files)
     const plan = planReturnCheck(log, sources, commit(s.into), sent, files)
     if (s.free) expect(plan, 'a question to jj').toBeUndefined()
-    await c.squash(sources, effectiveId(commit(s.into)), { files: s.untick && sent })
+    const result = await c.squash(sources, effectiveId(commit(s.into)), { files: s.untick && sent })
+    if (s.unmatched) {
+      expect(result.warnings, 'jj\'s warning').toContain('No matching entries for paths')
+      expect(withoutMovedDeletions(result, sent, files).warnings, 'the warning shown').toBeUndefined()
+      // A path that no source has or touches gets the same line, and keeps it.
+      const typo = await c.squash([effectiveId(commit(s.from[0]))], effectiveId(commit(s.into)), { files: ['none.txt'] })
+      expect(withoutMovedDeletions(typo, ['none.txt'], files).warnings).toContain('No matching entries for paths: none.txt')
+    }
 
     for (const [name, want] of Object.entries(s.after)) for (const [p, content] of Object.entries(want)) {
       const got = await jj('file', 'show', '-r', rev(name), `root-file:${JSON.stringify(p)}`).catch(() => null)
@@ -199,7 +223,9 @@ async function check(s: Shape, i: number) {
     const count = async (revset: string) => (await jj('log', '--no-graph', '-r', revset, '-T', '"x"')).length
     expect([await count('divergent()'), await count('conflicts()') > 0], 'divergent, conflicted').toEqual([0, !!s.conflicts])
     const above = plan && revisionAbove(plan, await c.log('all()'))
-    expect(plan && above ? await returnedFiles(c, plan, above) : [], 'said to be back').toEqual(s.back ?? [])
+    const back = plan && above ? await returnedFiles(c, plan, above) : { files: [], absent: true }
+    expect(back.files, 'said to be back').toEqual(s.back ?? [])
+    if (s.back) expect(back.absent, 'the destination had none').toBe(!s.readded)
   } finally {
     server.proc.kill()
   }

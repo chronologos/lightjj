@@ -83,7 +83,7 @@
   import MessageBar, { errorMessage, SUCCESS_CLEAR_MS, type Message } from './lib/MessageBar.svelte'
   import { clearDiffCaches, parseDiffCached } from './lib/diff-cache'
   import { withRenameSources } from './lib/diff-parser'
-  import { planReturnCheck, revisionAbove, returnedFiles, type ReturnCheck } from './lib/squash-returned'
+  import { planReturnCheck, revisionAbove, returnedFiles, withoutMovedDeletions, type ReturnCheck } from './lib/squash-returned'
   import { apiErrorCode, StreamError } from './lib/api-error'
   import { bindTab, getActiveBase } from './lib/tab-scope'
   import { aliasRunIn, trackAliasRun } from './lib/alias-runs.svelte'
@@ -3013,7 +3013,7 @@
         // which would otherwise make the combined message depend on click order.
         const orderedSources = [...sources].sort((a, b) =>
           revisions.findIndex(r => effectiveId(r.commit) === a) - revisions.findIndex(r => effectiveId(r.commit) === b))
-        const result = await tabApi.squash(orderedSources, destination, {
+        const result = withoutMovedDeletions(await tabApi.squash(orderedSources, destination, {
           files,
           expect,
           keepEmptied: keepEmptied || undefined,
@@ -3021,7 +3021,8 @@
           // Default 'destination' = jj's --use-destination-message; omit it so
           // the wire stays minimal and the backend default path is unchanged.
           descriptionMode: descMode !== 'destination' ? descMode : undefined,
-        })
+        }), files ?? [], squashFiles)
+        const op = currentOpId // the squash's own: its response brought it
         // W1: only exit mode after successful API call
         cancelInlineModes()
         const msg = sources.length > 1
@@ -3032,7 +3033,7 @@
         clearChecks()
         await logSync.refresh()
         // Not awaited: the squash is done, and a second one may start.
-        if (returnCheck) void warnReturnedFiles(tabApi, returnCheck, shown, msg, destination.slice(0, 8))
+        if (returnCheck) void warnReturnedFiles(tabApi, returnCheck, op, shown, msg, destination.slice(0, 8))
       } catch (e) {
         // W1: keep squash mode active so user can retry or Escape — unless a
         // source changed: then its file list is stale, and the mode ends.
@@ -3042,17 +3043,21 @@
   }
 
   /** Says so when files the squash was to delete are back above it
-   *  (squash-returned.ts). Silent once anything else has happened since, an undo
-   *  above all, and when jj can't be asked: the squash itself went through. */
-  async function warnReturnedFiles(tabApi: typeof api, check: ReturnCheck, shown: Message, msg: string, dest: string) {
+   *  (squash-returned.ts). Silent once another operation has run since `op`, the
+   *  squash's: `u` would undo that one, and after an undo of the squash the files
+   *  aren't back. Silent too when one is running, when another message is up, and
+   *  when jj can't be asked: the squash itself went through. */
+  async function warnReturnedFiles(tabApi: typeof api, check: ReturnCheck, op: string | null, shown: Message, msg: string, dest: string) {
     const above = revisionAbove(check, revisions)
     if (!above) return
-    const back = await returnedFiles(tabApi, check, above).catch(() => [])
-    if (back.length === 0 || destroyed || mutating || (message && message.text !== shown.text)
-      || revisionAbove(check, revisions)?.commit_id !== above.commit_id) return
-    const [names, are, them] = back.length === 1 ? [back[0], 'is', 'it'] : [`${back[0]} and ${back.length - 1} more`, 'are', 'them']
+    const { files, absent } = await returnedFiles(tabApi, check, above).catch(() => ({ files: [], absent: false }))
+    if (files.length === 0 || destroyed || mutating || currentOpId !== op || (message && message.text !== shown.text)) return
+    const one = files.length === 1 && !check.cut, them = one ? 'it' : 'them'
+    const more = files.length === 1 ? 'maybe others' : `${check.cut ? 'at least ' : ''}${files.length - 1} more`
+    const names = one ? files[0] : `${files[0]} and ${more}`
+    const why = absent ? `${dest} doesn't have ${them}, so there was nothing to delete there` : `a revision that stayed adds ${them}`
     setMessage({ kind: 'warning', details: shown.details,
-      text: `${msg}, but ${names} ${are} back in the revisions above: ${dest} doesn't have ${them}, so there was nothing to delete there. u undoes the squash` })
+      text: `${msg}, but ${names} ${one ? 'is' : 'are'} back in the revisions above: ${why}. u undoes the squash` })
   }
 
   // ── Hunk-level review support ────────────────────────────────────────────

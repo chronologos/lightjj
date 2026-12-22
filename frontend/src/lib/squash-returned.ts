@@ -6,10 +6,16 @@
 // (jj 0.40 through 0.48). It is what was asked of jj, so the squash isn't
 // refused; App says what happened, and undo reverts it.
 //
-// The same goes for an edit that restored a file to what the destination has.
-// That isn't looked for: every squash past a revision would cost a question,
-// where this one costs none unless it moves a deletion.
-import { effectiveId, type FileChange, type LogEntry } from './api'
+// The same goes for an edit that restored a file to what the destination has,
+// and for an addition of a file that the destination has and a revision in
+// between deletes: nothing changes in the destination, and above, the file is
+// as that revision left it (gone, in the second case). Neither is looked for:
+// every squash past a revision would cost a question, where this one costs none
+// unless it moves a deletion.
+//
+// jj's own warning about the same deletions is the other half of this file:
+// withoutMovedDeletions.
+import { effectiveId, type FileChange, type LogEntry, type MutationResult } from './api'
 import { fileChangesOf, parseDiffContent } from './diff-parser'
 
 type Commit = LogEntry['commit']
@@ -18,8 +24,10 @@ type Commit = LogEntry['commit']
 const MAX_PATHS = 50
 
 export interface ReturnCheck {
-  /** Paths the squash was to delete. */
+  /** Paths the squash was to delete: the first MAX_PATHS. */
   deleted: string[]
+  /** There were more. */
+  cut: boolean
   /** The destination's commit_id before the squash. */
   into: string
   /** A revision on a source, as it was; undefined = nothing was on one, and the
@@ -27,7 +35,13 @@ export interface ReturnCheck {
   above?: Commit
   /** The commit_id to compare it with: its own, or the working copy's. */
   before: string
+  /** That revision has the destination below it, as far as the log shows. */
+  onDest: boolean
 }
+
+/** The paths a squash of `files` takes away: deleted, or renamed from. */
+const goneFrom = (files: readonly FileChange[]) =>
+  new Set(files.flatMap(f => [...(f.type === 'D' ? [f.path] : []), ...(f.renamed_from ?? [])]))
 
 /** What to ask once the squash is done; undefined when no file can come back,
  *  as in every squash into the only parent. `log` is the log before it, `moved`
@@ -35,8 +49,8 @@ export interface ReturnCheck {
 export function planReturnCheck(
   log: readonly LogEntry[], sources: readonly string[], into: Commit, moved: readonly string[], files: readonly FileChange[],
 ): ReturnCheck | undefined {
-  const gone = new Set(files.flatMap(f => [...(f.type === 'D' ? [f.path] : []), ...(f.renamed_from ?? [])]))
-  const deleted = moved.filter(p => gone.has(p)).slice(0, MAX_PATHS)
+  const gone = goneFrom(files)
+  const deleted = moved.filter(p => gone.has(p))
   if (deleted.length === 0) return
   const from = log.map(r => r.commit).filter(c => sources.includes(effectiveId(c)))
   const ids = new Set(from.map(c => c.commit_id))
@@ -45,7 +59,18 @@ export function planReturnCheck(
   if (from.every(c => (c.parent_ids ?? []).every(p => ids.has(p) || p === into.commit_id))) return
   const above = log.find(r => !ids.has(r.commit.commit_id) && r.commit.parent_ids?.some(p => ids.has(p)))?.commit
   const before = above ?? from.find(c => c.is_working_copy)
-  return before && { deleted, into: into.commit_id, above, before: before.commit_id }
+  return before && {
+    deleted: deleted.slice(0, MAX_PATHS), cut: deleted.length > MAX_PATHS,
+    into: into.commit_id, above, before: before.commit_id, onDest: isBelow(log, into.commit_id, before),
+  }
+}
+
+/** Whether `id` is an ancestor of `of`, through revisions the log shows. */
+function isBelow(log: readonly LogEntry[], id: string, of: Commit): boolean {
+  const parents = new Map(log.map(r => [r.commit.commit_id, r.commit.parent_ids ?? []]))
+  const reached = new Set(of.parent_ids)
+  for (const p of reached) for (const pp of parents.get(p) ?? []) reached.add(pp) // a Set visits what is added
+  return reached.has(id)
 }
 
 /** The revision to look at in the log after the squash, if it shows it. */
@@ -54,20 +79,59 @@ export function revisionAbove(check: ReturnCheck, log: readonly LogEntry[]): Com
   return log.find(r => id === undefined ? r.commit.is_working_copy : effectiveId(r.commit) === id)?.commit
 }
 
-/** The files that are back: new in `above`, though the destination never had
- *  them. One the destination had isn't: its deletion went there, and is missing
- *  above only when that is another branch, which is what moving it means. */
+export interface Returned {
+  files: string[]
+  /** The destination had none of them, so there was nothing to delete there.
+   *  Otherwise it had some, and a revision between adds them again. */
+  absent: boolean
+}
+
+/** The files that are back: new in `above`. One that the destination had is
+ *  back only with the destination below: its deletion went there, and a revision
+ *  that stayed adds the file again on the way up. Above another branch it is
+ *  there because the deletion left, which is what moving it means. */
 export async function returnedFiles(
   client: { diffRange(from: string, to: string, files: string[]): Promise<{ diff: string }> }, check: ReturnCheck, above: Commit,
-): Promise<string[]> {
+): Promise<Returned> {
   // A conflict there says it already, and can be the file: when an edit to it
   // moved along with its deletion, the destination has a conflict in it now.
-  if (above.conflicted) return []
-  let files = check.deleted
-  for (const from of [check.before, check.into]) {
-    if (files.length === 0) break // usually after the first
+  if (above.conflicted) return { files: [], absent: false }
+  const added = async (from: string, files: string[]) => {
+    if (files.length === 0) return [] // usually after the first
     const { diff } = await client.diffRange(from, above.commit_id, files)
-    files = fileChangesOf(parseDiffContent(diff), []).filter(f => f.type !== 'M' && f.type !== 'D').map(f => f.path)
+    return fileChangesOf(parseDiffContent(diff), []).filter(f => f.type !== 'M' && f.type !== 'D').map(f => f.path)
   }
-  return files
+  const back = await added(check.before, check.deleted)
+  const absent = await added(check.into, back)
+  return { files: check.onDest ? back : absent, absent: absent.length === back.length || !check.onDest }
+}
+
+const UNMATCHED = 'Warning: No matching entries for paths: '
+
+/** A squash's result without jj's "No matching entries for paths" where that is
+ *  about deletions it moved. jj looks for each path in what it takes from the
+ *  sources, and a file that a source deletes (or renames away) isn't in there,
+ *  so jj names it although the deletion moves (0.40 through 0.48). It names a
+ *  path that no source has or touches just the same; the list tells the two
+ *  apart, since a row in it is a change that a source makes. So the line goes
+ *  only when each name in it is a path sent (`sent`) that `files` shows as gone,
+ *  and stays when any isn't, or can't be read back (a name holding ", " or a
+ *  newline). `files` must be the list of the very commits squashed: App binds
+ *  them (`expect`). jj shows paths relative to where it runs: `repo/p` over SSH,
+ *  backslashes on Windows. */
+export function withoutMovedDeletions(result: MutationResult, sent: readonly string[], files: readonly FileChange[]): MutationResult {
+  const lines = result.warnings?.split('\n') ?? []
+  const at = lines.findIndex(l => l.startsWith(UNMATCHED))
+  if (at < 0) return result
+  const gone = goneFrom(files)
+  const slashed = (p: string) => p.replaceAll('\\', '/')
+  const longestFirst = [...sent].sort((a, b) => b.length - a.length)
+  const moved = slashed(lines[at].slice(UNMATCHED.length)).split(', ').every(name => {
+    const path = longestFirst.find(p => name === slashed(p) || name.endsWith('/' + slashed(p)))
+    return path !== undefined && gone.has(path)
+  })
+  if (!moved) return result
+  lines.splice(at, 1)
+  if (lines.some(l => l.startsWith('Warning:'))) return { ...result, warnings: lines.join('\n') }
+  return { ...result, warnings: undefined, output: [...lines, result.output].filter(Boolean).join('\n') }
 }
