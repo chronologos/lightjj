@@ -91,6 +91,13 @@ type Server struct {
 	focus   FocusState
 	focusMu sync.Mutex
 
+	// lastPRs is the newest pull-request listing of lastPRsRepo, nil before the
+	// first: what listPRs answers with while the forge's CLI fails (forge.go).
+	// Its slice is replaced, never edited.
+	lastPRs     []PullRequest
+	lastPRsRepo forgeRepo
+	lastPRsMu   sync.Mutex
+
 	// fileTrees caches per-commit full-tree indexes for GET /api/file-tree
 	// (+ /search). Keyed by commit id → never stale; LRU-bounded (file_tree.go).
 	fileTrees *fileTreeCache

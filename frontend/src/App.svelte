@@ -79,7 +79,7 @@
   import RevsetInput from './lib/RevsetInput.svelte'
   import { REVSET_FUNCTIONS, aliasDoc, type RevsetSources } from './lib/revset-complete'
   import { changeLink, findRevisionIndexByRef, isRevisionIdLike, locatorRevset } from './lib/url-intent'
-  import { canCreatePR, bookmarkCreatePREligibility, prCompareUrl, forgetOp, forgetRemotes } from './lib/bookmark-sync'
+  import { canCreatePR, bookmarkHeadRepo, bookmarkRemotes, matchPRs, prCompareUrl, prHeadRepo, forgetOp, forgetRemotes } from './lib/bookmark-sync'
   import MessageBar, { errorMessage, SUCCESS_CLEAR_MS, type Message } from './lib/MessageBar.svelte'
   import { clearDiffCaches, parseDiffCached } from './lib/diff-cache'
   import { withRenameSources } from './lib/diff-parser'
@@ -754,13 +754,22 @@
   const aliasesLoader = createLoader(() => api.aliases(), [] as Alias[], undefined, { keepValueOnError: true })
   let aliases = $derived(aliasesLoader.value)
   const revsetSymbols = createLoader(() => api.revsetSymbols(), { aliases: [], tags: [] } as RevsetSymbols, undefined, { keepValueOnError: true })
+  // Full remote list — session-memoized in api.ts. Used by BookmarksPanel/Modal
+  // for multi-remote track/untrack submenus.
+  const remotes = createLoader(() => api.remotes(), { remotes: [], github_repo: '', forge: '', repo_url: '', repo_urls: {} } as RemotesResponse, undefined, { keepValueOnError: true })
+  let allRemotes = $derived(remotes.value.remotes)
+  // '' when no remote is on a recognized forge: hides every "Create PR"
+  // affordance.
+  let forge = $derived(remotes.value.forge)
   const prs = createLoader(() => api.pullRequests(), [] as PullRequest[], undefined, { keepValueOnError: true })
   let pullRequests = $derived(prs.value)
   // Badges + Create-PR eligibility key on EVERY open PR (yours and same-repo
   // colleagues'); the "PRs" chip/revset/palette aggregate only your own —
   // otherwise a busy repo's recent-PRs window would swamp the count.
-  let prByBookmark = $derived(new Map(pullRequests.map(pr => [pr.bookmark, pr])))
+  let prByBookmark = $derived(matchPRs(pullRequests))
   let myPullRequests = $derived(pullRequests.filter(pr => pr.mine))
+  let prsChipDesc = $derived('My open pull requests and their stacks'
+    + (myPullRequests.some(pr => pr.stale) ? ' (may be out of date: the last check failed)' : ''))
 
   let contextMenu: { items: ContextMenuItem[]; x: number; y: number } | null = $state(null)
   const showContextMenu = (items: ContextMenuItem[], x: number, y: number) => {
@@ -1228,29 +1237,28 @@
   )
 
   // Local bookmarks (visible in the current log) eligible for "Create PR":
-  // pushed to a remote, no open PR (issue #32). Empty when no known forge
-  // resolved. Eligibility comes from each commit's own local/remote refs —
-  // always fresh with the log, no dependency on the branches-view-gated
-  // bookmarksPanel loader. Single source of truth for the Cmd+K entries and the
+  // pushed to a remote on the forge, no open PR (issue #32); each with the
+  // repository it was pushed to. Eligibility comes from each commit's own
+  // local/remote refs — always fresh with the log, no dependency on the
+  // branches-view-gated bookmarksPanel loader. Single source of truth for the Cmd+K entries and the
   // revision-badge context menu.
-  let createPRBookmarks = $derived.by<Set<string>>(() => {
-    const out = new Set<string>()
-    if (!repoUrl) return out
+  let createPRBookmarks = $derived.by<Map<string, string>>(() => {
+    const out = new Map<string, string>()
     for (const entry of revisions) {
-      const onRemote = new Set((entry.remote_bookmarks ?? []).map(r => r.name))
-      for (const b of entry.bookmarks ?? []) {
-        if (canCreatePR({ hasLocalRef: true, onRemote: onRemote.has(b.name), hasOpenPR: prByBookmark.has(b.name) }))
-          out.add(b.name)
+      for (const [name, on] of bookmarkRemotes(entry)) {
+        const headRepo = prHeadRepo(remotes.value, on)
+        if (canCreatePR({ hasLocalRef: true, headRepo, pr: prByBookmark.get(name) }, remotes.value))
+          out.set(name, headRepo)
       }
     }
     return out
   })
 
   let createPRCommands = $derived<PaletteCommand[]>(
-    [...createPRBookmarks].map(name => ({
+    [...createPRBookmarks].map(([name, headRepo]) => ({
       label: `Create ${prNoun(forge)} for ${name}…`,
       category: 'Bookmarks',
-      action: () => createPR(name),
+      action: () => createPR(name, headRepo),
     })),
   )
 
@@ -1306,24 +1314,12 @@
   // User's revsets.log config — empty filter bar applies this. Shown in the
   // placeholder so "why is X missing" is visible without opening jj config.
   let configuredLogRevset: string = $state('')
-  // Full remote list — session-memoized in api.ts. Used by BookmarksPanel/Modal
-  // for multi-remote track/untrack submenus.
-  const remotes = createLoader(() => api.remotes(), { remotes: [], github_repo: '', forge: '', repo_url: '' } as RemotesResponse, undefined, { keepValueOnError: true })
-  let allRemotes = $derived(remotes.value.remotes)
-  // '' when no remote is on a recognized forge: hides every "Create PR"
-  // affordance.
-  let forge = $derived(remotes.value.forge)
-  let repoUrl = $derived(remotes.value.repo_url)
 
-  // Open the forge's compare page for a pushed bookmark in a new tab. Client-side
+  // Open the forge's new-PR page for a pushed bookmark in a new tab. Client-side
   // window.open (NOT a `gh`/xdg-open shell-out) so it opens on the user's
   // machine, not the SSH remote where jj runs (cf. open.go editor spawning).
-  function createPR(bookmark: string) {
-    if (!repoUrl) {
-      setMessage({ kind: 'warning', text: 'No GitHub or GitLab remote configured' })
-      return
-    }
-    window.open(prCompareUrl(forge, repoUrl, bookmark), '_blank', 'noopener')
+  function createPR(bookmark: string, headRepo: string) {
+    window.open(prCompareUrl(remotes.value, headRepo, bookmark), '_blank', 'noopener')
   }
 
   // Visually distinct, platform-stable glyphs. No flags/people/hands (vary
@@ -1894,9 +1890,10 @@
   function openRevisionBookmarkContextMenu(name: string, x: number, y: number) {
     const items: ContextMenuItem[] = []
     const openPR = openPRItem(name)
+    const headRepo = createPRBookmarks.get(name)
     if (openPR) items.push(openPR)
-    else if (createPRBookmarks.has(name)) {
-      items.push({ label: `Create ${prNoun(forge)}…`, action: () => createPR(name) })
+    if (headRepo) {
+      items.push({ label: `Create ${prNoun(forge)}…`, action: () => createPR(name, headRepo) })
     }
     items.push({ label: `Copy name (${name})`, action: () => navigator.clipboard.writeText(name) })
     contextMenu = { items, x, y }
@@ -1915,20 +1912,17 @@
         action: () => jumpToBookmark(bm, jumpTarget) },
       { separator: true },
     ]
-    // "Create PR…" — only when a forge resolved AND the branch is pushed
-    // with no open PR. Hidden (not shown-disabled) otherwise: a local-only or
-    // already-PR'd branch has no sensible compare URL, and the menu already
-    // carries many items. Placed near the top — it's a common next-step after
-    // pushing a new branch.
+    // "Create PR…" — only when the branch is pushed to a remote on a known
+    // forge, with no open PR. Hidden (not shown-disabled) otherwise: a
+    // local-only or already-PR'd branch has no sensible compare URL, and the
+    // menu already carries many items. Placed near the top — it's a common
+    // next-step after pushing a new branch.
     const openPR = openPRItem(bm.name)
-    if (openPR) {
-      items.push(openPR, { separator: true })
-    } else if (repoUrl && canCreatePR(bookmarkCreatePREligibility(bm, prByBookmark))) {
-      items.push(
-        { label: `Create ${prNoun(forge)}…`, action: () => createPR(bm.name) },
-        { separator: true },
-      )
-    }
+    const headRepo = bookmarkHeadRepo(bm, remotes.value)
+    const create = canCreatePR({ hasLocalRef: !!bm.local, headRepo, pr: prByBookmark.get(bm.name) }, remotes.value)
+    if (openPR) items.push(openPR)
+    if (create) items.push({ label: `Create ${prNoun(forge)}…`, action: () => createPR(bm.name, headRepo) })
+    if (openPR || create) items.push({ separator: true })
     // A remote-only bookmark's forget reaches the name on every remote: say which.
     const forgetReach = forgetRemotes(bm).map(r => '@' + r).join(', ')
     items.push(
@@ -4306,7 +4300,7 @@
               {@render chip(p.revset, p.label, p.desc)}
             {/each}
             {#if myPullRequests.length > 0}
-              {@render chip(prsRevset, 'PRs', 'My open pull requests and their stacks', myPullRequests.length)}
+              {@render chip(prsRevset, 'PRs', prsChipDesc, myPullRequests.length)}
             {/if}
           </div>
           <RevisionGraph

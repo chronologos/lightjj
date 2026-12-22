@@ -949,8 +949,11 @@ export interface RemotesResponse {
   github_repo: string
   /** Which forge hosts the repo; '' = none recognized (hides Create-PR). */
   forge: Forge | ''
-  /** The repository's web page on that forge, '' = none. */
+  /** Web page, on that forge, of the repository PRs go to; '' = none. */
   repo_url: string
+  /** Remote name → web page of its repository, for the remotes on that forge.
+   *  Differs from repo_url for a fork (prHeadRepo, bookmark-sync.ts). */
+  repo_urls: Record<string, string>
 }
 
 export type Forge = 'github' | 'gitlab'
@@ -1060,10 +1063,13 @@ export interface PullRequest {
   /** Authored by the gh/glab-authenticated user. Aggregates ("PRs" chip count +
    *  revset, palette entry) count only these; per-bookmark badges and
    *  Create-PR eligibility use every entry (a colleague's open PR on a branch
-   *  you have locally still badges, and still suppresses "Create PR…"). */
+   *  you have locally still badges, and still suppresses "Create PR…" unless the
+   *  branch is in your fork: canCreatePR). */
   mine: boolean
   /** Forge login of the author; surfaced on non-mine badges ("by bob"). */
   author?: string
+  /** Kept from an earlier listing: gh/glab failed the last time it was asked. */
+  stale?: boolean
 }
 
 /** What the forge calls it. */
@@ -1073,9 +1079,10 @@ export const prNoun = (forge: Forge | '') => forge === 'gitlab' ? 'MR' : 'PR'
 export const prRef = (pr: PullRequest) => `${pr.forge === 'gitlab' ? '!' : '#'}${pr.number}`
 
 /** Tooltip/label prefix for a PR: "Draft PR #7 by bob" / "MR !12". Non-mine
- *  PRs name their author so a colleague's badge is visibly not yours. */
+ *  PRs name their author so a colleague's badge is visibly not yours; stale
+ *  ones say so. */
 export function prLabel(pr: PullRequest): string {
-  return `${pr.is_draft ? 'Draft ' : ''}${prNoun(pr.forge)} ${prRef(pr)}${!pr.mine && pr.author ? ` by ${pr.author}` : ''}`
+  return `${pr.is_draft ? 'Draft ' : ''}${prNoun(pr.forge)} ${prRef(pr)}${!pr.mine && pr.author ? ` by ${pr.author}` : ''}${pr.stale ? ' (may be out of date)' : ''}`
 }
 
 export interface SymbolHit {
