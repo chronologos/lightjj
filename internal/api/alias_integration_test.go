@@ -289,6 +289,124 @@ func TestIntegration_Alias_CancelUnkillable(t *testing.T) {
 	assert.Equal(t, "alias_not_stopped", done["code"])
 }
 
+// fakeJJ puts a jj on the PATH that is the real one, except that an alias runs
+// the given lines of sh in its place, in a new directory that it returns.
+func fakeJJ(t *testing.T, script string) string {
+	t.Helper()
+	jjBin, err := exec.LookPath("jj")
+	require.NoError(t, err)
+	dir := t.TempDir()
+	text := "#!/bin/sh\ncase \"$*\" in *" + jj.AliasRunKey + "=*) ;; *) exec '" + jjBin + "' \"$@\" ;; esac\ncd '" + dir + "' || exit\n" + script + "\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "jj"), []byte(text), 0o755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return dir
+}
+
+// cancelWaiting starts the alias "wait" in dir, cancels it and returns its done frame.
+func cancelWaiting(t *testing.T, dir string) (done map[string]any) {
+	t.Helper()
+	srv := NewServer(runner.NewLocalRunner(dir), dir)
+	hs := httptest.NewServer(srv.Mux)
+	defer hs.Close()
+	run, child, frames := startWaitingAlias(t, t.Context(), hs.URL)
+	require.Equal(t, http.StatusOK, apiPost(t, srv, "/api/alias/cancel", map[string]string{"run": run}).Code)
+	assert.False(t, alive(child))
+	for frames.Scan() {
+		require.NoError(t, json.Unmarshal(frames.Bytes(), &done))
+	}
+	return done
+}
+
+// Cancelled while it holds a Git lock, jj is woken up until it has let go of it,
+// wherever Git's directory is. If it doesn't let go, it is asked to end; if the
+// file is there even then, the page is told.
+func TestIntegration_Alias_CancelGitLock(t *testing.T) {
+	r, jjExec := aliasRepo(t, map[string]string{"wait": waitAlias})
+	top := t.TempDir()
+	run := func(name string, args ...string) {
+		t.Helper()
+		cmd := exec.Command(name, args...)
+		cmd.Dir = top
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s %v: %s", name, args, out)
+	}
+	at := func(parts ...string) string { return filepath.Join(append([]string{top}, parts...)...) }
+	main := r.RepoDir
+	jjExec("workspace", "add", at("second"))
+	run("jj", "git", "init", "--no-colocate", "plain")
+	run("git", "init", "-q", "--separate-git-dir="+at("elsewhere.git"), "apart")
+	run("jj", "git", "init", "--colocate", "apart")
+
+	tests := []struct{ name, dir, lock string }{
+		{"index", main, filepath.Join(main, ".git/index.lock")},
+		{"ref", main, filepath.Join(main, ".git/refs/heads/a/b.lock")},
+		{"secondary workspace", at("second"), filepath.Join(main, ".git/HEAD.lock")},
+		{"worktree index", at("second"), filepath.Join(main, ".git/worktrees/second/index.lock")}, // jj 0.48's colocated workspace
+		{"git file", at("apart"), at("elsewhere.git/index.lock")},
+		{"not colocated", at("plain"), at("plain/.jj/repo/store/git/refs/heads/a.lock")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.NoError(t, os.MkdirAll(filepath.Dir(tt.lock), 0o755))
+			fakeJJ(t, "trap \"rm -f '"+tt.lock+"'\" CONT\n: > '"+tt.lock+"'\necho $$\nwhile :; do sleep 0.05; done")
+			done := cancelWaiting(t, tt.dir)
+			assert.NoFileExists(t, tt.lock)
+			assert.Equal(t, "alias_cancelled", done["code"])
+		})
+	}
+	for _, tt := range []struct{ name, trap, code string }{
+		{"kept until asked to end", "exit 1", "alias_cancelled"},
+		{"left", ":", "alias_left_lock"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			lock := tests[0].lock
+			if tt.code == "alias_cancelled" {
+				tt.trap = "rm '" + lock + "'; " + tt.trap
+			}
+			fakeJJ(t, "trap \""+tt.trap+"\" TERM\n: > '"+lock+"'\necho $$\nwhile :; do sleep 0.05; done")
+			done := cancelWaiting(t, main)
+			assert.Equal(t, tt.code, done["code"])
+			if tt.code == "alias_cancelled" {
+				assert.NoFileExists(t, lock)
+			} else {
+				text, _ := done["error"].(string)
+				assert.Equal(t, "index.lock", filepath.Base(text[strings.LastIndexByte(text, '\n')+1:]), text)
+			}
+		})
+	}
+}
+
+// The login shell that waits for jj over ssh isn't woken up with it: fish would
+// end with 0 then, and the run be reported as a success.
+func TestIntegration_Alias_CancelGitLockShell(t *testing.T) {
+	r, _ := aliasRepo(t, map[string]string{"wait": waitAlias})
+	lock := filepath.Join(r.RepoDir, ".git/index.lock")
+	fakeJJ(t, "trap 'exit 0' CONT\nsh -c 'trap \"rm -f \\\"$0\\\"\" CONT; : > \"$0\"; echo $$; while :; do sleep 0.05; done' '"+lock+"' \"$@\" &\nwhile :; do sleep 0.05; done")
+	assert.Equal(t, "alias_cancelled", cancelWaiting(t, r.RepoDir)["code"])
+	assert.NoFileExists(t, lock)
+}
+
+// Without a lock jj isn't woken up to end: it could still start the alias's
+// command before it does.
+func TestIntegration_Alias_CancelKillsFrozenJJ(t *testing.T) {
+	r, _ := aliasRepo(t, map[string]string{"wait": waitAlias})
+	dir := fakeJJ(t, "trap ': > woken; exit 1' TERM\necho $$\nwhile :; do sleep 0.05; done")
+	assert.Equal(t, "alias_cancelled", cancelWaiting(t, r.RepoDir)["code"])
+	assert.NoFileExists(t, filepath.Join(dir, "woken"))
+}
+
+// A ps that fails doesn't read as "nothing left".
+func TestIntegration_Alias_CancelBlind(t *testing.T) {
+	r, _ := aliasRepo(t, map[string]string{"wait": waitAlias})
+	dir := shimPs(t, "")
+	ps, err := os.ReadFile(filepath.Join(dir, "ps"))
+	require.NoError(t, err)
+	// It works while the script freezes the run, which takes three looks.
+	count := "#!/bin/sh\necho >> '" + dir + "/n'\n[ $(wc -l < '" + dir + "/n') -le 3 ] || exit 1\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "ps"), []byte(count+strings.TrimPrefix(string(ps), "#!/bin/sh\n")), 0o755))
+	assert.Equal(t, "alias_not_stopped", cancelWaiting(t, r.RepoDir)["code"])
+}
+
 // Once the page has gone, the time an alias gets to finish ends what it
 // started too, not jj alone.
 func TestIntegration_Alias_ExpiredAfterClientLeft(t *testing.T) {

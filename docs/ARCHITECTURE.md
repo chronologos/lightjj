@@ -204,7 +204,7 @@ Tab routes are host-level (registered by `TabManager` in `tabs.go`, not in `rout
 | GET | `/api/aliases` | User-configured jj aliases |
 | GET | `/api/revset-symbols` | Revset aliases (jj's built-in ones included) and local tag names, for filter-bar completion |
 | POST | `/api/alias` | Run a configured alias (validated against config; streamed output; jj opens no editor for it: one that wants one fails with `code: needs_editor`, unless it names its own or a script it runs opens it). Its first line, `{"run":id}`, is what cancels it |
-| POST | `/api/alias/cancel` | Stop an alias run by that id, and everything it started (404 `not_running` once it has ended); its stream ends with `code: alias_cancelled`, or `alias_not_stopped` when some of it may still run |
+| POST | `/api/alias/cancel` | Stop an alias run by that id, and everything it started (404 `not_running` once it has ended); its stream ends with `code: alias_cancelled`, `alias_left_lock` when a Git lock file is there afterwards (its path is the output's last line), or `alias_not_stopped` when some of it may still run |
 | GET | `/api/pull-requests` | Open PR/MR info per bookmark via `gh` or `glab` (own `@me` set ∪ recent same-repo PRs; `mine` flag) |
 | GET | `/api/symbol` | rg-backed symbol definition lookup |
 

@@ -143,5 +143,6 @@ func TestHandleCancelAlias_Twice(t *testing.T) {
 		srv.Mux.ServeHTTP(w, jsonPost("/api/alias/cancel", []byte(`{"run":"`+run.id+`"}`)))
 		assert.Equal(t, 200, w.Code)
 	}
-	assert.Equal(t, codeAliasCancelled, run.errorCode(""))
+	code, _ := run.failure("")
+	assert.Equal(t, codeAliasCancelled, code)
 }

@@ -1422,6 +1422,8 @@
     switch (apiErrorCode(e)) {
       case 'alias_cancelled':
         return { kind: 'warning', text: `Cancelled alias: ${name}`, details }
+      case 'alias_left_lock':
+        return { kind: 'warning', text: `Cancelled alias: ${name}. A Git lock file is there, and jj may fail until you delete it: ${details?.split('\n').at(-1)}`, details }
       case 'alias_not_stopped':
         return { kind: 'error', text: `Stopped waiting for alias ${name}, but lightjj couldn't stop it: some of it may still be running`, details }
       case 'needs_editor':

@@ -1686,8 +1686,9 @@ export const api = {
   // Streaming (like gitPush/gitFetch): aliases are user-defined and can wrap
   // slow network ops that outlive the buffered path's write timeout.
   // onStart gets the run's id, for cancelAlias. A failure's code says when it
-  // was cancelled ('alias_cancelled', or 'alias_not_stopped' when some of it
-  // may still run) or wanted an editor ('needs_editor').
+  // was cancelled ('alias_cancelled', 'alias_left_lock' when a Git lock file is
+  // there, its path the output's last line, or 'alias_not_stopped' when some of
+  // it may still run) or wanted an editor ('needs_editor').
   runAlias: (name: string, onLine: (line: string) => void, onStart: (run: string) => void) =>
     streamPost(`Alias ${name}`, '/api/alias', { name }, onLine, onStart),
 

@@ -157,6 +157,15 @@ describe('an alias run', () => {
     await waitFor(() => cancelButton() === null)
   })
 
+  it('that left a Git lock file behind names it', async () => {
+    await mountWith({ wait: ['util', 'exec'] })
+    const run = heldRun()
+    await pick('wait')
+    await waitFor(() => cancelButton() !== null)
+    run.fail(new StreamError('Alias wait', 'x\n/r/.git/index.lock', 'alias_left_lock'))
+    await waitFor(() => barText() === 'Cancelled alias: wait. A Git lock file is there, and jj may fail until you delete it: /r/.git/index.lock')
+  })
+
   it('that could not be stopped says so', async () => {
     await mountWith({ wait: ['util', 'exec'] })
     const run = heldRun()

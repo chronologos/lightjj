@@ -845,7 +845,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, args []string, r
 	}
 	var expired func()
 	if run != nil {
-		expired = func() { _ = s.stopAlias(run.id) }
+		expired = func() { _, _ = s.stopAlias(run.id) }
 	}
 	ctx, cancel := streamContext(r, expired)
 	defer cancel()
@@ -911,8 +911,8 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, args []string, r
 		}
 		done["error"] = msg
 		if run != nil {
-			if code := run.errorCode(out); code != "" {
-				done["code"] = code
+			if code, text := run.failure(msg); code != "" {
+				done["code"], done["error"] = code, text
 			}
 		}
 	} else {
