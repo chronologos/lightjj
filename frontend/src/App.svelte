@@ -4522,6 +4522,7 @@
                    (what's actually displayed) so the remount tracks the DIFF,
                    not the cursor. `locked`: no operation starts from the header
                    while an inline mode is open, as from the row menu. -->
+            pulledInFailed={nav.pulledInFailed}
               {#if headerRevision}
               {#key loadedTarget?.kind === 'single' ? loadedTarget.changeId : ''}
               <RevisionHeader

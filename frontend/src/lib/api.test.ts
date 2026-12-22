@@ -923,6 +923,17 @@ describe('namespaced annotation client (api.annotations.*)', () => {
   })
 })
 
+describe('rangeCommitIds', () => {
+  it('caches the ids alone, not the rows, whose bookmarks and flags can change', async () => {
+    const rows = ['k2', 'k1'].map(commit_id => ({ commit: { commit_id, change_id: 'c' + commit_id }, description: 'd', bookmarks: [] }))
+    mockFetch.mockResolvedValue(mockResponse(rows))
+    expect(await api.rangeCommitIds('R')).toEqual(['k2', 'k1'])
+    expect(_testInternals.cache.get('range:R')).toEqual(['k2', 'k1'])
+    expect(await api.rangeCommitIds('R')).toEqual(['k2', 'k1'])
+    expect(mockFetch).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('diffRange caching', () => {
   it('caches by commit_id pair', async () => {
     mockFetch.mockResolvedValue(mockResponse({ diff: 'd1' }))

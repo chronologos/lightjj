@@ -68,6 +68,8 @@
     selectionFiles?: FileChange[]
     /** Revisions a multi-check diff takes in besides the checked ones. */
     pulledInCount?: number
+    /** jj couldn't say how many: the count is of the checked ones alone. */
+    pulledInFailed?: boolean
     selectedFiles: SvelteSet<string>
     ontogglefile: (path: string) => void
     /** Hunk-level review state. When non-null the diff IS the selection UI:
@@ -108,7 +110,7 @@
   }
 
   let {
-    diffContent, changedFiles, diffTarget, selectionFiles, pulledInCount = 0,
+    diffContent, changedFiles, diffTarget, selectionFiles, pulledInCount = 0, pulledInFailed = false,
     diffLoading, diffPending = false, diffContentKey, splitView = $bindable(false), vis, header,
     fileSelectionMode, selectedFiles, ontogglefile, hunkReview = null,
     onfilesaved, onjjmutation, onrevisionchanged, oncontextmenu, onopenfile, onfilehistory, onopendoc,
@@ -1863,6 +1865,8 @@
         <span class="header-change-id">{diffTarget.commitIds.length === 1 ? diffTarget.commitIds[0].slice(0, 12) : `${diffTarget.commitIds.length} checked revisions`}</span>
         {#if pulledInCount > 0}
           <span title="Marked ◌ in the graph: those between the checked ones, and what a checked merge brings in">and {pulledInCount}{pulledInCount + diffTarget.commitIds.length >= MAX_RANGE_IDS ? '+' : ''} other{pulledInCount === 1 ? '' : 's'}</span>
+        {:else if pulledInFailed}
+          <span title="jj couldn't be asked which other revisions this diff takes in: those between the checked ones, and what a checked merge brings in">and maybe others</span>
         {/if}
       </span>
     </div>

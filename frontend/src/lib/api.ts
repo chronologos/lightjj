@@ -844,7 +844,10 @@ async function streamPost(
   throw new Error('stream ended without completion marker')
 }
 
-async function cachedRequest<T>(cacheId: string, url: string): Promise<T> {
+async function cachedRequest<T>(cacheId: string, url: string): Promise<T>
+/** `keep` picks the part of the answer to cache and return. */
+async function cachedRequest<R, T>(cacheId: string, url: string, keep: (answer: R) => T): Promise<T>
+async function cachedRequest<T>(cacheId: string, url: string, keep = (answer: T) => answer): Promise<T> {
   if (cache.has(cacheId)) {
     // LRU bump: delete + re-insert moves entry to newest position.
     const v = cache.get(cacheId) as T
@@ -853,7 +856,7 @@ async function cachedRequest<T>(cacheId: string, url: string): Promise<T> {
     return v
   }
   return inFlight(url, async () => {
-    const result = await request<T>(url)
+    const result = keep(await request<T>(url))
     storeInCache(cacheId, result)
     return result
   })
@@ -1329,11 +1332,10 @@ export const api = {
   /** The commit_ids a multi-check diff takes in: its revset's own, asked of jj,
    *  since the log on screen may hide some. Newest first, at most MAX_RANGE_IDS.
    *  Only the ids are cacheable (the revset names commit_ids), so only they are
-   *  returned: a row's bookmarks and flags can change. */
-  rangeCommitIds: async (revset: string) => {
+   *  kept: a row's bookmarks and flags can change. */
+  rangeCommitIds: (revset: string) => {
     const params = new URLSearchParams({ revset, limit: String(MAX_RANGE_IDS) })
-    const entries = await cachedRequest<LogEntry[]>('range:' + revset, `/api/log?${params}`)
-    return entries.map(e => e.commit.commit_id)
+    return cachedRequest('range:' + revset, `/api/log?${params}`, (rows: LogEntry[]) => rows.map(e => e.commit.commit_id))
   },
 
   bookmarks: (opts?: { revset?: string; local?: boolean }) => {
