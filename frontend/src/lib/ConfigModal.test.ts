@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, fireEvent, cleanup } from '@testing-library/svelte'
 import { EditorView } from '@codemirror/view'
 import ConfigModal from './ConfigModal.svelte'
+import { config } from './config.svelte'
 import { createUnsaved, UNSAVED_KEY } from './unsaved'
 import { waitFor } from '../testutil/wait-for'
 import { parse as parseJsonc } from 'jsonc-parser'
@@ -27,6 +28,21 @@ describe('jsonc-parser integration', () => {
     const obj = parseJsonc('{not json', errors)
     expect(obj).toEqual({})
     expect(errors.length).toBeGreaterThan(0)
+  })
+})
+
+describe('saving', () => {
+  afterEach(() => { cleanup(); vi.unstubAllGlobals() })
+
+  it('a key the saved text no longer has goes back to its default at once', async () => {
+    vi.stubGlobal('fetch', async () => new Response('{ "splitView": true }'))
+    config.theme = 'light'
+    const onclose = vi.fn()
+    const r = render(ConfigModal, { props: { open: true, onclose, onerror: vi.fn() } })
+    await waitFor(() => r.container.querySelector('.cm-editor') !== null)
+    await fireEvent.click([...r.container.querySelectorAll('button')].find(b => b.textContent === 'Save')!)
+    await waitFor(() => onclose.mock.calls.length === 1)
+    expect([config.theme, config.splitView]).toEqual(['dark', true])
   })
 })
 

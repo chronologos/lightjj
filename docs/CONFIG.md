@@ -4,13 +4,15 @@ lightjj stores user config at `$XDG_CONFIG_HOME/lightjj/config.json` (or the pla
 
 Edit it via **Cmd+K → "Edit config (JSON)"** for an in-app CodeMirror editor with live-apply on save, or edit the file directly. If the file has a syntax error, a warning appears in the message bar and your in-memory settings stay as they are — the file is not silently overwritten.
 
+Every field is optional. Delete one to go back to its default: at once when you save in the app's editor, at the next page load when you edit the file directly.
+
 The config file lives in your local config directory regardless of mode — only jj commands are proxied over SSH, not config reads.
 
 ## Fields
 
 | Field | Type | Default | |
 |---|---|---|---|
-| `theme` | `string` | `"dark"` | Theme id — one of 7 builtins (`dark`, `light`, `nord`, `gruvbox-dark`, `dracula`, `tokyo-night`, `rose-pine`) or any Ghostty theme slug |
+| `theme` | `string` | `"dark"` | Theme id — one of 7 builtins (`dark`, `light`, `nord`, `gruvbox-dark`, `dracula`, `tokyo-night`, `rose-pine`) or any Ghostty theme slug. An id this version doesn't know shows as `dark`, and the file keeps it |
 | `splitView` | `boolean` | `false` | Diff viewer: unified vs side-by-side |
 | `fontSize` | `number` | `14` | Base font size in px (clamped 10–16). All UI text scales relative to this — see [Typography](#typography) |
 | `fontUI` | `string` | `""` | CSS `font-family` stack for UI text. Empty = built-in default |
@@ -98,7 +100,7 @@ Comments attached to **existing** keys are preserved across writes. The backend 
 
 ### Symlinked and read-only configs
 
-A `config.json` that is a symlink (stow, a dotfiles repo) is written through the link: the file it points to changes, and the link stays. A config lightjj can't write — home-manager links it into the read-only Nix store, or the file has no write permission — is read but never saved. lightjj leaves it alone at startup (no comment migration), and a setting changed in the app applies in that window but isn't saved to the file: after a reload, your declared values win again. The first such change shows a "Config file is read-only" notice naming the file. Change those settings in your home-manager (or other dotfiles) config instead.
+A `config.json` that is a symlink (stow, a dotfiles repo) is written through the link: the file it points to changes, and the link stays. A config lightjj can't write — home-manager links it into the read-only Nix store, or the file has no write permission — is read but never saved. lightjj leaves it alone at startup (no comment migration), and a setting changed in the app applies in that window but isn't saved to the file: after a reload, your declared values win again. (A setting the file doesn't declare is remembered by that browser only.) The first such change shows a "Config file is read-only" notice naming the file. Change those settings in your home-manager (or other dotfiles) config instead.
 
 Saves are synced to disk before they replace the file, so on filesystems that support syncing, a crash or power cut leaves either the old config or the new one, never an empty file.
 

@@ -76,6 +76,36 @@ func TestHandleConfigGet_Missing(t *testing.T) {
 	assert.Equal(t, "{}", w.Body.String())
 }
 
+// A zero-byte file (`> config.json`, a crash) is fresh, not a syntax error: a
+// 422 here put "Config has a syntax error" on every launch.
+func TestHandleConfigGet_ZeroByteFile(t *testing.T) {
+	path := withConfigDir(t)
+	seedConfig(t, path, "")
+	srv := NewServer(testutil.NewMockRunner(t), t.TempDir())
+
+	w := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/config", nil))
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, "{}", w.Body.String())
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Empty(t, data, "a read leaves the file alone")
+}
+
+// The frontend resets every key the answer lacks to its default, so a file that
+// can't be read must be an error, not {}. A directory in its place fails the
+// read even for root, whom chmod doesn't stop.
+func TestHandleConfigGet_UnreadableFileReturns500(t *testing.T) {
+	path := withConfigDir(t)
+	require.NoError(t, os.MkdirAll(path, 0o755))
+	srv := NewServer(testutil.NewMockRunner(t), t.TempDir())
+
+	w := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/config", nil))
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
+}
+
 func TestHandleConfigSet_RoundTrip(t *testing.T) {
 	path := withConfigDir(t)
 	runner := testutil.NewMockRunner(t)

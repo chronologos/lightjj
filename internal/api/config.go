@@ -196,10 +196,15 @@ func handleConfigGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	data, err := os.ReadFile(path)
-	if err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-store")
-		w.Write([]byte("{}"))
+	switch {
+	case errors.Is(err, fs.ErrNotExist), err == nil && len(data) == 0:
+		// Missing or zero-byte: fresh, nothing set (mirrors readOrTemplate).
+		data = []byte("{}")
+	case err != nil:
+		// The file is there but unreadable (EACCES, EIO). {} would say "every
+		// setting is at its default", and the frontend would take that over
+		// the values it has.
+		writeJSONError(w, http.StatusInternalServerError, "cannot read config: "+err.Error())
 		return
 	}
 	// Comments/trailing-commas would break the browser's JSON.parse — strip

@@ -62,10 +62,9 @@
       // The server's message, not its JSON: for a read-only config it names
       // the file and where to make the change instead.
       if (!res.ok) throw new Error((await readConfigError(res)).error)
-      // Apply known keys to reactive state so theme/fontSize/etc take effect
-      // immediately. The config save-effect then echoes to localStorage. Unknown
-      // keys in `parsed` are ignored by applyPartial.
-      config.applyPartial(parsed as Record<string, unknown>)
+      // Take effect immediately, deleted keys included. The config save-effect
+      // then echoes to localStorage. Unknown keys in `parsed` are ignored.
+      config.applySavedFile(parsed as Record<string, unknown>)
       onclose()
     } catch (e) {
       onerror(e)

@@ -9,7 +9,9 @@ import { recentActionsStore } from './recent-actions.svelte'
 //
 // localStorage stays as a write-through cache: instant initial paint (no
 // flash of default theme while the GET is in flight) + fallback when the
-// backend is unreachable.
+// backend is unreachable. Once the file has been read it is the authority: a
+// key it lacks is at its default, whatever the cache says. The exception is a
+// change the file never got (UNSAVED_KEY).
 //
 // Machine-written state is NOT here: recentActions lives in
 // recent-actions.svelte.ts (state.json via /api/state/recent-actions), and
@@ -17,6 +19,11 @@ import { recentActionsStore } from './recent-actions.svelte'
 // also edit by hand in config.json.
 
 const STORAGE_KEY = 'lightjj-config'
+// Names of the cached keys whose last change config.json hasn't accepted: a
+// read-only file (home-manager), a page closed mid-save. The cache is the only
+// place that has them, so a load that finds no such key in the file keeps the
+// cached value — it isn't one the user deleted from the file.
+const UNSAVED_KEY = 'lightjj-config-unsaved'
 
 // 18px graph-row height is the hard ceiling — see theme.css and CLAUDE.md.
 export const FONT_SIZE_MIN = 10
@@ -103,6 +110,23 @@ function loadLocal(): Partial<Config> {
 function saveLocal(c: Config) {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(c))
+  } catch { /* private mode, quota */ }
+}
+
+function loadUnsaved(): Set<string> {
+  try {
+    return new Set(JSON.parse(localStorage.getItem(UNSAVED_KEY) || '[]') as string[])
+  } catch {
+    return new Set()
+  }
+}
+
+// Read-modify-write, not a copy held in memory: tabs of one origin share it.
+function markUnsaved(keys: Iterable<string>, unsaved: boolean) {
+  const set = loadUnsaved()
+  for (const k of keys) unsaved ? set.add(k) : set.delete(k)
+  try {
+    localStorage.setItem(UNSAVED_KEY, JSON.stringify([...set]))
   } catch { /* private mode, quota */ }
 }
 
@@ -231,7 +255,7 @@ function createConfig() {
   // reverting the other's key to its own stale hydrated value (lost update).
   // Dirty-key flushes make the instances converge instead.
   //
-  // applyKey (hydration, ConfigModal live-apply, cross-tab storage sync)
+  // applyKey (applyFile, cross-tab storage sync)
   // deliberately does NOT mark dirty: those values came FROM disk or are
   // already ON disk — re-posting them is exactly the stale-overwrite this
   // mechanism exists to prevent.
@@ -241,26 +265,37 @@ function createConfig() {
     dirtyKeys.add(k)
   }
 
-  // Narrow unknown-shape partial to known keys. Backend preserves unknown
-  // fields for forward-compat, but we only apply fields we understand.
-  // Clears lastError — ConfigModal calls this after a successful raw POST,
-  // which means the on-disk file just parsed; the syntax-error warning would
-  // otherwise persist until the next debounced typed-endpoint save.
-  // Mutating state here also triggers the debounced save-effect → that flush
-  // writes localStorage (cross-tab sync) but does NOT POST: applyKey doesn't
-  // mark keys dirty, and these values are already on disk (raw POST / remote
-  // load), so re-posting them would be the stale-overwrite dirtyKeys prevents.
-  function applyPartial(partial: Partial<Config>) {
-    for (const k of Object.keys(defaults) as (keyof Config)[]) {
-      if (k in partial && partial[k] !== undefined) {
-        applyKey(k, partial[k] as Config[typeof k])
-      }
+  // Takes over what config.json holds, from a load or a raw save. The file is
+  // the whole truth: a known key it lacks goes back to its default (skipping it
+  // kept the cached value of a deleted key for good). Unknown keys are ignored;
+  // the backend preserves them. Two kinds of key are kept as they are: one
+  // changed here since (dirty), and one the file never accepted (UNSAVED_KEY).
+  // Clears lastError: the file just parsed.
+  // The state writes trigger the debounced save-effect, whose flush refreshes
+  // localStorage (cross-tab sync) but doesn't POST: applyKey marks nothing dirty.
+  const configKeys = Object.keys(defaults) as (keyof Config)[]
+  function applyFile(file: Partial<Config>) {
+    const unsaved = loadUnsaved()
+    for (const k of configKeys) {
+      if (dirtyKeys.has(k)) continue
+      if (file[k] !== undefined) applyKey(k, file[k] as Config[typeof k])
+      else if (!unsaved.has(k)) applyKey(k, defaults[k])
     }
+    // The file has a value for these after all, and it won.
+    markUnsaved(configKeys.filter(k => file[k] !== undefined), false)
     lastError = null
   }
 
+  // The user saved the whole file by hand, so it also wins over changes that
+  // hadn't reached it: posting those now would put back a key they deleted.
+  function applySavedFile(file: Partial<Config>) {
+    dirtyKeys.clear()
+    markUnsaved(configKeys, false)
+    applyFile(file)
+  }
+
   loadRemote().then(({ config: remote, error }) => {
-    if (remote) applyPartial(remote)
+    if (remote) applyFile(remote)
     lastError = error
     // Set AFTER the property writes so Svelte's microtask-batched effect
     // sees hydrated=true alongside the new values. On 422 `remote` is null
@@ -285,9 +320,11 @@ function createConfig() {
     const flushedKeys = [...dirtyKeys]
     dirtyKeys.clear()
     pendingSnap = undefined
-    // Nothing locally changed (hydration / applyPartial / storage-sync write)
+    // Nothing locally changed (hydration / raw save / storage-sync write)
     // → no POST. This also kills the old "one post-hydration save" echo.
-    if (Object.keys(partial).length === 0) return
+    if (flushedKeys.length === 0) return
+    // Before the POST: a closing page never sees its answer.
+    markUnsaved(flushedKeys, true)
     // Gen-guard: overlapping flushes (panel-drag burst) resolving out-of-order
     // would let a stale 422 stomp a fresh ok's null-clear, leaving the warning
     // up after the user fixed their file.
@@ -312,6 +349,7 @@ function createConfig() {
         // network failure silently drop these values from the server config
         // forever. localStorage still has them either way.
         if (!accepted) for (const k of flushedKeys) dirtyKeys.add(k)
+        markUnsaved(flushedKeys, !accepted)
       })
   }
   // Flush on unload so a mid-drag close doesn't lose the last 500ms of writes.
@@ -434,10 +472,10 @@ function createConfig() {
      *  before reading — e.g., the tutorial/what's-new check. */
     ready,
 
-    /** Push a parsed config object into reactive state (known keys only).
-     *  Used by ConfigModal after a manual JSON edit so theme/font changes
-     *  apply without reload. The save-effect then persists to disk + localStorage. */
-    applyPartial,
+    /** Take over the parsed text of a config.json the user just saved whole
+     *  (ConfigModal), so its values apply without a reload — and the keys it no
+     *  longer has go back to their defaults. */
+    applySavedFile,
 
     /** Non-null when the on-disk config has a JSONC syntax error (422 from
      *  /api/config). App wires this into MessageBar so the user gets a warning

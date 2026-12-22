@@ -101,15 +101,101 @@ describe('config dirty-key saves (cross-instance lost-update fix)', () => {
     expect(second).toEqual({ revisionPanelWidth: 500 }) // theme NOT re-sent
   })
 
-  it('applyPartial (ConfigModal live-apply / hydration path) does not POST', async () => {
+  it('applySavedFile (ConfigModal live-apply) does not POST', async () => {
     const config = await loadConfig()
 
-    config.applyPartial({ theme: 'gruvbox-dark', fontSize: 13 })
+    config.applySavedFile({ theme: 'gruvbox-dark', fontSize: 13 })
     flushSync()
     await vi.advanceTimersByTimeAsync(1000)
 
     expect(config.theme).toBe('gruvbox-dark')
     expect(posts()).toHaveLength(0) // values are already on disk — no echo
+  })
+})
+
+// The file is the authority once read. Keys it lacked used to keep the value
+// cached in localStorage for good: deleting one in Edit config did nothing, and
+// an instance on another port (no cache) disagreed.
+describe('a key config.json lacks is at its default', () => {
+  const cached = () => JSON.parse(localStorage.getItem('lightjj-config')!) as Record<string, unknown>
+  /** Answers every save with `status`; loads get remoteConfig. */
+  function stubSaves(status: number) {
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET'
+      fetchCalls.push({ url: String(url), method, body: init?.body as string | undefined })
+      return new Response(JSON.stringify(method === 'GET' ? remoteConfig : {}), { status: method === 'GET' ? 200 : status })
+    }))
+  }
+  /** A page load: a fresh module over the same localStorage. */
+  async function reload() {
+    vi.resetModules()
+    return loadConfig()
+  }
+  async function settle() {
+    flushSync()
+    await vi.advanceTimersByTimeAsync(1000)
+  }
+  beforeEach(() => localStorage.clear())
+  afterEach(() => localStorage.clear())
+
+  it('on load, over a cached value, without saving anything', async () => {
+    localStorage.setItem('lightjj-config', JSON.stringify({ theme: 'light', fontSize: 11, splitView: true }))
+    remoteConfig = { splitView: true }
+    const config = await loadConfig()
+    expect([config.theme, config.fontSize, config.splitView]).toEqual(['dark', 14, true])
+    await settle()
+    expect(cached()).toMatchObject({ theme: 'dark', fontSize: 14, splitView: true })
+    expect(posts()).toHaveLength(0)
+  })
+
+  it('after the user deletes it in Edit config, also when its own save was still pending', async () => {
+    const config = await loadConfig()
+    config.fontSize = 11
+    flushSync()
+    config.applySavedFile({ splitView: true })
+    expect([config.theme, config.fontSize, config.splitView]).toEqual(['dark', 14, true])
+    await settle()
+    expect(posts()).toHaveLength(0) // posting fontSize would put the deleted key back
+  })
+
+  it('but the cached copy stays when the file could not be read', async () => {
+    localStorage.setItem('lightjj-config', JSON.stringify({ theme: 'light' }))
+    vi.stubGlobal('fetch', async () => new Response('{"error":"cannot read config"}', { status: 500 }))
+    expect((await loadConfig()).theme).toBe('light')
+  })
+
+  it('but a change made before the load answered is kept, and saved', async () => {
+    const { config } = await import('./config.svelte')
+    config.theme = 'light'
+    config.revisionPanelWidth = 500
+    await config.ready
+    expect([config.theme, config.revisionPanelWidth]).toEqual(['light', 500])
+    await settle()
+    expect(JSON.parse(posts()[0].body!)).toEqual({ theme: 'light', revisionPanelWidth: 500 })
+  })
+
+  // A read-only config.json (home-manager) never gets the change, so the cache
+  // is all there is: a reload must not reset it, or What's New comes back on
+  // every page load.
+  it('but a change the file never accepted survives reloads until a save goes through', async () => {
+    remoteConfig = { theme: 'nord' }
+    stubSaves(409)
+    let config = await loadConfig()
+    config.tutorialVersion = '1.2.3'
+    config.theme = 'light'
+    await settle()
+    for (let i = 0; i < 2; i++) {
+      config = await reload()
+      expect(config.tutorialVersion).toBe('1.2.3')
+      expect(config.theme).toBe('nord') // the file's own value wins
+      await settle()
+    }
+
+    stubSaves(200)
+    config.tutorialVersion = '1.2.4'
+    await settle()
+    // Saved, then deleted from the file: back to the default.
+    expect((await reload()).tutorialVersion).toBe('')
   })
 })
 
