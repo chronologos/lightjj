@@ -1085,9 +1085,13 @@ export interface SymbolHit {
   context: string[]
 }
 
+/** One remote's eyes (read by isRemoteBookmarkVisible, remote-visibility.ts).
+ *  visible: the whole remote, less `hidden`; not visible: only `shown`, the
+ *  bookmarks picked one by one. Each list matters only in its own mode. */
 export interface RemoteVisibilityEntry {
   visible: boolean
   hidden?: string[]
+  shown?: string[]
 }
 
 export type RemoteVisibility = Record<string, RemoteVisibilityEntry>

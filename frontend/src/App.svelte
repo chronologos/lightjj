@@ -69,7 +69,7 @@
   // warning; we DO want the mount-time snapshot.
   const init = untrack(() => initialState)
 
-  import { api, effectiveId, idRevset, pinRevision, prLabel, prNoun, multiRevset, computeConnectedCommitIds, getCached, prefetchRevision, onStale, onStaleWC, onPollFail, onSSEState, onNavigate, wireAutoRefresh, clearAllCaches, bookmarkPushFlags, agentBaseURL, type LogEntry, type FileChange, type OpEntry, type EvologEntry, type Workspace, type Alias, type PullRequest, type DiffTarget, type Bookmark, type MutationResult, type RemotesResponse, type RevsetSymbols, type StaleImmutableGroup, type NavigatePayload, type TabInfo, type Expect, commitIdOperandsExpect, idOperandsExpect } from './lib/api'
+  import { api, effectiveId, idRevset, pinRevision, prLabel, prNoun, multiRevset, computeConnectedCommitIds, getCached, prefetchRevision, onStale, onStaleWC, onPollFail, onSSEState, onNavigate, wireAutoRefresh, clearAllCaches, bookmarkPushFlags, agentBaseURL, type LogEntry, type FileChange, type OpEntry, type EvologEntry, type Workspace, type Alias, type PullRequest, type DiffTarget, type Bookmark, type RemoteVisibility, type MutationResult, type RemotesResponse, type RevsetSymbols, type StaleImmutableGroup, type NavigatePayload, type TabInfo, type Expect, commitIdOperandsExpect, idOperandsExpect } from './lib/api'
   import { groupTabs } from './lib/tab-groups'
   import RevsetInput from './lib/RevsetInput.svelte'
   import { REVSET_FUNCTIONS, aliasDoc, type RevsetSources } from './lib/revset-complete'
@@ -274,8 +274,10 @@
   // The eyes add remote bookmarks to the default log (revsets.log; jj's own
   // default, the Default chip, until /api/info lands), never replace it.
   // $derived.by thunk: configuredLogRevset and STATIC_PRESETS are declared below.
-  let visibilityRevset = $derived.by(() => buildVisibilityRevset(repoVisibility, bookmarksPanel.value,
-    configuredLogRevset || STATIC_PRESETS.find(p => p.key === 'default')!.revset))
+  // It depends on the config alone, never on the bookmark list: a fetch must
+  // not change it (see buildVisibilityRevset).
+  let visibilityBase = $derived.by(() => configuredLogRevset || STATIC_PRESETS.find(p => p.key === 'default')!.revset)
+  let visibilityRevset = $derived(buildVisibilityRevset(repoVisibility, visibilityBase))
 
   // Smart views — preset chips below the revset input. Click → applyRevsetExample.
   // Module-const: zero reactive deps, viewLabel loop adds no tracking.
@@ -332,20 +334,42 @@
     if (prsRevset !== '' && revsetFilter === prsRevset) return 'PRs'
     return 'Custom'
   })
-  // Sync revsetFilter to visibility toggles. Decision logic extracted to
-  // syncVisibility() (remote-visibility.ts) for table-driven testing — the
-  // state machine has enough edges (mount, null→determinate, user-cleared,
-  // user-tracking, toggle-while-custom) that inline reasoning was producing
-  // bugs. See remote-visibility.test.ts for the full transition table.
+  // Sync revsetFilter to visibility changes that didn't come from this
+  // window's eyes: the saved eyes arriving at mount, another window's toggle
+  // (config's storage sync). The eyes here submit through onVisibilityChange,
+  // which asks first; by the time this runs the filter already holds the new
+  // revset, so it sees nothing to do. Decision logic extracted to
+  // syncVisibility() (remote-visibility.ts) for table-driven testing; see
+  // remote-visibility.test.ts for the transition table.
   let prevVisibilityRevset: string | undefined = undefined
   $effect(() => {
     const vr = visibilityRevset
     untrack(() => {
       const { nextPrev, apply } = syncVisibility(vr, prevVisibilityRevset, revsetFilter)
       prevVisibilityRevset = nextPrev
-      if (apply !== null) { setRevset(apply); handleRevsetSubmit() }
+      if (apply === null || apply === revsetFilter) return
+      // Nobody here asked for this, so nothing may be lost to it: with unsaved
+      // edits or a frozen mode the log stays as it is (and reads Custom).
+      if (diffFrozen || unsaved.any('selection')) return
+      setRevset(apply)
+      handleRevsetSubmit()
     })
   })
+
+  // An eye in the Branches panel. While the log shows the eyes' view, the eye
+  // changes it as a submit would: asking first, and before the eye moves, so
+  // a kept edit leaves both the eye and the log as they were.
+  async function onVisibilityChange(vis: RemoteVisibility) {
+    // loadInfo() may have failed at mount (SSH slow-start); retry once
+    // here so toggles work after recovery instead of silently dropping.
+    if (!repoPath) await loadInfo()
+    if (!repoPath) return  // still failed — drop rather than write under '' key
+    const next = buildVisibilityRevset(vis, visibilityBase)
+    const follow = revsetFilter === visibilityRevset && next !== revsetFilter
+    if (follow && !mayChangeRevset()) return
+    config.remoteVisibility = { ...config.remoteVisibility, [repoPath]: vis }
+    if (follow) void submitRevset(next)
+  }
 
   // The panel lives in the log view; the graph badge is clickable from branches.
   // It takes the diff's place, unmounting every editor there, so it asks first.
@@ -3294,12 +3318,23 @@
    *  PendingSelect state machine. Programmatic writers (visibility sync,
    *  jumpToBookmark, the widen itself) call handleRevsetSubmit directly. */
   function userRevsetSubmit(revset: string): Promise<boolean> {
+    if (!mayChangeRevset()) return Promise.resolve(false)
+    return submitRevset(revset)
+  }
+
+  /** userRevsetSubmit's gate, for a caller that must know before it acts
+   *  (an eye asks before it moves). */
+  function mayChangeRevset(): boolean {
     if (diffFrozen) {
       setMessage({ kind: 'warning', text: FINISH_MODE_FIRST })
-      return Promise.resolve(false)
+      return false
     }
     // The reload puts the cursor on @.
-    if (!mayLeaveDiff(workingCopyEntry && effectiveId(workingCopyEntry.commit))) return Promise.resolve(false)
+    return mayLeaveDiff(workingCopyEntry && effectiveId(workingCopyEntry.commit))
+  }
+
+  /** userRevsetSubmit past its gate. */
+  function submitRevset(revset: string): Promise<boolean> {
     setRevset(revset)
     // Armed → plain (a hit in the user's own view still selects — harmless
     // and helpful; a miss ends silently, never widens over their revset).
@@ -4236,13 +4271,7 @@
             onexecute={handleBookmarkOp}
             onrefresh={() => bookmarksSync.refresh()}
             onclose={switchToLogView}
-            onvisibilitychange={async (vis) => {
-              // loadInfo() may have failed at mount (SSH slow-start); retry once
-              // here so toggles work after recovery instead of silently dropping.
-              if (!repoPath) await loadInfo()
-              if (!repoPath) return  // still failed — drop rather than write under '' key
-              config.remoteVisibility = { ...config.remoteVisibility, [repoPath]: vis }
-            }}
+            onvisibilitychange={onVisibilityChange}
             oncontextmenu={showBookmarkContextMenu}
             ontrackmenu={showTrackMenu}
           />
