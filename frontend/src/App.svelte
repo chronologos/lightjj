@@ -35,10 +35,12 @@
   import { SvelteSet } from 'svelte/reactivity'
 
   let {
-    tabBar, onOpenTab, initialState, initialWsName,
+    tabBar, shellBar, onOpenTab, initialState, initialWsName,
     tabs = [], onSwitchTab, onOpenWorkspaceMenu, onSshMode, onLeftBehind,
   }: {
     tabBar?: Snippet
+    /** AppShell's own message bar, stacked on this App's so neither hides the other. */
+    shellBar?: Snippet
     onOpenTab?: (path: string) => void
     initialState?: TabState
     /** The active tab's wsName from GET /tabs — seeds currentWorkspace so it's
@@ -4706,12 +4708,15 @@
     />
   </div>
 
-  {#if displayMessage}
-    <MessageBar message={displayMessage} expanded={messageExpanded}
-      onDismiss={dismissMessage}
-      onExpandToggle={() => messageExpanded = !messageExpanded}
-    />
-  {/if}
+  <div class="message-bars">
+    {@render shellBar?.()}
+    {#if displayMessage}
+      <MessageBar message={displayMessage} expanded={messageExpanded}
+        onDismiss={dismissMessage}
+        onExpandToggle={() => messageExpanded = !messageExpanded}
+      />
+    {/if}
+  </div>
 
   <CommandPalette bind:open={paletteOpen} {commands} />
 
@@ -4800,6 +4805,15 @@
     flex-direction: column;
     height: 100vh;
     overflow: hidden;
+  }
+
+  /* Fixed overlay above StatusBar (24px): no layout shift when a bar comes or goes. */
+  .message-bars {
+    position: fixed;
+    bottom: 24px;
+    left: 0;
+    right: 0;
+    z-index: 50;
   }
 
   .main-content {

@@ -124,8 +124,7 @@ afterEach(() => {
 })
 
 describe('AppShell message bar', () => {
-  // A shell success used to stay up until dismissed. It sits where App's bar
-  // does, so it covered every App error after it (found by the E2E fuzz).
+  // A shell success used to stay up until dismissed.
   it('a success clears itself like App\'s do', async () => {
     await runUpdateAll()
     expect(qs('.message-bar.kind-success')?.textContent).toContain('Ran update-stale on 2 workspaces')
@@ -467,6 +466,22 @@ describe('AppShell and an operation that outlives its tab', () => {
     op.fail(new Error('undo refused'))
     await waitFor(() => bar() !== null)
     expect(qs('.message-bar.kind-error')?.textContent).toContain('In /a: undo refused')
+  })
+
+  // Both bars were fixed at the same place, the shell's on top. jsdom has no
+  // layout: that they are in one stack, App's last, is what puts them apart.
+  it("doesn't cover the current tab's own message", async () => {
+    const op = hold('undo')
+    await startOnA('undo', undo)
+    await switchToB()
+    setApiHandler('undo', async () => { throw new Error('nothing to undo') })
+    await undo()
+    await waitFor(() => bar() !== null)
+    op.fail(new Error('undo refused'))
+    await waitFor(() => document.querySelectorAll('.message-bar').length === 2)
+    const stack = qs('.message-bars')!
+    expect([...stack.children].map(b => b.querySelector('.message-text')?.textContent))
+      .toEqual(['In /a: undo refused', 'nothing to undo'])
   })
 
   it('shows its success in the shell, which clears itself', async () => {

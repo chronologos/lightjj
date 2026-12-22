@@ -45,8 +45,7 @@
   }
   let shellMessage: Message | null = $state(null)
   // Same policy as App's setMessage: a success clears itself after
-  // SUCCESS_CLEAR_MS. Both bars sit at the same fixed position, so a success
-  // left up here covered App's bar and the errors in it.
+  // SUCCESS_CLEAR_MS.
   let shellMessageTimer: ReturnType<typeof setTimeout> | undefined
   let shellExpanded = $state(false)
   /** The shell's own message, or null to clear it (a late one stays: above). */
@@ -450,12 +449,26 @@
   />
 {/snippet}
 
+<!-- Rendered by App, above its own bar: a message from another tab must not
+     cover what the current one says, however many lines either takes. -->
+{#snippet shellBar()}
+  {#if shellMessage}
+    <MessageBar
+      message={shellMessage}
+      expanded={shellExpanded}
+      onDismiss={() => showShellMessage(null, false)}
+      onExpandToggle={() => shellExpanded = !shellExpanded}
+    />
+  {/if}
+{/snippet}
+
 <!-- onLeftBehind: a fresh closure each time the prop is read; App reads it
      once, at mount (untrack), so it keeps the one naming the tab it mounted on. -->
 {#key mountGen}
   <App
     bind:this={appRef}
     {tabBar}
+    {shellBar}
     {tabs}
     onOpenTab={handleOpen}
     onSwitchTab={switchTab}
@@ -473,14 +486,5 @@
     x={menu.x}
     y={menu.y}
     bind:open={() => true, (v) => { if (!v) menu = null }}
-  />
-{/if}
-
-{#if shellMessage}
-  <MessageBar
-    message={shellMessage}
-    expanded={shellExpanded}
-    onDismiss={() => showShellMessage(null, false)}
-    onExpandToggle={() => shellExpanded = !shellExpanded}
   />
 {/if}
