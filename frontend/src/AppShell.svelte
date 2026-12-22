@@ -13,6 +13,7 @@
   import { workspaceSectionItems, tabMenuItems, type WorkspaceSectionOpts } from './lib/workspace-menu'
   import { planRecoverAll, recoverAllMessage } from './lib/workspace-recovery'
   import { parseUrlIntent, stripUrlIntent } from './lib/url-intent'
+  import { aliasRunIn } from './lib/alias-runs.svelte'
 
 
   let tabs: TabInfo[] = $state([])
@@ -410,6 +411,9 @@
   async function handleClose(id: string) {
     setShellMessage(null)
     if (id === LAUNCH_TAB_ID) return // never offered by the UI; server would 400
+    // The alias would go on, as any command does, but only its tab can cancel it.
+    // eslint-disable-next-line no-alert
+    if (aliasRunIn('/tab/' + id) && !confirm(`An alias is still running in ${tabs.find(t => t.id === id)?.path ?? 'this tab'}. Once the tab is closed, you can't cancel it. Close it anyway?`)) return
     // Switch away first so App unmounts cleanly (its wireAutoRefresh cleanup
     // closes the EventSource) before the backend tears down that tab's Server.
     if (id === activeTabId) {

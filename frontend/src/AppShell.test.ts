@@ -20,6 +20,7 @@ const shell = vi.hoisted(() => ({
   activeBase: [] as string[],
   keepUnsaved: false, // the user answers "keep my unsaved work" to every leave prompt
   opened: null as TabInfo | null, // POST /tabs's answer
+  closed: [] as string[], // DELETE /tabs's ids
   prefetched: [] as string[], // prefetchRevision's commit ids
 }))
 
@@ -63,6 +64,7 @@ vi.mock('./lib/api', async (orig) => {
     onRestartRefused: (cb: (partway: boolean) => void) => { shell.restartRefused = cb; return () => { shell.restartRefused = null } },
     setActiveTab: (id: string) => { shell.activeBase.push(id) },
     openTab: async () => shell.opened!,
+    closeTab: async (id: string) => { shell.closed.push(id) },
     workspacesForTab: async () => ws,
     workspaceUpdateStaleForTab: async () => ok,
     updateStaleWorkspaceForTab: async () => {
@@ -82,6 +84,7 @@ import { waitFor } from './testutil/wait-for'
 import { config } from './lib/config.svelte'
 import { APP_VERSION } from './lib/version'
 import { _testInternals } from './lib/api'
+import { trackAliasRun } from './lib/alias-runs.svelte'
 
 const qs = (sel: string) => document.querySelector(sel)
 
@@ -110,6 +113,7 @@ beforeEach(() => {
   shell.activeBase = []
   shell.keepUnsaved = false
   shell.opened = null
+  shell.closed = []
   shell.prefetched = []
   // Fake timers that still follow the wall clock, so waitFor's polling runs.
   vi.useFakeTimers({ shouldAdvanceTime: true })
@@ -423,6 +427,27 @@ describe('AppShell and an operation that outlives its tab', () => {
   }
 
   const undo = () => fireEvent.keyDown(document.body, { key: 'u' })
+
+  it('asks before it closes a tab whose alias still runs, since nothing else can cancel it', async () => {
+    shell.tabs = [tab('0', '/a'), tab('1', '/b')]
+    render(AppShell)
+    await waitFor(() => qs('.tab[title="/b"]') !== null)
+    const ask = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    onTestFinished(() => ask.mockRestore())
+    const close = () => fireEvent.click(qs('.tab[title="/b"] .tab-close')!)
+    let end!: () => void
+    const run = trackAliasRun('/tab/1', 'wait', () => new Promise<void>(res => { end = res }))
+    await close()
+    expect(ask).toHaveBeenCalledWith("An alias is still running in /b. Once the tab is closed, you can't cancel it. Close it anyway?")
+    await settle()
+    expect(shell.closed).toEqual([])
+    end()
+    await run
+    await close()
+    await waitFor(() => shell.closed.length > 0)
+    expect(shell.closed).toEqual(['1'])
+    expect(ask).toHaveBeenCalledTimes(1)
+  })
 
   it("doesn't refresh the old App's log once the operation lands", async () => {
     const op = hold('undo')
