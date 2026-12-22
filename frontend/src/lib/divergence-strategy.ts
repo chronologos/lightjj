@@ -140,6 +140,10 @@ export function recommend(
     case 'pending':
       // Tree delta not landed. No recommendation yet.
       break
+
+    case 'unknown':
+      // Not compared: the copies may differ, so no side is safe to drop.
+      break
   }
 
   return out

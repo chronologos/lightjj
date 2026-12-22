@@ -67,7 +67,9 @@ individual endpoint returns. If `/api/files` adds a field but
 depending on which path populated the slot.
 
 **LRU mechanics.** `storeInCache` does delete-then-set so rewrites bump
-recency (`Map.set` on an existing key does not reorder).
+recency (`Map.set` on an existing key does not reorder). A body that
+can't be read (cut short on the way) is an error and is never stored: a retry
+asks the server again.
 
 **Cross-tab.** Module-global, shared across all tabs. commit_id is SHA-256 —
 collision across repos is cryptographically negligible. `setActiveTab` does
@@ -244,20 +246,31 @@ Per sync, the staleness comparison is
   duplicate when a post-mutation flow already called `refresh()` explicitly.
 
 The auto-refresh `$effect` is suppressed by the gate
-(`loading || mutating || anyModalOpen || inlineMode`) and the `enabled`
+(`loading || mutating || otherModalOpen || inlineMode`, or the divergence panel
+holding the graph, below) and the `enabled`
 predicate — but suppression retains staleness: the gates are dependencies only
 while stale, so the effect re-fires the moment one clears. **Explicit
 `refresh()` bypasses gate/enabled/throttle** (post-mutation refreshes run while
 `mutating` is still true) and resolves only after the value is applied, so
 callers can read the mirror right after the await.
 
-**A held-back refresh whose old value can mislead must say so.** jj renumbers a
-divergent change's copies on any rewrite of one, so while the divergence panel
-is open an old `/N` in the graph or the panel can name the other copy. The panel
-reads `logSync.stale` (the same comparison, for display only) and compares the
-op-id it was mounted at with the current one. It then shows a warning with
-Reload: a new mount plus `logSync.refresh()`. It doesn't reload by itself,
-because its columns are a choice the user is making.
+**A held-back refresh whose old value can mislead must say so, and only then.**
+jj renumbers a divergent change's copies on any rewrite of one, so while the
+divergence panel is open an old `/N` in the graph or the panel can name the other
+copy. The panel doesn't reload by itself, because its columns are a choice the
+user is making. Its op-sync fetches the data again after each operation and
+compares it with what is on screen (`shownState`, divergence.ts). The panel is
+part of the shared gate (`holdsGraph()`):
+
+- nothing changed → the gate opens and the graph refreshes beside the panel, with
+  no warning (most operations; one after each would teach people to ignore it);
+- something changed → the gate stays shut, and a warning offers Reload: a new
+  mount plus `logSync.refresh()`;
+- it can't tell (the check failed, or it and the graph's refresh haven't both
+  landed after 5 seconds) → the same warning, until a later check settles it.
+
+The graph's side of that is `logSync.stale`: the same comparison, for display only
+(a graph whose load failed is empty, so it shows nothing old).
 
 **Critical implementation rule: the effect reads its staleness inputs RAW**
 (`opId()`, `reflectsOpId`, the completion `epoch`) — never through a memoized

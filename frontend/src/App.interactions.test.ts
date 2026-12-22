@@ -1143,8 +1143,10 @@ describe('App write targets', () => {
     await waitFor(() => qs('.divergence-panel') === null)
   })
 
-  // While the panel is open the graph isn't refreshed under it, but any rewrite
-  // of a copy renumbers them in jj: the old numbers must not stand unannounced.
+  // Any rewrite of a copy renumbers them in jj: the old numbers must not stand
+  // unannounced. The panel looks after each operation, warns if what it shows
+  // changed (the graph then keeps its rows too), and otherwise lets the graph
+  // refresh as always.
   describe('an outside operation while the divergence panel is open', () => {
     const copy = (commit_id: string, change_offset: number, parent = 'ktrunk') => ({
       change_id: 'cmid', commit_id, change_offset, divergent: true, parent_commit_ids: [parent], parent_change_ids: ['ctrunk'],
@@ -1152,8 +1154,9 @@ describe('App write targets', () => {
     })
     const child = { ...copy('kchild', 0, 'kold'), change_id: 'cchild', change_offset: null, divergent: false, parent_change_ids: ['cmid'] }
     // The graph and the panel's data, as the server would answer from now on.
-    function serve(copies: [string, number][], extra: unknown[] = []) {
+    function serve(copies: [string, number][], extra: unknown[] = [], wc = 'kwc') {
       const f = defaultFixtures()
+      f.revisions[0].commit.commit_id = wc
       setFixtures({ revisions: [f.revisions[0],
         ...copies.map(([commit_id, change_offset]) => copies.length > 1
           ? mkRevision({ change_id: 'cmid', commit_id, change_offset, divergent: true })
@@ -1180,7 +1183,7 @@ describe('App write targets', () => {
       triggerStale('op-snap')
       await waitFor(() => warning() !== null)
       await sleep(50)
-      expect([count('log'), count('divergence')]).toEqual([logs, 1])
+      expect([count('log'), count('divergence')]).toEqual([logs, 2]) // the second is the check
       expect(texts('.col-idx')).toEqual(['/1', '/0'])
 
       await fireEvent.click(warning()!.querySelector('button')!)
@@ -1190,11 +1193,51 @@ describe('App write targets', () => {
       expect(texts('.version-cell .cell-commit-id')).toEqual(['knew', 'kother'])
 
       // The next one is announced again.
+      serve([['knew2', 1], ['kother', 0]])
       triggerStale('op-snap-2')
       await waitFor(() => warning() !== null)
     })
 
-    it('warns too when the graph fell behind before the panel opened', async () => {
+    it('says nothing when the operation changed neither copy, and refreshes the graph', async () => {
+      await openPanel()
+      serve([['kold', 1], ['kother', 0]], [], 'kwcb') // the working copy, elsewhere, was edited
+      triggerStale('op-snap')
+      await waitFor(() => texts('.graph-row .commit-id')[0] === 'kwcb')
+      await sleep(50)
+      expect(warning()).toBeNull()
+      expect(texts('.col-idx')).toEqual(['/1', '/0'])
+      expect(count('divergence')).toBe(2)
+
+      // The next one, which does renumber them, is announced.
+      serve([['knew', 0], ['kother', 1]], [], 'kwcb')
+      triggerStale('op-snap-2')
+      await waitFor(() => warning() !== null)
+      expect(texts('.div-offset')).toEqual(['/1', '/0'])
+    })
+
+    it('warns when its check fails, and the graph keeps its rows', async () => {
+      await openPanel()
+      const logs = count('log')
+      setApiHandler('divergence', async () => { throw new Error('jj failed') })
+      triggerStale('op-snap')
+      await waitFor(() => warning() !== null)
+      await sleep(50)
+      expect(count('log')).toBe(logs)
+    })
+
+    // Reload would only fail again, and no old number is left in the graph.
+    it('says nothing about a graph that is empty because its load failed', async () => {
+      await openPanel()
+      setLogHandler(async () => { throw new Error('bad revset') })
+      triggerStale('op-1')
+      await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 0)
+      triggerStale('op-2')
+      await waitFor(() => count('divergence') === 3)
+      await sleep(5300) // past the panel's patience with a graph that stays behind
+      expect(warning()).toBeNull()
+    }, 10_000)
+
+    it('refreshes a graph that fell behind before the panel opened', async () => {
       serve([['kold', 1], ['kother', 0]])
       render(App)
       await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 4)
@@ -1203,12 +1246,27 @@ describe('App write targets', () => {
       serve([['knew', 0], ['kother', 1]])
       triggerStale('op-snap') // held back: the menu is open
       await sleep(20)
+      expect(texts('.div-offset')).toEqual(['/1', '/0'])
       const item = [...document.querySelectorAll<HTMLElement>('.ctx-item')].find(b => b.textContent?.includes('Resolve divergence'))!
       await fireEvent.click(item)
       await waitFor(() => document.querySelectorAll('.version-col').length === 2)
-      expect(texts('.col-idx')).toEqual(['/0', '/1']) // the panel is right, the graph isn't
-      expect(texts('.div-offset')).toEqual(['/1', '/0'])
-      expect(warning()).not.toBeNull()
+      expect(texts('.col-idx')).toEqual(['/0', '/1'])
+      await waitFor(() => texts('.div-offset').join() === '/0,/1')
+      expect(warning()).toBeNull()
+    })
+
+    it('when the panel cannot load: Try again loads it', async () => {
+      serve([['kold', 1], ['kother', 0]])
+      setApiHandler('divergence', async () => { throw new Error('jj failed') })
+      render(App)
+      await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 4)
+      await fireEvent.click(row(1).querySelector('.alert-badge-click')!)
+      await waitFor(() => qs('.divergence-panel .error-message')?.textContent === 'jj failed')
+      serve([['kold', 1], ['kother', 0]])
+      await fireEvent.click(qs('.divergence-panel .retry')!)
+      await waitFor(() => document.querySelectorAll('.version-col').length === 2)
+      expect(qs('.divergence-panel .error-message')).toBeNull()
+      expect(document.activeElement).toBe(qs('.divergence-panel')) // Escape still closes it
     })
 
     it('with a Keep confirm open: the confirm stays as it was, and Reload drops it', async () => {

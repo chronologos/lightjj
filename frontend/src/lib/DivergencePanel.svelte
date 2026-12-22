@@ -1,8 +1,9 @@
 <script lang="ts">
-  import { untrack } from 'svelte'
-  import { api } from './api'
-  import { classify, copyLabel, buildKeepPlan, bookmarksOffAbandoned, carriedOff, computeRefinedKind, findCrossColumnMerge, type DivergenceGroup, type KeepPlan, type RefinedKind } from './divergence'
+  import { tick, untrack } from 'svelte'
+  import { api, type DivergenceEntry } from './api'
+  import { classify, copyLabel, shownState, buildKeepPlan, bookmarksOffAbandoned, carriedOff, computeRefinedKind, findCrossColumnMerge, type DivergenceGroup, type KeepPlan, type RefinedKind } from './divergence'
   import { createLoader } from './loader.svelte'
+  import { createOpSync } from './op-sync.svelte'
   import { recommend, immutableSiblingCopy, type Strategy } from './divergence-strategy'
   import { parseDiffContent } from './diff-parser'
   import DiffFileView from './DiffFileView.svelte'
@@ -23,24 +24,14 @@
     onclose: () => void
     // The latest op-id the server reported (App's currentOpId).
     opId: string | null
-    // The graph beside the panel predates it: App holds the graph's refresh
-    // back while the panel is open.
+    // The graph beside the panel predates it. App refreshes it unless
+    // holdsGraph() or another of its gates says to wait.
     graphStale: boolean
     // Mounts this panel anew and refreshes the graph.
     onreload: () => void
   }
 
   let { changeId, onkeep, onsplit, onsquash, onabandon, onclose, opId, graphStale, onreload }: Props = $props()
-
-  // jj renumbers a change's copies on any rewrite of one, a snapshot of an
-  // edited file included, so after an outside operation every /N on the page
-  // may name another copy. Nothing reloads by itself: columns that swapped
-  // under the pointer, or under an open confirm, would turn a click meant for
-  // one copy into a Keep of the other. Say so, and let the user reload. The
-  // load starts with the mount and a reload is a new mount, so the op-id read
-  // here is the one the panel's data reflects.
-  const loadedOpId = untrack(() => opId)
-  let outOfDate = $derived(graphStale || opId !== loadedOpId)
 
   // Escape-to-close while focused. divergence.active is in anyModalOpen so
   // keyboard-gate swallows other keys before escapeStack runs. Auto-focus
@@ -91,18 +82,33 @@
   // buttons (`{:else if error}` replaces the entire group view).
   let compareFrom = $state(0)
   let compareTo = $state(1)
-  const crossDiff = createLoader(
-    (from: string, to: string, files?: string[]) => api.diffRange(from, to, files).then(r => r.diff),
-    '',
+  // null = no answer (not in yet, failed, or nothing to compare). '' is an
+  // answer: no difference in the files compared. Never let the first stand for it.
+  const crossDiff = createLoader<string | null, [from: string, to: string, files?: string[]]>(
+    (from, to, files) => api.diffRange(from, to, files).then(r => r.diff),
+    null,
   )
   let fileUnion = $state<Set<string>>(new Set())
 
-  let parsedCrossDiff = $derived(parseDiffContent(crossDiff.value))
+  let parsedCrossDiff = $derived(parseDiffContent(crossDiff.value ?? ''))
+
+  // The commits compared: the two columns' tips. Null for a column compared
+  // with itself, and for one without a copy of the tip (an uneven stack).
+  let comparedPair = $derived.by(() => {
+    const tips = group?.versions[group.versions.length - 1]
+    const from = tips?.[compareFrom]?.commit_id, to = tips?.[compareTo]?.commit_id
+    return from && to && from !== to ? { from, to } : null
+  })
 
   // RefinedKind — full taxonomy after tree-delta lands. Feeds both the kind
   // badge AND recommend(). Decision logic lives in divergence.ts (computeRefinedKind).
   let refinedKind = $derived(
-    computeRefinedKind(group, crossDiff.loading, parsedCrossDiff.map(f => f.filePath), fileUnion)
+    computeRefinedKind(
+      group,
+      crossDiff.value !== null ? parsedCrossDiff.map(f => f.filePath)
+        : comparedPair && !crossDiff.error ? 'pending' : 'unknown',
+      fileUnion,
+    )
   )
 
   // Strategy recommendations — ranked list, [0] rendered as primary card.
@@ -126,21 +132,76 @@
   // already moved it: keepSteps names it by change id then (see there).
   let pendingPlan: KeepPlan | null = $state(null)
 
+  // --- Out of date? ---
+  // jj renumbers a change's copies on any rewrite of one, a snapshot of an
+  // edited file included, so after an outside operation a /N on the page may
+  // name another copy. Most operations touch none of them, and a warning after
+  // each would teach people to ignore it. So every operation makes the sync
+  // fetch the panel's data again, only to compare it with what is shown.
+  //
+  // The panel never loads the new data by itself: columns that swapped under
+  // the pointer, or under an open confirm, would turn a click meant for one
+  // copy into a Keep of the other. Say so, and let the user reload.
+  const latest = createLoader(() => api.divergence(), [] as DivergenceEntry[], undefined, { keepValueOnError: true })
+  // The response on screen; null until the panel has loaded (or if it failed).
+  // Raw: compared with latest.value by reference.
+  let shown = $state.raw<DivergenceEntry[] | null>(null)
+  let failed = $state(false)
+  let busy = $derived(keepingIdx >= 0 || strategyBusy)
+  const latestSync = createOpSync({
+    run: () => latest.load(),
+    opId: () => opId,
+    // An action's own operations move the op-id: look once it has ended.
+    gate: () => shown === null || busy,
+  })
+  let changed = $derived(shown !== null && latest.value !== shown &&
+    shownState(latest.value, changeId, pendingPlan !== null) !== shownState(shown, changeId, pendingPlan !== null))
+
+  /** App's graph keeps its rows while this is true: until the panel knows that
+   *  its own data still holds, and then for as long as it doesn't, so graph and
+   *  panel don't number the same copies differently side by side. */
+  export function holdsGraph(): boolean {
+    return !failed && (shown === null || changed || latestSync.stale)
+  }
+
+  // A check, or the graph's refresh after it, that doesn't get through (a slow
+  // or lost server, a dialog or an inline mode holding the graph back) leaves
+  // the page unverified: warn then too. Long enough for both on a slow repo.
+  const UNVERIFIED_MS = 5000
+  let unverified = $derived(!busy && (graphStale || (shown !== null && latestSync.stale)))
+  let overdue = $state(false)
+  $effect(() => {
+    if (!unverified) return
+    const t = setTimeout(() => { overdue = true }, UNVERIFIED_MS)
+    return () => { clearTimeout(t); overdue = false }
+  })
+  // Not while an action runs: it ends by closing the panel or by a check.
+  let outOfDate = $derived(!busy && (changed || overdue || (shown !== null && latest.error !== '')))
+
+  function fail(message: string) {
+    error = message || 'Failed to load divergence'
+    failed = true
+    loading = false
+  }
+
   // Version load runs exactly once per mount — {#if divergence.active} in
   // App.svelte unmounts on cancel(), and its {#key} remounts for another
   // changeId and for Reload, so changeId never changes in-place. No
   // gen counter or reset block needed; there's no second run to race against.
   $effect(() => {
-    const id = changeId
+    const id = untrack(() => changeId) // no dependency: a second run would supersede the first
     if (!id) return
 
-    api.divergence().then(async entries => {
+    latestSync.refresh().then(async ok => {
+      if (!ok) return fail(latest.error)
+      const entries = latest.value
       const groups = classify(entries)
       // Find the group containing the requested changeId — it may be a stack
       // member (not the root), so search changeIds[] not just rootChangeId.
       const found = groups.find(gr => gr.changeIds.includes(id))
       if (!found) {
         error = 'No actionable divergence — may be immutable or already resolved'
+        shown = entries
         loading = false
         return
       }
@@ -155,6 +216,7 @@
         // as roots of resolvable stacks — versions[0] here is always the
         // clicked change.
         immutableSibling = found.versions[0][0].commit_id
+        shown = entries
         loading = false
         return
       }
@@ -184,12 +246,10 @@
       fileUnion = paths
 
       group = found
+      shown = entries
       compareTo = Math.min(1, nVersions - 1)
       loading = false
-    }).catch(e => {
-      error = e.message || 'Failed to load divergence'
-      loading = false
-    })
+    }).catch(e => fail(e.message))
   })
 
   // Cross-diff between selected version-tips. createLoader's gen invalidates
@@ -197,17 +257,27 @@
   // load — a shared counter would kill the fileUnion continuation when this
   // effect fires on group becoming non-null (mid-way through version load's async).
   $effect(() => {
-    // Self-compare or pre-load: reset() bumps gen (invalidates prior in-flight)
-    // + clears value/error so template doesn't show stale "Diff /N → /N".
-    if (!group || nVersions < 2 || compareFrom === compareTo) return crossDiff.reset()
-    const tipLevel = group.versions[group.versions.length - 1]
-    const fromId = tipLevel[compareFrom]?.commit_id
-    const toId = tipLevel[compareTo]?.commit_id
-    if (!fromId || !toId) return
+    // reset() first: bumps gen (invalidates prior in-flight) and clears value
+    // and error, so no earlier pair's answer or failure shows under this one's
+    // label, whether or not there is a pair to load.
+    crossDiff.reset()
+    compare()
+  })
+
+  async function compare(): Promise<boolean> {
+    if (!comparedPair) return false
     // fileUnion filter reduces diff size; full-diff would include trunk churn
     // that refineRebaseKind subtracts anyway. Empty Set → don't filter (still loading).
-    crossDiff.load(fromId, toId, fileUnion.size > 0 ? [...fileUnion] : undefined)
-  })
+    return crossDiff.load(comparedPair.from, comparedPair.to, fileUnion.size > 0 ? [...fileUnion] : undefined)
+  }
+
+  // The error stays until the answer (load() clears it only on success), and
+  // its card with it. Then the button is gone: keep the focus in the panel.
+  async function retryCompare() {
+    if (!await compare()) return
+    await tick()
+    if (document.activeElement === document.body) panelEl?.focus()
+  }
 
   // Thin wrapper — logic lives in divergence.ts now (testable in isolation).
   function buildPlan(keeperIdx: number): KeepPlan {
@@ -318,6 +388,7 @@
   // RefinedKind → badge text. Shown in the header; updates as cross-diff lands.
   const kindLabel: Record<RefinedKind, { text: string; hint: string }> = {
     'pending':       { text: '…',               hint: 'Loading tree diff to refine classification…' },
+    'unknown':       { text: 'not compared',    hint: 'How the copies differ isn\'t known: comparing them failed, or not all of them have been compared.' },
     'metadata-only': { text: 'metadata only',   hint: 'Same tree, same parent — only description/author differ.' },
     'edit-conflict': { text: 'edit conflict',   hint: 'Both versions have unique edits from the same base.' },
     'pure-rebase':   { text: 'pure rebase',     hint: 'Trees identical (modulo trunk). Either version is safe.' },
@@ -337,35 +408,34 @@
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions --
      keydown is for Escape-to-close only; buttons inside handle their own clicks. -->
 <div class="panel divergence-panel" role="region" aria-label="Divergence resolution" tabindex="-1" bind:this={panelEl} onkeydown={handleKeydown}>
-  <div class="panel-header">
+  <div class="panel-header" class:warned={outOfDate}>
     <span class="panel-title">
       Divergence
       {#if immutableSibling}
-        <span class="kind-badge kind-immut" title="The other copy is in immutable history (trunk). It cannot be abandoned.">
+        <span class="kind-badge kind-immut" class:warned-hide={outOfDate} title="The other copy is in immutable history (trunk). It cannot be abandoned.">
           immutable sibling
         </span>
       {:else if group}
-        <span class="kind-badge" title={kindLabel[refinedKind].hint}>
+        <span class="kind-badge" class:warned-hide={outOfDate} title={kindLabel[refinedKind].hint}>
           {kindLabel[refinedKind].text}
         </span>
         {#if isStack}
-          <span class="stack-badge">{group.changeIds.length}-change stack</span>
+          <span class="stack-badge" class:warned-hide={outOfDate}>{group.changeIds.length}-change stack</span>
         {/if}
       {/if}
     </span>
+    <!-- In the header, whose height is fixed: nothing in the panel moves when the
+         warning comes or goes, so a click on its way to a Keep lands where it was
+         aimed. The confirm's overlay doesn't cover it either. -->
+    {#if outOfDate}
+      <div class="out-of-date" role="alert" title="The copies shown here, or the graph beside them, may have changed since they were loaded. Reload shows them as they are now.">
+        <span class="warn-icon" aria-hidden="true">⚠</span>
+        <span class="warn-text">Copy numbers may be out of date</span>
+        <button class="btn btn-sm" onclick={onreload}>Reload</button>
+      </div>
+    {/if}
     <button class="close-btn" onclick={onclose} aria-label="Close">×</button>
   </div>
-
-  <!-- Above .panel-content, so the confirm's overlay doesn't cover it. Not while
-       an action runs: its own operations move the op-id, and it ends by closing
-       the panel or by refreshing the graph. -->
-  {#if outOfDate && keepingIdx < 0 && !strategyBusy}
-    <div class="out-of-date" role="alert">
-      <span class="warn-icon" aria-hidden="true">⚠</span>
-      <span class="warn-text">The repository has changed since the copy numbers here and in the graph were loaded, so they may now be wrong.</span>
-      <button class="btn btn-sm" onclick={onreload}>Reload</button>
-    </div>
-  {/if}
 
   {#if loading}
     <div class="panel-content">
@@ -374,6 +444,7 @@
   {:else if error}
     <div class="panel-content">
       <div class="error-message">{error}</div>
+      {#if failed}<button class="btn retry" onclick={onreload}>Try again</button>{/if}
     </div>
   {:else if immutableSibling}
     <!-- Divergent-with-immutable-sibling: the other copy is trunk. No columns
@@ -492,6 +563,19 @@
         {/if}
       </div>
 
+      {#if crossDiff.error}
+        <!-- The button is in the top right corner, where the recommendation that
+             replaces this card has none: a second click must not land on Apply. -->
+        <div class="strategy-card compare-failed" role="alert">
+          <div class="strategy-head">
+            <span class="strategy-verb">Couldn't compare {colLabel(compareFrom)} and {colLabel(compareTo)}</span>
+            <button class="btn btn-sm" onclick={retryCompare}>{crossDiff.loading ? 'Trying again…' : 'Try again'}</button>
+          </div>
+          <div class="strategy-reason">
+            They may differ, so nothing is recommended.{#if group.alignable}{' '}You can still keep a copy by hand.{/if}
+          </div>
+        </div>
+      {/if}
       {@render strategyCard()}
 
       <!-- Columns: one per version, rows = stack levels. For single-change
@@ -575,16 +659,20 @@
             <div class="diff-loading">Loading diff…</div>
           {:else if crossDiff.error}
             <div class="diff-empty diff-error">{crossDiff.error}</div>
-          {:else if crossDiff.value === '' && compareFrom !== compareTo}
+          {:else if crossDiff.value === null}
+            {#if compareFrom !== compareTo && !comparedPair}
+              <div class="diff-empty">Nothing to compare: one of these columns has no copy of the top change</div>
+            {/if}
+          {:else if crossDiff.value === ''}
             <!-- Diff is filtered to fileUnion — empty means the files THIS
                  change owns are identical. For same-parent that's "only
-                 metadata"; for diff-parent the trees may still differ via
+                 metadata"; for differing parents the trees may still differ via
                  trunk churn (which was filtered out). -->
             <div class="diff-empty">
-              {#if group.kind === 'diff-parent'}
-                No content drift in change-owned files — differences are trunk churn only
-              {:else}
+              {#if group.kind === 'same-parent'}
                 Trees identical — only metadata differs
+              {:else}
+                No content drift in change-owned files — differences are trunk churn only
               {/if}
             </div>
           {:else}
@@ -690,13 +778,20 @@
     background: var(--surface0); border-left: 3px solid var(--amber);
     border-radius: 4px; font-size: var(--fs-sm);
   }
-  .out-of-date {
-    display: flex; gap: 8px; align-items: center; flex-shrink: 0;
-    padding: 8px 12px; font-size: var(--fs-sm);
-    background: color-mix(in srgb, var(--amber) 12%, var(--base));
-    border-bottom: 1px solid var(--amber);
+  /* One line that shortens rather than wraps: the header can't grow. */
+  .panel-header { container-type: inline-size; }
+  @container (max-width: 480px) {
+    .warned-hide { display: none; } /* the warning needs the room more */
   }
-  .out-of-date .warn-text { flex: 1; color: var(--text); }
+  .panel-header.warned { background: color-mix(in srgb, var(--amber) 12%, var(--base)); }
+  .out-of-date {
+    display: flex; gap: 8px; align-items: center; justify-content: flex-end;
+    flex: 1; min-width: 0; margin: 0 8px 0 12px; font-size: var(--fs-sm);
+  }
+  .out-of-date .warn-text {
+    color: var(--text); min-width: 0;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
   .out-of-date .btn { flex-shrink: 0; color: var(--amber); border-color: var(--amber); }
   .warn-icon { color: var(--amber); flex-shrink: 0; }
   .warn-text { color: var(--subtext0); }
@@ -881,6 +976,7 @@
     gap: 8px; padding: 48px 24px; color: var(--text-faint); font-size: var(--font-size);
   }
   .error-message { color: var(--red); font-size: var(--fs-md); padding: 12px; }
+  .retry { margin-left: 12px; }
 
   .kind-immut { background: var(--amber); color: var(--crust); }
 
@@ -898,6 +994,8 @@
   }
   .strategy-card.conf-high   { border-left-color: var(--green); }
   .strategy-card.conf-medium { border-left-color: var(--amber); }
+  .strategy-card.compare-failed { border-left-color: var(--red); }
+  .compare-failed .btn { margin-left: auto; }
 
   .strategy-head {
     display: flex; align-items: center; gap: 6px; margin-bottom: 3px;

@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, type Mock } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest'
 import { render, fireEvent } from '@testing-library/svelte'
 
 // Mock api BEFORE component import — DivergencePanel's $effect captures api.*
@@ -169,70 +169,185 @@ describe("DivergencePanel — jj's numbers", () => {
 // on, a /N typed from this page may be the other copy.
 describe('DivergencePanel — out of date', () => {
   const warning = (c: HTMLElement) => c.querySelector('.out-of-date')
+  const copies = (...v: [string, number][]) => v.map(([commit_id, change_offset]) =>
+    e({ change_id: 'X', commit_id, change_offset, parent_commit_ids: ['p'], parent_change_ids: ['P'] }))
+  const before = copies(['x0', 1], ['x1', 0])
+  const renumbered = copies(['x0b', 0], ['x1', 1]) // x0 was edited: both numbers moved
+  const child = e({ change_id: 'D', commit_id: 'desc', parent_commit_ids: ['x0'], parent_change_ids: ['X'], divergent: false, description: 'user work' })
 
-  it('warns once the op-id moves on, and offers Reload', async () => {
-    mockDivergence.mockResolvedValue(twoColumn)
-    const h = { ...handlers(), opId: 'op1' }
-    const { container, rerender } = render(DivergencePanel, { props: { changeId: 'X', ...h } })
+  /** The open panel, with `entries` on screen. `after` serves another response
+   *  and reports the operation behind it. */
+  async function open(entries = before, props = {}) {
+    mockDivergence.mockResolvedValue(entries)
+    const h = { ...handlers(), ...props }
+    const { container, rerender, component } = render(DivergencePanel, { props: { changeId: 'X', ...h } })
     await settle()
     expect(warning(container)).toBeNull()
+    let op = 0
+    const after = async (answer: () => Promise<unknown>) => {
+      mockDivergence.mockImplementation(answer)
+      await rerender({ opId: `op${++op}` })
+      await settle()
+      return warning(container)
+    }
+    return { container, rerender, h, after, holdsGraph: () => (component as unknown as { holdsGraph(): boolean }).holdsGraph() }
+  }
 
-    await rerender({ opId: 'op2' })
-    await settle()
-    expect(warning(container)!.textContent).toContain('may now be wrong')
-    await fireEvent.click(warning(container)!.querySelector('button')!)
+  it('says nothing after an operation that changed nothing it shows, and lets the graph refresh', async () => {
+    const elsewhere = e({ change_id: 'Z', commit_id: 'z0', change_offset: 0 })
+    const { container, after, holdsGraph } = await open([...before, elsewhere])
+    const text = container.textContent
+    expect(await after(async () => [...before, { ...elsewhere, commit_id: 'z0b' }])).toBeNull()
+    expect(mockDivergence).toHaveBeenCalledTimes(2) // it did look
+    expect(holdsGraph()).toBe(false)
+    expect(container.textContent).toBe(text)
+  })
+
+  it.each<[string, unknown[]]>([
+    ['a copy was rewritten, which renumbers them', renumbered],
+    ['only the numbers moved', copies(['x0', 0], ['x1', 1])],
+    ['a third copy', [...before, ...copies(['x2', 2])]],
+    ['one copy left', copies(['x1', 0])],
+    ['none left', []],
+    ['a bookmark moved onto a copy, which a Keep would move', [{ ...before[0], bookmarks: ['feat'] }, before[1]]],
+    ['new work on a copy, which a Keep would take along', [...before, child]],
+  ])('warns when what it shows changed, holds the graph, and offers Reload: %s', async (_, answer) => {
+    const { container, h, after, holdsGraph } = await open()
+    const cols = container.querySelector('.version-columns')!.innerHTML
+    const w = await after(async () => answer)
+    expect(w!.textContent).toContain('may be out of date')
+    expect(holdsGraph()).toBe(true)
+    expect(container.querySelector('.version-columns')!.innerHTML).toBe(cols) // nothing swaps by itself
+    await fireEvent.click(w!.querySelector('button')!)
     expect(h.onreload).toHaveBeenCalledOnce()
   })
 
-  it('counts an operation that lands while the panel loads', async () => {
-    let answer!: (v: unknown) => void
-    mockDivergence.mockReturnValue(new Promise(r => { answer = r }))
-    const { container, rerender } = render(DivergencePanel, { props: { changeId: 'X', ...handlers() } })
-    await rerender({ opId: 'op1' })
-    answer(twoColumn)
-    await settle()
-    expect(container.querySelectorAll('.version-col')).toHaveLength(2)
-    expect(warning(container)).not.toBeNull()
+  it('takes the warning back when an undo restores what it shows', async () => {
+    const { after } = await open()
+    expect(await after(async () => renumbered)).not.toBeNull()
+    expect(await after(async () => before)).toBeNull()
   })
 
-  it('warns when only the graph beside it is out of date', async () => {
-    mockDivergence.mockResolvedValue(twoColumn)
-    const { container } = render(DivergencePanel, { props: { changeId: 'X', ...handlers(), graphStale: true } })
+  it('warns when the check fails, until one succeeds', async () => {
+    const { after, holdsGraph } = await open()
+    expect(await after(async () => { throw new Error('jj failed') })).not.toBeNull()
+    expect(holdsGraph()).toBe(true)
+    expect(await after(async () => before)).toBeNull()
+    expect(holdsGraph()).toBe(false)
+  })
+
+  it.each([
+    ['changed nothing', before, false],
+    ['renumbered the copies', renumbered, true],
+  ])('checks an operation that lands while it loads: %s', async (_, answer, warns) => {
+    let first!: (v: unknown) => void
+    mockDivergence.mockReturnValueOnce(new Promise(r => { first = r })).mockResolvedValue(answer)
+    const { container, rerender } = render(DivergencePanel, { props: { changeId: 'X', ...handlers() } })
+    await rerender({ opId: 'op1' })
+    first(before)
     await settle()
-    expect(warning(container)).not.toBeNull()
+    await settle()
+    expect(container.querySelectorAll('.version-col')).toHaveLength(2)
+    expect(mockDivergence).toHaveBeenCalledTimes(2)
+    expect(warning(container) !== null).toBe(warns)
+  })
+
+  describe('while it cannot tell', () => {
+    beforeEach(() => { vi.useFakeTimers() })
+    afterEach(() => { vi.useRealTimers() })
+    const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms)
+    async function openFake(props = {}) {
+      mockDivergence.mockResolvedValue(before)
+      const r = render(DivergencePanel, { props: { changeId: 'X', ...handlers(), ...props } })
+      await pass(10)
+      return r
+    }
+
+    it('warns when a check does not come back, and stops once it does', async () => {
+      const { container, rerender } = await openFake()
+      let answer!: (v: unknown) => void
+      mockDivergence.mockReturnValue(new Promise(r => { answer = r }))
+      await rerender({ opId: 'op1' })
+      await pass(4900)
+      expect(warning(container)).toBeNull() // a slow jj is no reason to warn
+      await pass(200)
+      expect(warning(container)).not.toBeNull()
+      answer(before)
+      await pass(10)
+      expect(warning(container)).toBeNull()
+    })
+
+    it('warns when the graph beside it stays behind', async () => {
+      const { container, rerender } = await openFake({ graphStale: true })
+      expect(warning(container)).toBeNull()
+      await pass(5000)
+      expect(warning(container)).not.toBeNull()
+      await rerender({ graphStale: false })
+      expect(warning(container)).toBeNull()
+    })
   })
 
   it("stays quiet while a Keep runs: its own operations move the op-id", async () => {
-    mockDivergence.mockResolvedValue(twoColumn)
     let done!: () => void
-    const h = { ...handlers(), onkeep: vi.fn(() => new Promise<void>(r => { done = r })) }
-    const { container, rerender } = render(DivergencePanel, { props: { changeId: 'X', ...h } })
-    await settle()
+    const { container, h, after } = await open(before, { onkeep: vi.fn(() => new Promise<void>(r => { done = r })) })
     await fireEvent.click(container.querySelectorAll('.keep-btn')[1])
-    await rerender({ opId: 'op1' })
-    expect(warning(container)).toBeNull()
-    done() // failed without closing the panel: now the page is behind
+    expect(h.onkeep).toHaveBeenCalledOnce()
+    expect(await after(async () => renumbered)).toBeNull()
+    expect(mockDivergence).toHaveBeenCalledTimes(1)
+    done() // failed without closing the panel: now it looks
     await settle()
     expect(warning(container)).not.toBeNull()
   })
 
-  it('leaves an open confirm and its plan as they were, with the warning above it', async () => {
-    mockDivergence.mockResolvedValue([
-      ...twoColumn,
-      e({ change_id: 'D', commit_id: 'desc', parent_commit_ids: ['x0'], parent_change_ids: ['X'], divergent: false, empty: false, description: 'user work' }),
-    ])
-    const h = handlers()
-    const { container, rerender } = render(DivergencePanel, { props: { changeId: 'X', ...h } })
-    await settle()
+  // The warning used to push the content down as it appeared, sliding a Keep
+  // under a pointer that aimed at something else.
+  it('adds the warning to the fixed-height header, and nothing above the content', async () => {
+    const { container, after } = await open()
+    const children = () => [...container.querySelector('.divergence-panel')!.children].map(c => c.classList[0])
+    const was = children()
+    const w = await after(async () => renumbered)
+    expect(w!.closest('.panel-header')).not.toBeNull()
+    expect(children()).toEqual(was)
+  })
+
+  it('leaves an open confirm and its plan as they were, with the warning outside its overlay', async () => {
+    const { container, h, after } = await open([...before, child])
     await fireEvent.click(container.querySelectorAll('.keep-btn')[1])
-    const before = container.querySelector('.confirm-box')!.textContent
-    await rerender({ opId: 'op1' })
-    await settle()
-    expect(container.querySelector('.confirm-box')!.textContent).toBe(before)
-    expect(warning(container)).not.toBeNull()
-    expect(container.querySelector('.panel-content')!.contains(warning(container))).toBe(false) // the overlay covers .panel-content
+    const confirm = container.querySelector('.confirm-box')!.textContent
+    const w = await after(async () => [...renumbered, { ...child, parent_commit_ids: ['x0b'] }])
+    expect(container.querySelector('.confirm-box')!.textContent).toBe(confirm)
+    expect(container.querySelector('.panel-content')!.contains(w)).toBe(false) // the overlay covers .panel-content
     await fireEvent.click(container.querySelector('.dp-btn-abandon')!)
     expect(h.onkeep.mock.calls[0][0].abandonCommitIds.toSorted()).toEqual(['desc', 'x0'])
+  })
+
+  it('counts edits further up only while a confirm lists that work', async () => {
+    const top = e({ change_id: 'T', commit_id: 'top', parent_commit_ids: ['desc'], parent_change_ids: ['D'], divergent: false })
+    const { container, after } = await open([...before, child, top])
+    expect(await after(async () => [...before, child, { ...top, commit_id: 'topb' }])).toBeNull()
+    await fireEvent.click(container.querySelectorAll('.keep-btn')[1])
+    expect(container.querySelector('.confirm-box')).not.toBeNull()
+    expect(warning(container)).not.toBeNull()
+  })
+
+  it.each<[string, () => void]>([
+    ['the versions', () => mockDivergence.mockRejectedValue(new Error('jj failed'))],
+    ['their files', () => { mockDivergence.mockResolvedValue(before); mockFiles.mockRejectedValue(new Error('jj failed')) }],
+  ])('offers to try again when loading %s fails, without holding the graph', async (_, breakIt) => {
+    breakIt()
+    const h = handlers()
+    const { container, component } = render(DivergencePanel, { props: { changeId: 'X', ...h } })
+    await settle()
+    expect(container.querySelector('.error-message')!.textContent).toBe('jj failed')
+    expect((component as unknown as { holdsGraph(): boolean }).holdsGraph()).toBe(false)
+    await fireEvent.click(container.querySelector('.retry')!)
+    expect(h.onreload).toHaveBeenCalledOnce()
+  })
+
+  it('offers no retry when there is simply nothing left to resolve', async () => {
+    const { container } = await open([])
+    expect(container.querySelector('.error-message')!.textContent).toContain('already resolved')
+    expect(container.querySelector('.retry')).toBeNull()
   })
 })
 
@@ -250,6 +365,170 @@ describe('DivergencePanel — fileUnion ordering', () => {
     await settle()
     expect(mockDiffRange).toHaveBeenCalledTimes(1)
     expect(mockDiffRange.mock.calls[0][2]).toEqual(['f.go'])
+  })
+})
+
+// No answer is not the answer "identical", which recommends dropping a copy.
+describe('DivergencePanel — comparison without an answer', () => {
+  const same = twoColumn
+  // Rebased, /0 live: with an empty diff, "Keep /0", high confidence.
+  const rebased = [
+    e({ change_id: 'X', commit_id: 'x0', change_offset: 0, parent_commit_ids: ['p'], parent_change_ids: ['P'], wc_reachable: true }),
+    e({ change_id: 'X', commit_id: 'x1', change_offset: 1, parent_commit_ids: ['q'], parent_change_ids: ['Q'] }),
+  ]
+  const three = [0, 1, 2].map(i =>
+    e({ change_id: 'X', commit_id: `x${i}`, change_offset: i, parent_commit_ids: ['p'], parent_change_ids: ['P'] }))
+  const FILE = 'diff --git a/f.txt b/f.txt\nindex 0000000000..1111111111 100644\n--- a/f.txt\n+++ b/f.txt\n@@ -1,1 +1,1 @@\n-a\n+b\n'
+
+  async function open(entries = rebased) {
+    mockDivergence.mockResolvedValue(entries)
+    mockFiles.mockResolvedValue([{ path: 'f.txt' }])
+    const h = handlers()
+    const { container } = render(DivergencePanel, { props: { changeId: 'X', ...h } })
+    await settle()
+    const badge = () => container.querySelector('.kind-badge')!.textContent!.trim()
+    const failed = () => container.querySelector('.compare-failed')
+    const retry = () => fireEvent.click(failed()!.querySelector('button')!)
+    const pick = async (from: number, to: number) => {
+      const [f, t] = container.querySelectorAll<HTMLSelectElement>('.compare-select')
+      await fireEvent.change(f, { target: { value: String(from) } })
+      await fireEvent.change(t, { target: { value: String(to) } })
+    }
+    /** Nothing on the page says or suggests that the copies are alike. */
+    const claimsNothing = () => {
+      expect(container.textContent).not.toMatch(/identical|only metadata|No content drift/i)
+      expect(container.querySelector('.strategy-apply, .strategy-pill, .strategy-conf')).toBeNull()
+      expect(container.querySelector('.col-desc-key')).toBeNull()
+    }
+    return { container, h, badge, failed, retry, pick, claimsNothing }
+  }
+
+  it.each([['rebased', rebased], ['same parent', same]])('failed (%s): says so and recommends nothing', async (_, entries) => {
+    mockDiffRange.mockRejectedValue(new Error('jj timed out'))
+    const { container, badge, failed, claimsNothing } = await open(entries)
+    expect(failed()!.textContent).toContain("Couldn't compare")
+    expect(container.querySelector('.diff-error')!.textContent).toBe('jj timed out')
+    expect(badge()).toBe('not compared')
+    claimsNothing()
+  })
+
+  it('failed: a copy can still be kept by hand', async () => {
+    mockDiffRange.mockRejectedValue(new Error('jj timed out'))
+    const { container, h } = await open()
+    await fireEvent.click(container.querySelectorAll('.keep-btn')[1])
+    await settle()
+    expect(h.onkeep.mock.calls[0][0].abandonCommitIds).toEqual(['x0'])
+  })
+
+  it('failed: Try again compares once more, and its answer brings the recommendation', async () => {
+    mockDiffRange.mockRejectedValue(new Error('jj timed out'))
+    const { container, badge, failed, retry, claimsNothing } = await open()
+    failed()!.querySelector('button')!.focus()
+    let answer!: (r: { diff: string }) => void
+    mockDiffRange.mockReturnValue(new Promise(r => { answer = r }))
+    await retry()
+    await settle()
+    // The card stays while it runs, so nothing moves under the pointer.
+    expect(failed()!.querySelector('button')!.textContent).toBe('Trying again…')
+    claimsNothing()
+    answer({ diff: '' })
+    await settle()
+    expect(failed()).toBeNull()
+    expect(badge()).toBe('pure rebase')
+    expect(container.querySelector('.strategy-apply')).not.toBeNull()
+    expect(document.activeElement).toBe(container.querySelector('.divergence-panel'))
+    expect(mockDiffRange.mock.calls[1]).toEqual(mockDiffRange.mock.calls[0])
+  })
+
+  it('failed again: still says so', async () => {
+    mockDiffRange.mockRejectedValue(new Error('jj timed out'))
+    const { failed, retry, claimsNothing } = await open()
+    await retry()
+    await settle()
+    expect(mockDiffRange).toHaveBeenCalledTimes(2)
+    expect(failed()!.querySelector('button')!.textContent).toBe('Try again')
+    claimsNothing()
+  })
+
+  it('loading: no verdict at any moment before the answer', async () => {
+    mockDiffRange.mockReturnValue(new Promise(() => {}))
+    const seen: string[] = []
+    const watch = new MutationObserver(() => { seen.push(document.body.textContent!) })
+    watch.observe(document.body, { childList: true, subtree: true, characterData: true })
+    const { badge, claimsNothing } = await open()
+    watch.disconnect()
+    expect(badge()).toBe('…')
+    claimsNothing()
+    expect(seen.some(t => t.includes('Diff /0 → /1'))).toBe(true)
+    expect(seen.filter(t => /identical|No content drift|pure rebase/i.test(t))).toEqual([])
+  })
+
+  it('one pair of three fails: named, and gone with a pair that works', async () => {
+    mockDiffRange.mockImplementation(async (from: string, to: string) => {
+      if (from === 'x0' && to === 'x2') throw new Error('jj timed out')
+      return { diff: FILE }
+    })
+    const { container, badge, failed, pick } = await open(three)
+    expect(badge()).toBe('edit conflict')
+    await pick(0, 2)
+    await settle()
+    expect(failed()!.textContent).toContain("Couldn't compare /0 and /2")
+    expect(badge()).toBe('not compared')
+    expect(container.querySelector('.cross-diff')).toBeNull()
+    await pick(1, 2)
+    await settle()
+    expect(failed()).toBeNull()
+    expect(container.querySelector('.cross-diff')).not.toBeNull()
+  })
+
+  it('two of three copies are alike: no claim about the third', async () => {
+    const { container, badge } = await open(three)
+    expect(container.querySelector('.diff-empty')!.textContent).toContain('Trees identical')
+    expect(badge()).toBe('not compared')
+    expect(container.querySelector('.col-desc-key')).toBeNull()
+  })
+
+  it('copies on different parents: alike in their own files, not identical trees', async () => {
+    const mixed = three.map((v, i) => i === 1 ? { ...v, parent_commit_ids: ['q'], parent_change_ids: ['Q'] } : v)
+    const { container } = await open(mixed)
+    expect(container.querySelector('.diff-empty')!.textContent).toContain('trunk churn only')
+    expect(container.textContent).not.toMatch(/Trees identical/)
+  })
+
+  it("another pair is loading: not the earlier pair's diff or failure", async () => {
+    const { container, badge, failed, pick, claimsNothing } = await open(three)
+    mockDiffRange.mockReturnValue(new Promise(() => {}))
+    await pick(0, 2)
+    claimsNothing()
+    expect(badge()).toBe('…')
+    mockDiffRange.mockRejectedValue(new Error('jj timed out'))
+    await pick(1, 2)
+    await settle()
+    expect(failed()).not.toBeNull()
+    mockDiffRange.mockReturnValue(new Promise(() => {}))
+    await pick(1, 0)
+    expect(failed()).toBeNull()
+    expect(container.querySelector('.diff-error')).toBeNull()
+  })
+
+  it('a copy compared with itself: no verdict on the change', async () => {
+    const { badge, pick, claimsNothing } = await open(three)
+    await pick(1, 1)
+    await settle()
+    expect(badge()).toBe('not compared')
+    claimsNothing()
+  })
+
+  it('a column without the top change: nothing to compare, not identical', async () => {
+    // A has 3 copies, B on top of it 2.
+    const { container, pick } = await open([
+      ...[0, 1, 2].map(i => e({ change_id: 'X', commit_id: `x${i}`, change_offset: i, parent_commit_ids: [`t${i}`], parent_change_ids: ['T'] })),
+      ...[0, 1].map(i => e({ change_id: 'B', commit_id: `b${i}`, change_offset: i, parent_commit_ids: [`x${i}`], parent_change_ids: ['X'] })),
+    ])
+    await pick(0, 2)
+    await settle()
+    expect(container.querySelector('.diff-empty')!.textContent).toContain('Nothing to compare')
+    expect(container.textContent).not.toMatch(/identical|No content drift/i)
   })
 })
 

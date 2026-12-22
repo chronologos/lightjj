@@ -931,6 +931,15 @@ describe('diffRange caching', () => {
     expect(mockFetch).toHaveBeenCalledTimes(1)
   })
 
+  it('a body cut short is an error, and the next call asks again', async () => {
+    const cut = mockResponse(null)
+    cut.json = () => Promise.reject(new SyntaxError('Unterminated string in JSON'))
+    mockFetch.mockResolvedValueOnce(cut)
+    await expect(api.diffRange('a', 'b')).rejects.toThrow('cut short')
+    mockFetch.mockResolvedValueOnce(mockResponse({ diff: 'd1' }))
+    await expect(api.diffRange('a', 'b')).resolves.toEqual({ diff: 'd1' })
+  })
+
   it('file order does not affect cache key', async () => {
     mockFetch.mockResolvedValue(mockResponse({ diff: 'd1' }))
     await api.diffRange('a', 'b', ['x.ts', 'y.ts'])

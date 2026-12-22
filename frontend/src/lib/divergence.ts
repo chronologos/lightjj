@@ -262,9 +262,11 @@ export function refineRebaseKind(
 
 /** Structural kind after the tree-delta fetch lands.
  *  'pending' = diff still loading (panel shows ..., recommend() suppresses).
+ *  'unknown' = no diff to go by: it failed, or doesn't cover every copy.
  *  See the decision table in docs/jj-divergence.md §"Taxonomy". */
 export type RefinedKind =
   | 'pending'
+  | 'unknown'        // must never read as "identical": recommend() gives nothing
   | 'metadata-only'  // same-parent + empty tree delta → only description/author differ
   | 'edit-conflict'  // same-parent + non-empty delta
   | 'pure-rebase'    // diff-parent + empty delta (after fileUnion subtraction)
@@ -273,6 +275,11 @@ export type RefinedKind =
 
 /** Compute RefinedKind from structural classification + diff state.
  *
+ *  `treeDelta` is the files that differ between the two copies compared, or
+ *  why there is no such list. Only a list that arrived can say "nothing
+ *  differs"; a missing one passed as [] would recommend dropping a copy that
+ *  nobody compared.
+ *
  *  The fileUnion-subtraction step (refineRebaseKind above) is what prevents
  *  trunk churn from being miscounted as edit-drift: a diff-parent group with
  *  ONLY trunk-touched files in its cross-diff is still pure-rebase. See
@@ -280,18 +287,19 @@ export type RefinedKind =
  *  outside fileUnion?" check is wrong. */
 export function computeRefinedKind(
   group: DivergenceGroup | null,
-  diffLoading: boolean,
-  crossDiffFiles: string[],  // parsed file paths; empty = identical trees
+  treeDelta: string[] | 'pending' | 'unknown',  // parsed file paths; [] = none differs
   fileUnion: Set<string>,    // files touched by at least one version
 ): RefinedKind {
   if (!group) return 'pending'
   if (!group.alignable || group.kind === 'compound') return 'compound'
-  if (diffLoading) return 'pending'
-  const treeEmpty = crossDiffFiles.length === 0
+  if (typeof treeDelta === 'string') return treeDelta
+  const treeEmpty = treeDelta.length === 0
+  // Two of three or more copies being alike says nothing about the others.
+  if (treeEmpty && group.versions[0].length > 2) return 'unknown'
   if (group.kind === 'same-parent') return treeEmpty ? 'metadata-only' : 'edit-conflict'
   // diff-parent: subtract trunk churn. Empty remainder → pure rebase.
   if (treeEmpty) return 'pure-rebase'
-  return refineRebaseKind(crossDiffFiles, fileUnion)
+  return refineRebaseKind(treeDelta, fileUnion)
 }
 
 /** A descendant merging 2+ column tips is likely the user's manual
@@ -710,4 +718,32 @@ export function keepSteps(plan: KeepPlan): KeepStep[] {
   }
   steps[0].bound = [...new Set([...plan.seenCommitIds, ...steps[0].bound])]
   return steps
+}
+
+/** What the panel shows for changeId, and what its buttons would do, as a
+ *  comparable string: the same string from a later response means that no
+ *  operation in between changed either (DivergencePanel's warning). '' when
+ *  there is nothing to resolve.
+ *
+ *  The plans stand for the work further up, which the panel doesn't show: an
+ *  edit there (an agent working on top of one copy) changes no plan, while new
+ *  work on an empty commit that a Keep would have dropped does. They, and the
+ *  live marker, also stand for the entries' working-copy flags: `@` moving on
+ *  from a commit is no change by itself. An open Keep
+ *  confirm shows more, so `confirming` compares its two answers instead, with
+ *  the commits they carry off. */
+export function shownState(entries: DivergenceEntry[], changeId: string, confirming = false): string {
+  const g = classify(entries).find(gr => gr.changeIds.includes(changeId))
+  if (!g) return ''
+  const outcome = (keeperIdx: number, choice: NonEmptyDescendantsChoice) => {
+    const plan = buildKeepPlan(g, keeperIdx, choice)
+    let steps: KeepStep[] | string
+    try { steps = keepSteps(plan) } catch (e) { steps = String(e) } // Keep refuses
+    return { ...plan, entries: undefined, steps, carried: confirming ? carriedOff(plan) : undefined }
+  }
+  const choices: NonEmptyDescendantsChoice[] = confirming ? ['rebase', 'abandon'] : ['ask']
+  const canKeep = g.alignable && g.versions[0].length > 1
+  const plans = canKeep ? g.versions[0].map((_, i) => choices.map(c => outcome(i, c))) : []
+  const flags = new Set(['wc_reachable', 'any_working_copy', 'is_working_copy'])
+  return JSON.stringify([g.versions, g.descendants, g.liveVersion, plans], (key, value) => flags.has(key) ? undefined : value)
 }
