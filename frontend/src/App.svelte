@@ -69,12 +69,12 @@
   // warning; we DO want the mount-time snapshot.
   const init = untrack(() => initialState)
 
-  import { api, effectiveId, idRevset, pinRevision, prLabel, prNoun, multiRevset, computeConnectedCommitIds, getCached, prefetchRevision, onStale, onStaleWC, onPollFail, onSSEState, onNavigate, wireAutoRefresh, clearAllCaches, bookmarkPushFlags, agentBaseURL, type LogEntry, type FileChange, type OpEntry, type EvologEntry, type Workspace, type Alias, type PullRequest, type DiffTarget, type Bookmark, type MutationResult, type RemotesResponse, type RevsetSymbols, type StaleImmutableGroup, type NavigatePayload, type TabInfo, type Expect, commitIdOperandsExpect, idOperandsExpect } from './lib/api'
+  import { api, effectiveId, idRevset, pinRevision, prLabel, prNoun, multiRevset, computeConnectedCommitIds, getCached, prefetchRevision, onStale, onStaleWC, onPollFail, onSSEState, onNavigate, wireAutoRefresh, clearAllCaches, bookmarkPushFlags, agentBaseURL, type LogEntry, type FileChange, type OpEntry, type EvologEntry, type Workspace, type Alias, type PullRequest, type DiffTarget, type Bookmark, type RemoteVisibility, type MutationResult, type RemotesResponse, type RevsetSymbols, type StaleImmutableGroup, type NavigatePayload, type TabInfo, type Expect, commitIdOperandsExpect, idOperandsExpect } from './lib/api'
   import { groupTabs } from './lib/tab-groups'
   import RevsetInput from './lib/RevsetInput.svelte'
   import { REVSET_FUNCTIONS, aliasDoc, type RevsetSources } from './lib/revset-complete'
   import { changeLink, findRevisionIndexByRef, isRevisionIdLike, locatorRevset } from './lib/url-intent'
-  import { canCreatePR, bookmarkCreatePREligibility, prCompareUrl, forgetOp } from './lib/bookmark-sync'
+  import { canCreatePR, bookmarkCreatePREligibility, prCompareUrl, forgetOp, forgetRemotes } from './lib/bookmark-sync'
   import MessageBar, { errorMessage, SUCCESS_CLEAR_MS, type Message } from './lib/MessageBar.svelte'
   import { clearDiffCaches, parseDiffCached } from './lib/diff-cache'
   import { withRenameSources } from './lib/diff-parser'
@@ -274,8 +274,10 @@
   // The eyes add remote bookmarks to the default log (revsets.log; jj's own
   // default, the Default chip, until /api/info lands), never replace it.
   // $derived.by thunk: configuredLogRevset and STATIC_PRESETS are declared below.
-  let visibilityRevset = $derived.by(() => buildVisibilityRevset(repoVisibility, bookmarksPanel.value,
-    configuredLogRevset || STATIC_PRESETS.find(p => p.key === 'default')!.revset))
+  // It depends on the config alone, never on the bookmark list: a fetch must
+  // not change it (see buildVisibilityRevset).
+  let visibilityBase = $derived.by(() => configuredLogRevset || STATIC_PRESETS.find(p => p.key === 'default')!.revset)
+  let visibilityRevset = $derived(buildVisibilityRevset(repoVisibility, visibilityBase))
 
   // Smart views — preset chips below the revset input. Click → applyRevsetExample.
   // Module-const: zero reactive deps, viewLabel loop adds no tracking.
@@ -332,20 +334,42 @@
     if (prsRevset !== '' && revsetFilter === prsRevset) return 'PRs'
     return 'Custom'
   })
-  // Sync revsetFilter to visibility toggles. Decision logic extracted to
-  // syncVisibility() (remote-visibility.ts) for table-driven testing — the
-  // state machine has enough edges (mount, null→determinate, user-cleared,
-  // user-tracking, toggle-while-custom) that inline reasoning was producing
-  // bugs. See remote-visibility.test.ts for the full transition table.
+  // Sync revsetFilter to visibility changes that didn't come from this
+  // window's eyes: the saved eyes arriving at mount, another window's toggle
+  // (config's storage sync). The eyes here submit through onVisibilityChange,
+  // which asks first; by the time this runs the filter already holds the new
+  // revset, so it sees nothing to do. Decision logic extracted to
+  // syncVisibility() (remote-visibility.ts) for table-driven testing; see
+  // remote-visibility.test.ts for the transition table.
   let prevVisibilityRevset: string | undefined = undefined
   $effect(() => {
     const vr = visibilityRevset
     untrack(() => {
       const { nextPrev, apply } = syncVisibility(vr, prevVisibilityRevset, revsetFilter)
       prevVisibilityRevset = nextPrev
-      if (apply !== null) { setRevset(apply); handleRevsetSubmit() }
+      if (apply === null || apply === revsetFilter) return
+      // Nobody here asked for this, so nothing may be lost to it: with unsaved
+      // edits or a frozen mode the log stays as it is (and reads Custom).
+      if (diffFrozen || unsaved.any('selection')) return
+      setRevset(apply)
+      handleRevsetSubmit()
     })
   })
+
+  // An eye in the Branches panel. While the log shows the eyes' view, the eye
+  // changes it as a submit would: asking first, and before the eye moves, so
+  // a kept edit leaves both the eye and the log as they were.
+  async function onVisibilityChange(vis: RemoteVisibility) {
+    // loadInfo() may have failed at mount (SSH slow-start); retry once
+    // here so toggles work after recovery instead of silently dropping.
+    if (!repoPath) await loadInfo()
+    if (!repoPath) return  // still failed — drop rather than write under '' key
+    const next = buildVisibilityRevset(vis, visibilityBase)
+    const follow = revsetFilter === visibilityRevset && next !== revsetFilter
+    if (follow && !mayChangeRevset()) return
+    config.remoteVisibility = { ...config.remoteVisibility, [repoPath]: vis }
+    if (follow) void submitRevset(next)
+  }
 
   // The panel lives in the log view; the graph badge is clickable from branches.
   // It takes the diff's place, unmounting every editor there, so it asks first.
@@ -921,7 +945,7 @@
              .map(r => r.commit.commit_id)
   )
 
-  // Commits implicitly included in the diff via connected() gap-filling.
+  // Commits the multi-check diff takes in besides the checked ones (multiRevset).
   // Rendered with a hollow indicator so user sees what's in scope.
   let impliedCommitIds = $derived.by(() => {
     if (checkedCommitIds.length <= 1) return new Set<string>()
@@ -1862,10 +1886,12 @@
         { separator: true },
       )
     }
+    // A remote-only bookmark's forget reaches the name on every remote: say which.
+    const forgetReach = forgetRemotes(bm).map(r => '@' + r).join(', ')
     items.push(
       { label: delLabel, shortcut: 'd', danger: true, disabled: !actions.del && !pd[0],
         action: () => handleBookmarkOp(delOp) },
-      { label: 'Forget', shortcut: 'f', danger: true,
+      { label: forgetReach ? `Forget ${forgetReach}` : 'Forget', shortcut: 'f', danger: true,
         action: () => handleBookmarkOp(forgetOp(bm)) },
     )
     for (const t of actions.track) {
@@ -2240,10 +2266,10 @@
    *  copy the refusal is a snapshot of edits the list didn't show yet, and it
    *  repeats while something keeps writing there (a dev server, an agent), so
    *  its message says that instead of "review it again".
-   *  The list shows each version's own changes, so a version made on parents
-   *  with other content (before a rebase) is refused too (parents_changed):
-   *  `jj restore` copies its whole tree, which would also undo, inside the
-   *  change, what the new parents brought. */
+   *  The list shows each version's own changes, and those are what come back:
+   *  for a version from before a rebase, on the parents the change has now,
+   *  keeping what they brought (own_changes). Where that needs a merge (a file
+   *  both changed) it is refused (parents_changed), with jj's way to merge. */
   function handleRestoreVersion(fromCommitId: string) {
     const { id: to, entries } = evolog.value
     if (!to || entries.length === 0) return
@@ -2797,8 +2823,9 @@
   // file that landed meanwhile would be moved though the list never showed it.
   // Every source is sent: the server takes as many as the log can show.
   let squashExpect: Expect = {}
+  let squashEntryGen = 0
 
-  function enterSquashMode() {
+  async function enterSquashMode() {
     const revs = effectiveRevisions
     if (revs.length === 0) return
     // Checked revisions with others between them: the diff, and so the file
@@ -2809,6 +2836,28 @@
       const n = impliedCommitIds.size
       setMessage({ kind: 'warning', text: `The diff also shows ${n} unchecked revision${n === 1 ? '' : 's'} between the checked ones, which squash wouldn't move: check ${n === 1 ? 'it' : 'them'} too, or squash in parts` })
       return
+    }
+    // impliedCommitIds walks the log's rows, so it misses a revision between
+    // checked ones that the revset hides: jj, which fills the diff's gaps, is
+    // asked instead. A key or check landing meanwhile wins.
+    const ids = checkedCommitIds
+    if (ids.length > 1) {
+      const gen = ++squashEntryGen
+      const view = activeView
+      const movedOn = () => gen !== squashEntryGen || destroyed || inlineMode || mutating || anyModalOpen
+        || activeView !== view || checkedCommitIds.join() !== ids.join()
+      let hidden: boolean
+      try {
+        hidden = (await bindTab(api).log(`${multiRevset(ids)} ~ (${ids.map(idRevset).join('|')})`, 1)).length > 0
+      } catch (e) {
+        if (!movedOn()) showError(e)
+        return
+      }
+      if (movedOn()) return
+      if (hidden) {
+        setMessage({ kind: 'warning', text: "The diff also shows revisions between the checked ones that the revset hides, which squash wouldn't move: show and check them too, or squash in parts" })
+        return
+      }
     }
     cancelInlineModes()
     if (!filesReady()) return
@@ -2823,10 +2872,11 @@
     // destination. Not the row under it: that is the parent only in a straight
     // line, and under a branch it is a sibling, another branch's commit or the
     // other copy of a divergent change. A parent outside the log leaves the
-    // cursor where it is, for the user to pick.
+    // cursor where it is, for the user to pick, and so does a merge: it has no
+    // such destination (jj refuses to squash one without --into).
     const lowest = revisions.findLastIndex(r => revs.includes(effectiveId(r.commit)))
-    const parent = revisions[lowest]?.commit.parent_ids?.[0]
-    const parentIdx = parent ? revisions.findIndex(r => r.commit.commit_id === parent) : -1
+    const parents = revisions[lowest]?.commit.parent_ids ?? []
+    const parentIdx = parents.length === 1 ? revisions.findIndex(r => r.commit.commit_id === parents[0]) : -1
     if (parentIdx >= 0) selectRevisionCursorOnly(parentIdx)
   }
 
@@ -3294,12 +3344,23 @@
    *  PendingSelect state machine. Programmatic writers (visibility sync,
    *  jumpToBookmark, the widen itself) call handleRevsetSubmit directly. */
   function userRevsetSubmit(revset: string): Promise<boolean> {
+    if (!mayChangeRevset()) return Promise.resolve(false)
+    return submitRevset(revset)
+  }
+
+  /** userRevsetSubmit's gate, for a caller that must know before it acts
+   *  (an eye asks before it moves). */
+  function mayChangeRevset(): boolean {
     if (diffFrozen) {
       setMessage({ kind: 'warning', text: FINISH_MODE_FIRST })
-      return Promise.resolve(false)
+      return false
     }
     // The reload puts the cursor on @.
-    if (!mayLeaveDiff(workingCopyEntry && effectiveId(workingCopyEntry.commit))) return Promise.resolve(false)
+    return mayLeaveDiff(workingCopyEntry && effectiveId(workingCopyEntry.commit))
+  }
+
+  /** userRevsetSubmit past its gate. */
+  function submitRevset(revset: string): Promise<boolean> {
     setRevset(revset)
     // Armed → plain (a hit in the user's own view still selects — harmless
     // and helpful; a miss ends silently, never widens over their revset).
@@ -3313,7 +3374,10 @@
   // With no filter applied there is nothing to clear: Escape (or `/` then
   // Escape, to leave the input) only drops the draft. Submitting '' again
   // would reload as a new revset does — cursor to @, checks cleared, message
-  // dismissed — for the same log.
+  // dismissed — for the same log. That holds when the default log's last load
+  // failed too: retrying is `r`'s job (userRefresh), and logSync tries once more
+  // by itself on the next op-id. An Escape that leaves the input (one Escape,
+  // one layer) must not also reload.
   function clearRevsetFilter() {
     if (revsetFilter === '') { revsetDraft = ''; return }
     userRevsetSubmit('')
@@ -4236,13 +4300,7 @@
             onexecute={handleBookmarkOp}
             onrefresh={() => bookmarksSync.refresh()}
             onclose={switchToLogView}
-            onvisibilitychange={async (vis) => {
-              // loadInfo() may have failed at mount (SSH slow-start); retry once
-              // here so toggles work after recovery instead of silently dropping.
-              if (!repoPath) await loadInfo()
-              if (!repoPath) return  // still failed — drop rather than write under '' key
-              config.remoteVisibility = { ...config.remoteVisibility, [repoPath]: vis }
-            }}
+            onvisibilitychange={onVisibilityChange}
             oncontextmenu={showBookmarkContextMenu}
             ontrackmenu={showTrackMenu}
           />

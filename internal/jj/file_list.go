@@ -16,8 +16,8 @@ type TreeFile struct {
 // (CLAUDE.md: never json(self) — that schema is jj's, not ours). json(path)
 // renders the REPO-relative path — unlike the default `jj file list` template
 // (`format_path(path)`, jj ≥ 0.36), which is cwd-relative and would come out
-// as `../x` from a non-root cwd (SSH mode's remote cwd is `~`). Booleans use
-// the proven if(...) form; json() is only relied on to escape strings.
+// as `../x` from a non-root cwd. Booleans use the proven if(...) form; json()
+// is only relied on to escape strings.
 //
 // Measured on jj 0.45.1 (200k-file synthetic repo, warm): the extra
 // file_type/executable fields cost nothing measurable over a bare

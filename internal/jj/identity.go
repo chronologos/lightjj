@@ -226,8 +226,89 @@ func ParseParents(output string) (ParentsRow, bool) {
 	return rows[0], true
 }
 
-// DiffNames lists the paths whose content differs between two revisions' trees,
-// one per line: empty output means the trees are the same.
-func DiffNames(from, to string) CommandArgs {
-	return []string{"diff", "--from", PinRevision(from), "--to", PinRevision(to), "--name-only", "--color", "never", "--ignore-working-copy"}
+// DiffPaths lists the paths whose content differs between two revisions'
+// trees: one json record per changed entry, with its source and target path
+// (two paths for a rename, which changed both). Empty means the same tree.
+func DiffPaths(from, to string) CommandArgs {
+	return []string{"diff", "--from", PinRevision(from), "--to", PinRevision(to), "--color", "never", "--ignore-working-copy", "-T", diffPathsTemplate}
+}
+
+// ChangedPaths is DiffPaths for what one revision changes, against its parents
+// (merged, for a merge).
+func ChangedPaths(revision string) CommandArgs {
+	return []string{"diff", "-r", PinRevision(revision), "--color", "never", "--ignore-working-copy", "-T", diffPathsTemplate}
+}
+
+// MergeBase lists the merge bases jj merges a merge's parent `next` onto the
+// parents before it with (`heads(::(earlier) & ::next)`, its merged parent
+// tree's base for that parent), one json commit id per line.
+func MergeBase(earlier []string, next string) CommandArgs {
+	terms := make([]string, len(earlier))
+	for i, r := range earlier {
+		terms[i] = PinRevision(r)
+	}
+	revset := "heads(::(" + strings.Join(terms, " | ") + ") & ::(" + PinRevision(next) + "))"
+	return []string{"log", "-r", revset, "--no-graph", "--color", "never", "--ignore-working-copy", "-T", `json(commit_id) ++ "\n"`}
+}
+
+// ParseMergeBase reads MergeBase output: the commit ids, in order.
+func ParseMergeBase(output string) []string {
+	ids := []string{}
+	for id := range decodeLines[string](output) {
+		if id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+const diffPathsTemplate = `'{"source":' ++ json(source.path()) ++ ',"target":' ++ json(target.path()) ++ "}\n"`
+
+// ParseDiffPaths reads DiffPaths/ChangedPaths output: every path it names,
+// once each. false when a line isn't such a record: a path left out would
+// read as unchanged, so the caller can't go on without it.
+func ParseDiffPaths(output string) (map[string]bool, bool) {
+	paths := map[string]bool{}
+	ok := eachDiffPath(output, func(source, target string) {
+		paths[source] = true
+		paths[target] = true
+	})
+	return paths, ok
+}
+
+// ParseCopySources reads DiffPaths output for the paths that are the source
+// of a rename or copy (a record whose source isn't its target). false as for
+// ParseDiffPaths.
+//
+// A merge's ChangedPaths can leave such a path out: jj drops a deleted path
+// that a copy record from any parent names as its source, even when the
+// record's target isn't in the merge's diff (jj 0.40–0.48). DiffPaths from
+// each parent names it.
+func ParseCopySources(output string) (map[string]bool, bool) {
+	sources := map[string]bool{}
+	ok := eachDiffPath(output, func(source, target string) {
+		if source != target {
+			sources[source] = true
+		}
+	})
+	return sources, ok
+}
+
+// eachDiffPath calls fn with each record's source and target path; false on a
+// line that isn't such a record.
+func eachDiffPath(output string, fn func(source, target string)) bool {
+	for line := range strings.SplitSeq(output, "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var row struct {
+			Source string `json:"source"`
+			Target string `json:"target"`
+		}
+		if json.Unmarshal([]byte(line), &row) != nil || row.Source == "" || row.Target == "" {
+			return false
+		}
+		fn(row.Source, row.Target)
+	}
+	return true
 }

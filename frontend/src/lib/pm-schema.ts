@@ -319,13 +319,18 @@ function inlineNodes(tokens: Token[] | undefined, activeMarks: readonly Mark[] =
   return out
 }
 
-// The text of the tokens after index i (an escape's character, not its
-// backslash), enough of it for FOOTNOTE.
+// The text after the token at index i (an escape's character, not its
+// backslash), enough of it for FOOTNOTE: up to the next token that isn't text,
+// which is what the serializer's own FOOTNOTE test sees (a text node's text).
+// Past it, the source isn't what a save writes: a bare URL is written
+// `[url](url)`, and a `\[^1]` kept as text before it (FOOTNOTE refuses
+// `[^1][`) lost its backslash on the next save.
 function textAfter(tokens: Token[], i: number): string {
   let text = ''
   for (let j = i + 1; j < tokens.length && text.length < 256; j++) {
     const t = tokens[j]
-    text += t.type === 'escape' || t.type === 'text' ? (t as Tokens.Text).text : t.raw
+    if (t.type !== 'escape' && t.type !== 'text') break
+    text += (t as Tokens.Text).text
   }
   return text
 }
@@ -580,19 +585,68 @@ function imageMarkdown(a: Node['attrs'], gtAfter = false, lineStarts = false): s
 const isFlanking = (m: Mark) => m.type.name === 'em' || m.type.name === 'strong' || m.type.name === 'del'
 const LEADING_SPACE = /^\s+/
 const TRAILING_SPACE = /\s+$/
-// How much of the end of the output serializeInline keeps at hand: guardBang
-// counts the backslashes before a `!`.
+// How much of the end of the output serializeInline keeps at hand. A line
+// start further back than this is 4 or more columns in, where nothing opens a
+// block (see atLineStart).
 const TAIL = 16
+// The columns whitespace takes, a tab going on to the next multiple of 4.
+function columns(ws: string): number {
+  let c = 0
+  for (const ch of ws) c = ch === '\t' ? c + 4 - (c % 4) : c + 1
+  return c
+}
 
-function serializeInline(parent: Node, lineStarts = true): string {
+// Whitespace starting a line, which a read drops, is written back where marked
+// keeps it as text: in a list item's paragraph, up to 3 columns beyond the
+// item's indentation. inItem: the text is such a paragraph, whose lines after a
+// soft break keep it. firstLine: how many columns its first line keeps (see
+// serializeBlocks).
+function serializeInline(parent: Node, lineStarts = true, inItem = false, firstLine = 0): string {
   let out = ''
   // out's last characters. Reading the end of `out` itself (endsWith, slice)
   // flattens the string being built, a copy of all of it per inline node:
   // saving one paragraph of 25k nodes took seconds.
   let tail = ''
+  // The run of backslashes ending out, however long: whether out ends in a
+  // `!` that no backslash escapes (guardBang), and whether the last line break
+  // written is a hard one (`\` and a newline, an odd run before it).
+  let backslashes = 0
+  let bareBang = false
+  let hardLine = false
+  let broken = false // a line break is written
+  const escaped = (s: string, end: number) => {
+    let run = 0
+    while (run < end && s[end - 1 - run] === '\\') run++
+    return (run === end ? run + backslashes : run) % 2 === 1
+  }
   const write = (s: string) => {
+    if (!s) return
+    bareBang = s.endsWith('!') && !escaped(s, s.length - 1)
+    const nl = s.lastIndexOf('\n')
+    if (nl >= 0) {
+      hardLine = escaped(s, nl)
+      broken = true
+    }
+    let run = 0
+    while (run < s.length && s[s.length - 1 - run] === '\\') run++
+    backslashes = run === s.length ? backslashes + run : run
     out += s
     tail = s.length >= TAIL ? s.slice(-TAIL) : (tail + s).slice(-TAIL)
+  }
+  // At the start of the block, or of a line, with only spaces or tabs written
+  // on it so far (never 4 columns of them: see writeText).
+  const atLineStart = () => (out.length > TAIL ? /\n[ \t]*$/ : /(?:^|\n)[ \t]*$/).test(tail)
+  // Text other than code and inline HTML, its whitespace included, written as
+  // it is, except whitespace starting a line beyond what the line keeps (see
+  // inItem): 4 columns open an indented code block on a block's first line, and
+  // after a hard break marked drops any.
+  const writeText = (s: string) => {
+    if (atLineStart()) {
+      const lead = /^[ \t]*/.exec(s)![0]
+      const keep = !broken ? firstLine : inItem && !hardLine ? 3 : 0
+      if (columns(/[ \t]*$/.exec(tail)![0] + lead) > keep) s = s.slice(lead.length)
+    }
+    write(s.replace(/\n([ \t]+)/g, (line, ws: string) => (inItem && columns(ws) <= 3 ? line : '\n')))
   }
   let active: readonly Mark[] = []
   // close-side delimiter per active mark — computed at open time so the code
@@ -608,7 +662,7 @@ function serializeInline(parent: Node, lineStarts = true): string {
   let written = 0
   // Spaces starting a line are dropped, as a read drops them.
   const flush = () => {
-    if (out.length === 0 || tail.endsWith('\n')) space = space.replace(/^[ \t]+/, '')
+    if (atLineStart()) space = space.replace(/^[ \t]+/, '')
     if (space) write(space.replace(/\n[ \t]+$/, '\n'))
     space = ''
     for (; written < active.length; written++) write(openDelim[written])
@@ -631,10 +685,11 @@ function serializeInline(parent: Node, lineStarts = true): string {
   // after an odd run of backslashes (`\\!` is a backslash, then a bare `!`).
   const guardBang = () => {
     flush()
-    const bang = /(\\*)!$/.exec(tail)
-    if (bang && bang[1].length % 2 === 0) {
+    if (bareBang) {
       out = out.slice(0, -1) + '\\!'
       tail = (tail.slice(0, -1) + '\\!').slice(-TAIL)
+      bareBang = false
+      backslashes = 0
     }
   }
   // How many siblings after index i also carry m (its copy-th copy: a mark can
@@ -747,12 +802,21 @@ function serializeInline(parent: Node, lineStarts = true): string {
       flush()
       // Inline HTML starting a line after a break, where it would open an HTML
       // block: indented, it goes on with the paragraph (HTML_BLOCK_START).
-      if (raw && lineStarts && tail.endsWith('\n') && HTML_BLOCK_START.test(body)) write('    ')
+      if (raw && lineStarts && /\n[ \t]*$/.test(tail) && HTML_BLOCK_START.test(body)) write('    ')
       const inLink = marks.some((m) => m.type.name === 'link')
       // At the start of the block, or of a line after a hard break.
-      write(verbatim ? body : escapeInline(body, out.length === 0 || tail.endsWith('\n'), inLink, lineStarts, gtAfter[index]))
+      if (verbatim) write(body)
+      else writeText(escapeInline(body, atLineStart(), inLink, lineStarts, gtAfter[index]))
     }
-    space += trail
+    // Whitespace waits only where an emphasis delimiter may be written next to
+    // it. Any other text's is written with the rest of its text: held, the
+    // indentation marked keeps in a list item was dropped before a code span, a
+    // link or emphasis, and kept before plain text.
+    if (marks.some(isFlanking)) space += trail
+    else if (trail) {
+      flush()
+      writeText(trail)
+    }
   })
   close(0)
   if (space) write(space)
@@ -770,10 +834,10 @@ function prefixLines(text: string, first: string, rest: string): string {
 // alt: the block directly follows a list of its own kind. Two such lists are
 // two lists only while their markers differ (`-` then `*`, `.` then `)`);
 // written the same, they read back as one.
-function serializeBlock(node: Node, alt = false): string {
+function serializeBlock(node: Node, alt = false, inItem = false, firstLine = 0): string {
   switch (node.type.name) {
     case 'paragraph':
-      return serializeInline(node)
+      return serializeInline(node, true, inItem, firstLine)
     case 'heading': {
       const level = node.attrs.level as number
       const flat = serializeInline(node, false)
@@ -830,10 +894,10 @@ function serializeBlock(node: Node, alt = false): string {
       const tight = node.attrs.tight !== false
       const parts: string[] = []
       node.forEach((item, _off, i) => {
-        const bullet = ordered ? `${start + i}${alt ? ')' : '.'} ` : alt ? '* ' : '- '
+        const bullet = ordered ? `${start + i}${alt ? ')' : '.'} ` : alt ? '* ' : '- ' // see markerWidth
         const marker = bullet + (item.attrs.task ? (item.attrs.checked ? '[x] ' : '[ ] ') : '')
         const indent = ' '.repeat(bullet.length)
-        const inner = serializeBlocks(item, tight ? '\n' : '\n\n')
+        const inner = serializeBlocks(item, tight ? '\n' : '\n\n', true)
         parts.push(prefixLines(inner, marker, indent))
       })
       return parts.join(tight ? '\n' : '\n\n')
@@ -845,17 +909,30 @@ function serializeBlock(node: Node, alt = false): string {
   }
 }
 
-function serializeBlocks(parent: Node, sep = '\n\n'): string {
+const isList = (n: Node | null) => n?.type.name === 'bullet_list' || n?.type.name === 'ordered_list'
+
+// inItem: parent is a list item. Whitespace starting a paragraph's first line
+// is kept up to 3 columns (see serializeInline), but none after the item's
+// marker, where it would move the item's content to the right, and after a
+// list less than that list's marker: as far in as its last item's content, the
+// paragraph would join that item (a save normalizes the list's indentation).
+function serializeBlocks(parent: Node, sep = '\n\n', inItem = false): string {
   const parts: string[] = []
   let prev: Node | null = null
   let alt = false
   parent.forEach((child) => {
-    const list = child.type.name === 'bullet_list' || child.type.name === 'ordered_list'
+    const list = isList(child)
     alt = list && prev?.type === child.type ? !alt : false
-    parts.push(serializeBlock(child, alt))
+    const firstLine = !inItem || !prev ? 0 : isList(prev) ? Math.min(3, markerWidth(prev) - 1) : 3
+    parts.push(serializeBlock(child, alt, inItem, firstLine))
     prev = child
   })
   return parts.join(sep)
+}
+
+// The width of a list's last item's marker as serializeBlock writes it.
+function markerWidth(list: Node): number {
+  return list.type.name === 'ordered_list' ? String((list.attrs.order ?? 1) + list.childCount - 1).length + 2 : 2
 }
 
 export function serializeMarkdown(doc: Node): string {

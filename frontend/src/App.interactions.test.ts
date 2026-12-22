@@ -30,7 +30,7 @@ import {
   resetMockApi, calls, triggerNavigate, triggerStale,
   setFixtures, defaultFixtures, mkRevision, setLogHandler, setEvologHandler, setMutationError, setApiDelay, setApiHandler, mkInfo, mkFileChange,
 } from './testutil/mock-api'
-import type { LogEntry } from './lib/api'
+import { multiRevset, idRevset, type LogEntry } from './lib/api'
 import { waitFor, waitForFrame } from './testutil/wait-for'
 import { EditorView } from '@codemirror/view'
 import { ApiError } from './lib/api-error'
@@ -46,6 +46,10 @@ const press = (key: string) => fireEvent.keyDown(document.body, { key })
 
 const qs = (sel: string) => document.querySelector(sel)
 const selectedEntry = () => qs('.graph-row.node-row.selected')?.getAttribute('data-entry')
+// Squash's question to jj on entering with several checks (commit ids, in log
+// order): what the diff of them takes in besides them. Matched whole, so a mock
+// answers no other question; multiRevset's own text is pinned in api.test.ts.
+const gapQuery = (...ids: string[]) => `${multiRevset(ids)} ~ (${ids.map(idRevset).join('|')})`
 
 async function mountApp() {
   const r = render(App)
@@ -500,6 +504,55 @@ describe('App remote visibility', () => {
     await waitFor(() => calls.some(c => c.method === 'log' && c.args[0] === want))
     expect(calls.filter(c => c.method === 'log' && String(c.args[0]).includes('remote_bookmarks')).map(c => c.args[0]))
       .toEqual([want])
+  })
+
+  const remoteBm = (name: string) => ({ name, conflict: false, synced: true, commit_id: 'kmid',
+    remotes: [{ remote: 'origin', commit_id: 'kmid', description: '', author_name: '', author_email: '', commit_ts: 0, mine: false, tracked: false, ahead: 0, behind: 0 }] })
+  const bpRow = (name: string) => [...document.querySelectorAll('.bp-row')]
+    .find(r => r.querySelector('.bp-name')?.textContent?.trim() === name) as HTMLElement | undefined
+  const visLogs = () => calls.filter(c => c.method === 'log' && String(c.args[0]).includes('remote_bookmarks')).map(c => c.args[0])
+
+  // One bookmark's eye on a hidden remote: the log revset used to list every
+  // visible remote bookmark by name, so a fetch that added or removed one
+  // resubmitted it — cursor back to @, checks cleared, a half-typed draft
+  // replaced — and the eye had been saved as "all the others hidden", so
+  // the fetched branch joined the log by itself.
+  it('a fetch that changes the remote bookmarks leaves the cursor, checks, draft and revset alone', async () => {
+    setFixtures({ info: mkInfo({ log_revset: 'builtin_log()' }), bookmarks: [remoteBm('main'), remoteBm('old')] })
+    await mountApp()
+    await press('2')
+    await waitFor(() => bpRow('main') !== undefined)
+    await fireEvent.click(bpRow('main')!.querySelector('.bp-eye')!)
+    const want = '(builtin_log()) | ancestors(remote_bookmarks(exact:"main", exact:"origin"), 2)'
+    await waitFor(() => visLogs().includes(want))
+
+    await press('1')
+    await waitFor(() => qs('.bp-list') === null)
+    await press('j')
+    await waitFor(() => selectedEntry() === '1')
+    await press(' ')
+    await waitFor(() => qs('.graph-row[data-entry="1"].checked') !== null)
+    const input = qs('.revset-input') as HTMLInputElement
+    await fireEvent.focus(input)
+    input.value = 'mine() & '
+    await fireEvent.input(input)
+
+    // Outside fetch: `fresh` arrives, `old` is gone. The focused revset input
+    // keeps the bookmark list in step (its completions), so it reloads.
+    setFixtures({ info: mkInfo({ log_revset: 'builtin_log()' }), bookmarks: [remoteBm('main'), remoteBm('fresh')] })
+    const bookmarkLoads = calls.filter(c => c.method === 'bookmarks').length
+    const logLoads = calls.filter(c => c.method === 'log').length
+    triggerStale('op-fetch')
+    await waitFor(() => calls.filter(c => c.method === 'bookmarks').length > bookmarkLoads)
+    await waitFor(() => calls.filter(c => c.method === 'log').length > logLoads)
+    await new Promise(r => setTimeout(r, 50))
+
+    expect(input.value).toBe('mine() & ')
+    expect(selectedEntry()).toBe('1')
+    expect(qs('.graph-row[data-entry="1"].checked')).not.toBeNull()
+    expect(visLogs()).toEqual([want, want])  // the op-id refresh, same revset
+    // The pick is an allow-list: `fresh` is not in the revset, and never will be.
+    expect(config.remoteVisibility['/test/repo']).toEqual({ origin: { visible: false, shown: ['main'] } })
   })
 })
 
@@ -1062,16 +1115,16 @@ describe('App write targets', () => {
     await fireEvent.click(item)
     await waitFor(() => writes().length === 1)
     // Bound to the version the list showed as current, not whatever cmid is by now.
-    // same_parents: a version from before a rebase is refused, not tree-copied.
+    // own_changes: the version's own changes, on the parents cmid has now.
     expect(writes()[0]).toMatchObject({ method: 'restoreFrom', args: ['kmidold', 'cmid', { cmid: 'kmid' }, true] })
   })
 
-  it('evolog restore of a version made on other parents: refused, says why', async () => {
-    // jj restore would copy its whole tree, undoing inside the change what the
-    // parents it was rebased onto brought.
+  it('evolog restore that needs a merge with the new parents: refused, says why', async () => {
+    // A file both the version and the parents it was rebased onto changed:
+    // only a merge gives its content, and the message names jj's way to it.
     const entry = (id: string) => ({ commit_id: id, time: '2026-01-01T00:00:00', operation: 'snapshot', predecessor_ids: ['p'], diff: '' })
     setEvologHandler(() => Promise.resolve([entry('kmid'), entry('kmidold')]))
-    setMutationError('restoreFrom', new ApiError('version kmidold was made on other parents than cmid has now (it was rebased since), so restoring its whole tree would also undo what changed in them', 409, 'parents_changed'))
+    setMutationError('restoreFrom', new ApiError('"a" changed in the parents cmid has now (rebased since version kmidold), and in cmid\'s own changes too (in that version or since), so bringing the version back on them needs a merge, which a restore can\'t do. To merge it with jj: jj duplicate kmidold --onto cmid-', 409, 'parents_changed'))
     await mountApp()
     await fireEvent.click(row(1))
     await waitFor(() => selectedEntry() === '1')
@@ -1084,7 +1137,7 @@ describe('App write targets', () => {
       return el!
     })
     await fireEvent.click(item)
-    await waitFor(() => qs('.message-text')?.textContent?.startsWith('Not restored — version kmidold was made on other parents') === true)
+    await waitFor(() => qs('.message-text')?.textContent?.startsWith('Not restored — "a" changed in the parents cmid has now') === true)
   })
 
   it('evolog restore refused as changed: says so and reloads', async () => {
@@ -1214,6 +1267,27 @@ describe('App write targets', () => {
     expect(writes()[0].args.slice(0, 2)).toEqual([['cside'], 'ctrunk'])
   })
 
+  // jj refuses to squash a merge without a destination: S on one doesn't pick
+  // a parent for it (it used to start on the first, so S Enter squashed into it).
+  it('squash on a merge leaves the cursor where it is', async () => {
+    const f = defaultFixtures()
+    const side = mkRevision({ change_id: 'cside', commit_id: 'kside', description: 'side branch', parent_ids: ['ktrunk'] })
+    const merge = mkRevision({ change_id: 'cmerge', commit_id: 'kmerge', description: 'merge', parent_ids: ['kmid', 'kside'] })
+    setFixtures({ revisions: [merge, f.revisions[1], side, f.revisions[2]], files: { ...f.files, kmerge: [mkFileChange({ path: 'm.ts' })] } })
+    render(App)
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 4)
+    await fireEvent.click(row(0))
+    await waitFor(() => selectedEntry() === '0')
+    await sleep(120)
+    await press('S')
+    await waitFor(() => qs('.statusbar.squash-active') !== null)
+    await sleep(50)
+    expect(selectedEntry()).toBe('0')
+    await press('Enter')
+    await waitFor(() => qs('.message-text')?.textContent?.includes('Cannot squash into source revision') === true)
+    expect(writes()).toEqual([])
+  })
+
   // Checks with a revision between them: the diff fills the gap (connected()),
   // so the file list offered the middle revision's files "to move", but squash
   // sends only the checked revisions, and those files stayed.
@@ -1224,6 +1298,7 @@ describe('App write targets', () => {
     const top = mkRevision({ change_id: 'ctop', commit_id: 'ktop', description: 'top', parent_ids: ['kmid'] })
     const wc = mkRevision({ change_id: 'cwc', commit_id: 'kwc', is_working_copy: true, parent_ids: ['ktop'] })
     setFixtures({ revisions: [wc, top, mid, low, trunk] })
+    setLogHandler(async revset => revset === gapQuery('ktop', 'kmid', 'klow') ? [] : [wc, top, mid, low, trunk])
     render(App)
     await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 5)
     await fireEvent.click(row(1))
@@ -1246,6 +1321,86 @@ describe('App write targets', () => {
     await sleep(120)
     await press('S')
     await waitFor(() => qs('.statusbar.squash-active') !== null)
+  })
+
+  // The same with the revision between hidden by the revset: no row shows it,
+  // but the diff (connected()) still fills it in, so its files were listed "to
+  // move" and stayed. jj is asked what lies between.
+  it('squash refuses checked revisions with one between them that the revset hides', async () => {
+    const trunk = defaultFixtures().revisions[2]
+    const low = mkRevision({ change_id: 'clow', commit_id: 'klow', description: 'low', parent_ids: ['ktrunk'] })
+    const mid = mkRevision({ change_id: 'cmid', commit_id: 'kmid', description: 'mid', parent_ids: ['klow'] })
+    const top = mkRevision({ change_id: 'ctop', commit_id: 'ktop', description: 'top', parent_ids: ['kmid'] })
+    const wc = mkRevision({ change_id: 'cwc', commit_id: 'kwc', is_working_copy: true, parent_ids: ['ktop'] })
+    const gapQueries: string[] = []
+    setFixtures({ revisions: [wc, top, low, trunk] })
+    setLogHandler(async revset => {
+      if (!revset?.includes(') ~ (')) return [wc, top, low, trunk]
+      gapQueries.push(revset)
+      return [mid]
+    })
+    render(App)
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 4)
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await press(' ')
+    await fireEvent.click(row(2))
+    await waitFor(() => selectedEntry() === '2')
+    await press(' ')
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row.checked').length === 2)
+    expect(document.querySelectorAll('.graph-row.node-row.implied').length).toBe(0)
+    await sleep(120)
+    await press('S')
+    await waitFor(() => qs('.message-bar.kind-warning') !== null)
+    expect(qs('.message-text')?.textContent).toContain('between the checked ones that the revset hides')
+    expect(qs('.statusbar.squash-active')).toBeNull()
+    expect(gapQueries).toEqual([`${multiRevset(['klow', 'ktop'])} ~ (change_id(ktop)|change_id(klow))`])
+    expect(writes()).toEqual([])
+  })
+
+  it("squash's check of what lies between is dropped once the checks change", async () => {
+    const f = defaultFixtures()
+    const answer = Promise.withResolvers<LogEntry[]>()
+    setLogHandler(revset => revset === gapQuery('kwc', 'kmid') ? answer.promise : Promise.resolve(f.revisions))
+    await mountApp()
+    await fireEvent.click(row(0))
+    await waitFor(() => selectedEntry() === '0')
+    await press(' ')
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await press(' ')
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row.checked').length === 2)
+    await sleep(120)
+    await press('S')
+    await waitFor(() => calls.some(c => c.method === 'log' && c.args[0] === gapQuery('kwc', 'kmid')))
+    await press(' ') // unchecks the second while jj is asked
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row.checked').length === 1)
+    answer.resolve([])
+    await sleep(100)
+    expect(qs('.statusbar.squash-active')).toBeNull()
+  })
+
+  it("squash's check of what lies between is dropped once the view changes", async () => {
+    const f = defaultFixtures()
+    const answer = Promise.withResolvers<LogEntry[]>()
+    setLogHandler(revset => revset === gapQuery('kwc', 'kmid') ? answer.promise : Promise.resolve(f.revisions))
+    await mountApp()
+    await fireEvent.click(row(0))
+    await waitFor(() => selectedEntry() === '0')
+    await press(' ')
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await press(' ')
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row.checked').length === 2)
+    await sleep(120)
+    await press('S')
+    await waitFor(() => calls.some(c => c.method === 'log' && c.args[0] === gapQuery('kwc', 'kmid')))
+    await press('2') // the branches view, while jj is asked
+    await waitFor(() => qs('nav.seg .seg-btn.active')?.textContent?.includes('Branches') === true)
+    answer.resolve([])
+    await sleep(100)
+    expect(qs('.statusbar.squash-active')).toBeNull()
+    expect(qs('nav.seg .seg-btn.active')?.textContent).toContain('Branches')
   })
 
   it('squash sends the commits it was opened on; revision_changed cancels the mode and refreshes', async () => {
@@ -1371,6 +1526,7 @@ describe('App write targets', () => {
     const chain = Array.from({ length: n + 1 }, (_, i) => mkRevision({ change_id: `cs${i}`, commit_id: `ks${i}`, parent_ids: i < n ? [`ks${i + 1}`] : [] }))
     const wc = mkRevision({ change_id: 'cwc', commit_id: 'kwc', is_working_copy: true, parent_ids: ['ks0'] })
     setFixtures({ revisions: [wc, ...chain], files: {} })
+    setLogHandler(async revset => revset === gapQuery(...chain.slice(0, n).map(r => r.commit.commit_id)) ? [] : [wc, ...chain])
     render(App)
     await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === n + 2)
     for (let i = 1; i <= n; i++) {

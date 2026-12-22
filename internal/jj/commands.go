@@ -35,10 +35,10 @@ func Version() CommandArgs {
 
 // EscapeFileName wraps a path as a jj fileset pattern. Uses root-file: (not
 // file:) — callers pass paths from diff/template output, which are workspace-
-// root-relative. file: is cwd-relative and breaks in secondary workspaces AND
-// SSH mode (wrapArgs uses -R, no cd → remote cwd is ~): jj walks .. →
-// "Invalid component '..' in repo-relative path". Not root: — that's
-// prefix-recursive (root:"a" matches a/ too), not exact-file.
+// root-relative. file: is cwd-relative, so it names the file only while jj runs
+// from the workspace root; from elsewhere (SSH mode once ran jj from the remote
+// home) jj walks .. → "Invalid component '..' in repo-relative path". Not
+// root: — that's prefix-recursive (root:"a" matches a/ too), not exact-file.
 func EscapeFileName(fileName string) string {
 	fileName = strings.ReplaceAll(fileName, "\\", "\\\\")
 	fileName = strings.ReplaceAll(fileName, "\"", "\\\"")
@@ -184,8 +184,28 @@ func SetDescription(revision string, description string) (CommandArgs, string) {
 	return []string{"describe", "-r", PinRevision(revision), "--stdin"}, description
 }
 
+// GetDescription reads one revision's description as a json() record, so it
+// comes back byte for byte: the runner trims trailing newlines from what jj
+// prints, which took a bare description's trailing blank lines with them.
+// ParseDescription reads it.
 func GetDescription(revision string) CommandArgs {
-	return []string{"log", "-r", PinRevision(revision), "--template", "description", "--no-graph", "--ignore-working-copy", "--color", "never", "--quiet"}
+	return []string{"log", "-r", PinRevision(revision), "--template", `'{"description":' ++ json(description) ++ "}\n"`, "--no-graph", "--ignore-working-copy", "--color", "never", "--quiet"}
+}
+
+// ParseDescription reads GetDescription's output: ok only for exactly one record.
+func ParseDescription(output string) (string, bool) {
+	var descs []string
+	for rec := range decodeLines[struct {
+		Description *string `json:"description"`
+	}](output) {
+		if rec.Description != nil {
+			descs = append(descs, *rec.Description)
+		}
+	}
+	if len(descs) != 1 {
+		return "", false
+	}
+	return descs[0], true
 }
 
 // MetaeditUpdateChangeId gives one commit a fresh change_id — the jj-guide
@@ -260,6 +280,17 @@ func OpShow(id string) CommandArgs {
 // file-scoped restore is Restore()'s job.
 func RestoreFromTo(from, to string) CommandArgs {
 	return []string{"restore", "--from", PinRevision(from), "--to", PinRevision(to)}
+}
+
+// RestorePathsFromTo is RestoreFromTo for the named paths only. No paths
+// restores nothing (`none()`), never the whole tree, as a restore naming no
+// path would.
+func RestorePathsFromTo(from, to string, paths []string) CommandArgs {
+	args := RestoreFromTo(from, to)
+	if len(paths) == 0 {
+		return append(args, "none()")
+	}
+	return append(args, escapeFiles(paths)...)
 }
 
 // exactName is the string pattern matching exactly one bookmark name.
@@ -1012,7 +1043,7 @@ func WorkspaceUpdateStale() CommandArgs {
 // WorkspaceUpdateStaleAt returns `jj workspace update-stale` args scoped to
 // ANOTHER workspace via -R <path> (issue #21: recover a sibling workspace
 // without switching tabs). The caller MUST run this through RunRaw, prepending
-// "jj" — NOT Run/RunForMutation. Those inject the tab's own -R RepoDir
+// "jj" — NOT Run/RunForMutation. In SSH mode those inject the tab's own -R
 // (SSHRunner.wrapArgs), and jj rejects two --repository flags as a hard error;
 // RunRaw passes argv verbatim (local: cwd=RepoDir, the explicit -R overrides;
 // SSH: `cd RepoPath && <argv>`, the explicit -R targets the sibling).

@@ -44,12 +44,17 @@ func TestBuilders_IdShadowedByTagAndBookmark(t *testing.T) {
 	}
 
 	runArgs := func(args jj.CommandArgs) string { return run(args...) }
+	desc := func(rev string) string {
+		d, ok := jj.ParseDescription(runArgs(jj.GetDescription(rev)))
+		require.True(t, ok, rev)
+		return d
+	}
 	for _, id := range []string{chg, cmt, fullChg, fullCmt} {
 		got, ok := jj.ParseIdentity(runArgs(jj.SnapshotIdentity(id)))
 		require.True(t, ok, id)
 		assert.Equal(t, cmt, got.CommitId, "SnapshotIdentity(%s)", id)
 		assert.Equal(t, "target\n", runArgs(jj.FileShow(id, "f", false)), "FileShow(%s)", id)
-		assert.Equal(t, "target\n", runArgs(jj.GetDescription(id)), "GetDescription(%s)", id)
+		assert.Equal(t, "target\n", desc(id), "GetDescription(%s)", id)
 		diff := runArgs(jj.Diff(id, "", "never"))
 		assert.Contains(t, diff, "target", "Diff(%s)", id)
 		assert.NotContains(t, diff, "other", "Diff(%s)", id)
@@ -59,12 +64,12 @@ func TestBuilders_IdShadowedByTagAndBookmark(t *testing.T) {
 	args, stdin := jj.SetDescription(chg, "renamed")
 	out, err := jjRaw(dir, stdin, args...)
 	require.NoError(t, err, out)
-	assert.Equal(t, "renamed\n", runArgs(jj.GetDescription(chg)))
-	assert.Equal(t, "other\n", runArgs(jj.GetDescription(otherCmt)))
+	assert.Equal(t, "renamed\n", desc(chg))
+	assert.Equal(t, "other\n", desc(otherCmt))
 
 	runArgs(jj.Abandon(jj.FromIDs([]string{chg}), false))
 	assert.Empty(t, strings.TrimSpace(run("log", "--no-graph", "--ignore-working-copy", "-r", "description(substring:renamed)", "-T", "commit_id")))
-	assert.Equal(t, "other\n", runArgs(jj.GetDescription(otherCmt)), "abandon must not touch the tagged commit")
+	assert.Equal(t, "other\n", desc(otherCmt), "abandon must not touch the tagged commit")
 }
 
 // A change id names one revision, as a bare id did: once the change has become

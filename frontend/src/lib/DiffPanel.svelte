@@ -17,6 +17,7 @@
   import { detectLanguage, needsLegacyParser, ensureLegacyParsers } from './languages'
   import { createDiffDerivation } from './diff-derivation.svelte'
   import { createLoader } from './loader.svelte'
+  import { fileMarkerLen } from './conflict-markers'
   import { createFileActions } from './file-actions.svelte'
   import { useUnsaved, type UnsavedHandle } from './unsaved'
   import DiffFileView, { type DiffLineInfo } from './DiffFileView.svelte'
@@ -324,7 +325,11 @@
     }
     if (changeId) ref += ` @ ${changeId}`
 
-    const content = info.lines.map(l => l.content).join('\n')
+    // A CRLF file's lines end in "\r" (jj passes it through), which the browser
+    // makes "\n" in rendered HTML: either would double the copy's newlines.
+    // Only the copy drops it — Annotate stores the line as it is, which is
+    // what reanchor compares against a later diff.
+    const content = info.lines.map(l => l.content.replace(/[\r\n]+$/, '')).join('\n')
     const fullRef = `${ref}\n${content}`
 
     const items: ContextMenuItem[] = [
@@ -852,6 +857,15 @@
     }
   }
 
+  // Every conflicted file's content at a single target, by path. A conflict-only
+  // file renders from it (as a DiffFile); a conflicted file in the diff takes its
+  // marker width from it. jj sets that width over the whole file, and a diff
+  // shows only hunks: in a descendant of a conflicted commit that adds a shorter
+  // lookalike far from the unchanged markers, the longest run in view is the
+  // lookalike's, and DiffFileView would draw it as a conflict. The paths come
+  // from the file list alone (not parsedDiff), so the diff landing after the
+  // list doesn't change them and refetch.
+  //
   // Replaces a 44-line hand-rolled effect (conflictMapRevId tracker + untrack
   // self-loop guards + per-path .then + post-await commitId guard). createLoader's
   // generation counter subsumes all of it — including the M3/M7 effect-ordering
@@ -859,7 +873,8 @@
   // pre-reset map → same-path skip → permanent Loading). The gen counter doesn't
   // care what other effects do; stale resolves just bounce.
   //
-  // allSettled (not all): one failed fetch shouldn't blank the whole panel.
+  // allSettled (not all): one failed fetch shouldn't blank the whole panel (a
+  // file in the diff whose read failed falls back to the width in view).
   // Trade-off vs the old per-path .then: loses progressive display (old showed
   // first file at 100ms while third was still loading; this shows nothing until
   // all settle). For the typical 0-1 conflict files it's invisible; for 3+ over
@@ -868,13 +883,16 @@
   const conflictFetch = createLoader(
     async (revId: string, paths: string[]) => {
       const results = await Promise.allSettled(paths.map(p =>
-        api.fileShow(revId, p).then(r => [p, conflictContentToDiffFile(p, r.content)] as const)
+        api.fileShow(revId, p).then(r => [p, {
+          file: conflictContentToDiffFile(p, r.content),
+          markerLen: fileMarkerLen(r.content.split('\n')),
+        }] as const)
       ))
       return new Map(results.flatMap(r => r.status === 'fulfilled' ? [r.value] : []))
     },
-    new Map<string, DiffFile>(),
+    new Map<string, { file: DiffFile; markerLen: number }>(),
   )
-  let conflictFiles = $derived(conflictOnlyFiles.flatMap(f => conflictFetch.value.get(f.path) ?? []))
+  let conflictFiles = $derived(conflictOnlyFiles.flatMap(f => conflictFetch.value.get(f.path)?.file ?? []))
   const isConflictOnly = (path: string) => conflictFiles.some(f => f.filePath === path)
   // Everything that renders, in order. Same array as parsedDiff in the common case.
   let renderFiles = $derived(conflictFiles.length > 0 ? [...parsedDiff, ...conflictFiles] : parsedDiff)
@@ -882,25 +900,27 @@
   // doesn't push N > M (annotations persist per changeId across rewrites).
   let reviewedCount = $derived(renderFiles.filter(f => annotations.isReviewed(f.filePath)).length)
 
-  // Dedup key — prevents refetch when loadLog → diff.set writes a fresh
-  // diffTarget object with the same commitId inside. NOT a validity key
-  // (that's loader.generation). reset-before-load keeps the stale→fresh
-  // window empty→fresh (old per-path behavior), so the template at :1181
+  // Dedup key (revision + paths) — prevents refetch when loadLog → diff.set
+  // writes a fresh diffTarget object with the same commitId inside. NOT a
+  // validity key (that's loader.generation). reset-before-load keeps the
+  // stale→fresh window empty→fresh (old per-path behavior), so the template
   // doesn't briefly show rev A's conflict content under rev B's header.
+  let conflictedPaths = $derived(changedFiles.filter(f => f.conflict).map(f => f.path))
   let conflictLoadedFor = ''
   $effect(() => {
-    const files = conflictOnlyFiles
+    const paths = conflictedPaths
     // `jj file show -r 'connected(a|b)' path` is undefined — gate on single.
-    if (files.length === 0 || diffTarget?.kind !== 'single') {
+    if (paths.length === 0 || diffTarget?.kind !== 'single') {
       conflictFetch.reset()
       conflictLoadedFor = ''
       return
     }
     const revId = diffTarget.commitId
-    if (revId === conflictLoadedFor) return
-    conflictLoadedFor = revId
+    const key = [revId, ...paths].join('\0')
+    if (key === conflictLoadedFor) return
+    conflictLoadedFor = key
     conflictFetch.reset()
-    conflictFetch.load(revId, files.map(f => f.path))
+    conflictFetch.load(revId, paths)
   })
 
   // File suffixes where word-level diffs add noise rather than value
@@ -1344,6 +1364,15 @@
     for (const f of parsedDiff) n += fileLineCount(f)
     return n
   })
+  // The same total with the conflict-only files added. They are fetched once
+  // the parsed diff shows what is missing, so they land after the diff files
+  // have rendered: only their OWN collapse decision counts them, or their
+  // arrival would collapse (or hide) diff files the user is already reading.
+  let totalRenderLines = $derived.by(() => {
+    let n = totalDiffLines
+    for (const f of conflictFiles) n += fileLineCount(f)
+    return n
+  })
 
   // One-shot force-show for the current diff. Reset in the per-identity reset
   // effect so each new revision gets a fresh gate. Cmd+F search also forces
@@ -1365,9 +1394,8 @@
   // stronger than the old pinned-at-collapse-time defense).
   function autoCollapsed(file: DiffFile): boolean {
     if (fileActions.previewContents.has(file.filePath) || fileActions.editingFiles.has(file.filePath)) return false
-    if (isConflictOnly(file.filePath)) return false
     if (fileLineCount(file) > AUTO_COLLAPSE_LINE_LIMIT || isOversize(file)) return true
-    return totalDiffLines > AUTO_COLLAPSE_TOTAL_LINES
+    return (isConflictOnly(file.filePath) ? totalRenderLines : totalDiffLines) > AUTO_COLLAPSE_TOTAL_LINES
   }
   // Precedence: explicit intent (expand, then collapse) > session pin > auto.
   // Pins sit BELOW userCollapsed so an explicit collapse click still works on
@@ -1928,7 +1956,7 @@
       {/if}
     </div>
   {/if}
-  {#if parsedDiff.length > 0}
+  {#if renderFiles.length > 0}
     <!-- Derived from RENDERED files via the live collapse decision — intent
          sets can hold stale paths (sameChange rewrite drops a file; cache
          restore after a rebase) which must not stick the button on
@@ -2048,6 +2076,7 @@
           <DiffFileView
             file={effectiveFile}
             fileStats={fileStatsMap.get(filePath)}
+            conflictMarkerLen={conflictFetch.value.get(filePath)?.markerLen}
             isCollapsed={isFileCollapsed(file)}
             bodyDeferred={isBodyDeferred(filePath)}
             isExpanded={conflictOnly || allRevealed}

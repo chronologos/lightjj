@@ -93,6 +93,7 @@ func TestMutationRoutes_RefuseHiddenOperands(t *testing.T) {
 		{"POST /api/metaedit-change-id", metaeditChangeIdRequest{Revision: hidden}, []string{hidden}},
 		{"POST /api/restore", restoreRequest{Revision: hidden, Files: []string{"f"}}, []string{hidden}},
 		{"POST /api/restore-from", restoreFromRequest{From: src, To: hidden}, []string{hidden}},
+		{"POST /api/restore-from", restoreFromRequest{From: src, To: hidden, OwnChanges: true}, []string{hidden}},
 		{"POST /api/split", splitRequest{Revision: hidden, Files: []string{"f"}}, []string{hidden}},
 		{"POST /api/split-hunks", hunkSpecRequest{Revision: hidden, Spec: json.RawMessage(`{"files":[]}`)}, []string{hidden}},
 		{"POST /api/resolve", resolveRequest{Revision: hidden, File: "f", Tool: ":ours"}, []string{hidden}},

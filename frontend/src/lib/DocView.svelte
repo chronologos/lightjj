@@ -1,10 +1,10 @@
 <script lang="ts">
   import { onDestroy } from 'svelte'
-  import { EditorState } from 'prosemirror-state'
+  import { EditorState, type Command } from 'prosemirror-state'
   import { EditorView, Decoration, DecorationSet } from 'prosemirror-view'
   import { keymap } from 'prosemirror-keymap'
   import { history, undo, redo } from 'prosemirror-history'
-  import { baseKeymap, toggleMark } from 'prosemirror-commands'
+  import { baseKeymap, chainCommands, newlineInCode, toggleMark } from 'prosemirror-commands'
   import { inputRules, textblockTypeInputRule, wrappingInputRule } from 'prosemirror-inputrules'
   import { splitListItem, liftListItem, sinkListItem } from 'prosemirror-schema-list'
   import { docSchema } from './pm-schema'
@@ -25,6 +25,17 @@
     onsave?: () => void
   } = $props()
 
+  // Shift+Enter: a line break within the paragraph (a hard break, written as a
+  // `\` ending the line), carrying the marks at the cursor, as one read from the
+  // file carries the marks around it: in bold text, the next line stays bold.
+  // In a code block, a newline, as Enter makes. baseKeymap binds no Shift+Enter,
+  // and the browser's own line break never reached the document.
+  const insertHardBreak: Command = (state, dispatch) => {
+    if (!state.selection.$from.parent.inlineContent) return false
+    dispatch?.(state.tr.replaceSelectionWith(docSchema.nodes.hard_break.create()).scrollIntoView())
+    return true
+  }
+
   // Editing plugins only matter when editable; created once. baseKeymap covers
   // Enter/Backspace/Delete; the chained map adds undo/redo + list structure.
   // Cmd+S returns true synchronously so the browser's save dialog is suppressed
@@ -40,6 +51,7 @@
       'Mod-i': toggleMark(docSchema.marks.em),
       'Mod-`': toggleMark(docSchema.marks.code),
       'Enter': splitListItem(docSchema.nodes.list_item),
+      'Shift-Enter': chainCommands(newlineInCode, insertHardBreak),
       'Tab': sinkListItem(docSchema.nodes.list_item),
       'Shift-Tab': liftListItem(docSchema.nodes.list_item),
       // Escape leaves the editor, like Escape in any text field: the next one

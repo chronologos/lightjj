@@ -292,6 +292,25 @@ func TestSetDescription(t *testing.T) {
 	assert.Equal(t, "my description", stdin)
 }
 
+func TestParseDescription(t *testing.T) {
+	for _, c := range []struct {
+		name, out, want string
+		ok              bool
+	}{
+		{"one line", `{"description":"subj\n"}`, "subj\n", true},
+		{"trailing blank lines kept", `{"description":"subj\n\nbody\n\n\n"}` + "\n", "subj\n\nbody\n\n\n", true},
+		{"empty", `{"description":""}`, "", true},
+		{"no record", "", "", false},
+		{"not a record", "subj\n", "", false},
+		{"key missing", `{}`, "", false},
+		{"two records", `{"description":"a\n"}` + "\n" + `{"description":"b\n"}`, "", false},
+	} {
+		got, ok := ParseDescription(c.out)
+		assert.Equal(t, c.ok, ok, c.name)
+		assert.Equal(t, c.want, got, c.name)
+	}
+}
+
 func TestSplit(t *testing.T) {
 	got := Split("abc", []string{"main.go"}, true, "fix: the bug")
 	assert.Equal(t, []string{"split", "-r", "abc", "--parallel", "--message=fix: the bug", `root-file:"main.go"`}, got)
@@ -934,4 +953,47 @@ func TestParseConflictList_EmptyAndMalformed(t *testing.T) {
 	got := ParseConflictList(`{"commit_id":"abc","change_id":"wlyk","description":"desc"}` + "\nmalformed\n")
 	require.Len(t, got, 1)
 	assert.Equal(t, []*ConflictFile{}, got[0].Files)
+}
+
+func TestRestorePathsFromTo(t *testing.T) {
+	assert.Equal(t, []string{"restore", "--from", "abc", "--to", "def", `root-file:"a b"`, `root-file:"q\"x"`},
+		RestorePathsFromTo("abc", "def", []string{"a b", `q"x`}))
+	// No paths restores nothing, never the whole tree.
+	assert.Equal(t, []string{"restore", "--from", "abc", "--to", "def", "none()"}, RestorePathsFromTo("abc", "def", nil))
+}
+
+func TestParseDiffPaths(t *testing.T) {
+	got, ok := ParseDiffPaths(`{"source":"a","target":"a"}` + "\n" + `{"source":"x","target":"y"}` + "\n" + `{"source":"we\"ird\nname","target":"we\"ird\nname"}` + "\n\n")
+	assert.True(t, ok)
+	assert.Equal(t, map[string]bool{"a": true, "x": true, "y": true, "we\"ird\nname": true}, got)
+
+	got, ok = ParseDiffPaths("")
+	assert.True(t, ok)
+	assert.Empty(t, got)
+
+	// A line that isn't a record would leave its path out: refused.
+	for _, bad := range []string{"a\n", `{"source":"a"}` + "\n", `{"source":"a","target":"a"}` + "\nWarning: x\n"} {
+		_, ok = ParseDiffPaths(bad)
+		assert.False(t, ok, bad)
+	}
+}
+
+func TestParseCopySources(t *testing.T) {
+	got, ok := ParseCopySources(`{"source":"a","target":"a"}` + "\n" + `{"source":"x","target":"y"}` + "\n" + `{"source":"c","target":"c2"}` + "\n")
+	assert.True(t, ok)
+	assert.Equal(t, map[string]bool{"x": true, "c": true}, got, "sources only, of renames and copies")
+	_, ok = ParseCopySources("x\n")
+	assert.False(t, ok)
+}
+
+func TestRevisionAt(t *testing.T) {
+	assert.Equal(t, "exactly(exactly(change_id(kxyzwvutsrqp), 1) & commit_id(0123456789abcdef), 1)", RevisionAt("kxyzwvutsrqp", "0123456789abcdef"))
+	assert.Equal(t, "exactly(@ & commit_id(0123456789ab), 1)", RevisionAt("@", "0123456789ab"))
+}
+
+func TestMergeBase(t *testing.T) {
+	args := MergeBase([]string{"@-", "x"}, "@")
+	assert.Equal(t, "heads(::(@- | x) & ::(@))", args[2])
+	assert.Equal(t, []string{"a1", "b2"}, ParseMergeBase(`"a1"`+"\n"+`"b2"`+"\n"))
+	assert.Equal(t, []string{}, ParseMergeBase(""))
 }
