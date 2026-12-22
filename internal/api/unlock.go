@@ -22,8 +22,8 @@ import (
 //     workspace that jj made a git worktree (0.46 does, 0.45 doesn't; 0.48 still);
 //   - missing, in any other workspace, where jj takes no index.lock.
 //
-// Another workspace's lock never blocks this one (tried on jj 0.40 through
-// 0.48), so it is left alone: a live command there may hold it.
+// Another workspace's lock never blocks this one (tried on jj 0.40 through 0.46
+// and 0.48), so it is left alone: a live command there may hold it.
 //
 // No part of the path comes from the request. `removed` in the answer says
 // whether there was a lock to remove; none is still success (it may have gone
