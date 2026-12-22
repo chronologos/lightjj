@@ -40,31 +40,35 @@
   // revision whose version of the file it shows. Anything else (no pin given,
   // or its revision has left the list) latches onto the newest row — so a later
   // list swap ("Load full history") carries A with that commit instead of
-  // re-binding to the new row 0. Where that replaces a pin, pinLost says so.
+  // re-binding to the new row 0. pinNote says when A isn't simply what was pinned.
   let resolvePin = untrack(() => !!initialPin)
   let resolving = $state(false)
-  let pinLost = $state(false)
+  let pinNote = $state('')
   $effect(() => {
     if (revisions.length === 0 || resolving || beyondList) return
     const first = resolvePin
     resolvePin = false
     const row = revisions[pinnedA]?.commit
     if (row) {
-      // Follow a rewritten revision by what it is now, for the next rewrite.
-      if (row.commit_id !== pin?.commit_id) pin = row
+      // Follow the revision by what it is now, for the next rewrite. By field:
+      // `row` is a $state proxy, never the object that was assigned.
+      if (row.commit_id !== pin?.commit_id || row.change_id !== pin.change_id || row.divergent !== pin.divergent) pin = row
     } else if (first && pin) {
       void pinVersionShownBy(pin)
     } else {
-      pinLost = pin !== null
+      if (pin) pinNote = "The pinned revision isn't in this list, so A moved to another one."
       pin = revisions[0].commit
     }
   })
   async function pinVersionShownBy(target: RevisionRef) {
     resolving = true
     try {
-      const shown = (await api.fileHistoryAt(path, target.commit_id)).find(r => !r.commit.hidden)
+      const versions = (await api.fileHistoryAt(path, target.commit_id)).filter(r => !r.commit.hidden)
+      const shown = versions[0]
       if (pin !== target || !shown) return // Space re-pinned meanwhile; or no such revision
       pin = shown.commit
+      // A merge took changes from each: no row has the content it was opened on.
+      if (versions.length > 1) pinNote = `The version you opened merges ${versions.length} revisions of this file. A is only one of them.`
       if (pinnedA < 0) beyondList = shown
     } catch (e) {
       console.warn('file history: resolving the pinned revision failed:', e)
@@ -120,7 +124,8 @@
         if (revisions[cursorB]) {
           pin = revisions[cursorB].commit
           beyondList = null
-          resolving = pinLost = false
+          resolving = false
+          pinNote = ''
         }
         return true
       case '|':
@@ -177,8 +182,8 @@
         </div>
       {/if}
 
-      {#if pinLost}
-        <div class="fh-pin-lost">The revision that was pinned isn't in this list, so A is the newest one.</div>
+      {#if pinNote}
+        <div class="fh-pin-note">{pinNote}</div>
       {/if}
       <div class="fh-diff-scroll">
         {#if resolving}
@@ -293,7 +298,7 @@
     color: var(--subtext0);
     font-size: var(--fs-lg);
   }
-  .fh-pin-lost {
+  .fh-pin-note {
     padding: 6px 12px;
     border-bottom: 1px solid var(--surface0);
     color: var(--amber);

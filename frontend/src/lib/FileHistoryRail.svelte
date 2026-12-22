@@ -66,12 +66,15 @@
   // selection by identity, derive the index); untrack so this effect depends
   // only on history.value, not on the outputs it writes.
   let shownFull = false
+  let cursorLost = $state(false)
   $effect(() => {
     const { rows: next, full: nextFull } = history.value
     untrack(() => {
       const prev = revisions[selectedIndex]?.commit
       revisions = next
-      const idx = Math.max(0, findRevision(next, prev))
+      const found = findRevision(next, prev)
+      const idx = Math.max(0, found)
+      if (prev && found < 0) cursorLost = true
       // Carried row may sit far down a long full list — keep it on screen.
       // (Render effects flush before this user effect, so the row exists.) A
       // refresh that leaves the cursor's row in place leaves the scroll alone.
@@ -81,7 +84,9 @@
       if (next.length > 0 && scroll) scrollTo(idx)
     })
   })
-  $effect(() => { if (startFull) loadFull() })
+  // untrack: loadFull reads the tier and the index progress, and a rerun once
+  // they change would take its retry branch and fetch the full list again.
+  $effect(() => { if (startFull) untrack(() => void loadFull()) })
 
   // A focused row or button that a load unmounts would drop focus to <body>,
   // and FileComparePicker's keys only work while focus is inside it.
@@ -127,6 +132,7 @@
   export function moveCursor(i: number) {
     if (i < 0 || i >= history.value.rows.length) return
     selectedIndex = i
+    cursorLost = false
     scrollTo(i)
   }
 
@@ -179,6 +185,9 @@
   {:else}
     {#if history.error}
       <div class="fh-empty fh-error">Couldn't refresh: {history.error}</div>
+    {/if}
+    {#if cursorLost}
+      <div class="fh-cursor-lost">The selected revision left this list, so the selection moved.</div>
     {/if}
     <!-- effectiveId: a rewritten revision keeps its row, and focus on it. -->
     {#each history.value.rows as rev, i (effectiveId(rev.commit))}
@@ -295,6 +304,11 @@
     text-align: center;
     color: var(--subtext0);
     font-size: var(--fs-sm);
+  }
+  .fh-cursor-lost {
+    padding: 6px 8px;
+    color: var(--amber);
+    font-size: var(--fs-xs);
   }
   .fh-error { color: var(--red); }
 </style>

@@ -170,16 +170,16 @@ describe('FileHistoryPanel', () => {
     const { container } = await mount(vi.fn(), pinOf('nope'))
     await waitFor(() => container.querySelectorAll('.fh-row').length === 3)
     await waitFor(() => container.querySelector('.fh-pinned')?.getAttribute('data-idx') === '0')
-    expect(container.querySelector('.fh-pin-lost')).not.toBeNull()
+    expect(container.querySelector('.fh-pin-note')).not.toBeNull()
   })
 
   it('a pin whose lookup failed falls back to the newest row and says so, until Space', async () => {
     mockHistoryAt.mockRejectedValue(new Error('timeout'))
     const { component, container } = await mount(vi.fn(), pinOf('nope'))
-    await waitFor(() => container.querySelector('.fh-pin-lost') !== null)
+    await waitFor(() => container.querySelector('.fh-pin-note') !== null)
     expect(container.querySelector('.fh-pinned')?.getAttribute('data-idx')).toBe('0')
     kd(component, 'j'); kd(component, ' '); await tick()
-    expect(container.querySelector('.fh-pin-lost')).toBeNull()
+    expect(container.querySelector('.fh-pin-note')).toBeNull()
   })
 
   const pinnedRow = (c: HTMLElement) => c.querySelector('.fh-pinned')?.getAttribute('data-idx')
@@ -265,8 +265,71 @@ describe('FileHistoryPanel', () => {
     expect(cardA(container)).toBe('c_two')
     mockHistory.mockResolvedValue([REVS[0], copy('c_one'), copy('c_two2')])
     operation('op-2')
-    await waitFor(() => container.querySelector('.fh-pin-lost') !== null)
+    await waitFor(() => container.querySelector('.fh-pin-note') !== null)
     expect(pinnedRow(container)).toBe('0')
+  })
+
+  // The other copy alone in the list (this one no longer touches the file, or
+  // was abandoned) looks like the rewritten version of the one that was pinned.
+  it.each([true, false])('a divergent copy that left the list is lost, not swapped for the other (still divergent: %s)', async (divergent) => {
+    const copy = (commit_id: string, divergent: boolean) => {
+      const e = entry('ijklmnop', commit_id)
+      return { ...e, commit: { ...e.commit, commit_id, divergent } }
+    }
+    mockHistory.mockResolvedValue([REVS[0], copy('c_one', true), copy('c_two', true)])
+    const { component, container } = await mount()
+    kd(component, 'j'); kd(component, 'j'); kd(component, ' '); await tick()
+    expect(cardA(container)).toBe('c_two')
+    mockHistory.mockResolvedValue([REVS[0], copy('c_one', divergent)])
+    operation('op-2')
+    await waitFor(() => container.querySelectorAll('.fh-row').length === 2)
+    await waitFor(() => pinnedRow(container) === '0')
+    expect(cursorRow(container)).toBe('0')
+    expect(container.querySelector('.fh-pin-note')).not.toBeNull()
+    expect(container.querySelector('.fh-cursor-lost')).not.toBeNull()
+    kd(component, 'j'); kd(component, ' '); await tick()
+    expect(container.querySelector('.fh-pin-note')).toBeNull()
+    expect(container.querySelector('.fh-cursor-lost')).toBeNull()
+  })
+
+  it('a revision that becomes divergent and is rewritten is lost, not taken for the one copy listed', async () => {
+    const { container } = await mount(vi.fn(), pinOf('ijklmnop'))
+    await waitFor(() => pinnedRow(container) === '1')
+    mockHistory.mockResolvedValue([REVS[0], { ...REVS[1], commit: { ...REVS[1].commit, commit_id: 'c_copy', divergent: true } }])
+    operation('op-2')
+    await waitFor(() => container.querySelector('.fh-pin-note') !== null)
+    expect(pinnedRow(container)).toBe('0')
+  })
+
+  // App names a divergent revision by its commit id in both fields (effectiveId).
+  it('a pin opened on a divergent copy follows it once the other copy is gone', async () => {
+    const at = (commit_id: string, divergent: boolean) =>
+      ({ ...REVS[1], commit: { ...REVS[1].commit, commit_id, divergent } })
+    mockHistory.mockResolvedValue([REVS[0], at('c_mine', true)])
+    const { container } = await mount(vi.fn(), { commit_id: 'c_mine', change_id: 'c_mine' })
+    await waitFor(() => pinnedRow(container) === '1')
+    mockHistory.mockResolvedValue([REVS[2], REVS[0], at('c_mine', false)])
+    operation('op-2')
+    await waitFor(() => pinnedRow(container) === '2')
+    mockHistory.mockResolvedValue([REVS[0], at('c_described', false)])
+    operation('op-3')
+    await waitFor(() => container.querySelectorAll('.fh-row').length === 2)
+    await waitFor(() => pinnedRow(container) === '1')
+    expect(container.querySelector('.fh-pin-note')).toBeNull()
+  })
+
+  it('opening with a pin loads the full history once', async () => {
+    const { container } = await mount(vi.fn(), pinOf('qrstuvwx'))
+    await waitFor(() => pinnedRow(container) === '2')
+    await new Promise(r => setTimeout(r, 30))
+    expect(mockHistory).toHaveBeenCalledTimes(1)
+  })
+
+  it('H on a file merged from two revisions says A is only one of them', async () => {
+    mockHistoryAt.mockResolvedValue([REVS[1], REVS[2]])
+    const { container } = await mount(vi.fn(), pinOf('untouched'))
+    await waitFor(() => pinnedRow(container) === '1')
+    expect(container.querySelector('.fh-pin-note')?.textContent).toContain('merges 2 revisions')
   })
 
   it('WIP rows still say so while the full history loads and after it failed; the button retries', async () => {
