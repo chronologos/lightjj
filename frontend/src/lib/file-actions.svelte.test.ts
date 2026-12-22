@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { createFileActions, type FileActionsDeps, type JJMutationLock } from './file-actions.svelte'
 import { ApiError } from './api-error'
 import type { Message } from './MessageBar.svelte'
-import { api, type DiffTarget } from './api'
+import { api, type DiffTarget, type FileChange } from './api'
 
 // Mock api before importing — the factory captures api.* at module eval time.
 vi.mock('./api', async (orig) => {
@@ -12,6 +12,7 @@ vi.mock('./api', async (orig) => {
     api: {
       ...actual.api,
       edit: vi.fn(),
+      files: vi.fn(),
       fileShow: vi.fn(),
       fileWrite: vi.fn(),
       mergeResolve: vi.fn(),
@@ -31,6 +32,8 @@ function deferred<T>() {
   const p = new Promise<T>((res, rej) => { resolve = res; reject = rej })
   return { p, resolve, reject }
 }
+
+const changed = (path: string): FileChange => ({ type: 'M', path, additions: 1, deletions: 0, conflict: false, conflict_sides: 0 })
 
 const flush = () => new Promise(r => setTimeout(r, 0))
 
@@ -66,11 +69,43 @@ beforeEach(() => {
   revealFile.mockClear()
   setScrollTop.mockClear()
   mockApi.edit.mockReset().mockResolvedValue({ output: '' })
+  mockApi.files.mockReset().mockResolvedValue(['a.go', 'b.go', 'other.go', 'a.ts', 'README.md'].map(changed))
   mockApi.fileShow.mockReset().mockResolvedValue({ content: 'body' })
   mockApi.fileWrite.mockReset().mockResolvedValue({ output: '' })
   mockApi.mergeResolve.mockReset().mockResolvedValue({ output: '' })
   mockApi.resolveSide.mockReset().mockResolvedValue({ output: '' })
   mockApi.restore.mockReset().mockResolvedValue({ output: '' })
+})
+
+// A diff can hold a name the parser misreads as another file's: an editor opened
+// on it would save there.
+describe('only the revision\'s own files are opened', () => {
+  it('Edit on a file the revision does not change is refused, and @ stays', async () => {
+    const fa = createFileActions(deps)
+    await fa.startEdit('unlisted.go')
+    expect(fa.editingFiles.size).toBe(0)
+    expect(mockApi.edit).not.toHaveBeenCalled()
+    expect(fa.editError).toContain('unlisted.go')
+    expect(mockApi.files).toHaveBeenCalledWith('co-A')
+  })
+
+  it('neither ⧉ Merge nor Ours/Theirs reaches one', async () => {
+    mockApi.fileShow.mockResolvedValue({ content: conflictContent })
+    const fa = createFileActions(deps)
+    await fa.startMerge('unlisted.go')
+    expect(fa.mergingPath).toBeNull()
+    await fa.quickResolve('unlisted.go', 'ours')
+    expect(mockApi.mergeResolve).not.toHaveBeenCalled()
+    expect(fa.editError).toContain('unlisted.go')
+  })
+
+  it('Edit works when the list cannot be read', async () => {
+    mockApi.files.mockRejectedValue(new Error('down'))
+    const fa = createFileActions(deps)
+    await fa.startEdit('a.go')
+    expect(fa.editingFiles.has('a.go')).toBe(true)
+    expect(fa.editError).toBe('')
+  })
 })
 
 describe('startEdit — post-await identity guards', () => {

@@ -33,7 +33,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { api } from './api'
 import { bindTab } from './tab-scope'
-import { parseDiffContent } from './diff-parser'
+import { parseDiffContent, settlePaths } from './diff-parser'
 import { hunkKey, normalizeFileType, planHunkSpec, resolvePlan } from './hunk-apply'
 
 declare const process: { env: Record<string, string | undefined> }
@@ -327,6 +327,9 @@ const merged: { name: string; from: string; to: string; deleted?: true; after?: 
   // jj pairs an empty file with one that is gone only in a directory its parent doesn't have.
   { name: 'an empty file, the other parent deleted one', from: 'x b/old', to: 'x b/new', deleted: true, after: '', unpaired: true },
   { name: 'an empty file, its whole directory moved', from: 'dir/e', to: 'moved/e', deleted: true, after: '' },
+  // The diff leaves these names open; the file list settles them.
+  { name: 'an empty file moved out of a directory "x b"', from: 'x b/e', to: 'moved/e', deleted: true, after: '' },
+  { name: 'an empty file moved into a directory "x b"', from: 'dir/e', to: 'x b/n\new/e', deleted: true, after: '' },
 ]
 
 async function splitMerge(s: typeof merged[number]) {
@@ -353,8 +356,8 @@ async function splitMerge(s: typeof merged[number]) {
   const server = await serve(dir, home)
   try {
     const c = bindTab(api, server.url + '/tab/0')
-    const parsed = parseDiffContent((await c.diff(commitId)).diff)
     const files = await c.files(commitId)
+    const parsed = settlePaths(parseDiffContent((await c.diff(commitId)).diff), files)
     expect(parsed.map(f => f.filePath).sort(), 'the diff\'s names').toEqual(files.map(f => f.path).sort())
     const file = parsed.find(f => f.filePath !== 'k.txt')!
     expect(file.filePath).toBe(s.to)

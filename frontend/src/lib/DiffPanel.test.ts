@@ -11,6 +11,7 @@ vi.mock('./api', async (importOriginal) => {
     api: {
       ...actual.api,
       edit: vi.fn(),
+      files: vi.fn(async () => { throw new Error('not mocked') }),
       fileShow: vi.fn(),
       fileWrite: vi.fn(),
       mergeResolve: vi.fn(),
@@ -1189,6 +1190,47 @@ describe('DiffPanel', () => {
       component.stepFile(1)
       await raf()
       expect(scrolledPaths).toEqual([])
+    })
+  })
+
+  describe('a file whose name only the file list tells', () => {
+    // jj's header for an empty file that a merge has under another name.
+    const unclear = (from: string, to: string) => `diff --git a/${from} b/${to}\nnew file mode 100644\nindex 0000000000..e69de29bb2\n`
+    const names = (c: HTMLElement) => [...c.querySelectorAll('.diff-file')].map(f => f.getAttribute('data-file-path'))
+    const discardBtn = (c: HTMLElement) => headerBtn(c, 'Discard')
+
+    it('shows it under its own name, and Edit opens that file', async () => {
+      mockEdit.mockResolvedValue({ output: '' })
+      mockFileShow.mockResolvedValue({ content: '' })
+      const { container } = render(DiffPanel, { props: props({ diffContent: unclear('x b/e', 'm/e'), changedFiles: [mkFile('m/e', { type: 'R' })] }) })
+      await settle()
+      expect(names(container)).toEqual(['m/e'])
+      await fireEvent.click(editBtn(container)!)
+      await waitFor(() => saveBtn(container) !== null)
+      expect(mockFileShow).toHaveBeenCalledWith('co-A', 'm/e')
+    })
+
+    it('offers neither Edit nor Discard until the list tells, on that file alone', async () => {
+      const diffContent = unclear('x b/e', 'm/e') + tinyDiff('a.go')
+      const { container, rerender } = render(DiffPanel, { props: props({ diffContent, changedFiles: [] }) })
+      await settle()
+      const buttons = () => [...container.querySelectorAll('.diff-file')].map(f => [...f.querySelectorAll('.diff-file-header .btn')].map(b => b.textContent).filter(t => t === 'Edit' || t === 'Discard'))
+      expect(buttons()).toEqual([[], ['Edit', 'Discard']])
+      await rerender(props({ diffContent, changedFiles: [mkFile('m/e', { type: 'R' }), mkFile('a.go')] }))
+      await settle()
+      expect(names(container)).toEqual(['m/e', 'a.go'])
+      expect(buttons()).toEqual([['Edit', 'Discard'], ['Edit', 'Discard']])
+    })
+
+    it('shows the diff when the first line also fits a file changed beside it', async () => {
+      const diffContent = tinyDiff('e b/m/e') + unclear('x b/e', 'm/e')
+      const { container, rerender } = render(DiffPanel, { props: props({ diffContent, changedFiles: [] }) })
+      await settle()
+      expect(names(container)).toHaveLength(2)
+      await rerender(props({ diffContent, changedFiles: [mkFile('e b/m/e'), mkFile('m/e', { type: 'R' })] }))
+      await settle()
+      expect(names(container)).toEqual(['e b/m/e', 'm/e'])
+      expect(discardBtn(container)).toBeDefined()
     })
   })
 

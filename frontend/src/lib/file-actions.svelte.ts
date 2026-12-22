@@ -364,8 +364,16 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
       // content-addressed — the cache stays provably valid, and the editor opens
       // with exactly what the displayed diff (also commit_id-keyed) shows.
       // Mutations (api.edit below) and identity guards keep change_id.
-      const resp = await api.fileShow(commitId, path)
+      //
+      // The list (cached: the panel shows it) says whether the revision changed a
+      // file of this name at all. The diff can hold a name the parser misreads as
+      // another file's, and a save would go there. No list is no reason to refuse.
+      const [resp, files] = await Promise.all([api.fileShow(commitId, path), api.files(commitId).catch(() => null)])
       if (!goesOn(revId, !resolution)) return undefined
+      if (files && !files.some(f => f.path === path)) {
+        report(`${errorPrefix} failed: this revision doesn't change a file named ${path}; the diff's name for it was misread.`)
+        return undefined
+      }
       // Before moving @: a file we can't write back is no reason to touch it.
       if (resp.lossy) {
         report(notUtf8Message(path))

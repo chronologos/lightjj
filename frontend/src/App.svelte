@@ -83,7 +83,7 @@
   import { changeLink, findRevisionIndexByRef, isRevisionIdLike, locatorRevset } from './lib/url-intent'
   import { canCreatePR, bookmarkHeadRepo, bookmarkRemotes, matchPRs, prCompareUrl, prHeadRepo, forgetOp, forgetRemotes } from './lib/bookmark-sync'
   import MessageBar, { errorMessage, SUCCESS_CLEAR_MS, type Message } from './lib/MessageBar.svelte'
-  import { clearDiffCaches, parseDiffCached } from './lib/diff-cache'
+  import { clearDiffCaches, parseDiffSettled } from './lib/diff-cache'
   import { withRenameSources } from './lib/diff-parser'
   import { planReturnCheck, afterSquash, returnedFiles, withoutMovedDeletions, type ReturnCheck } from './lib/squash-returned'
   import { apiErrorCode, StreamError } from './lib/api-error'
@@ -500,7 +500,7 @@
 
   // Hunk-level review state (split.review=true). Keys are hunkKey(path, idx).
   // Lives here (not in modes.svelte.ts) — hunk selection needs allHunks
-  // (derived from parseDiffCached), which App owns. fileSel above is the
+  // (derived from parseDiffSettled), which App owns. fileSel above is the
   // file-level analogue; both are cleared together in cancelInlineModes.
   let selectedHunks = new SvelteSet<string>()
   let hunkCursor: number = $state(0)
@@ -3098,10 +3098,10 @@
   }
 
   // ── Hunk-level review support ────────────────────────────────────────────
-  // parseDiffCached keys by diffContent string — same object instance as
+  // parseDiffSettled keys by diffContent and changedFiles — same object instance as
   // DiffPanel's parse, zero cost. Gated on split.review so normal nav never
   // derives this. Flat list for j/k bounds + Space target.
-  let reviewParsedDiff = $derived(split.review ? parseDiffCached(diffContent) : [])
+  let reviewParsedDiff = $derived(split.review ? parseDiffSettled(diffContent, changedFiles) : [])
   let allHunks = $derived(reviewParsedDiff.flatMap(f =>
     f.hunks.map((_, i) => ({ path: f.filePath, idx: i, key: hunkKey(f.filePath, i) }))
   ))
@@ -3193,10 +3193,18 @@
     cancelInlineModes()
     if (!filesReady()) return
     if (asReview) {
-      // Seed all-accepted. parseDiffCached is already warm (DiffPanel parsed
+      // Seed all-accepted. parseDiffSettled is already warm (DiffPanel parsed
       // this diff when the user navigated here). reviewParsedDiff isn't
       // derived yet (split.review still false), so parse directly.
-      for (const f of parseDiffCached(diffContent)) {
+      const files = parseDiffSettled(diffContent, changedFiles)
+      // The review writes files by the diff's paths, so each must be one the
+      // revision changed: the parser can misread an odd one as another file's.
+      const listed = new Set(changedFiles.map(f => f.path))
+      if (files.some(f => !listed.has(f.filePath))) {
+        setMessage({ kind: 'warning', text: "Can't review by hunks: a file name in this diff can't be read. Split by files instead" })
+        return
+      }
+      for (const f of files) {
         for (let i = 0; i < f.hunks.length; i++) selectedHunks.add(hunkKey(f.filePath, i))
       }
       hunkCursor = 0
@@ -3788,7 +3796,7 @@
   //   destination + diff frozen    → selectRevisionCursorOnly (squash)
   function handleInlineNav(e: KeyboardEvent): void {
     // Hunk-review j/k/Space/a/n/A/N take over. Routed here (not in
-    // split.handleKey) because allHunks is derived from parseDiffCached
+    // split.handleKey) because allHunks is derived from parseDiffSettled
     // (App-owned); the mode factory can't see it.
     if (split.review && handleReviewKey(e.key)) { e.preventDefault(); return }
 

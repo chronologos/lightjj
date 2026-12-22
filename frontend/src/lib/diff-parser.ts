@@ -50,6 +50,10 @@ export interface DiffFile {
   // The new side is a symlink (mode 120000): its "content" is the link's
   // target, which `jj file show` doesn't print, and no editor can write.
   symlink?: boolean
+  // The header fits several names, and filePath is none of them: it is the
+  // header's own text for both, "OLD b/NEW", which settlePaths replaces once the
+  // file list tells which one is meant. Until then nothing may write by it.
+  pathUnclear?: true
   // True when the file has 0 hunks and the header carries a binary marker
   // (jj-style "Binary file differs" or git-style "Binary files a/x and b/x
   // differ"). Detected once at parse time so DiffFileView can render a
@@ -177,6 +181,7 @@ export function parseDiffContent(raw: string): DiffFile[] {
         else delete file.sourcePath
         if (git.copiedFrom !== undefined) file.copySource = git.copiedFrom
         else delete file.copySource
+        if (git.unclear) file.pathUnclear = true
       } else {
         file.filePath = filePathFromHeader(file.header)
       }
@@ -215,7 +220,9 @@ export function parseDiffContent(raw: string): DiffFile[] {
 //     `index`, then D again. Usually on a merge, which takes a file from one
 //     parent under a new name when another parent renamed or deleted it: jj
 //     calls that a rename, but the old file S is already gone from the merged
-//     parents, so there is no `rename from`.
+//     parents, so there is no `rename from`;
+//   - a deleted file under two names (seen with sibling revisions selected
+//     together): the same with `deleted file mode`, then S again.
 // The backreferences pin each path where it repeats, across lines and with
 // " b/" in it. A path can hold lines like the header's own too, so each pattern
 // accounts for the header to its end: one that stopped early, or took the last
@@ -223,15 +230,14 @@ export function parseDiffContent(raw: string): DiffFile[] {
 // GIT_SAME_ANY_RE, the shortest P followed by any line, reads a header line jj
 // doesn't write today. A path line that itself begins like a line the parser
 // acts on (`diff --git `, `@@`, a jj-style `Modified ` header) still splits the
-// file: no line-based reading can tell it apart.
-// Left open: two headers that hold D in the first line alone. One is a new file
-// under two names with no content to show, which ends at `index`. jj writes it for
-// an empty file in a directory its parent doesn't have, paired with any empty file
-// that is gone (not only when the directory moved), and for a conflict between
-// making the file executable and deleting it. The other is a deleted file under two
-// names, seen with sibling revisions selected together. Ordinary names are read
-// right there; with " b/" in S or a newline in either, the name is a guess, which
-// the file list could settle.
+// file: no line-based reading can tell it apart. So file-actions and App's hunk
+// review also check a name against the file list before they write by it.
+// With no content to show, the last two end at `index`, and hold D in the first
+// line alone (GIT_TWO_RE). jj writes the new one for an empty file in a directory
+// its parent doesn't have, paired with any empty file that is gone (not only when
+// the directory moved), and for a conflict between making the file executable and
+// deleting it. D is all that follows " b/" when there is only one; with several,
+// only the file list can tell (settlePaths).
 const GIT_MODES = String.raw`old mode [0-7]+\nnew mode [0-7]+`
 const GIT_INDEX = String.raw`index [0-9a-f]+\.\.[0-9a-f]+(?: [0-7]+)?`
 const gitContent = (a: string, b: string) => String.raw`(?:--- ${a}\n\+\+\+ ${b}|Binary files ${a} and ${b} differ)`
@@ -239,19 +245,66 @@ const gitRest = (a: string, b: string) => String.raw`(?:\n${GIT_MODES})?(?:\n${G
 const GIT_ONE_RE = new RegExp(String.raw`^diff --git a/([\s\S]*) b/\1(?:\n(?:new|deleted) file mode [0-7]+)?${gitRest('(?:a/\\1|/dev/null)', '(?:b/\\1|/dev/null)')}`)
 const GIT_MOVED_RE = new RegExp(String.raw`^diff --git a/([\s\S]*) b/([\s\S]*)\n(?:similarity index \d+%\n)?(rename|copy) from \1\n\3 to \2${gitRest('a/\\1', 'b/\\2')}`)
 const GIT_NEW_RE = new RegExp(String.raw`^diff --git a/[\s\S]*? b/([\s\S]*)\nnew file mode [0-7]+\n${GIT_INDEX}\n${gitContent('/dev/null', 'b/\\1')}$`)
+const GIT_GONE_RE = new RegExp(String.raw`^diff --git a/([\s\S]*) b/([\s\S]*)\ndeleted file mode [0-7]+\n${GIT_INDEX}\n${gitContent('a/\\1', '/dev/null')}$`)
+const GIT_TWO_END = String.raw`\n(?:new|deleted) file mode [0-7]+\n${GIT_INDEX}$`
+const GIT_TWO_RE = new RegExp(String.raw`^diff --git a/([\s\S]+? b/([\s\S]*))${GIT_TWO_END}`)
+const GIT_TWO_END_RE = new RegExp('^' + GIT_TWO_END)
 const GIT_SAME_ANY_RE = /^diff --git a\/([\s\S]*?) b\/\1(?:$|\n)/
 
 /** A git header's paths, or undefined when it fits none of the shapes above (the
  *  caller falls back to the first line alone). A new file's S isn't returned: it
  *  is not in the merged parents, so nothing of it is there to restore with D. */
-function gitHeaderPaths(header: string): { path: string; renamedFrom?: string; copiedFrom?: string } | undefined {
+function gitHeaderPaths(header: string): { path: string; renamedFrom?: string; copiedFrom?: string; unclear?: true } | undefined {
   const one = GIT_ONE_RE.exec(header)
   if (one) return { path: one[1] }
   const moved = GIT_MOVED_RE.exec(header)
   if (moved) return moved[3] === 'rename' ? { path: moved[2], renamedFrom: moved[1] } : { path: moved[2], copiedFrom: moved[1] }
   const other = GIT_NEW_RE.exec(header) ?? GIT_SAME_ANY_RE.exec(header)
   if (other) return { path: other[1] }
+  const gone = GIT_GONE_RE.exec(header)
+  if (gone) return { path: gone[2] }
+  const two = GIT_TWO_RE.exec(header)
+  if (two) return two[2].includes(' b/') ? { path: two[1], unclear: true } : { path: two[2] }
   return undefined
+}
+
+/** `files` with each unclear path settled by the revision's file list: it is the
+ *  listed path that fits the header and that no other file of the diff has. Files
+ *  with the same header are alike, so any order will do for them. One that the
+ *  list doesn't settle (not loaded yet, or several fit) stays unclear, under a
+ *  path no other file has: the panel keys its rows by path. Returns `files`
+ *  itself when all are clear, as nearly always. */
+export function settlePaths(files: DiffFile[], listed: readonly FileChange[]): DiffFile[] {
+  if (!files.some(f => f.pathUnclear)) return files
+  const taken = new Set(files.filter(f => !f.pathUnclear).map(f => f.filePath))
+  const free = new Set(listed.map(f => f.path).filter(p => !taken.has(p)))
+  const open = Map.groupBy(files.filter(f => f.pathUnclear), f => f.header)
+  const settled = new Map<DiffFile, string>()
+  // One settled file can leave a single path for another, so go on until none is.
+  for (let before = -1; before !== settled.size;) {
+    before = settled.size
+    for (const [header, alike] of open) {
+      const fits = [...free].filter(p => fitsTwoNames(header, p))
+      if (fits.length !== alike.length) continue
+      alike.forEach((f, i) => { settled.set(f, fits[i]); taken.add(fits[i]); free.delete(fits[i]) })
+      open.delete(header)
+    }
+  }
+  return files.map(f => {
+    if (!f.pathUnclear) return f
+    const path = settled.get(f)
+    if (path !== undefined) return { ...f, filePath: path, pathUnclear: undefined }
+    let own = f.filePath
+    while (taken.has(own)) own += ' '
+    taken.add(own)
+    return own === f.filePath ? f : { ...f, filePath: own }
+  })
+}
+
+/** Whether an unclear header (GIT_TWO_RE) can be the one of a file now at `path`. */
+function fitsTwoNames(header: string, path: string): boolean {
+  const at = header.lastIndexOf(` b/${path}\n`)
+  return at > 'diff --git a/'.length && GIT_TWO_END_RE.test(header.slice(at + ` b/${path}`.length))
 }
 
 // Extract file path from diff header for matching with changedFiles.

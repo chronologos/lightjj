@@ -6,8 +6,8 @@
 // See docs/CACHING.md §4-6 for per-cache keying and lifetime contracts.
 
 import type { WordSpan } from './word-diff'
-import { parseDiffContent, type DiffFile } from './diff-parser'
-import { MAX_CACHE_SIZE } from './api'
+import { parseDiffContent, settlePaths, type DiffFile } from './diff-parser'
+import { MAX_CACHE_SIZE, type FileChange } from './api'
 
 export type DerivedCacheEntry = {
   highlights: Map<string, Map<string, string>>
@@ -55,6 +55,20 @@ export function parseDiffCached(raw: string): DiffFile[] {
   const result = parseDiffContent(raw)
   lruSet(parsedDiffCache, raw, result, DERIVED_CACHE_SIZE)
   return result
+}
+
+const settledPaths = new WeakMap<DiffFile[], { listed: readonly FileChange[]; files: DiffFile[] }>()
+
+/** parseDiffCached with the paths that the diff alone leaves unclear settled by
+ *  the revision's file list (settlePaths). The same array for the same diff and
+ *  list, so App and DiffPanel share it; parseDiffCached's own when all are clear. */
+export function parseDiffSettled(raw: string, listed: readonly FileChange[]): DiffFile[] {
+  const parsed = parseDiffCached(raw)
+  const hit = settledPaths.get(parsed)
+  if (hit?.listed === listed) return hit.files
+  const files = settlePaths(parsed, listed)
+  if (files !== parsed) settledPaths.set(parsed, { listed, files })
+  return files
 }
 
 /** LRU bump: delete first so set() moves to end (Map insertion-order). */

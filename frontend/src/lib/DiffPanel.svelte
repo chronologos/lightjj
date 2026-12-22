@@ -8,7 +8,7 @@
   import { expandGaps, type ExpandedDiff } from './context-expand'
   import type { WordSpan } from './word-diff'
   import {
-    derivedCache, collapseStateCache, parseDiffCached, lruSet,
+    derivedCache, collapseStateCache, parseDiffSettled, lruSet,
     DERIVED_CACHE_SIZE, COLLAPSE_CACHE_SIZE, type DerivedCacheEntry,
   } from './diff-cache'
   import { groupByWithIndex } from './group-by'
@@ -439,7 +439,7 @@
     }
   }
 
-  let parsedDiff = $derived(parseDiffCached(diffContent))
+  let parsedDiff = $derived(parseDiffSettled(diffContent, changedFiles))
 
   let flatHunks = $derived(
     parsedDiff.flatMap(f => f.hunks.map((_, hi) => ({ path: f.filePath, hunkIdx: hi })))
@@ -1010,7 +1010,7 @@
     return file.hunks.reduce((sum, h) => sum + h.lines.length, 0)
   }
 
-  // DiffFile objects have stable identity within a nav (parseDiffCached) →
+  // DiffFile objects have stable identity within a nav (parseDiffSettled) →
   // WeakMap memo avoids redundant char walks across effect re-runs.
   const charCountMemo = new WeakMap<DiffFile, number>()
   function fileCharCount(file: DiffFile): number {
@@ -2094,6 +2094,8 @@
           <!-- Not in the diff: no context to expand, nothing to restore, no real hunks to
                review. Opens the editor only through the resolve fallback. -->
           {@const conflictOnly = isConflictOnly(filePath)}
+          <!-- Its path is no file's until the file list settles it. -->
+          {@const canMutate = canMutateFiles && !file.pathUnclear}
           {@const expanded = expandedByPath.get(filePath)}
           {@const effectiveFile = expanded?.file ?? file}
           <!-- N hunks → N+1 gaps; `file` = parsedDiff original (pre-merge) -->
@@ -2118,16 +2120,16 @@
             editing={fileActions.editingFiles.has(filePath)}
             editContent={fileActions.editFileContents.get(filePath)}
             editBusy={fileActions.editBusy.has(filePath)}
-            onedit={canMutateFiles && !conflictOnly ? fileActions.startEdit : undefined}
+            onedit={canMutate && !conflictOnly ? fileActions.startEdit : undefined}
             onpreview={previewCommitId && !hunkReview ? fileActions.togglePreview : undefined}
             previewContent={fileActions.previewContents.get(filePath)}
             previewRevision={diffTarget?.kind === 'single' ? diffTarget.changeId : previewCommitId}
             imageRevision={previewCommitId}
             imageBaseRevision={imageBase.rev}
             imageBaseNote={imageBase.note}
-            onmerge={canMutateFiles ? startMerge : undefined}
-            onresolveconflict={canMutateFiles ? fileActions.quickResolve : undefined}
-            ondiscard={canMutateFiles && !conflictOnly ? fileActions.discardFile : undefined}
+            onmerge={canMutate ? startMerge : undefined}
+            onresolveconflict={canMutate ? fileActions.quickResolve : undefined}
+            ondiscard={canMutate && !conflictOnly ? fileActions.discardFile : undefined}
             onsavefile={fileActions.saveFile}
             oncanceledit={fileActions.cancelEdit}
             onlinecontext={openDiffLineContextMenu}

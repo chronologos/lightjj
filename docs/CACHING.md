@@ -128,6 +128,11 @@ Maps raw diff string → `DiffFile[]`. On A→B→A navigation, returns the same
 `DiffFile[]` reference → `DiffFileView`'s `file` prop is ref-equal → its
 `$derived` chains stay quiet.
 
+`parseDiffSettled` returns that same array unless the diff leaves a file's path
+open (`settlePaths`, diff-parser.ts). Then the answer also depends on the file
+list, and the last one is kept beside the parsed array (a WeakMap), so it goes
+with it.
+
 **Lifetime.** In normal navigation each parsed diff corresponds to ≥3 api.ts
 cache writes (diff + files + desc), so parsedDiffCache's tighter window
 (`DERIVED_CACHE_SIZE`) evicts first. Pathological sequences — heavy context
