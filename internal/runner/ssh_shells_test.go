@@ -60,7 +60,10 @@ func dumpArgv() {
 		fmt.Fprintln(os.Stderr, os.Args[5])
 		os.Exit(3)
 	}
-	if len(os.Args) == 5 && os.Args[4] == silentArg {
+	if len(os.Args) > 4 && os.Args[4] == silentArg {
+		if len(os.Args) > 5 {
+			os.Exit(3)
+		}
 		os.Exit(0)
 	}
 	_, _ = os.Stdout.WriteString(b.String())
@@ -69,7 +72,7 @@ func dumpArgv() {
 
 // First arguments the argv printer acts on: log the dump to
 // LIGHTJJ_TEST_FIRST_LOG as well, fail with the next argument on stderr, print
-// nothing.
+// nothing (and fail, if another argument follows).
 const firstArg, failArg, silentArg = "test-first", "test-fail", "test-silent"
 
 // dump is one run of the argv printer.
@@ -583,6 +586,19 @@ func TestSSHRunner_RunAfter(t *testing.T) {
 		assert.NoError(t, firstErr)
 		require.Error(t, err)
 		assert.Equal(t, runErr(fail("Error: no such revision")), err.Error())
+	})
+	t.Run("the second fails with nothing on stderr: as from Run, without firstDone", func(t *testing.T) {
+		_, firstErr, err := RunAfter(ctx, rm.r, []string{"util", "snapshot"}, fail(""))
+		assert.NoError(t, firstErr)
+		assert.EqualError(t, err, "exit code 3: said on stdout")
+		assert.Equal(t, runErr(fail("")), err.Error())
+
+		silent := []string{silentArg, "fail"}
+		_, firstErr, err = RunAfter(ctx, rm.r, []string{"util", "snapshot"}, silent)
+		assert.NoError(t, firstErr)
+		assert.ErrorContains(t, err, "exit code 3 (no output)")
+		assert.Contains(t, runErr(silent), "exit code 3 (no output)")
+		assert.NotContains(t, err.Error(), strings.TrimSpace(firstDone))
 	})
 	t.Run("the second prints nothing", func(t *testing.T) {
 		out, firstErr, err := RunAfter(ctx, rm.r, []string{"util", "snapshot"}, []string{silentArg})

@@ -107,10 +107,17 @@ func (r *SSHRunner) runAfter(ctx context.Context, first, args []string) (out []b
 	out, err = r.local.Run(ctx, r.sshArgv(r.runAfterScript(first, args)))
 	if err != nil {
 		var exit *exitError
-		if errors.As(err, &exit) && bytes.Contains(exit.stdout, []byte(firstDone)) {
-			return nil, nil, err
+		if !errors.As(err, &exit) {
+			return nil, err, nil
 		}
-		return nil, err, nil
+		_, second, ok := bytes.Cut(exit.stdout, []byte(firstDone))
+		if !ok {
+			return nil, err, nil
+		}
+		if exit.output == strings.TrimSpace(string(exit.stdout)) { // no stderr
+			exit.output = strings.TrimSpace(string(second)) // without firstDone
+		}
+		return nil, nil, err
 	}
 	// Run trims the newline that ends firstDone when args prints nothing.
 	_, out, ok := bytes.Cut(append(out, '\n'), []byte(firstDone))

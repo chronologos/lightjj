@@ -60,9 +60,10 @@ type CommandRunner interface {
 
 // RunAfter runs two jj commands on r, one after the other: first, for its
 // effect, and args only if first worked. It returns what r.Run returns for
-// args, and first's own error apart, as firstErr, with r.Run's text. For a
-// check that snapshots and then looks: SSHRunner makes one round trip of the
-// two (runAfter), every other runner calls Run twice.
+// args, and first's own error apart, as firstErr. For a check that snapshots
+// and then looks: SSHRunner makes one round trip of the two (runAfter), every
+// other runner calls Run twice. In one round trip, a warning from first comes
+// along in args' error.
 func RunAfter(ctx context.Context, r CommandRunner, first, args []string) (out []byte, firstErr, err error) {
 	if ssh, ok := r.(*SSHRunner); ok {
 		return ssh.runAfter(ctx, first, args)

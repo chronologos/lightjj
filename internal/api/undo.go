@@ -46,7 +46,7 @@ const (
 // after an undo). An operation landing there, say another tab's snapshot, is
 // undone instead (jj 0.48 still refuses one from another workspace). So the
 // inspection comes last: the workspace name is looked up alongside it, and
-// when the name comes back later, the inspection is made again.
+// when the name comes back later, or either fails, the inspection is made again.
 func (s *Server) handleUndo(w http.ResponseWriter, r *http.Request) {
 	if err := decodeBody(w, r, &struct{}{}); err != nil {
 		s.writeError(w, http.StatusBadRequest, err.Error())
@@ -62,13 +62,20 @@ func (s *Server) handleUndo(w http.ResponseWriter, r *http.Request) {
 		name <- s.resolveWsName(ctx)
 	}()
 	target, err := s.undoTarget(ctx)
-	var ours string
+	ours, again := "", false
 	select {
 	case ours = <-name:
 	default:
-		if ours = <-name; err == nil {
-			target, err = s.undoTarget(ctx)
-		}
+		ours, again = <-name, true
+	}
+	if ours == "" || err != nil {
+		// An SSH server that allows one session at a time refuses one of the two.
+		// Ask again one after the other: without a name undoRefusal skips the
+		// workspace check.
+		ours, again = s.resolveWsName(ctx), true
+	}
+	if again {
+		target, err = s.undoTarget(ctx)
 	}
 	if err != nil {
 		s.refreshOpId()
