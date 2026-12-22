@@ -84,6 +84,13 @@ export function createOpSync(o: OpSyncOptions): OpSync {
   // Throttle timestamp. Plain: changes never need to re-fire the effect.
   let lastRun = 0
   let inFlight = false
+  // False once the owning component is destroyed (the effect has no deps, so its
+  // teardown runs only then). A destroyed component's late code can still call
+  // refresh() — an operation that finished after a tab switch — and by then api.*
+  // addresses the new tab: the run would fetch this component's resource from
+  // another repo.
+  let alive = true
+  $effect(() => () => { alive = false })
 
   if (o.startFresh) {
     // Creation counts as a completed fetch — without this, a gate/enabled flap
@@ -93,6 +100,7 @@ export function createOpSync(o: OpSyncOptions): OpSync {
   }
 
   async function attempt(): Promise<boolean> {
+    if (!alive) return false
     // untrack: refresh() may be called from inside an effect or template handler; the
     // op-id read must not become that caller's reactive dependency.
     const op = untrack(o.opId)

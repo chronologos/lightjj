@@ -425,3 +425,15 @@ describe('createOpSync — teardown', () => {
     expect(h.run).not.toHaveBeenCalled()
   })
 })
+
+describe('createOpSync — after its component is destroyed', () => {
+  // A destroyed component's late code (an operation that finished after a tab
+  // switch) can still call refresh(); api.* addresses the new tab by then.
+  it('refresh() runs nothing and resolves false', async () => {
+    const h = makeHarness({ startFresh: true })
+    h.destroy()
+    const applied = h.sync.refresh()
+    expect(h.run).not.toHaveBeenCalled()
+    expect(await applied).toBe(false)
+  })
+})
