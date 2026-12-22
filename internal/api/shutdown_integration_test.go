@@ -10,10 +10,13 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -83,6 +86,12 @@ type lightjjProc struct {
 // session dirs, and waits for it to listen. env is added to the environment.
 func startLightjj(t *testing.T, repo string, env []string, args ...string) *lightjjProc {
 	t.Helper()
+	return startLightjjIn(t, repo, nil, env, args...)
+}
+
+// startLightjjIn is startLightjj with attr for the process: a group of its own, say.
+func startLightjjIn(t *testing.T, repo string, attr *syscall.SysProcAttr, env []string, args ...string) *lightjjProc {
+	t.Helper()
 	home := t.TempDir()
 	p := &lightjjProc{out: &lockedBuffer{}, exited: make(chan struct{})}
 	p.cmd = exec.Command(lightjjBinary(t), append([]string{"-R", repo, "--addr", "127.0.0.1:0", "--no-browser", "--snapshot-interval", "0"}, args...)...)
@@ -90,6 +99,7 @@ func startLightjj(t *testing.T, repo string, env []string, args ...string) *ligh
 		"XDG_STATE_HOME="+filepath.Join(home, "state"), "XDG_RUNTIME_DIR="+filepath.Join(home, "run"))
 	p.cmd.Env = append(p.cmd.Env, env...)
 	p.cmd.Stdout, p.cmd.Stderr = p.out, p.out
+	p.cmd.SysProcAttr = attr
 	require.NoError(t, p.cmd.Start())
 	go func() { p.err = p.cmd.Wait(); close(p.exited) }()
 	t.Cleanup(func() {
@@ -255,6 +265,170 @@ func TestIntegrationShutdown_SecondSignalExitsNow(t *testing.T) {
 	release()
 	assert.Eventually(t, func() bool { return pushedTo(jjExec) == commit }, 60*time.Second, 50*time.Millisecond,
 		"the orphaned jj finished the push and recorded it")
+}
+
+// Neither Ctrl-C at lightjj's terminal nor closing it reaches an alias, which has
+// a session of its own: so lightjj ends it before it exits. The first Ctrl-C waits.
+func TestIntegrationShutdown_EndsAliases(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		sigs []syscall.Signal
+	}{
+		{"second Ctrl-C", []syscall.Signal{syscall.SIGINT, syscall.SIGINT}},
+		{"terminal closed", []syscall.Signal{syscall.SIGHUP}},
+		{"terminal closed while it waits", []syscall.Signal{syscall.SIGINT, syscall.SIGHUP}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if slices.Contains(tt.sigs, syscall.SIGHUP) && signal.Ignored(syscall.SIGHUP) {
+				t.Skip("under nohup, which lightjj respects")
+			}
+			r, _ := aliasRepo(t, map[string]string{"wait": waitAlias})
+			p := startLightjj(t, r.RepoDir, nil)
+			_, child, _ := startWaitingAlias(t, t.Context(), p.url+"/tab/0")
+			for i, sig := range tt.sigs {
+				if i > 0 {
+					require.Eventually(t, func() bool { return strings.Contains(p.out.String(), "waiting up to") || !p.running() },
+						30*time.Second, 10*time.Millisecond)
+					require.True(t, p.running() && alive(child), "the first signal waits: %s", p.out.String())
+				}
+				require.NoError(t, p.cmd.Process.Signal(sig))
+			}
+			assert.Equal(t, 1, p.waitExit(t, 30*time.Second), p.out.String())
+			assert.False(t, alive(child))
+		})
+	}
+}
+
+// heldPs has the script that ends an alias wait in its first look until release is
+// called; looking waits for that look.
+func heldPs(t *testing.T) (looking, release func()) {
+	t.Helper()
+	dir := shimPs(t, ": > looking; until [ -e go ]; do sleep 0.01; done")
+	looking = func() {
+		t.Helper()
+		require.Eventually(t, func() bool { _, err := os.Stat(filepath.Join(dir, "looking")); return err == nil },
+			30*time.Second, 5*time.Millisecond)
+	}
+	return looking, func() { require.NoError(t, os.WriteFile(filepath.Join(dir, "go"), nil, 0o644)) }
+}
+
+// What the terminal sends goes to lightjj's whole process group, and can come while
+// an alias is being ended: a closing terminal sends SIGHUP more than once. The
+// script that ends the alias isn't in that group.
+func TestIntegrationShutdown_SignalWhileEndingAlias(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		cancel bool // what is at work: Cancel, or else the first signal's end of the alias
+		sig    syscall.Signal
+	}{
+		{"terminal closed", false, syscall.SIGHUP},
+		{"Ctrl-C while Cancel is at work", true, syscall.SIGINT},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.sig == syscall.SIGHUP && signal.Ignored(syscall.SIGHUP) {
+				t.Skip("under nohup, which lightjj respects")
+			}
+			r, _ := aliasRepo(t, map[string]string{"wait": waitAlias})
+			looking, release := heldPs(t)
+			p := startLightjjIn(t, r.RepoDir, &syscall.SysProcAttr{Setpgid: true}, nil)
+			run, child, _ := startWaitingAlias(t, t.Context(), p.url+"/tab/0")
+			if tt.cancel {
+				go func() {
+					resp, err := http.Post(p.url+"/tab/0/api/alias/cancel", "application/json", strings.NewReader(`{"run":"`+run+`"}`))
+					if err == nil {
+						resp.Body.Close()
+					}
+				}()
+			} else {
+				require.NoError(t, syscall.Kill(-p.cmd.Process.Pid, tt.sig))
+			}
+			looking()
+			for range 2 { // more than once: Cancel tries again when a signal has ended the script
+				assert.NoError(t, syscall.Kill(-p.cmd.Process.Pid, tt.sig))
+				time.Sleep(300 * time.Millisecond)
+			}
+			release()
+			assert.Equal(t, 1, p.waitExit(t, 30*time.Second), p.out.String())
+			assert.False(t, alive(child))
+		})
+	}
+}
+
+// A third Ctrl-C doesn't wait for the alias to end; it ends all the same.
+func TestIntegrationShutdown_ThirdSignalExitsNow(t *testing.T) {
+	r, _ := aliasRepo(t, map[string]string{"wait": waitAlias})
+	looking, release := heldPs(t)
+	p := startLightjj(t, r.RepoDir, nil)
+	_, child, _ := startWaitingAlias(t, t.Context(), p.url+"/tab/0")
+	require.NoError(t, p.cmd.Process.Signal(syscall.SIGINT))
+	require.Eventually(t, func() bool { return strings.Contains(p.out.String(), "waiting up to") }, 30*time.Second, 10*time.Millisecond)
+	require.NoError(t, p.cmd.Process.Signal(syscall.SIGINT))
+	looking()
+	require.True(t, p.running() && alive(child))
+	require.NoError(t, p.cmd.Process.Signal(syscall.SIGINT))
+	select {
+	case <-p.exited:
+	case <-time.After(10 * time.Second): // half of what the script gets
+		t.Error("lightjj waited for the alias")
+	}
+	release()
+	assert.Equal(t, 1, p.waitExit(t, 30*time.Second), p.out.String())
+	assert.Eventually(t, func() bool { return !alive(child) }, 30*time.Second, 10*time.Millisecond)
+}
+
+// Under nohup, lightjj and its aliases go on when the terminal is closed.
+func TestIntegrationShutdown_Nohup(t *testing.T) {
+	if !signal.Ignored(syscall.SIGHUP) {
+		signal.Ignore(syscall.SIGHUP) // lightjj inherits it
+		t.Cleanup(func() { signal.Reset(syscall.SIGHUP) })
+	}
+	r, _ := aliasRepo(t, map[string]string{"wait": waitAlias})
+	p := startLightjj(t, r.RepoDir, nil)
+	_, child, _ := startWaitingAlias(t, t.Context(), p.url+"/tab/0")
+	require.NoError(t, p.cmd.Process.Signal(syscall.SIGHUP))
+	assert.Never(t, func() bool { return !p.running() || !alive(child) }, time.Second, 20*time.Millisecond)
+}
+
+// An alias on an SSH remote goes on when lightjj exits, as when the connection breaks.
+func TestIntegrationShutdown_LeavesSSHAliases(t *testing.T) {
+	r, _ := aliasRepo(t, map[string]string{"wait": waitAlias})
+	tm := NewTabManager(nil, nil)
+	tm.AddTab(NewServer(sshTo(t, r.RepoDir), ""), r.RepoDir)
+	hs := httptest.NewServer(tm.Mux)
+	t.Cleanup(hs.Close)
+	_, child, _ := startWaitingAlias(t, t.Context(), hs.URL+"/tab/0")
+	tm.StopAliases()
+	assert.True(t, alive(child))
+}
+
+// Nor does lightjj leave an alias behind when it has waited long enough, one of
+// a closed tab included. (main waits with the same call, for ShutdownWait.)
+func TestIntegrationShutdown_WaitOverEndsAliases(t *testing.T) {
+	r, _ := aliasRepo(t, map[string]string{"wait": waitAlias})
+	other, _ := aliasRepo(t, map[string]string{"wait": waitAlias})
+	tm := NewTabManager(nil, nil)
+	tm.AddTab(NewServer(r, r.RepoDir), r.RepoDir)
+	closed := tm.AddTab(NewServer(other, other.RepoDir), other.RepoDir)
+	hs := httptest.NewServer(tm.Mux)
+	t.Cleanup(hs.Close)
+	_, child, frames := startWaitingAlias(t, t.Context(), hs.URL+"/tab/0")
+	_, closedChild, _ := startWaitingAlias(t, t.Context(), hs.URL+"/tab/"+closed.ID)
+	req, err := http.NewRequest(http.MethodDelete, hs.URL+"/tabs/"+closed.ID, nil)
+	require.NoError(t, err)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.True(t, alive(closedChild), "closing its tab doesn't end it")
+
+	assert.Len(t, tm.Drain(100*time.Millisecond), 2)
+	assert.False(t, alive(child))
+	assert.False(t, alive(closedChild))
+	var done map[string]any
+	for frames.Scan() {
+		require.NoError(t, json.Unmarshal(frames.Bytes(), &done))
+	}
+	assert.Equal(t, "alias_cancelled", done["code"], "the page is told")
 }
 
 // --auto-shutdown fires when the last browser tab has gone, here while a push
