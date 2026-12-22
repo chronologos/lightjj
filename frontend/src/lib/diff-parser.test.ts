@@ -750,6 +750,7 @@ rename to dir with space/rënamed "fïle".txt
       ['ordinary names', 'dir/empty.txt', 'moved/empty.txt'],
       ['a line break in the old name', 'o\nld/e', 'moved/e'],
       ['a line break in the new name', 'dir/e', 'mo\nved/e'],
+      ['the old name as the first line of the new one', 'a.md', 'a.md\nz/e.md'],
     ])('a file under two names with no content to show: %s', (_name, from, to) => {
       const [f] = parseDiffContent(empty(from, to))
       expect([f.filePath, f.pathUnclear]).toEqual([to, undefined])

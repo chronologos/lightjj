@@ -259,13 +259,15 @@ function gitHeaderPaths(header: string): { path: string; renamedFrom?: string; c
   if (one) return { path: one[1] }
   const moved = GIT_MOVED_RE.exec(header)
   if (moved) return moved[3] === 'rename' ? { path: moved[2], renamedFrom: moved[1] } : { path: moved[2], copiedFrom: moved[1] }
-  const other = GIT_NEW_RE.exec(header) ?? GIT_SAME_ANY_RE.exec(header)
-  if (other) return { path: other[1] }
+  const fresh = GIT_NEW_RE.exec(header)
+  if (fresh) return { path: fresh[1] }
   const gone = GIT_GONE_RE.exec(header)
   if (gone) return { path: gone[2] }
   const two = GIT_TWO_RE.exec(header)
   if (two) return two[2].includes(' b/') ? { path: two[1], unclear: true } : { path: two[2] }
-  return undefined
+  // Last: the old name can be the new one's first line, which this would take.
+  const same = GIT_SAME_ANY_RE.exec(header)
+  return same ? { path: same[1] } : undefined
 }
 
 /** `files` with each unclear path settled by the revision's file list: it is the

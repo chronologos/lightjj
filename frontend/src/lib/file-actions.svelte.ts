@@ -371,7 +371,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
       const [resp, files] = await Promise.all([api.fileShow(commitId, path), api.files(commitId).catch(() => null)])
       if (!goesOn(revId, !resolution)) return undefined
       if (files && !files.some(f => f.path === path)) {
-        report(`${errorPrefix} failed: this revision doesn't change a file named ${path}; the diff's name for it was misread.`)
+        report(`${errorPrefix} failed: this revision doesn't change a file named ${path}. Either it was just changed back, or the diff's name for it was misread.`)
         return undefined
       }
       // Before moving @: a file we can't write back is no reason to touch it.
