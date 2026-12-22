@@ -292,6 +292,25 @@ func TestSetDescription(t *testing.T) {
 	assert.Equal(t, "my description", stdin)
 }
 
+func TestParseDescription(t *testing.T) {
+	for _, c := range []struct {
+		name, out, want string
+		ok              bool
+	}{
+		{"one line", `{"description":"subj\n"}`, "subj\n", true},
+		{"trailing blank lines kept", `{"description":"subj\n\nbody\n\n\n"}` + "\n", "subj\n\nbody\n\n\n", true},
+		{"empty", `{"description":""}`, "", true},
+		{"no record", "", "", false},
+		{"not a record", "subj\n", "", false},
+		{"key missing", `{}`, "", false},
+		{"two records", `{"description":"a\n"}` + "\n" + `{"description":"b\n"}`, "", false},
+	} {
+		got, ok := ParseDescription(c.out)
+		assert.Equal(t, c.ok, ok, c.name)
+		assert.Equal(t, c.want, got, c.name)
+	}
+}
+
 func TestSplit(t *testing.T) {
 	got := Split("abc", []string{"main.go"}, true, "fix: the bug")
 	assert.Equal(t, []string{"split", "-r", "abc", "--parallel", "--message=fix: the bug", `root-file:"main.go"`}, got)
