@@ -342,6 +342,10 @@ func (s *Server) listPRs(ctx context.Context, f forgeRepo) ([]PullRequest, error
 	}
 	switch {
 	case runner.CommandMissing(mineErr):
+		if !s.noForgeCLI { // once: the page asks again and again
+			s.noForgeCLI = true
+			log.Printf("pull-requests: no badges, the %s CLI isn't installed: %v", f.kind, mineErr)
+		}
 		s.lastPRs = nil
 		return []PullRequest{}, nil
 	case mineErr != nil:
