@@ -86,7 +86,7 @@
   import { clearDiffCaches, parseDiffCached } from './lib/diff-cache'
   import { withRenameSources } from './lib/diff-parser'
   import { planReturnCheck, afterSquash, returnedFiles, withoutMovedDeletions, type ReturnCheck } from './lib/squash-returned'
-  import { apiErrorCode, StreamError } from './lib/api-error'
+  import { ANSWER_CUT, operationAnswer, apiErrorCode, StreamError } from './lib/api-error'
   import { bindTab, getActiveBase } from './lib/tab-scope'
   import { aliasRunIn, trackAliasRun } from './lib/alias-runs.svelte'
   import { notUtf8Message } from './lib/eol'
@@ -208,9 +208,10 @@
   // remount) while operations it started may still be out; when one lands, its
   // follow-up code runs on. From then on api.* addresses the new tab and every
   // $derived here is dead, so that code ends at the gates that read this: its
-  // message goes to the shell (setMessage), and it starts no request or
-  // selection (op-sync's refresh, selectRevision, prefetchNeighbour, and the
-  // steps after an await that check it).
+  // message goes to the shell (setMessage), it leaves the focus alone
+  // (blurActiveInput), and it starts no request or selection (op-sync's
+  // refresh, selectRevision, prefetchNeighbour, and the steps after an await
+  // that check it).
   let destroyed = false
   const leftBehind = untrack(() => onLeftBehind)
 
@@ -520,6 +521,7 @@
     onError: e => setMessage(errorMessage(e)),
     onWarning: text => setMessage({ kind: 'warning', text }),
     withMutation,
+    panelGone: () => destroyed || activeView !== 'merge',
     reload: async () => { await logSync.refresh() },
     getWorkingCopyChangeId: () => workingCopyEntry?.commit.change_id,
     getWorkingCopyCommitId: () => workingCopyEntry?.commit.commit_id,
@@ -1082,7 +1084,10 @@
   // After mutations that re-render the DOM, focus can land on the revset input,
   // silently blocking all keyboard shortcuts via the INPUT tagName guard.
   // Only blur empty inputs — if the user is actively typing (has content), leave it.
+  // Not once this App is gone: the focus is then the new tab's, and taking it
+  // out of a field there turns what the user types next into shortcuts.
   function blurActiveInput() {
+    if (destroyed) return
     const el = document.activeElement as HTMLInputElement
     if ((el?.tagName === 'INPUT' || el?.tagName === 'TEXTAREA') && !el.value) el.blur()
   }
@@ -2146,7 +2151,7 @@
     // found a "Warning:"-prefixed line — but stderr may have informational preamble
     // before it (e.g. "Rebased 3 commits\nWarning: conflict in foo.go"). Show the
     // first Warning: line in the toast, not the informational one.
-    const warn = result.warnings
+    const warn = operationAnswer(result).warnings
     const details = [warn, result.output].filter(Boolean).join('\n') || undefined
     if (!warn) return { kind: 'success', text: successMsg, details }
     const firstWarn = warn.split('\n').find(l => l.startsWith('Warning:')) ?? warn.split('\n')[0]
@@ -2161,7 +2166,7 @@
     return withMutation(async () => {
       try {
         opts?.before?.()
-        const result = await fn()
+        const result = operationAnswer(await fn())
         setMessage(mutationMessage(typeof successMsg === 'string' ? successMsg : successMsg(result), result))
         opts?.after?.()
         await logSync.refresh()
@@ -2604,6 +2609,7 @@
       try {
         const { text, results } = await run()
         divergence.cancel()
+        results.forEach(operationAnswer)
         const warnings = results.map(r => r.warnings).filter(Boolean).join('\n')
         const outputs = results.map(r => r.output).filter(Boolean).join('\n')
         setMessage(mutationMessage(text, { output: outputs, warnings: warnings || undefined }))
@@ -2616,7 +2622,8 @@
           const why = changedOutside(e.failure)
             ? 'A commit it acts on changed outside lightjj while it ran.'
             : errorMessage(e.failure).text
-          const details = e.results.flatMap(r => [r.warnings, r.output]).filter(Boolean).join('\n') || undefined
+          // A step whose answer was cut short has none (operationAnswer).
+          const details = e.results.flatMap(r => [r?.warnings, r?.output]).filter(Boolean).join('\n') || undefined
           setMessage({ kind: 'warning', text: keepStoppedText(e, why), details })
         } else if (changedOutside(e)) {
           // Refused before anything ran (divergence-actions.ts): the panel's
@@ -3029,7 +3036,7 @@
         // which would otherwise make the combined message depend on click order.
         const orderedSources = [...sources].sort((a, b) =>
           revisions.findIndex(r => effectiveId(r.commit) === a) - revisions.findIndex(r => effectiveId(r.commit) === b))
-        const result = withoutMovedDeletions(await tabApi.squash(orderedSources, destination, {
+        const result = withoutMovedDeletions(operationAnswer(await tabApi.squash(orderedSources, destination, {
           files,
           expect,
           keepEmptied: keepEmptied || undefined,
@@ -3037,7 +3044,7 @@
           // Default 'destination' = jj's --use-destination-message; omit it so
           // the wire stays minimal and the backend default path is unchanged.
           descriptionMode: descMode !== 'destination' ? descMode : undefined,
-        }), files ?? [], squashFiles)
+        })), files ?? [], squashFiles)
         const op = currentOpId // the squash's own: its response brought it
         // W1: only exit mode after successful API call
         cancelInlineModes()
@@ -3072,8 +3079,9 @@
     const more = files.length === 1 ? 'maybe others' : `${check.cut ? 'at least ' : ''}${files.length - 1} more`
     const names = one ? files[0] : `${files[0]} and ${more}`
     const why = absent ? `${dest} doesn't have ${them}, so there was nothing to delete there` : `a revision that stayed adds ${them}`
+    // What follows msg in the squash's own message is jj's warning: it stays.
     setMessage({ kind: 'warning', details: shown.details,
-      text: `${msg}, but ${names} ${one ? 'is' : 'are'} back in the revisions above: ${why}. u undoes the squash` })
+      text: `${msg}, but ${names} ${one ? 'is' : 'are'} back in the revisions above: ${why}. u undoes the squash${shown.text.slice(msg.length)}` })
   }
 
   // ── Hunk-level review support ────────────────────────────────────────────
@@ -3156,14 +3164,17 @@
 
   /** For a mutation sent with the commits its mode was opened on (splitExpect,
    *  squashExpect, rebaseExpect) or the rows it was invoked on (runMutation,
-   *  operandsExpect): revision_changed ends the mode and reloads the log.
+   *  operandsExpect): revision_changed ends the mode and reloads the log. So
+   *  does an answer cut short: the operation has probably run, and the mode
+   *  would offer to run it again.
    *  Rebase mode closes before its request is sent, so by the answer another
    *  mode may be open, which isn't the rebase's to end: modeOpen false, as for
    *  every one-shot action. */
   function showChangedUnderneathError(e: unknown, { modeOpen = true, text = 'Cancelled — the revision changed underneath. Review it again.' }: { modeOpen?: boolean, text?: string } = {}) {
-    if (apiErrorCode(e) !== 'revision_changed') return showError(e)
+    const cut = apiErrorCode(e) === ANSWER_CUT
+    if (!cut && apiErrorCode(e) !== 'revision_changed') return showError(e)
     if (modeOpen) cancelInlineModes()
-    setMessage({ kind: 'warning', text })
+    setMessage({ kind: 'warning', text: cut ? errorMessage(e).text : text })
     void logSync.refresh()
   }
 

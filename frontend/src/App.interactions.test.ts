@@ -1599,6 +1599,15 @@ describe('App write targets', () => {
       expect(text()).toContain("but f10.ts and at least 49 more are back in the revisions above: ctrunk doesn't have them")
     })
 
+    it("keeps jj's own warning beside it", async () => {
+      setApiHandler('diffRange', async () => ({ diff: FROM_B }))
+      setApiHandler('squash', async () => ({ output: '', warnings: 'Rebased 1 descendant commits.\nWarning: There are unresolved conflicts at these paths:\nc.txt    2-sided conflict' }))
+      await squashMerge(4)
+      await press('Enter')
+      await waitFor(() => text().includes('f.ts is back'))
+      expect(text()).toContain('u undoes the squash — Warning: There are unresolved conflicts at these paths:')
+    })
+
     // jj names every deletion of a partial squash as a path that matches nothing.
     it('leaves out jj\'s warning about a deletion that moved', async () => {
       setApiHandler('diffRange', async () => ({ diff: '' }))
@@ -1896,6 +1905,32 @@ describe('App write targets', () => {
     expect(calls.find(c => c.method === 'squash')!.args[2]).toMatchObject({ expect: { cmid: 'kmid' } })
     expect(qs('.statusbar.squash-active')).toBeNull()
     await waitFor(() => calls.filter(c => c.method === 'log').length > logsBefore)
+  })
+
+  // The page used to say "Cannot read properties of undefined (reading
+  // 'warnings')", and stayed in squash mode as if nothing had been squashed.
+  it('a squash whose answer is cut short says that it may be done, ends the mode and refreshes', async () => {
+    setApiHandler('squash', async () => undefined)
+    await mountApp()
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await sleep(120)
+    await press('S')
+    await waitFor(() => qs('.statusbar.squash-active') !== null)
+    const logsBefore = calls.filter(c => c.method === 'log').length
+    await press('Enter')
+    await waitFor(() => qs('.message-bar.kind-warning') !== null)
+    expect(qs('.message-text')?.textContent).toBe('The answer was cut short — the operation may have completed (check the log)')
+    expect(qs('.statusbar.squash-active')).toBeNull()
+    await waitFor(() => calls.filter(c => c.method === 'log').length > logsBefore)
+  })
+
+  it.each([['undo', 'u'], ['newRevision', 'n'], ['rebase', 'J']])('%s: an answer cut short says that it may be done', async (method, key) => {
+    setApiHandler(method, async () => undefined)
+    await mountApp()
+    await press(key)
+    await waitFor(() => qs('.message-bar') !== null)
+    expect(qs('.message-text')?.textContent).toBe('The answer was cut short — the operation may have completed (check the log)')
   })
 
   it('a squash that fails for another reason keeps the mode for a retry', async () => {
@@ -2356,6 +2391,20 @@ describe('App write targets', () => {
     expect(calls.find(c => c.method === 'abandon')!.args).toEqual([[full], false, { [full]: full.slice(0, 12) }])
   })
 
+  /** Keeps kmid2 and drops kmid3, which has a bookmark: an abandon, then a bookmark move. */
+  async function keepFirst() {
+    const version = (commit: string, bookmarks: string[]) => ({
+      change_id: 'cmid', commit_id: commit.padEnd(40, '0'), divergent: true, parent_commit_ids: ['ktrunk'.padEnd(40, '0')],
+      parent_change_ids: ['ctrunk'], wc_reachable: false, bookmarks, description: 'mid', empty: false, is_working_copy: false,
+    })
+    setApiHandler('divergence', async () => [version('kmid2', []), version('kmid3', ['feat'])])
+    await mountDivergent()
+    await fireEvent.click(row(1).querySelector('.alert-badge-click')!)
+    await waitFor(() => qs('.divergence-panel .keep-btn') !== null)
+    await fireEvent.click(qs('.divergence-panel .keep-btn')!)
+    await waitFor(() => qs('.divergence-panel') === null)
+  }
+
   // A Keep refused after some of its steps went through (a commit it names
   // moved outside lightjj while it ran): the panel's plan no longer matches
   // the repo, so it closes, and the message says what was done and what wasn't.
@@ -2366,22 +2415,28 @@ describe('App write targets', () => {
     ['revision_changed', 'kmid2000 changed since you opened it'],
     ['not_one_revision', "a revision it names isn't exactly one commit: a change that is divergent or gone, or a conflicted bookmark"],
   ])('a Keep stopped partway (%s) closes the panel and says what was done', async (code, serverText) => {
-    const version = (commit: string, bookmarks: string[]) => ({
-      change_id: 'cmid', commit_id: commit.padEnd(40, '0'), divergent: true, parent_commit_ids: ['ktrunk'.padEnd(40, '0')],
-      parent_change_ids: ['ctrunk'], wc_reachable: false, bookmarks, description: 'mid', empty: false, is_working_copy: false,
-    })
-    setApiHandler('divergence', async () => [version('kmid2', []), version('kmid3', ['feat'])])
     setMutationError('bookmarkSet', new ApiError(serverText, 409, code))
-    await mountDivergent()
-    await fireEvent.click(row(1).querySelector('.alert-badge-click')!)
-    await waitFor(() => qs('.divergence-panel .keep-btn') !== null)
-    await fireEvent.click(qs('.divergence-panel .keep-btn')!) // keep kmid2, drop kmid3
-    await waitFor(() => qs('.divergence-panel') === null)
+    await keepFirst()
     expect(qs('.message-text')!.textContent).toBe(
       'Keep stopped partway: abandoned 1 commit; not done: move bookmark feat. A commit it acts on changed outside lightjj while it ran. '
       + 'Bookmark feat is on ktrunk00, where the abandon left it, not on the kept version: set it before you push.')
     const kept = 'kmid2'.padEnd(40, '0')
     expect(calls.find(c => c.method === 'bookmarkSet')!.args).toEqual([kept, 'feat', { [kept]: kept.slice(0, 12) }])
+  })
+
+  it('a Keep stopped partway after an answer cut short still says what was done', async () => {
+    setApiHandler('abandon', async () => undefined)
+    setMutationError('bookmarkSet', new ApiError('kmid2000 changed since you opened it', 409, 'revision_changed'))
+    await keepFirst()
+    await waitFor(() => qs('.message-bar') !== null)
+    expect(qs('.message-text')!.textContent).toContain('Keep stopped partway: abandoned 1 commit; not done: move bookmark feat.')
+  })
+
+  it('a Keep with an answer cut short runs to its end, and says that it may be done', async () => {
+    setApiHandler('abandon', async () => undefined)
+    await keepFirst()
+    expect(calls.some(c => c.method === 'bookmarkSet')).toBe(true)
+    expect(qs('.message-text')!.textContent).toBe('The answer was cut short — the operation may have completed (check the log)')
   })
 })
 
@@ -4097,6 +4152,30 @@ describe('merge view over SSH', () => {
       await waitFor(() => qs('.mode-badge') !== null)
       expect(qs('.merge-panel')).toBeNull()
     } finally { confirmSpy.mockRestore() }
+  })
+
+  it('a save refused after the merge view was left offers no second save', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    onTestFinished(() => confirmSpy.mockRestore())
+    setApiHandler('conflicts', async () => [
+      { commit_id: 'kmid', change_id: 'cmid', description: 'feature work', files: [{ path: 'a.go', sides: 2 }] },
+    ])
+    setApiHandler('fileShow', async () => ({ content: conflict }))
+    let refuse!: (e: Error) => void
+    setApiHandler('mergeResolve', () => new Promise((_, reject) => { refuse = reject }))
+    await mountApp()
+    await press('3')
+    await waitFor(() => qs('.cq-item') !== null)
+    await fireEvent.click(qs('.cq-item')!)
+    await waitFor(() => qs('.merge-btn-ours') !== null)
+    await fireEvent.click(qs('.merge-btn-ours')!)
+    await fireEvent.click(qs('.merge-panel .btn-success')!)
+    await waitFor(() => calls.some(c => c.method === 'mergeResolve'))
+    await press('1')
+    await waitFor(() => qs('.merge-panel') === null)
+    refuse(new ApiError('a.go changed since you opened it', 409, 'content_changed'))
+    await waitFor(() => qs('.message-bar') !== null)
+    expect(qs('.message-text')?.textContent).toBe('Not saved — a.go changed since you opened it. If it still has a conflict, open it again in the merge view.')
   })
 
   it('a resolve that moved @ keeps its notice, and the saved text is not held as unsaved', async () => {
