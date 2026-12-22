@@ -3545,6 +3545,7 @@ func TestHandleSquash_SplitsHistory(t *testing.T) {
 			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
 			assert.Equal(t, codeSquashSplits, got["code"])
 			assert.Contains(t, got["error"], tt.want)
+			assert.Contains(t, got["error"], "then abandon every squashed revision left empty")
 		}
 	})
 	t.Run("a look that fails is no yes", func(t *testing.T) {
