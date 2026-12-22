@@ -173,7 +173,7 @@ func (r *LocalRunner) runSeparate(ctx context.Context, args []string, stdin stri
 			if msg == "" {
 				msg = strings.TrimSpace(string(output))
 			}
-			return nil, nil, &exitError{code: exitErr.ExitCode(), output: msg, cmd: r.Binary + " " + strings.Join(args, " ")}
+			return nil, nil, &exitError{code: exitErr.ExitCode(), output: msg, stdout: output, cmd: r.Binary + " " + strings.Join(args, " ")}
 		}
 		return nil, nil, err
 	}
@@ -188,6 +188,7 @@ func (r *LocalRunner) runSeparate(ctx context.Context, args []string, stdin stri
 type exitError struct {
 	code   int
 	output string // stderr, else stdout, trimmed
+	stdout []byte // as printed, which output leaves out when there is stderr
 	cmd    string // binary and args
 }
 

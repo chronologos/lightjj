@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/chronologos/lightjj/internal/jj"
+	"github.com/chronologos/lightjj/internal/runner"
 )
 
 // Write preconditions. The UI captures content at one moment and writes it at a
@@ -86,18 +87,24 @@ func (s *Server) checkExpect(ctx context.Context, w http.ResponseWriter, r *http
 	if len(expected) == 0 {
 		return nil, true
 	}
-	// Snapshot first: a dirty working copy is a change the client hasn't seen.
-	if _, err := s.Runner.Run(ctx, jj.DebugSnapshot()); err != nil {
-		s.writeError(w, http.StatusInternalServerError, err.Error())
+	// One jj call per batch that fits a command line (one, below ~210 entries);
+	// the first that doesn't hold decides. Snapshot first: a dirty working copy is
+	// a change the client hasn't seen. A command of its own, not one the look takes
+	// itself: jj loads the repository before it scans the working copy, so that
+	// look would miss an operation landing during the scan.
+	batches := jj.BatchExpectations(expected, jj.ExpectRevsetBudget)
+	out, snapErr, err := runner.RunAfter(ctx, s.Runner, jj.DebugSnapshot(), jj.ExpectedIdentities(batches[0]))
+	if snapErr != nil {
+		s.writeError(w, http.StatusInternalServerError, snapErr.Error())
 		return nil, false
 	}
-	// One jj call per batch that fits a command line (one, below ~210 entries);
-	// the first that doesn't hold decides.
-	held := true
-	for _, batch := range jj.BatchExpectations(expected, jj.ExpectRevsetBudget) {
-		if held = s.expectationsHold(ctx, batch); !held {
+	held := err == nil && expectationsHold(batches[0], out)
+	for _, batch := range batches[1:] {
+		if !held {
 			break
 		}
+		out, err = s.Runner.Run(ctx, jj.ExpectedIdentities(batch))
+		held = err == nil && expectationsHold(batch, out)
 	}
 	if !held {
 		s.refreshOpId() // the snapshot may have advanced it; the header tells the client to reload
@@ -198,14 +205,11 @@ func (s *Server) checkRemoteTarget(ctx context.Context, w http.ResponseWriter, n
 	return false
 }
 
-// expectationsHold runs one ExpectedIdentities call: every rev still resolves
-// to its commit, visible, and each expected commit id came back whole (the log
-// showed it so; commit_id() matches a prefix).
-func (s *Server) expectationsHold(ctx context.Context, expected []jj.Expectation) bool {
-	out, err := s.Runner.Run(ctx, jj.ExpectedIdentities(expected))
-	if err != nil {
-		return false
-	}
+// expectationsHold reads what one ExpectedIdentities call printed (jj fails the
+// call unless every rev still resolves to its commit): every commit is visible,
+// and each expected commit id came back whole (the log showed it so;
+// commit_id() matches a prefix).
+func expectationsHold(expected []jj.Expectation, out []byte) bool {
 	seen := map[string]bool{}
 	for _, id := range jj.ParseIdentities(string(out)) {
 		if id.Hidden {

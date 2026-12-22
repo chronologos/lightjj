@@ -51,9 +51,26 @@ func dumpArgv() {
 		fmt.Fprintf(&b, "arg %x\n", a)
 	}
 	b.WriteString("end\n")
+	// jj's own arguments follow -R <repo> and jjNoWrap.
+	if len(os.Args) > 4 && os.Args[4] == firstArg {
+		_ = os.WriteFile(os.Getenv("LIGHTJJ_TEST_FIRST_LOG"), []byte(b.String()), 0o644)
+	}
+	if len(os.Args) > 5 && os.Args[4] == failArg {
+		fmt.Fprintln(os.Stdout, "said on stdout")
+		fmt.Fprintln(os.Stderr, os.Args[5])
+		os.Exit(3)
+	}
+	if len(os.Args) == 5 && os.Args[4] == silentArg {
+		os.Exit(0)
+	}
 	_, _ = os.Stdout.WriteString(b.String())
 	os.Exit(0)
 }
+
+// First arguments the argv printer acts on: log the dump to
+// LIGHTJJ_TEST_FIRST_LOG as well, fail with the next argument on stderr, print
+// nothing.
+const firstArg, failArg, silentArg = "test-first", "test-fail", "test-silent"
 
 // dump is one run of the argv printer.
 type dump struct {
@@ -264,6 +281,25 @@ func exercise(t *testing.T, rm *remote) {
 	stdout, _, err := r.RunForMutation(ctx, []string{"new", "-m", "it's"}, "")
 	require.NoError(t, err)
 	assert.Equal(t, wantJJ([]string{"new", "-m", "it's"}), dumps(stdout)[0].args)
+
+	// RunAfter: both commands arrive as given, in one ssh call, and only the
+	// second one's output comes back. The first one logs what it got.
+	runLog := filepath.Join(rm.home, "first")
+	t.Setenv("LIGHTJJ_TEST_FIRST_LOG", runLog)
+	first := append([]string{firstArg}, inject...) // not all words twice: csh caps the length of a command
+	calls := rm.calls(t)
+	out, firstErr, err := RunAfter(ctx, r, first, localeWords)
+	require.NoError(t, firstErr)
+	require.NoError(t, err)
+	assert.Equal(t, calls+1, rm.calls(t), "one round trip")
+	ds = dumps(out)
+	require.Len(t, ds, 1)
+	assert.Equal(t, wantJJ(localeWords), ds[0].args)
+	ran, err := os.ReadFile(runLog)
+	require.NoError(t, err)
+	ds = dumps(ran)
+	require.Len(t, ds, 1)
+	assert.Equal(t, wantJJ(first), ds[0].args)
 
 	b, err := r.ReadBytes(ctx, []string{"file", "show", "a b's"})
 	require.NoError(t, err)
@@ -513,6 +549,61 @@ func TestSSHRunner_ForRepoSharesTheCheck(t *testing.T) {
 	_, err = newTab.Run(ctx, []string{"log"})
 	require.NoError(t, err)
 	assert.Equal(t, 6, rm.calls(t), "and for a tab opened after it")
+}
+
+// RunAfter over SSH answers as two calls to Run would: which of the two failed,
+// and with the same error text.
+func TestSSHRunner_RunAfter(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	require.NoError(t, err)
+	rm := newRemote(t, sh, "")
+	ctx := context.Background()
+	runLog := filepath.Join(rm.home, "second")
+	t.Setenv("LIGHTJJ_TEST_FIRST_LOG", runLog)
+	fail := func(msg string) []string { return []string{failArg, msg} }
+	runErr := func(args []string) string {
+		_, err := rm.r.Run(ctx, args)
+		require.Error(t, err)
+		return err.Error()
+	}
+
+	t.Run("the first fails: its error, and the second never runs", func(t *testing.T) {
+		out, firstErr, err := RunAfter(ctx, rm.r, fail("Error: it's stale"), []string{firstArg})
+		assert.Empty(t, out)
+		assert.NoError(t, err)
+		require.Error(t, firstErr)
+		assert.Equal(t, "exit code 3: Error: it's stale", firstErr.Error())
+		assert.Equal(t, runErr(fail("Error: it's stale")), firstErr.Error())
+		_, statErr := os.Stat(runLog)
+		assert.ErrorIs(t, statErr, os.ErrNotExist)
+	})
+	t.Run("the second fails: not the first's error", func(t *testing.T) {
+		out, firstErr, err := RunAfter(ctx, rm.r, []string{"util", "snapshot"}, fail("Error: no such revision"))
+		assert.Empty(t, out)
+		assert.NoError(t, firstErr)
+		require.Error(t, err)
+		assert.Equal(t, runErr(fail("Error: no such revision")), err.Error())
+	})
+	t.Run("the second prints nothing", func(t *testing.T) {
+		out, firstErr, err := RunAfter(ctx, rm.r, []string{"util", "snapshot"}, []string{silentArg})
+		assert.NoError(t, firstErr)
+		assert.NoError(t, err)
+		assert.Empty(t, out)
+	})
+	t.Run("no connection: the first's error", func(t *testing.T) {
+		t.Setenv("LIGHTJJ_SSH_FAIL", "1")
+		_, firstErr, err := RunAfter(ctx, rm.r, []string{"util", "snapshot"}, []string{"log"})
+		assert.NoError(t, err)
+		require.Error(t, firstErr)
+		assert.Contains(t, firstErr.Error(), "Connection refused")
+	})
+	t.Run("a remote that ran neither, and exited 0", func(t *testing.T) {
+		t.Setenv("LIGHTJJ_LOGIN_SHELL", mangle(t, "exit 0"))
+		_, firstErr, err := RunAfter(ctx, rm.r, []string{"util", "snapshot"}, []string{"log"})
+		assert.NoError(t, err)
+		require.Error(t, firstErr)
+		assert.Contains(t, firstErr.Error(), "didn't run util snapshot")
+	})
 }
 
 func TestSSHRunner_NULIsRefused(t *testing.T) {

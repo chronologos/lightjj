@@ -57,3 +57,19 @@ type CommandRunner interface {
 	// stdout pointed at the file.
 	WriteFile(ctx context.Context, relPath string, content []byte) error
 }
+
+// RunAfter runs two jj commands on r, one after the other: first, for its
+// effect, and args only if first worked. It returns what r.Run returns for
+// args, and first's own error apart, as firstErr, with r.Run's text. For a
+// check that snapshots and then looks: SSHRunner makes one round trip of the
+// two (runAfter), every other runner calls Run twice.
+func RunAfter(ctx context.Context, r CommandRunner, first, args []string) (out []byte, firstErr, err error) {
+	if ssh, ok := r.(*SSHRunner); ok {
+		return ssh.runAfter(ctx, first, args)
+	}
+	if _, firstErr = r.Run(ctx, first); firstErr != nil {
+		return nil, firstErr, nil
+	}
+	out, err = r.Run(ctx, args)
+	return out, nil, err
+}

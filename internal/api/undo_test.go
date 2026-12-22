@@ -1,12 +1,16 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/chronologos/lightjj/internal/jj"
 	"github.com/chronologos/lightjj/testutil"
@@ -80,6 +84,69 @@ func TestHandleUndo_SnapshotFails(t *testing.T) {
 	w, resp := postUndo(t, newTestServer(runner))
 	assert.Equal(t, http.StatusInternalServerError, w.Code)
 	assert.Equal(t, "working copy is stale", resp["error"])
+}
+
+// undoOrderRunner answers undo's two concurrent look-ups in a fixed order.
+// With nameLast, the workspace name comes back only after the first look at the
+// newest operation, and another workspace's operation has landed by then.
+type undoOrderRunner struct {
+	*testutil.MockRunner
+	nameLast bool
+	looked   chan struct{} // closed by the first look at the newest operation
+	named    chan struct{} // closed once the workspace name was asked for
+	looks    int
+}
+
+func (r *undoOrderRunner) Run(ctx context.Context, args []string) ([]byte, error) {
+	switch {
+	case slices.Equal(args, jj.WorkspaceList()):
+		close(r.named)
+		if r.nameLast {
+			<-r.looked
+			time.Sleep(time.Millisecond) // the handler has the operation by now
+		}
+		return workspaceRecords("default", "two"), nil
+	case slices.Equal(args, jj.OpAt("")):
+		<-r.named // both are under way: neither waits for the other
+		if r.looks++; r.looks == 1 {
+			if !r.nameLast {
+				time.Sleep(time.Millisecond) // the handler has the name by now
+			}
+			close(r.looked)
+			return opRecord("aaaa", "describe commit 1234", "default@", false), nil
+		}
+		return opRecord("bbbb", "new empty commit", "two@", false), nil
+	}
+	return r.MockRunner.Run(ctx, args)
+}
+
+// Undo acts on the operation it looked at, so nothing may come between the two:
+// a workspace name that is slow to come back mustn't leave time for another
+// workspace's operation to land unseen.
+func TestHandleUndo_LooksAtTheOperationLast(t *testing.T) {
+	post := func(t *testing.T, nameLast bool, mock *testutil.MockRunner) (r *undoOrderRunner, w *httptest.ResponseRecorder, resp map[string]string) {
+		mock.Allow(jj.CurrentOpId()).SetOutput([]byte("abc123"))
+		mock.Allow(jj.DebugSnapshot()).SetOutput(nil)
+		synctest.Test(t, func(t *testing.T) { // a Sleep ends only once the handler waits
+			r = &undoOrderRunner{MockRunner: mock, nameLast: nameLast, looked: make(chan struct{}), named: make(chan struct{})}
+			w, resp = postUndo(t, NewServer(r, ""))
+		})
+		return r, w, resp
+	}
+	t.Run("the name comes back last: looks again", func(t *testing.T) {
+		r, w, resp := post(t, true, testutil.NewMockRunner(t)) // jj undo fails the mock
+		assert.Equal(t, 2, r.looks)
+		assert.Equal(t, http.StatusConflict, w.Code)
+		assert.Equal(t, codeUndoOtherWorkspace, resp["code"])
+	})
+	t.Run("the operation comes back last: one look", func(t *testing.T) {
+		mock := testutil.NewMockRunner(t)
+		mock.Expect(jj.Undo()).SetOutput(nil)
+		defer mock.Verify()
+		r, w, _ := post(t, false, mock)
+		assert.Equal(t, 1, r.looks)
+		assert.Equal(t, http.StatusOK, w.Code)
+	})
 }
 
 func TestHandleUndo_RefusesOtherWorkspace(t *testing.T) {

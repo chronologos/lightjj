@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/chronologos/lightjj/internal/jj"
+	"github.com/chronologos/lightjj/internal/runner"
 )
 
 const (
@@ -42,10 +43,10 @@ const (
 // It snapshots first, so the operation it inspects is the one `jj undo` will
 // see: undo's own snapshot then has nothing new to record. What remains is the
 // moment between the inspection and jj taking its lock (one op log read, two
-// after an undo; the workspace name is resolved before the snapshot to keep
-// it short). An
-// operation landing there, say another tab's snapshot, is undone instead
-// (jj 0.48 still refuses one from another workspace).
+// after an undo). An operation landing there, say another tab's snapshot, is
+// undone instead (jj 0.48 still refuses one from another workspace). So the
+// inspection comes last: the workspace name is looked up alongside it, and
+// when the name comes back later, the inspection is made again.
 func (s *Server) handleUndo(w http.ResponseWriter, r *http.Request) {
 	if err := decodeBody(w, r, &struct{}{}); err != nil {
 		s.writeError(w, http.StatusBadRequest, err.Error())
@@ -55,8 +56,20 @@ func (s *Server) handleUndo(w http.ResponseWriter, r *http.Request) {
 	defer resume()
 	ctx, cancel := mutationContext(r)
 	defer cancel()
-	ours := s.resolveWsName(ctx)
+	name := make(chan string, 1)
+	go func() {
+		defer close(name)
+		name <- s.resolveWsName(ctx)
+	}()
 	target, err := s.undoTarget(ctx)
+	var ours string
+	select {
+	case ours = <-name:
+	default:
+		if ours = <-name; err == nil {
+			target, err = s.undoTarget(ctx)
+		}
+	}
 	if err != nil {
 		s.refreshOpId()
 		s.writeError(w, http.StatusInternalServerError, err.Error())
@@ -73,23 +86,25 @@ func (s *Server) handleUndo(w http.ResponseWriter, r *http.Request) {
 }
 
 // undoTarget snapshots the working copy, then reads the operation `jj undo`
-// would undo now.
+// would undo now. Two commands, as in checkExpect: `jj op log` taking the
+// snapshot itself would miss an operation landing while it scans.
 func (s *Server) undoTarget(ctx context.Context) (jj.OpInfo, error) {
-	if _, err := s.Runner.Run(ctx, jj.DebugSnapshot()); err != nil {
-		return jj.OpInfo{}, err
+	out, snapErr, err := runner.RunAfter(ctx, s.Runner, jj.DebugSnapshot(), jj.OpAt(""))
+	if snapErr != nil {
+		return jj.OpInfo{}, snapErr
 	}
-	op, err := s.opAt(ctx, "")
+	op, err := parseUndoOp(out, err)
 	if err != nil {
 		return jj.OpInfo{}, err
 	}
 	if restored, ok := jj.UndoStackTarget(op.Description); ok {
-		return s.opAt(ctx, restored)
+		return parseUndoOp(s.Runner.Run(ctx, jj.OpAt(restored)))
 	}
 	return op, nil
 }
 
-func (s *Server) opAt(ctx context.Context, at string) (jj.OpInfo, error) {
-	out, err := s.Runner.Run(ctx, jj.OpAt(at))
+// parseUndoOp reads what a jj.OpAt command returned.
+func parseUndoOp(out []byte, err error) (jj.OpInfo, error) {
 	if err != nil {
 		return jj.OpInfo{}, err
 	}
