@@ -614,6 +614,22 @@ func (s *Server) runMutationWithInput(w http.ResponseWriter, r *http.Request, ar
 // command, in its context, before the op-id refresh. check, when not nil, runs
 // before the command (hiddenOperands for runMutationOn's revs).
 func (s *Server) runMutationReporting(w http.ResponseWriter, r *http.Request, args []string, stdin string, check precondition, report func(context.Context) map[string]string) bool {
+	return s.runMutationPlanned(w, r, stdin, func(ctx context.Context, w http.ResponseWriter, expected []jj.Expectation) ([]string, bool) {
+		if check != nil && !check(ctx, w, expected) {
+			return nil, false
+		}
+		return args, true
+	}, report)
+}
+
+// planner is a precondition that also decides the command, from what it read
+// of the repository (restore-from's own_changes: which paths to restore). On
+// failure it has written the response.
+type planner func(ctx context.Context, w http.ResponseWriter, expected []jj.Expectation) ([]string, bool)
+
+// runMutationPlanned is runMutationReporting whose command plan returns, at
+// the point the precondition would run.
+func (s *Server) runMutationPlanned(w http.ResponseWriter, r *http.Request, stdin string, plan planner, report func(context.Context) map[string]string) bool {
 	resume := s.pauseSnapshot()
 	defer resume()
 	ctx, cancel := mutationContext(r)
@@ -622,7 +638,8 @@ func (s *Server) runMutationReporting(w http.ResponseWriter, r *http.Request, ar
 	if !ok {
 		return false
 	}
-	if check != nil && !check(ctx, w, expected) {
+	args, ok := plan(ctx, w, expected)
+	if !ok {
 		return false
 	}
 	stdout, stderr, err := s.Runner.RunForMutation(ctx, args, stdin)

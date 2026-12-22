@@ -22,6 +22,28 @@ func TestHostListFlag(t *testing.T) {
 	assert.Equal(t, hostList{"a.example", "b.example", "c.example", "d.example", ""}, hl)
 }
 
+// The host ends at the first colon outside brackets, as in scp: a path may
+// hold colons, a host can't.
+func TestParseRemoteSpec(t *testing.T) {
+	for _, tc := range []struct{ spec, host, path string }{
+		{"host:/repo", "host", "/repo"},
+		{"user@host:~/repo", "user@host", "~/repo"},
+		{"user@host:/home/u/a:b", "user@host", "/home/u/a:b"},
+		{"host:relative:dir", "host", "relative:dir"},
+		{"user@[::1]:/repo", "user@::1", "/repo"},
+		{"[fe80::1%eth0]:/a:b", "fe80::1%eth0", "/a:b"},
+	} {
+		host, path, err := parseRemoteSpec(tc.spec)
+		require.NoError(t, err, tc.spec)
+		assert.Equal(t, tc.host, host, tc.spec)
+		assert.Equal(t, tc.path, path, tc.spec)
+	}
+	for _, spec := range []string{"host", "host:", ":/repo", "::1:/repo", "[::1]", "[]:/repo", "-oProxyCommand=x:/repo", "[-oProxyCommand=x]:/repo"} {
+		_, _, err := parseRemoteSpec(spec)
+		assert.Error(t, err, spec)
+	}
+}
+
 // remoteRoot stops lightjj only when the remote refuses or changes the shell
 // check's command; a connection that fails, or a path that isn't a repo, falls
 // back to the path as given.
@@ -53,6 +75,9 @@ func TestRemoteRoot(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(bin, "ssh"), []byte("#!/bin/sh\n"+tc.ssh+"\n"), 0o755))
 			require.NoError(t, os.WriteFile(filepath.Join(bin, "jj"), []byte("#!/bin/sh\n"+tc.jj+"\n"), 0o755))
 			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			home := t.TempDir() // the remote home, where jj runs from ~/repo
+			require.NoError(t, os.Mkdir(filepath.Join(home, "repo"), 0o755))
+			t.Setenv("HOME", home)
 
 			got, err := remoteRoot(runner.NewSSHRunner("example", "~/repo"), "~/repo")
 			if tc.wantErr != nil {

@@ -103,6 +103,7 @@ func TestBuilders_PinRevisionIds(t *testing.T) {
 		"Diff":                   {Diff(cmt, "", "never"), []string{pm}},
 		"Restore":                {Restore(chg, []string{"f"}), []string{pc}},
 		"RestoreFromTo":          {RestoreFromTo(cmt, chg), []string{pm, pc}},
+		"RestorePathsFromTo":     {RestorePathsFromTo(cmt, chg, []string{"f"}), []string{pm, pc}},
 		"BookmarkSet":            {BookmarkSet(chg, "b"), []string{pc}},
 		"BookmarkMove":           {BookmarkMove(chg, "b"), []string{pc}},
 		"BookmarkAdvance":        {BookmarkAdvance(chg, "b"), []string{pc}},
@@ -122,10 +123,12 @@ func TestBuilders_PinRevisionIds(t *testing.T) {
 		"SnapshotIdentity":       {SnapshotIdentity(cmt), []string{pm}},
 		"Identity":               {Identity(cmt), []string{pm}},
 		"Parents":                {Parents(cmt), []string{pm}},
-		"DiffNames":              {DiffNames(cmt, cmt), []string{pm, pm}},
+		"DiffPaths":              {DiffPaths(cmt, chg), []string{pm, pc}},
+		"ChangedPaths":           {ChangedPaths(cmt), []string{pm}},
 		"Lineage":                {Lineage(cmt), []string{pm}},
 		"ExpectedIdentities":     {ExpectedIdentities([]Expectation{{chg, "fedcba987654"}, {cmt, "fedcba987654"}}), []string{pc, pm}},
 		"HiddenAmong":            {HiddenAmong([]string{cmt, chg}, false), []string{pm, pc}},
+		"MergeBase":              {MergeBase([]string{cmt, chg}, cmt), []string{pm, pc, pm}},
 	}
 	for _, name := range builderNames(t) {
 		_, pinned := cases[name]

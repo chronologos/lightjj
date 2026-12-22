@@ -35,12 +35,20 @@ export interface ConflictRegion {
 }
 
 /** The conflict regions of a diffed file, one array per hunk (indices into
- *  that hunk's lines). jj's marker width is the file's, so it is taken over
- *  every hunk, from the lines the file now holds (added and context; a removed
- *  line is the old file's, whose markers may be longer): a hunk that only adds
- *  a lookalike would otherwise read it as a conflict of its own. */
-export function findFileConflicts(hunks: readonly { lines: readonly DiffLine[] }[]): ConflictRegion[][] {
-  const markerLen = fileMarkerLen(hunks.flatMap(h => h.lines.filter(l => l.type === 'add' || l.type === 'context').map(l => l.content.slice(1))))
+ *  that hunk's lines). jj's marker width is the file's: `markerLen` is
+ *  fileMarkerLen over the whole file at that revision, when the caller has it
+ *  (DiffPanel reads every conflicted file). A diff shows the file in hunks, and
+ *  its real markers may all lie outside them while a hunk adds a shorter
+ *  lookalike — the longest run in view is then the lookalike's. Without it, the
+ *  width is taken over every hunk, from the lines the file now holds (added and
+ *  context; a removed line is the old file's, whose markers may be longer),
+ *  which is the file's whenever a real start marker is in view. 0 = the file
+ *  holds no start marker, so nothing in it opens a region. */
+export function findFileConflicts(
+  hunks: readonly { lines: readonly DiffLine[] }[],
+  markerLen = fileMarkerLen(hunks.flatMap(h => h.lines.filter(l => l.type === 'add' || l.type === 'context').map(l => l.content.slice(1)))),
+): ConflictRegion[][] {
+  if (markerLen === 0) return hunks.map(() => [])
   return hunks.map(h => regionsIn(h.lines, markerLen))
 }
 

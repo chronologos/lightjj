@@ -303,3 +303,13 @@ export function trackOptions(bm: Bookmark): TrackOption[] {
 export function forgetOp(bm: Bookmark): { action: 'forget'; bookmark: string; includeRemotes?: true } {
   return bm.local ? { action: 'forget', bookmark: bm.name } : { action: 'forget', bookmark: bm.name, includeRemotes: true }
 }
+
+/** The remotes whose bookmark of this name forgetOp(bm) forgets too, for the
+ *  confirm and the menu to name: every remote the bookmark is on, whichever
+ *  remote's row was picked — `jj bookmark forget` takes names only, so the
+ *  name goes on all of them at once (0.40 through 0.48; a fetch brings back
+ *  any still on its remote). None for a local bookmark: its plain forget only
+ *  untracks them. */
+export function forgetRemotes(bm: Bookmark): string[] {
+  return bm.local ? [] : (bm.remotes ?? []).map(r => r.remote)
+}

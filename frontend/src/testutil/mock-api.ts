@@ -25,7 +25,7 @@ export interface Fixtures {
   bookmarks: Bookmark[]
   remotes: string[]
   githubRepo: string
-  /** Unified diff text keyed by commit_id (single) or `connected(...)` revset (multi). */
+  /** Unified diff text keyed by commit_id (single) or multiRevset's revset (multi). */
   diffs: Record<string, string>
   /** FileChange[] keyed by commit_id. */
   files: Record<string, FileChange[]>

@@ -19,6 +19,11 @@
   interface Props {
     file: DiffFile
     fileStats: FileChange | undefined
+    /** jj's conflict-marker width, taken over the whole file at this revision
+     *  (conflict-markers.ts fileMarkerLen). undefined = not known: the width
+     *  comes from the lines in view, which may hold only a lookalike when the
+     *  real markers lie outside every hunk (findFileConflicts). */
+    conflictMarkerLen?: number
     isCollapsed: boolean
     /** True = body not yet mounted: render an estimated-height placeholder
      *  instead of the line DOM (header, file-level notes, and the composer
@@ -140,7 +145,7 @@
     lines: { lineNum: number | null, content: string, side?: DiffSide }[]
   }
 
-  let { file, fileStats, isCollapsed, bodyDeferred = false, isExpanded, gapMap, splitView, highlightedLines, wordDiffs, ontoggle, onexpand, onmerge, onresolveconflict, searchMatches = [], currentMatchIdx = 0, editing = false, editContent, editBusy = false, onedit, onpreview, previewContent, previewRevision, imageRevision, imageBaseRevision, imageBaseNote, ondiscard, onsavefile, oncanceledit, onlinecontext, oncontextmenu, onopenfile, onfilehistory, onopendoc, oncompare, annotationsForLine, annotationsForFile, annotationCount = 0, docCommentCount = 0, vis, onreviewresolve, onreviewdelete, composer, draftLine, onannotationclick, onreviewedtoggle, hunkReview = null, symbolHover }: Props = $props()
+  let { file, fileStats, conflictMarkerLen, isCollapsed, bodyDeferred = false, isExpanded, gapMap, splitView, highlightedLines, wordDiffs, ontoggle, onexpand, onmerge, onresolveconflict, searchMatches = [], currentMatchIdx = 0, editing = false, editContent, editBusy = false, onedit, onpreview, previewContent, previewRevision, imageRevision, imageBaseRevision, imageBaseNote, ondiscard, onsavefile, oncanceledit, onlinecontext, oncontextmenu, onopenfile, onfilehistory, onopendoc, oncompare, annotationsForLine, annotationsForFile, annotationCount = 0, docCommentCount = 0, vis, onreviewresolve, onreviewdelete, composer, draftLine, onannotationclick, onreviewedtoggle, hunkReview = null, symbolHover }: Props = $props()
 
   const lang = $derived(detectLanguage(file.filePath))
   function handleSymbolMove(e: PointerEvent) {
@@ -222,19 +227,23 @@
   // `rename from/to` lines — no Binary marker, so isBinary is false and the
   // hunk-less body used to render empty. A binary rename-with-edits arrives
   // as R + `rename from` + the Binary marker → the isBinary arm, before side
-  // at sourcePath. Drives both the ImageDiff body and hiding the text-only
-  // header actions (Preview/Edit).
-  let imageOnly = $derived(isImage && file.hunks.length === 0 && (file.isBinary || fileStats?.type === 'R'))
+  // at sourcePath. A copy jj reports with no hunks (C — an unchanged copy of
+  // a file the commit edits; jj 0.40–0.48 detect copies of text only, so an
+  // SVG, never a PNG) is the same shape as a pure rename. Drives both the
+  // ImageDiff body and hiding the text-only header actions (Preview/Edit).
+  let imageOnly = $derived(isImage && file.hunks.length === 0
+    && (file.isBinary || fileStats?.type === 'R' || fileStats?.type === 'C'))
   // Sources wait for fileStats: diff and file-list load independently, and
   // guessing "both sides" in the undefined window would fire a doomed parent
   // fetch for an Added image (wasted jj subprocess + a flash of the
   // unavailable note) before remounting with the right shape. Added has no
   // before, Deleted no after; R reads the before side at the parser's
-  // sourcePath. A side that still 404s is dropped by ImageDiff's onerror.
+  // sourcePath and C at its copySource, the file jj diffs the copy against.
+  // A side that still 404s is dropped by ImageDiff's onerror.
   let imageAfterSrc = $derived(
     fileStats && fileStats.type !== 'D' && imageRevision ? api.fileRawUrl(imageRevision, filePath) : undefined)
   let imageBeforeSrc = $derived(
-    fileStats && fileStats.type !== 'A' && imageBaseRevision ? api.fileRawUrl(imageBaseRevision, file.sourcePath ?? filePath) : undefined)
+    fileStats && fileStats.type !== 'A' && imageBaseRevision ? api.fileRawUrl(imageBaseRevision, file.sourcePath ?? file.copySource ?? filePath) : undefined)
   // Tri-state: 'pending' = image context provided but stats not loaded yet
   // (render nothing — not the binary placeholder, which would flash).
   let imageDiffState = $derived(
@@ -419,6 +428,9 @@
   // lines yield null (they don't exist in the current file, so copy-ref
   // and open-in-editor correctly skip them). Split has one span; the LEFT
   // column's span is the OLD-side number (caller passes `isOldSide`).
+  const MODE_NAMES: Record<string, string> = { '100644': 'file', '100755': 'executable file', '120000': 'symlink', '160000': 'submodule' }
+  const modeText = (mode: string) => `${MODE_NAMES[mode] ?? 'mode'} ${mode}`
+
   function extractLineFromDom(el: Element, isOldSide: boolean): { lineNum: number | null, content: string, side: DiffSide } {
     const spans = el.querySelectorAll('.line-num')
     // Unified [old, new] → spans[1] (new); split-left [old] → spans[0] (old);
@@ -561,7 +573,7 @@
     if (!isConflict) return null
     const lineMeta = new Map<number, Map<number, ConflictLineMeta>>()
     let totalConflicts = 0
-    const hunkRegions = findFileConflicts(file.hunks)
+    const hunkRegions = findFileConflicts(file.hunks, conflictMarkerLen)
     for (let hunkIdx = 0; hunkIdx < file.hunks.length; hunkIdx++) {
       const regions = hunkRegions[hunkIdx]
       if (regions.length === 0) continue
@@ -810,7 +822,7 @@
     {#if onfilehistory && !editing}
       <button class="btn btn-sm" onclick={(e: MouseEvent) => { e.stopPropagation(); onfilehistory(filePath) }} title="View file history (Kaleidoscope-style two-cursor compare)">History</button>
     {/if}
-    {#if onedit && !editing && !file.isBinary && !imageOnly && fileStats?.type !== 'D'}
+    {#if onedit && !editing && !file.isBinary && !file.symlink && !imageOnly && fileStats?.type !== 'D'}
       <button class="btn btn-sm" disabled={editBusy} onclick={(e: MouseEvent) => { e.stopPropagation(); onedit(filePath) }} title="Edit this file (switches to split view)">{editBusy ? 'Loading…' : 'Edit'}</button>
     {/if}
     {#if ondiscard && !editing}
@@ -863,6 +875,9 @@
   {@render inlineReviews(fileNotes)}
   {#if composer && draftLine?.lineNum === FILE_LEVEL}
     <div class="inline-review-row">{@render composer()}</div>
+  {/if}
+  {#if file.modeChange && !isCollapsed}
+    <div class="mode-change placeholder-text">{modeText(file.modeChange.from)} → {modeText(file.modeChange.to)}</div>
   {/if}
   {#if imageDiffState === 'pending' && !isCollapsed}
     <!-- Image context known but fileStats not yet loaded: render nothing
@@ -1111,9 +1126,10 @@
     contain: strict;
   }
 
-  /* One-line stand-in for binary files (no hunks). 18px line-height matches
-     the diff row height; left padding aligns with the gutter column. */
-  .binary-placeholder {
+  /* One-line stand-in for binary files (no hunks), and a mode change's note.
+     18px line-height matches the diff row height; left padding aligns with
+     the gutter column. */
+  .binary-placeholder, .mode-change {
     font-family: var(--font-mono);
     font-size: var(--fs-sm);
     line-height: 18px;

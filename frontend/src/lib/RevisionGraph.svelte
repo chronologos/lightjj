@@ -4,6 +4,7 @@
   import { effectiveId, prLabel, prRef, type LogEntry, type PullRequest, type RemoteRef, type RemoteVisibility } from './api'
   import { targetModeLabel, type ModeKind, type RebaseMode, type SquashMode, type SplitMode, type MegamergeMode } from './modes.svelte'
   import { relativeTime } from './time-format'
+  import { isRemoteBookmarkVisible } from './remote-visibility'
   import GraphSvg from './GraphSvg.svelte'
 
   // All graph rows are height:18px (enforced below for graph pipe continuity —
@@ -167,10 +168,7 @@
   // Parser already splits remote bookmarks into {name, remote} and filters
   // the @git colocation synthetic — all we do here is check visibility config.
   function isRemoteVisible(ref: RemoteRef, vis: RemoteVisibility): boolean {
-    const entry = vis[ref.remote]
-    if (!entry?.visible) return false
-    if (entry.hidden?.includes(ref.name)) return false
-    return true
+    return isRemoteBookmarkVisible(vis[ref.remote], ref.name)
   }
 
   // Compute max gutter width across all lines so we can pad gutters
@@ -410,7 +408,7 @@
           tabindex={line.isNode ? 0 : -1}
           aria-selected={selectedIndex === line.entryIndex}
         >
-          <span class="check-gutter" class:implied={isImplied} title={isImplied ? 'Included via gap-fill (connected)' : ''}>{#if line.isNode && isChecked}✓{:else if line.isNode && isImplied}◌{/if}</span>
+          <span class="check-gutter" class:implied={isImplied} title={isImplied ? 'In the diff of the checked revisions' : ''}>{#if line.isNode && isChecked}✓{:else if line.isNode && isImplied}◌{/if}</span>
           <GraphSvg
             gutter={line.gutter}
             isDivergent={line.isDivergent ?? false}

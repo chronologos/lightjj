@@ -274,9 +274,32 @@ describe('BookmarksPanel — actions', () => {
     await fireEvent.keyDown(list(), { key: 'j' }) // theirs
     expect(activeName()).toBe('theirs')
     await fireEvent.keyDown(list(), { key: 'f' })
-    expect(footer()).toContain('forget theirs and its remote bookmarks')
+    expect(footer()).toContain('forget theirs@origin ·')
     await fireEvent.keyDown(list(), { key: 'f' })
     expect(onexecute).toHaveBeenCalledWith({ action: 'forget', bookmark: 'theirs', includeRemotes: true })
+  })
+
+  it('f on a remote-only bookmark names every remote the forget reaches, from any remote row', async () => {
+    // jj forgets by name only: from the ORIGIN row, theirs@upstream goes too.
+    const onexecute = vi.fn()
+    const bms = [mkBm({ name: 'theirs', remotes: [mkRemote({ tracked: false }), mkRemote({ remote: 'upstream', tracked: false })] })]
+    render(BookmarksPanel, { props: props({ bookmarks: bms, onexecute, allRemotes: ['origin', 'upstream'] }) })
+    // panelRows: LOCAL(0,empty), ORIGIN(1), theirs(2), UPSTREAM(3), theirs(4).
+    await fireEvent.keyDown(list(), { key: 'j' }) // ORIGIN header
+    await fireEvent.keyDown(list(), { key: 'j' }) // theirs under ORIGIN
+    expect(activeName()).toBe('theirs')
+    await fireEvent.keyDown(list(), { key: 'f' })
+    expect(footer()).toContain('forget theirs@origin, theirs@upstream ·')
+    await fireEvent.keyDown(list(), { key: 'f' })
+    expect(onexecute).toHaveBeenCalledWith({ action: 'forget', bookmark: 'theirs', includeRemotes: true })
+  })
+
+  it('f on a local bookmark names only the bookmark (a plain forget untracks its remotes)', async () => {
+    const bms = [mkBm({ name: 'feat', local: mkLocal(), remotes: [mkRemote()] })]
+    render(BookmarksPanel, { props: props({ bookmarks: bms }) })
+    await fireEvent.keyDown(list(), { key: 'j' })
+    await fireEvent.keyDown(list(), { key: 'f' })
+    expect(footer()).toContain('forget feat ·')
   })
 
   it('t tracks on single press (non-destructive)', async () => {
@@ -614,11 +637,10 @@ describe('BookmarksPanel — eye visibility toggle', () => {
     expect(onvisibilitychange).not.toHaveBeenCalled()
   })
 
-  it('e on bookmark row when remote is HIDDEN → auto-enable with hidden=[others]', async () => {
-    // toggleBookmarkVisibility case 1: flip on JUST this bookmark without
-    // flooding the log. Remote was off; now on with every OTHER bookmark
-    // on this remote in the hidden list. The original design required
-    // enabling the whole remote first, then hiding N-1 — two clicks + flood.
+  it('e on bookmark row when remote is HIDDEN → picks it into shown (an allow-list)', async () => {
+    // Flip on JUST this bookmark without flooding the log. It used to turn
+    // the remote on with every OTHER bookmark in its hidden list, so a branch
+    // fetched afterwards appeared in the log by itself.
     const onvisibilitychange = vi.fn()
     const bms = [
       mkBm({ name: 'want', remotes: [mkRemote()] }),
@@ -637,36 +659,60 @@ describe('BookmarksPanel — eye visibility toggle', () => {
     await fireEvent.keyDown(list(), { key: 'j' })  // → noise-b
     await fireEvent.keyDown(list(), { key: 'j' })  // → want
     await fireEvent.keyDown(list(), { key: 'e' })
-    const vis = onvisibilitychange.mock.calls[0][0]
-    expect(vis.origin.visible).toBe(true)
-    // Set equality — order is implementation detail (bookmarks[] iteration),
-    // not part of the contract (jj revset is order-independent).
-    expect(new Set(vis.origin.hidden)).toEqual(new Set(['noise-a', 'noise-b']))
-    expect(vis.origin.hidden).toHaveLength(2)  // no duplicates
+    expect(onvisibilitychange.mock.calls[0][0].origin).toEqual({ visible: false, shown: ['want'] })
   })
 
-  it('e on group header OFF→ON clears hidden (big toggle = show all)', async () => {
+  it('a branch fetched after a pick on a hidden remote stays hidden', async () => {
+    const onvisibilitychange = vi.fn()
+    const before = [mkBm({ name: 'main', remotes: [mkRemote()] }), mkBm({ name: 'old', remotes: [mkRemote()] })]
+    const { rerender } = render(BookmarksPanel, { props: props({
+      bookmarks: before, remoteVisibility: { origin: { visible: false } }, onvisibilitychange,
+    }) })
+    // LOCAL(0), ORIGIN(1), main(2), old(3)
+    const mainRow = () => Array.from(rows()).find(r => r.querySelector('.bp-name')?.textContent?.trim() === 'main')!
+    await fireEvent.click(mainRow().querySelector('.bp-eye')!)
+    const vis = onvisibilitychange.mock.calls[0][0] as RemoteVisibility
+    // A fetch brings `fresh`; the panel re-renders with the saved eyes.
+    await rerender(props({
+      bookmarks: [...before, mkBm({ name: 'fresh', remotes: [mkRemote()] })],
+      remoteVisibility: vis, onvisibilitychange,
+    }))
+    const hidden = Array.from(rows()).filter(r => r.classList.contains('bp-row-hidden'))
+      .map(r => r.querySelector('.bp-name')?.textContent?.trim())
+    expect(hidden.sort()).toEqual(['fresh', 'old'])
+    expect(mainRow().classList.contains('bp-row-hidden')).toBe(false)
+  })
+
+  it('e on a picked bookmark of a hidden remote unpicks it', async () => {
+    const onvisibilitychange = vi.fn()
+    const bms = [mkBm({ name: 'feat', remotes: [mkRemote()] })]
+    render(BookmarksPanel, { props: props({
+      bookmarks: bms, remoteVisibility: { origin: { visible: false, shown: ['feat'] } }, onvisibilitychange,
+    }) })
+    await fireEvent.keyDown(list(), { key: 'j' })  // ORIGIN header
+    await fireEvent.keyDown(list(), { key: 'j' })  // feat
+    await fireEvent.keyDown(list(), { key: 'e' })
+    expect(onvisibilitychange.mock.calls[0][0].origin).toEqual({ visible: false, shown: [] })
+  })
+
+  it('e on group header OFF→ON drops the lists (big toggle = show all)', async () => {
     // toggleGroupVisibility: the intent of the GROUP eye is "show all of this
-    // remote". Preserving a per-bookmark hidden list through an off→on cycle
-    // would leave the user wondering why half the bookmarks still don't appear.
+    // remote". A leftover per-bookmark list would leave the user wondering
+    // why some bookmarks still don't appear.
     const onvisibilitychange = vi.fn()
     const bms = [mkBm({ name: 'feat', remotes: [mkRemote()] })]
     render(BookmarksPanel, { props: props({
       bookmarks: bms,
-      remoteVisibility: { origin: { visible: false, hidden: ['a', 'b', 'c'] } },
+      remoteVisibility: { origin: { visible: false, shown: ['feat'], hidden: ['a'] } },
       onvisibilitychange,
     }) })
     // LOCAL(0,empty), ORIGIN(1) ← target
     await fireEvent.keyDown(list(), { key: 'j' })
     await fireEvent.keyDown(list(), { key: 'e' })
-    const vis = onvisibilitychange.mock.calls[0][0]
-    expect(vis.origin).toEqual({ visible: true, hidden: [] })
+    expect(onvisibilitychange.mock.calls[0][0].origin).toEqual({ visible: true })
   })
 
-  it('e on group header ON→OFF preserves hidden (re-enable remembers selection)', async () => {
-    // Counterpart: turning OFF does NOT clear — so the next ON cycle can
-    // restore per-bookmark state (but only if toggled at the bookmark level,
-    // not group level — see the OFF→ON test above which DOES clear).
+  it('e on group header ON→OFF hides the whole remote', async () => {
     const onvisibilitychange = vi.fn()
     const bms = [mkBm({ name: 'feat', remotes: [mkRemote()] })]
     render(BookmarksPanel, { props: props({
@@ -676,8 +722,18 @@ describe('BookmarksPanel — eye visibility toggle', () => {
     }) })
     await fireEvent.keyDown(list(), { key: 'j' })  // ORIGIN header
     await fireEvent.keyDown(list(), { key: 'e' })
-    const vis = onvisibilitychange.mock.calls[0][0]
-    expect(vis.origin).toEqual({ visible: false, hidden: ['a', 'b'] })
+    expect(onvisibilitychange.mock.calls[0][0].origin).toEqual({ visible: false })
+  })
+
+  it('the group eye says when some bookmarks are picked or excepted', () => {
+    render(BookmarksPanel, { props: props({
+      allRemotes: ['origin', 'up', 'plain'],
+      remoteVisibility: { origin: { visible: false, shown: ['x'] }, up: { visible: true, hidden: ['y'] }, plain: { visible: true } },
+    }) })
+    const eyes = Array.from(document.querySelectorAll('.bp-group .bp-eye, [data-idx] > .bp-eye')) as HTMLElement[]
+    expect(eyes.map(e => e.classList.contains('bp-eye-some'))).toEqual([true, true, false])
+    expect(eyes[0].title).toMatch(/Some bookmarks shown/)
+    expect(eyes[1].title).toMatch(/Some bookmarks hidden/)
   })
 })
 

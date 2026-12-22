@@ -138,8 +138,8 @@ jobs:
       # inputs (installed locales and shells) Go's test cache doesn't track.
       # SSH mode's per-shell tests run verbosely in a step of their own, so the
       # log names every shell they ran under; the next two steps skip them
-      # rather than run them again (internal/runner has no integration-tagged
-      # files, so the tag changes nothing for them).
+      # rather than run them again (internal/runner's integration-tagged file,
+      # ssh_integration_test.go, adds real-jj tests that aren't per shell).
       - name: SSH-mode tests, per shell
         run: go test -count=1 -v -run "$SHELL_TESTS" ./internal/runner/
       - run: go test -count=1 -skip "$SHELL_TESTS" ./...
@@ -158,7 +158,7 @@ jobs:
         if: runner.os == 'Linux'
         with:
           package_json_file: frontend/package.json
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         if: runner.os == 'Linux'
         with:
           node-version: 22
@@ -215,7 +215,7 @@ jobs:
           # "packageManager" (Dependabot reads it too).
           package_json_file: frontend/package.json
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: pnpm

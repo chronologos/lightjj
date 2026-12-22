@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { classifyBookmark, syncPriority, fmtCount, syncLabel, syncLabelAction, trackOptions, compareBookmarks, bookmarkSortTs, authorMatch, matchBookmark, canCreatePR, bookmarkCreatePREligibility, prCompareUrl, type SortEntry } from './bookmark-sync'
+import { classifyBookmark, syncPriority, fmtCount, syncLabel, syncLabelAction, trackOptions, compareBookmarks, bookmarkSortTs, authorMatch, matchBookmark, canCreatePR, bookmarkCreatePREligibility, prCompareUrl, forgetOp, forgetRemotes, type SortEntry } from './bookmark-sync'
 import type { Bookmark, BookmarkRemote } from './api'
 
 const mkRemote = (over: Partial<BookmarkRemote> = {}): BookmarkRemote => ({
@@ -524,5 +524,19 @@ describe('prCompareUrl', () => {
   })
   it('GitLab: the branch is a fully encoded query parameter', () => {
     expect(prCompareUrl('gitlab', 'https://gitlab.com/g/sub/r', 'alice/a&b')).toBe('https://gitlab.com/g/sub/r/-/merge_requests/new?merge_request%5Bsource_branch%5D=alice%2Fa%26b')
+  })
+})
+
+describe('forgetOp / forgetRemotes', () => {
+  it('a local bookmark: plain forget, reaching no remote bookmark', () => {
+    const bm = mkBm({ local: mkRemote({ remote: '.' }), remotes: [mkRemote(), mkRemote({ remote: 'upstream' })] })
+    expect(forgetOp(bm)).toEqual({ action: 'forget', bookmark: 'feat' })
+    expect(forgetRemotes(bm)).toEqual([])
+  })
+
+  it('no local ref: forgets the remote bookmarks, on every remote it is on', () => {
+    const bm = mkBm({ remotes: [mkRemote(), mkRemote({ remote: 'upstream', tracked: false })] })
+    expect(forgetOp(bm)).toEqual({ action: 'forget', bookmark: 'feat', includeRemotes: true })
+    expect(forgetRemotes(bm)).toEqual(['origin', 'upstream'])
   })
 })
