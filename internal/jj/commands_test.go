@@ -2,6 +2,7 @@ package jj
 
 import (
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -169,6 +170,27 @@ func TestSquashLeavesOldCopies(t *testing.T) {
 		"--config", "revset-aliases.lightjj_from=(((abc)|(x|y)) ~ lightjj_into)"}, got[:14])
 	assert.Equal(t, "--ignore-working-copy", got[len(got)-1])
 	assert.Equal(t, got[:len(got)-1], SquashLeavesOldCopies(FromIDs([]string{"abc", "x|y"}), "def", []string{"a.go", `b"c`}, true))
+}
+
+// Linux refuses an argument of 128 KiB or more, so a long selection is split.
+func TestSquashLeavesOldCopies_ManyFiles(t *testing.T) {
+	files := make([]string, 5000)
+	for i := range files {
+		files[i] = fmt.Sprintf("vendor/%060d", i)
+	}
+	var seen []string
+	parts := map[string]string{}
+	for _, arg := range SquashLeavesOldCopies(FromIDs([]string{"a", "b"}), "def", files, true) {
+		assert.Less(t, len(arg), 128<<10)
+		if def, ok := strings.CutPrefix(arg, "fileset-aliases."); ok {
+			name, value, _ := strings.Cut(def, "=")
+			parts[name] = strings.Trim(value, "()")
+		}
+	}
+	for _, name := range strings.Split(parts["lightjj_files"], "|") {
+		seen = append(seen, strings.Split(parts[name], "|")...)
+	}
+	assert.Equal(t, escapeFiles(files), seen)
 }
 
 func TestBookmarkSet(t *testing.T) {

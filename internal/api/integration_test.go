@@ -2119,6 +2119,40 @@ func TestIntegrationSquash_PartOfRevisionAndChild(t *testing.T) {
 	}
 }
 
+// More files than one argument holds (128 KiB on Linux): the look at the squash
+// still tells the two shapes apart, and the squash runs.
+func TestIntegrationSquash_ManyFilesOfTwoRevisions(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	// base ─ a ─ b ─ top (@); all but one file of a, all of b.
+	var files []string
+	jjExec("describe", "-m", "base")
+	for _, rev := range []string{"a", "b"} {
+		jjExec("new", "-m", rev)
+		require.NoError(t, os.MkdirAll(filepath.Join(r.RepoDir, rev), 0o755))
+		for i := range 1300 {
+			f := fmt.Sprintf("%s/%060d", rev, i)
+			writeFile(t, r.RepoDir, f, f)
+			files = append(files, f)
+		}
+	}
+	jjExec("new", "-m", "top")
+	srv := NewServer(r, "")
+	ids := map[string]string{}
+	for _, row := range getLogRows(t, srv, "revset="+url.QueryEscape("all()")) {
+		ids[row.Description] = row.Commit.ChangeId
+	}
+	req := squashRequest{Revisions: []string{ids["a"], ids["b"]}, Destination: ids["base"], Files: files[1:]}
+	w := apiPost(t, srv, "/api/squash", req)
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "would empty "+ids["b"][:8]+" but")
+
+	req.Files = files[:len(files)-1] // b keeps one: nothing to refuse
+	w = apiPost(t, srv, "/api/squash", req)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+}
+
 // A description that opens with a "- " bullet must survive every path that
 // hands it to jj as an option value; as a separate argument jj's parser reads
 // it as an option and refuses the whole command.
