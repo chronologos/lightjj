@@ -64,6 +64,16 @@ editor it names itself, can still wait for one). To stop one that hangs, POST
 line, `{"run":"<id>"}`; what it already changed stays. A last line with
 `"code": "alias_left_lock"` ends its output with the path of a Git lock file:
 jj may fail until that is deleted, once no Git or jj command is running.
+An alias that ends by itself just as it is cancelled can be reported as
+cancelled.
+
+A program in the alias can't ask for a password in the terminal lightjj was
+started from: it fails, or uses its own password window. `sudo` fails too, even
+right after you used it there. On macOS and Linux, the first Ctrl-C in that
+terminal lets a local alias finish, for up to 10 minutes, and it can't be
+cancelled any more then; a second Ctrl-C, or closing the terminal, ends it. With
+an SSH remote lightjj exits at once and the alias keeps running there, so cancel
+it first.
 
 **Quote query strings.** A bare `&` backgrounds the shell command:
 

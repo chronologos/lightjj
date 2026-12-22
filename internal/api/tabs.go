@@ -108,6 +108,9 @@ type TabManager struct {
 	// holds while the clock doesn't step back, since a run spends far more than a
 	// microsecond on each tab it opens.
 	next int64
+	// closed are the tabs that were closed under a running alias, which goes on
+	// (StopAliases).
+	closed []*Tab
 	// run is this run's token (RunHeader). Random, not the start time: two runs
 	// must never share it, whatever the clock does.
 	run string
@@ -426,7 +429,8 @@ func (m *TabManager) runningWritesLocked() []string {
 // orphaned, its answer lost to the page; a file saved over SSH, which the
 // remote truncates before it reads the content, kept only the part ssh had
 // sent. Reads aren't waited for. Returns the writes still running when the
-// wait ran out, none when all ended. Called once, by main's shutdown.
+// wait ran out, none when all ended; the aliases among them are ended then
+// (StopAliases). Called once, by main's shutdown.
 func (m *TabManager) Drain(wait time.Duration) []string {
 	m.writesMu.Lock()
 	m.draining = true
@@ -451,6 +455,7 @@ func (m *TabManager) Drain(wait time.Duration) []string {
 		m.writesMu.Unlock()
 		log.Printf("shutting down: %s still running after %v, exiting without waiting further (%s)",
 			countOf(len(left), "request"), wait, strings.Join(left, ", "))
+		m.StopAliases()
 		return left
 	}
 }
@@ -704,6 +709,9 @@ func (m *TabManager) handleClose(w http.ResponseWriter, r *http.Request) {
 	}
 	if t.srv != nil {
 		t.srv.Shutdown()
+		if t.srv.runsAlias() {
+			m.closed = append(m.closed, t)
+		}
 	}
 	delete(m.tabs, id)
 	m.mu.Unlock()

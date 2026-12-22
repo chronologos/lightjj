@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -211,15 +212,18 @@ func TestIntegration_Alias_CancelDetached(t *testing.T) {
 	assert.Eventually(t, func() bool { _, on := srv.aliasRuns.Load(run); return !on }, 10*time.Second, 50*time.Millisecond)
 }
 
-// A process that ignores the request to end is killed.
+// A process that ignores the request to end is killed, also on a machine where
+// each look at the processes takes long.
 func TestIntegration_Alias_CancelStubborn(t *testing.T) {
-	r, _ := aliasRepo(t, map[string]string{"wait": `["util", "exec", "--", "sh", "-c", "trap '' TERM; sleep 60 & echo $!; wait"]`})
-	srv := NewServer(r, r.RepoDir)
-	hs := httptest.NewServer(srv.Mux)
-	t.Cleanup(hs.Close)
-	run, child, _ := startWaitingAlias(t, t.Context(), hs.URL)
-	require.Equal(t, http.StatusOK, apiPost(t, srv, "/api/alias/cancel", map[string]string{"run": run}).Code)
-	assert.Eventually(t, func() bool { return !alive(child) }, 5*time.Second, 20*time.Millisecond)
+	for _, slow := range []bool{false, true} {
+		t.Run(fmt.Sprintf("slow ps %v", slow), func(t *testing.T) {
+			r, _ := aliasRepo(t, map[string]string{"wait": `["util", "exec", "--", "sh", "-c", "trap '' TERM; sleep 60 & echo $!; wait"]`})
+			if slow {
+				shimPs(t, "sleep 1")
+			}
+			assert.Equal(t, "alias_cancelled", cancelWaiting(t, r.RepoDir)["code"])
+		})
+	}
 }
 
 // shimPs puts a ps on the PATH that runs the real one, then the given lines of
@@ -246,17 +250,19 @@ func latePid(t *testing.T, file string) int {
 	return pid
 }
 
-// What the alias starts while Cancel is at work is stopped too: a process
-// started right after the list of them was read, and one that a process started
-// instead of ending when asked to.
+// What the alias starts while Cancel is at work is stopped too: in the run's
+// process group also right after the last look (the second, where nothing changes),
+// in another group after the first, and what a process starts instead of ending
+// when asked to.
 func TestIntegration_Alias_CancelLateChild(t *testing.T) {
-	for _, tt := range []struct{ name, script string }{
-		// The first ps lets the script go on, and answers once the second sleep runs.
-		{"started after the look", "sleep 60 & echo $!; until [ -e go ]; do sleep 0.01; done; sleep 60 & echo $! > pid; mv pid late; wait"},
-		{"started when asked to end", "trap 'sleep 60 & echo $! > late' TERM; sleep 60 & echo $!; while :; do wait; done"},
+	for _, tt := range []struct{ name, look, script string }{
+		// That ps lets the script go on, and answers once the second sleep runs.
+		{"started after the last look", "2", "sleep 60 & echo $!; until [ -e go ]; do :; done; sleep 60 & echo $! > pid; mv pid late; wait"},
+		{"started after the first look, in another group", "1", "sleep 60 & echo $!; until [ -e go ]; do :; done; bash -c 'set -m; sleep 60 & echo $! > pid; mv pid late; wait'"},
+		{"started when asked to end", "", "trap 'sleep 60 & echo $! > late' TERM; sleep 60 & echo $!; while :; do wait; done"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			dir := shimPs(t, "[ -e go ] || { : > go; case $(cat script) in *mv*) until [ -e late ]; do sleep 0.01; done ;; esac; }")
+			dir := shimPs(t, "echo >> looks\n[ $(($(wc -l < looks))) != '"+tt.look+"' ] || { : > go; until [ -e late ]; do sleep 0.01; done; }")
 			require.NoError(t, os.WriteFile(filepath.Join(dir, "script"), []byte(tt.script), 0o644))
 			r, _ := aliasRepo(t, map[string]string{"wait": `["util", "exec", "--", "sh", "-c", "cd '` + dir + `' && . ./script"]`})
 			srv := NewServer(r, r.RepoDir)
@@ -339,20 +345,28 @@ func holdLock(lock string) string {
 	return "trap ': > asked; exit 1' TERM\n: > '" + lock + "'\necho $$\n" + spin
 }
 
+// onceHeld calls f a second after the lock is there, before the test ends.
+func onceHeld(t *testing.T, lock string, f func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		assert.Eventually(t, func() bool { _, err := os.Stat(lock); return err == nil }, 20*time.Second, 10*time.Millisecond)
+		time.Sleep(time.Second)
+		f()
+	}()
+	t.Cleanup(func() { <-done })
+}
+
 // letGoLater has the stand-in (holdLock, in dir) let go of its lock while Cancel
 // waits for that. sh would need rm for it, a process under it.
 func letGoLater(t *testing.T, dir, lock string) {
 	t.Helper()
 	asked := filepath.Join(dir, "asked")
-	done := make(chan struct{})
-	time.AfterFunc(time.Second, func() {
-		defer close(done)
+	t.Cleanup(func() { assert.FileExists(t, asked) })
+	onceHeld(t, lock, func() {
 		assert.NoFileExists(t, asked, "asked to end while it held the lock")
 		assert.NoError(t, os.Remove(lock))
-	})
-	t.Cleanup(func() {
-		<-done
-		assert.FileExists(t, asked)
 	})
 }
 
@@ -437,15 +451,27 @@ func TestIntegration_Alias_CancelGitLockShell(t *testing.T) {
 	assert.Equal(t, "alias_cancelled", cancelWaiting(t, r.RepoDir)["code"])
 }
 
-// A jj that is done once it has let go of its lock wasn't cancelled: it finished.
+// A jj that ends by itself while Cancel waits for its lock wasn't cancelled: it
+// finished. jj lets go of Git's locks first, and records its operation then.
 func TestIntegration_Alias_CancelFinished(t *testing.T) {
-	r, _ := aliasRepo(t, map[string]string{"wait": waitAlias})
-	lock := filepath.Join(r.RepoDir, ".git/index.lock")
-	fakeJJ(t, ": > '"+lock+"'\necho $$\nwhile [ -e '"+lock+"' ]; do :; done")
-	time.AfterFunc(time.Second, func() { assert.NoError(t, os.Remove(lock)) })
-	done := cancelWaiting(t, r.RepoDir)
-	assert.NotContains(t, done, "error")
-	assert.NotContains(t, done, "code")
+	for _, letGo := range []bool{true, false} {
+		t.Run(fmt.Sprintf("lets go first %v", letGo), func(t *testing.T) {
+			r, _ := aliasRepo(t, map[string]string{"wait": waitAlias})
+			lock := filepath.Join(r.RepoDir, ".git/index.lock")
+			dir := fakeJJ(t, ": > '"+lock+"'\necho $$\nwhile [ ! -e go ]; do :; done\n: > recorded")
+			onceHeld(t, lock, func() {
+				if letGo {
+					assert.NoError(t, os.Remove(lock))
+					time.Sleep(250 * time.Millisecond)
+				}
+				assert.NoError(t, os.WriteFile(filepath.Join(dir, "go"), nil, 0o644))
+			})
+			done := cancelWaiting(t, r.RepoDir)
+			assert.FileExists(t, filepath.Join(dir, "recorded"))
+			assert.NotContains(t, done, "error")
+			assert.NotContains(t, done, "code")
+		})
+	}
 }
 
 // Neither a process whose parent has gone nor one in another process group is missed.
@@ -459,6 +485,39 @@ func TestIntegration_Alias_CancelStrays(t *testing.T) {
 			assert.Equal(t, "alias_cancelled", cancelWaiting(t, r.RepoDir)["code"])
 		})
 	}
+}
+
+// One in another process group that ignores the request to end is killed, also
+// when the parent that led to it has ended.
+func TestIntegration_Alias_CancelStubbornStray(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "script")
+	require.NoError(t, os.WriteFile(file, []byte("set -m\n(trap '' TERM; echo $BASHPID; exec sleep 60) &\nwait\n"), 0o644))
+	r, _ := aliasRepo(t, map[string]string{"wait": `["util", "exec", "--", "bash", "` + file + `"]`})
+	assert.Equal(t, "alias_cancelled", cancelWaiting(t, r.RepoDir)["code"])
+}
+
+// Where the run has no process group of its own, the group it is in is left
+// alone: here its leader doesn't hold the run's id, and has another child.
+func TestIntegration_Alias_CancelSharedGroup(t *testing.T) {
+	r, _ := aliasRepo(t, nil)
+	run := newAliasRun()
+	cmd := exec.Command("sh", "-c", `sleep 60 & echo $!; sh -c 'sleep 60 & echo $!; wait; :' sh "$RUN"; wait`)
+	cmd.Env = append(os.Environ(), "RUN="+jj.AliasRunKey+"="+run.id) // not on the leader's command line
+	runner.OwnSession(cmd)
+	out, err := cmd.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, cmd.Start())
+	t.Cleanup(func() {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = cmd.Wait()
+	})
+	var bystander, child int
+	_, err = fmt.Fscan(out, &bystander, &child)
+	require.NoError(t, err)
+	_, err = NewServer(r, r.RepoDir).stopAlias(run.id)
+	require.NoError(t, err)
+	assert.False(t, alive(child))
+	assert.True(t, alive(bystander), "it isn't the run's")
 }
 
 // A ps that fails doesn't read as "nothing left".

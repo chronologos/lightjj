@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -255,6 +256,65 @@ func TestIntegrationShutdown_SecondSignalExitsNow(t *testing.T) {
 	release()
 	assert.Eventually(t, func() bool { return pushedTo(jjExec) == commit }, 60*time.Second, 50*time.Millisecond,
 		"the orphaned jj finished the push and recorded it")
+}
+
+// Neither Ctrl-C at lightjj's terminal nor closing it reaches an alias, which has
+// a session of its own: so lightjj ends it before it exits. The first Ctrl-C waits.
+func TestIntegrationShutdown_EndsAliases(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		sigs []syscall.Signal
+	}{
+		{"second Ctrl-C", []syscall.Signal{syscall.SIGINT, syscall.SIGINT}},
+		{"terminal closed", []syscall.Signal{syscall.SIGHUP}},
+		{"terminal closed while it waits", []syscall.Signal{syscall.SIGINT, syscall.SIGHUP}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r, _ := aliasRepo(t, map[string]string{"wait": waitAlias})
+			p := startLightjj(t, r.RepoDir, nil)
+			_, child, _ := startWaitingAlias(t, t.Context(), p.url+"/tab/0")
+			for i, sig := range tt.sigs {
+				if i > 0 {
+					require.Eventually(t, func() bool { return strings.Contains(p.out.String(), "waiting up to") || !p.running() },
+						30*time.Second, 10*time.Millisecond)
+					require.True(t, p.running() && alive(child), "the first signal waits: %s", p.out.String())
+				}
+				require.NoError(t, p.cmd.Process.Signal(sig))
+			}
+			assert.Equal(t, 1, p.waitExit(t, 30*time.Second), p.out.String())
+			assert.False(t, alive(child))
+		})
+	}
+}
+
+// Nor does lightjj leave an alias behind when it has waited long enough, one of
+// a closed tab included. (main waits with the same call, for ShutdownWait.)
+func TestIntegrationShutdown_WaitOverEndsAliases(t *testing.T) {
+	r, _ := aliasRepo(t, map[string]string{"wait": waitAlias})
+	other, _ := aliasRepo(t, map[string]string{"wait": waitAlias})
+	tm := NewTabManager(nil, nil)
+	tm.AddTab(NewServer(r, r.RepoDir), r.RepoDir)
+	closed := tm.AddTab(NewServer(other, other.RepoDir), other.RepoDir)
+	hs := httptest.NewServer(tm.Mux)
+	t.Cleanup(hs.Close)
+	_, child, frames := startWaitingAlias(t, t.Context(), hs.URL+"/tab/0")
+	_, closedChild, _ := startWaitingAlias(t, t.Context(), hs.URL+"/tab/"+closed.ID)
+	req, err := http.NewRequest(http.MethodDelete, hs.URL+"/tabs/"+closed.ID, nil)
+	require.NoError(t, err)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.True(t, alive(closedChild), "closing its tab doesn't end it")
+
+	assert.Len(t, tm.Drain(100*time.Millisecond), 2)
+	assert.False(t, alive(child))
+	assert.False(t, alive(closedChild))
+	var done map[string]any
+	for frames.Scan() {
+		require.NoError(t, json.Unmarshal(frames.Bytes(), &done))
+	}
+	assert.Equal(t, "alias_cancelled", done["code"], "the page is told")
 }
 
 // --auto-shutdown fires when the last browser tab has gone, here while a push

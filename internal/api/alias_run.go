@@ -41,8 +41,9 @@ const (
 // codeNotRunning answers a cancel for a run that has ended.
 const codeNotRunning = "not_running"
 
-// stopAliasTimeout bounds stopAlias: the script's own 12 s (stopAliasScript:
-// late), and a round trip to a remote that may not answer.
+// stopAliasTimeout bounds stopAlias: the script's own 12 s, 6 until it asks the
+// run to end and 6 after that (stopAliasScript: late), and a round trip to a
+// remote that may not answer.
 const stopAliasTimeout = 20 * time.Second
 
 func newAliasRun() *aliasRun {
@@ -101,22 +102,56 @@ func (s *Server) handleCancelAlias(w http.ResponseWriter, r *http.Request) {
 		writeJSONErrorCode(w, http.StatusNotFound, codeNotRunning, "that alias is not running")
 		return
 	}
-	run := v.(*aliasRun)
+	s.cancelRun(v.(*aliasRun))
+	s.writeJSON(w, r, http.StatusOK, map[string]string{})
+}
+
+// cancelRun stops the run and has its stream report how that went.
+func (s *Server) cancelRun(run *aliasRun) {
 	run.mu.Lock()
 	defer run.mu.Unlock()
-	if !run.cancelled || run.unstopped { // else a second press, with nothing left to find
-		locks, err := s.stopAlias(run.id)
-		if locks == aliasFinished { // the stream reports what it came to
-			s.writeJSON(w, r, http.StatusOK, map[string]string{})
-			return
-		}
-		if err != nil {
-			log.Printf("cancel alias: %v", err)
-		}
-		run.cancelled, run.unstopped, run.locks = true, err != nil, locks
-		run.abort()
+	if run.cancelled && !run.unstopped {
+		return // a second press, with nothing left to find
 	}
-	s.writeJSON(w, r, http.StatusOK, map[string]string{})
+	locks, err := s.stopAlias(run.id)
+	if locks == aliasFinished {
+		return // the stream reports what it came to
+	}
+	if err != nil {
+		log.Printf("cancel alias: %v", err)
+	}
+	run.cancelled, run.unstopped, run.locks = true, err != nil, locks
+	run.abort()
+}
+
+// runsAlias reports whether an alias run is in progress.
+func (s *Server) runsAlias() (on bool) {
+	s.aliasRuns.Range(func(_, _ any) bool {
+		on = true
+		return false
+	})
+	return on
+}
+
+// StopAliases ends the alias runs on this machine, for a lightjj that exits
+// without waiting for them: each has a session of its own, so neither a Ctrl-C
+// at lightjj's terminal nor closing that terminal reaches it. One over SSH goes
+// on, as it does when the connection breaks.
+func (m *TabManager) StopAliases() {
+	m.mu.RLock()
+	tabs := append(m.sortedTabs(), m.closed...)
+	m.mu.RUnlock()
+	var wg sync.WaitGroup
+	for _, t := range tabs {
+		if t.srv == nil || !t.srv.hasLocalFS() {
+			continue
+		}
+		t.srv.aliasRuns.Range(func(_, v any) bool {
+			wg.Go(func() { t.srv.cancelRun(v.(*aliasRun)) })
+			return true
+		})
+	}
+	wg.Wait()
 }
 
 // stopAlias ends the run's processes where they run. Cancelling the stream's
@@ -158,6 +193,9 @@ const aliasFinished = "finished"
 //     another's after that. A ps that fails (no process left to start one) says
 //     nothing: all of them stay. The second ps is busybox's, which has neither
 //     option. A zombie has ended.
+//   - It looks until two looks in a row agree (for about a second, where the run
+//     keeps starting others): one that is just moving to another group would lose
+//     the parent that leads to it, and live on in a run reported as cancelled.
 //   - All are asked to end (TERM) at once, and what is there after two seconds is
 //     killed: git takes its lock files away, a script runs its trap. The script
 //     exits 1 when some are still there after that (another user's, started
@@ -166,8 +204,10 @@ const aliasFinished = "finished"
 //     nearly always deletes its own), and then every jj command that needs the
 //     lock fails until someone deletes the file. So while there is one (locks)
 //     and jj has nothing running under it, whose lock it would be, jj gets three
-//     seconds to let go of it. The file may also be another program's. One that
-//     is there at the end is printed, for the page to say so.
+//     seconds to let go of it, and half a second more to finish: it records its
+//     operation only after Git's files are written, so ending it right then would
+//     leave Git moved and jj not knowing. The file may also be another program's.
+//     One that is there at the end is printed, for the page to say so.
 //   - locks looks where jj's repository says that Git's is, which also holds in
 //     a secondary workspace and where .git is a file: the locks jj takes there
 //     are on the index and HEAD of this workspace's own git dir, and on the
@@ -202,7 +242,7 @@ look() {
   awk -v id="$id" -v known="$known" -v group="$group" '
 BEGIN { n = split(known, k, " "); for (i = 1; i <= n; i++) was[k[i]] = 1; known = "" }
 $1 ~ /^[0-9]+$/ { seen = 1 }
-$1 ~ /^[0-9]+$/ && $4 !~ /^Z/ {
+$1 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && $4 !~ /^Z/ {
   up[$1] = $2
   of[$1] = $3
   if (($1 ":" $3) in was) ours[$1] = 1
@@ -233,17 +273,25 @@ while look; [ -z "$all" ]; do
   i=$((i + 1))
 done
 i=0
-while [ -n "$all" ] && [ -z "$rest" ] && [ $i -lt 30 ] && ! late 6 && [ -n "$(locks)" ]; do
+until was=$all; sleep 0.1; look; [ "$all" = "$was" ] || [ $i -ge 10 ] || late 4; do i=$((i + 1)); done
+i=0
+free=
+while [ -n "$all" ] && [ -z "$rest" ] && ! late 6; do
+  if [ -n "$(locks)" ]; then [ $i -lt 30 ] || break; free=0
+  elif [ ${free:-5} -lt 5 ]; then free=$((free + 1))
+  else break; fi
   sleep 0.1
   look
   i=$((i + 1))
 done
 if [ -z "$all" ]; then echo ` + aliasFinished + `; exit; fi
 signal TERM
+t0=$(date +%s)
 i=0
+killed=
 while look; [ -n "$all" ]; do
-  if [ $i -ge 30 ] || late 12; then echo "still running: $all" >&2; exit 1; fi
-  [ $i -lt 20 ] || signal KILL
+  if [ -n "$killed" ] && { [ $i -ge 30 ] || late 6; }; then echo "still running: $all" >&2; exit 1; fi
+  if [ $i -ge 20 ] || late 3; then signal KILL; killed=1; fi
   sleep 0.1
   i=$((i + 1))
 done
