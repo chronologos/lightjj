@@ -21,7 +21,12 @@ class Meta {
   constructor(readonly target: DiffTarget, readonly files: FileChange[], readonly description: string) {}
 }
 
+class Range {
+  constructor(readonly target: DiffTarget, readonly commitIds: readonly string[]) {}
+}
+
 const NO_FILES: FileChange[] = []
+const NO_IDS: ReadonlySet<string> = new Set()
 
 /** Same revision, possibly at a different commit (snapshot, describe): content for
  *  `a` may stay on screen while `b` loads. Keyed on change_id, not commit_id — a
@@ -48,6 +53,10 @@ export interface RevisionNavigator {
   readonly diffLoading: boolean
   readonly files: FileChange[]
   readonly description: string
+  /** commit_ids the displayed multi-check diff takes in besides the checked
+   *  ones: those between them, and what a checked merge brings in. Empty until
+   *  jj has answered for exactly this target. */
+  readonly pulledIn: ReadonlySet<string>
   /** `files` is exactly the displayed target's list and its diff has settled — the
    *  only state from which a mode may snapshot the file list. */
   readonly ready: boolean
@@ -109,9 +118,20 @@ export function createRevisionNavigator(opts: {
     null, undefined, { keepValueOnError: true },
   )
 
+  // Apart from meta, so that a slow or failed answer holds up neither the file
+  // list nor `ready`: only the marks and the header's count are missing then.
+  const range = createLoader<Range | null, [DiffTarget & { kind: 'multi' }]>(
+    async t => new Range(t, await api.rangeCommitIds(t.revset)), null,
+  )
+
   const targetKey = $derived(target && diffTargetKey(target))
   const contentShown = $derived(!!target && !!diff.value && sameSubject(diff.value.target, target))
   const diffContentKey = $derived(diff.value ? diffTargetKey(diff.value.target) : '')
+  const pulledIn = $derived.by(() => {
+    if (target?.kind !== 'multi' || !range.value || diffTargetKey(range.value.target) !== targetKey) return NO_IDS
+    const checked = new Set(target.commitIds)
+    return new Set(range.value.commitIds.filter(id => !checked.has(id)))
+  })
   const diffFailed = $derived(!!target && failed === target)
 
   // Scheduling. While a schedule is pending, the displayed target is about to be
@@ -152,6 +172,7 @@ export function createRevisionNavigator(opts: {
   async function show(t: DiffTarget): Promise<void> {
     endSchedule()
     target = t
+    if (t.kind === 'multi' && t.commitIds.length > 1) void range.load(t)
     // Both fire now; the loaders drop superseded results. Meta usually lands first
     // (header + file list render while the spinner covers the diff).
     const [applied] = await Promise.all([diff.load(t), meta.load(t)])
@@ -185,6 +206,7 @@ export function createRevisionNavigator(opts: {
     get description() {
       return meta.value && target?.kind === 'single' && sameSubject(meta.value.target, target) ? meta.value.description : ''
     },
+    get pulledIn() { return pulledIn },
     get ready() {
       return !!targetKey && !!meta.value && diffTargetKey(meta.value.target) === targetKey
         && (diffContentKey === targetKey || diffFailed)
@@ -216,6 +238,7 @@ export function createRevisionNavigator(opts: {
       target = undefined
       diff.reset()
       meta.reset()
+      range.reset()
     },
     setDescription(commitId, text) {
       const m = meta.value

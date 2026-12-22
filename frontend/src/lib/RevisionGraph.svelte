@@ -46,7 +46,7 @@
     /** Bumps when ghostty themes lazy-load — see GraphSvg refreshPalette. */
     themeEpoch?: number
     prByBookmark: Map<string, PullRequest>
-    impliedCommitIds: Set<string>
+    impliedCommitIds: ReadonlySet<string>
     remoteVisibility: RemoteVisibility
   }
 

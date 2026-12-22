@@ -74,7 +74,7 @@
   // warning; we DO want the mount-time snapshot.
   const init = untrack(() => initialState)
 
-  import { api, effectiveId, idRevset, pinRevision, prLabel, prNoun, multiRevset, computeConnectedCommitIds, getCached, prefetchRevision, onStale, onStaleWC, onPollFail, onSSEState, onNavigate, wireAutoRefresh, clearAllCaches, bookmarkPushFlags, agentBaseURL, type LogEntry, type FileChange, type OpEntry, type EvologEntry, type Workspace, type Alias, type PullRequest, type DiffTarget, type Bookmark, type RemoteVisibility, type MutationResult, type RemotesResponse, type RevsetSymbols, type StaleImmutableGroup, type NavigatePayload, type TabInfo, type Expect, commitIdOperandsExpect, idOperandsExpect } from './lib/api'
+  import { api, effectiveId, idRevset, pinRevision, prLabel, prNoun, multiRevset, getCached, prefetchRevision, onStale, onStaleWC, onPollFail, onSSEState, onNavigate, wireAutoRefresh, clearAllCaches, bookmarkPushFlags, agentBaseURL, type LogEntry, type FileChange, type OpEntry, type EvologEntry, type Workspace, type Alias, type PullRequest, type DiffTarget, type Bookmark, type RemoteVisibility, type MutationResult, type RemotesResponse, type RevsetSymbols, type StaleImmutableGroup, type NavigatePayload, type TabInfo, type Expect, commitIdOperandsExpect, idOperandsExpect } from './lib/api'
   import { groupTabs } from './lib/tab-groups'
   import RevsetInput from './lib/RevsetInput.svelte'
   import { REVSET_FUNCTIONS, aliasDoc, type RevsetSources } from './lib/revset-complete'
@@ -980,7 +980,7 @@
   })
 
   // checkedRevisions holds effectiveId (change_id for most); resolve once to
-  // commit_ids for both multi-check diff loading AND implied-commit graph walk.
+  // commit_ids for multi-check diff loading.
   let checkedCommitIds = $derived(
     checkedRevisions.size === 0 ? [] :
     revisions.filter(r => checkedRevisions.has(effectiveId(r.commit)))
@@ -988,16 +988,10 @@
   )
 
   // Commits the multi-check diff takes in besides the checked ones (multiRevset).
-  // Rendered with a hollow indicator so user sees what's in scope.
-  let impliedCommitIds = $derived.by(() => {
-    if (checkedCommitIds.length <= 1) return new Set<string>()
-    const checkedSet = new Set(checkedCommitIds)
-    const connected = computeConnectedCommitIds(checkedSet, revisions)
-    // Implied = in connected but NOT explicitly checked
-    const implied = new Set<string>()
-    for (const cid of connected) if (!checkedSet.has(cid)) implied.add(cid)
-    return implied
-  })
+  // Rendered with a hollow indicator so user sees what's in scope. jj's answer,
+  // not a walk of the log's rows: a row can descend from another through commits
+  // the log hides.
+  let impliedCommitIds = $derived(checkedCommitIds.length > 1 ? nav.pulledIn : new Set<string>())
 
   // Live progress line from streamMutation (git push/fetch). Takes precedence
   // over the generic "Working..." while a stream is feeding it.
@@ -2910,44 +2904,52 @@
   // Every source is sent: the server takes as many as the log can show.
   let squashExpect: Expect = {}
   let squashEntryGen = 0
+  /** The files squash mode offers: the sources' own, a snapshot like squashExpect. */
+  let squashFiles = $state.raw<FileChange[]>([])
 
   async function enterSquashMode() {
     const revs = effectiveRevisions
     if (revs.length === 0) return
-    // Checked revisions with others between them: the diff, and so the file
-    // list the mode offers, fills the gaps (connected()), but squash moves only
-    // the checked ones, so the files of those between were listed "to move"
-    // and stayed where they were.
-    if (impliedCommitIds.size > 0) {
-      const n = impliedCommitIds.size
-      setMessage({ kind: 'warning', text: `The diff also shows ${n} unchecked revision${n === 1 ? '' : 's'} between the checked ones, which squash wouldn't move: check ${n === 1 ? 'it' : 'them'} too, or squash in parts` })
-      return
-    }
-    // impliedCommitIds walks the log's rows, so it misses a revision between
-    // checked ones that the revset hides: jj, which fills the diff's gaps, is
-    // asked instead. A key or check landing meanwhile wins.
+    // The diff of several checked revisions takes in others (multiRevset), but
+    // squash moves only the checked ones, so jj is asked for two things.
+    // What lies between them, in the log or hidden by the revset: refused, as
+    // the checked ones above it are changes to it. What a checked merge brings
+    // in from an unchecked parent isn't between them: that branch stays as it is.
+    // And the checked revisions' own files, for the list the mode offers: the
+    // diff's has the others' too, which were listed "to move" and stayed.
+    // A key or check landing meanwhile wins.
     const ids = checkedCommitIds
+    let ownFiles: FileChange[] | undefined
     if (ids.length > 1) {
+      if (refuseWhileMutating()) return
       const gen = ++squashEntryGen
       const view = activeView
-      const movedOn = () => gen !== squashEntryGen || destroyed || inlineMode || mutating || anyModalOpen
-        || activeView !== view || checkedCommitIds.join() !== ids.join()
-      let hidden: boolean
+      const divergence = divergenceOpen // open now: entering the mode closes it
+      const movedOn = () => gen !== squashEntryGen || destroyed || inlineMode || mutating || otherModalOpen
+        || divergenceOpen !== divergence || activeView !== view || checkedCommitIds.join() !== ids.join()
+      const x = ids.map(idRevset).join('|')
+      const tabApi = bindTab(api)
+      let between: LogEntry[]
       try {
-        hidden = (await bindTab(api).log(`${multiRevset(ids)} ~ (${ids.map(idRevset).join('|')})`, 1)).length > 0
+        [between, ownFiles] = await Promise.all([tabApi.log(`connected(${x}) ~ (${x})`), tabApi.files(x)])
       } catch (e) {
         if (!movedOn()) showError(e)
         return
       }
       if (movedOn()) return
-      if (hidden) {
-        setMessage({ kind: 'warning', text: "The diff also shows revisions between the checked ones that the revset hides, which squash wouldn't move: show and check them too, or squash in parts" })
+      const n = between.length
+      if (n > 0) {
+        const shown = new Set(revisions.map(r => r.commit.commit_id))
+        setMessage({ kind: 'warning', text: between.every(r => shown.has(r.commit.commit_id))
+          ? `The diff also shows ${n} unchecked revision${n === 1 ? '' : 's'} between the checked ones, which squash wouldn't move: check ${n === 1 ? 'it' : 'them'} too, or squash in parts`
+          : "The diff also shows revisions between the checked ones that the revset hides, which squash wouldn't move: show and check them too, or squash in parts" })
         return
       }
     }
     cancelInlineModes()
     if (!filesReady()) return
-    fileSel.init(changedFiles)
+    squashFiles = ownFiles ?? changedFiles
+    fileSel.init(squashFiles)
     squashExpect = {}
     for (const id of revs) {
       const row = revisions.find(r => effectiveId(r.commit) === id)
@@ -4600,6 +4602,8 @@
             bind:splitView={() => config.splitView, (v) => config.splitView = v}
             vis={commentVis}
             fileSelectionMode={squash.active ? 'squash' : (split.active && !split.review) ? 'split' : false}
+            selectionFiles={squash.active ? squashFiles : undefined}
+            pulledInCount={impliedCommitIds.size}
             {hunkReview}
             selectedFiles={fileSel.set}
             ontogglefile={fileSel.toggle}

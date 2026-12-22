@@ -1309,52 +1309,6 @@ export function multiRevset(ids: string[]): string {
   return `roots(${x})-..heads(${x})`
 }
 
-/** The commits of the visible log that multiRevset's set includes:
- *  ancestors of the checked commits that aren't ancestors of the parents of
- *  their roots. Used to visually mark the revisions a diff of the checked ones
- *  takes in. Keys on commit_id (unique) since parent_ids refer to commit IDs. */
-export function computeConnectedCommitIds(
-  checkedCommitIds: Set<string>,
-  revisions: LogEntry[],
-): Set<string> {
-  if (checkedCommitIds.size <= 1) return new Set(checkedCommitIds)
-
-  const byCommitId = new Map<string, LogEntry>()
-  const children = new Map<string, string[]>()
-  for (const r of revisions) {
-    const cid = r.commit.commit_id
-    byCommitId.set(cid, r)
-    for (const pid of r.commit.parent_ids ?? []) {
-      if (!children.has(pid)) children.set(pid, [])
-      children.get(pid)!.push(cid)
-    }
-  }
-  const parents = (id: string) => byCommitId.get(id)?.commit.parent_ids ?? []
-
-  // BFS helper — index-based queue to avoid O(n²) from Array.shift()
-  const bfs = (start: Iterable<string>, next: (id: string) => string[]): Set<string> => {
-    const seen = new Set<string>()
-    const queue = [...start]
-    for (let i = 0; i < queue.length; i++) {
-      const id = queue[i]
-      if (seen.has(id)) continue
-      seen.add(id)
-      for (const n of next(id)) queue.push(n)
-    }
-    return seen
-  }
-
-  // Roots: checked commits that descend from no other checked commit.
-  const below = bfs([...checkedCommitIds].flatMap(id => children.get(id) ?? []), id => children.get(id) ?? [])
-  const roots = [...checkedCommitIds].filter(id => !below.has(id))
-  const base = bfs(roots.flatMap(parents), id => parents(id).filter(p => byCommitId.has(p)))
-  const result = new Set<string>()
-  for (const id of bfs(checkedCommitIds, id => parents(id).filter(p => byCommitId.has(p)))) {
-    if (!base.has(id) && byCommitId.has(id)) result.add(id)
-  }
-  return result
-}
-
 // ── Annotation client ────────────────────────────────────────────────────────
 // Namespaced like api.docComments — annotations and doc-comments are sibling
 // review stores and their clients share one shape: {list, save/upsert, remove,
@@ -1378,12 +1332,25 @@ const annotationsClient = {
     request<void>(`/api/annotations?changeId=${encodeURIComponent(changeId)}`, { method: 'DELETE' }),
 }
 
+/** /api/log's own cap (maxLogLimit, handlers.go). */
+export const MAX_RANGE_IDS = 1000
+
 export const api = {
   log: (revset?: string, limit?: number) => {
     const params = new URLSearchParams()
     if (revset) params.set('revset', revset)
     if (limit) params.set('limit', String(limit))
     return request<LogEntry[]>(`/api/log?${params}`).then(guardEffectiveIdCollisions)
+  },
+
+  /** The commit_ids a multi-check diff takes in: its revset's own, asked of jj,
+   *  since the log on screen may hide some. Newest first, at most MAX_RANGE_IDS.
+   *  Only the ids are cacheable (the revset names commit_ids), so only they are
+   *  returned: a row's bookmarks and flags can change. */
+  rangeCommitIds: async (revset: string) => {
+    const params = new URLSearchParams({ revset, limit: String(MAX_RANGE_IDS) })
+    const entries = await cachedRequest<LogEntry[]>('range:' + revset, `/api/log?${params}`)
+    return entries.map(e => e.commit.commit_id)
   },
 
   bookmarks: (opts?: { revset?: string; local?: boolean }) => {

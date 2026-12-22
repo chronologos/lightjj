@@ -108,6 +108,7 @@ func TestBuilders_PinRevisionIds(t *testing.T) {
 		"BookmarkMove":           {BookmarkMove(chg, "b"), []string{pc}},
 		"BookmarkAdvance":        {BookmarkAdvance(chg, "b"), []string{pc}},
 		"Squash":                 {Squash(FromIDs([]string{chg}), cmt, nil, false, false, ""), []string{pc, pm}},
+		"SquashLeavesOldCopies":  {SquashLeavesOldCopies(revs, cmt, []string{"f"}, false), []string{pm, pc, pm}},
 		"DiffRange":              {DiffRange(cmt, chg, nil), []string{pm, pc}},
 		"Rebase":                 {Rebase(FromIDs([]string{chg}), []string{cmt, chg}, "-r", "-d", RebaseOptions{}), []string{pc, pm, pc}},
 		"Evolog":                 {Evolog(chg), []string{pc}},

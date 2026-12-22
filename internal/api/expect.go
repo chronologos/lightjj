@@ -53,6 +53,9 @@ const (
 	// A path a mutation names matches no file in the trees jj looked at
 	// (runMutation): jj only warns, and exits 0.
 	codePathsUnmatched = "paths_unmatched"
+	// A squash of some files that jj would leave half done, with everything
+	// above on the old copies (checkSquashSplit).
+	codeSquashSplits = "squash_splits_history"
 )
 
 // expectIdRe admits change/commit ids only — never revset syntax.
@@ -162,6 +165,56 @@ func (s *Server) checkHidden(ctx context.Context, w http.ResponseWriter, revs []
 	s.refreshOpId() // a snapshot, checkExpect's or its own, may have advanced it
 	s.writeConflict(w, codeHiddenRevision, fmt.Sprintf(
 		"%s is a hidden commit (rewritten or abandoned), and jj would bring it back", hidden[0].CommitId))
+	return false
+}
+
+// checkSquashSplit refuses the squash of some files that jj gets wrong
+// (jj.SquashLeavesOldCopies says which, and why): 409 squash_splits_history, nothing
+// changed, and the way that works. jj would move the files and exit 0, but
+// leave what is above on the old copies: two changes divergent, and in a
+// straight line the moved files gone from @. Refused rather than done in two
+// commands (keep the emptied revisions, then abandon them): the second can
+// fail, or meet another process's change, and one undo would take back half.
+//
+// It takes two sources and a file selection, and --keep-emptied avoids it, so
+// any other squash costs no look. A single source written as anything but an id
+// may be a revset of several. Snapshots as checkHidden does, unless checkExpect
+// has. A revision that doesn't name one commit goes on to the command, which
+// refuses it with runMutation's code; any other failure is an error, since the
+// squash could be the one to refuse. On failure it has written the response.
+func (s *Server) checkSquashSplit(ctx context.Context, w http.ResponseWriter, req squashRequest, expected []jj.Expectation) bool {
+	oneSource := len(req.Revisions) == 1 && (jj.IsChangeId(req.Revisions[0]) || jj.IsCommitId(req.Revisions[0]))
+	if len(req.Files) == 0 || req.KeepEmptied || oneSource {
+		return true
+	}
+	out, err := s.Runner.Run(ctx, jj.SquashLeavesOldCopies(jj.FromIDs(req.Revisions), req.Destination, req.Files, len(expected) == 0))
+	if err != nil {
+		if jj.NotOneRevision(err.Error()) {
+			return true
+		}
+		s.writeError(w, http.StatusInternalServerError, err.Error())
+		return false
+	}
+	emptied := jj.ParseIdentities(string(out))
+	if len(emptied) == 0 {
+		return true
+	}
+	names := make([]string, len(emptied))
+	for i, id := range emptied {
+		names[i] = shortID(id.ChangeId)
+	}
+	list := strings.Join(names[:min(3, len(names))], ", ")
+	below, abandon := "it", names[0]
+	if len(names) > 1 {
+		below, abandon = "them", "the emptied ones"
+	}
+	if n := len(names) - 3; n > 0 {
+		list += fmt.Sprintf(" and %d more", n)
+	}
+	s.refreshOpId() // a snapshot, checkExpect's or its own, may have advanced it
+	s.writeConflict(w, codeSquashSplits, fmt.Sprintf(
+		"Nothing was squashed: this would empty %s but only part of a revision below %s, and jj can then leave everything above on the old copies. To do it, keep emptied revisions (e, or keep_emptied in the API), squash again, then abandon %s",
+		list, below, abandon))
 	return false
 }
 

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { api, isCached, getCached, onStale, onStaleWC, onPollFail, onTabsChanged, wireAutoRefresh, multiRevset, computeConnectedCommitIds, prefetchRevision, setActiveTab, listTabs, MAX_CACHE_SIZE, _testInternals, effectiveId, idRevset, pinRevision, imageBaseRevision, prLabel, guardEffectiveIdCollisions, commitIdOperandsExpect, idOperandsExpect, commitsExpect, targetExpect, type LogEntry, type DiffTarget } from './api'
+import { api, isCached, getCached, onStale, onStaleWC, onPollFail, onTabsChanged, wireAutoRefresh, multiRevset, prefetchRevision, setActiveTab, listTabs, MAX_CACHE_SIZE, _testInternals, effectiveId, idRevset, pinRevision, imageBaseRevision, prLabel, guardEffectiveIdCollisions, commitIdOperandsExpect, idOperandsExpect, commitsExpect, targetExpect, type LogEntry, type DiffTarget } from './api'
 
 // Mock fetch globally
 const mockFetch = vi.fn()
@@ -783,75 +783,6 @@ describe('multiRevset', () => {
   })
   it('returns empty for empty input', () => {
     expect(multiRevset([])).toBe('')
-  })
-})
-
-describe('computeConnectedCommitIds', () => {
-  const entry = (cid: string, parents: string[]): LogEntry => ({
-    commit: {
-      commit_id: cid, parent_ids: parents, change_id: cid,
-      change_prefix: 1, commit_prefix: 1,
-      is_working_copy: false, hidden: false, immutable: false,
-      conflicted: false, divergent: false, empty: false, mine: true,
-    },
-    description: '', graph_lines: [],
-  })
-
-  it('returns a fresh set for <=1 checked', () => {
-    const checked = new Set(['a1'])
-    const result = computeConnectedCommitIds(checked, [entry('a1', [])])
-    expect(result).toEqual(checked)
-    expect(result).not.toBe(checked) // no aliasing
-  })
-
-  it('returns empty set for 0 checked', () => {
-    expect(computeConnectedCommitIds(new Set(), [])).toEqual(new Set())
-  })
-
-  it('fills linear gap', () => {
-    const revs = [entry('a', ['b']), entry('b', ['c']), entry('c', [])]
-    const result = computeConnectedCommitIds(new Set(['a', 'c']), revs)
-    expect(result).toEqual(new Set(['a', 'b', 'c']))
-  })
-
-  it('does not pull in common ancestor of sibling heads', () => {
-    // a → c, b → c (two heads sharing ancestor c)
-    // c is NOT in descendants({a,b}) since a,b are heads — matches jj's connected()
-    const revs = [entry('a', ['c']), entry('b', ['c']), entry('c', [])]
-    const result = computeConnectedCommitIds(new Set(['a', 'b']), revs)
-    expect(result).toEqual(new Set(['a', 'b']))
-  })
-
-  it('fills gap on one branch when checking across a merge', () => {
-    // m has parents a,b; a→c, b→c. Check m and c: gap is a+b.
-    const revs = [entry('m', ['a', 'b']), entry('a', ['c']), entry('b', ['c']), entry('c', [])]
-    const result = computeConnectedCommitIds(new Set(['m', 'c']), revs)
-    expect(result).toEqual(new Set(['m', 'a', 'b', 'c']))
-  })
-
-  it('takes in the other parent of a merge checked with one of its parents', () => {
-    // m merges a and b, both on c. jj diffs {m, a} from c, so b's change is in
-    // the diff (and jj refuses the set without b).
-    const revs = [entry('m', ['a', 'b']), entry('a', ['c']), entry('b', ['c']), entry('c', [])]
-    expect(computeConnectedCommitIds(new Set(['m', 'a']), revs)).toEqual(new Set(['m', 'a', 'b']))
-  })
-
-  it('takes in the whole branch a merge brings in, down to where it forks', () => {
-    // m merges a and b2; b2 → b1 → c, a → c.
-    const revs = [entry('m', ['a', 'b2']), entry('a', ['c']), entry('b2', ['b1']), entry('b1', ['c']), entry('c', [])]
-    expect(computeConnectedCommitIds(new Set(['m', 'a']), revs)).toEqual(new Set(['m', 'a', 'b2', 'b1']))
-  })
-
-  it('adds nothing for a merge whose other parent is below the roots', () => {
-    // m merges a and c, and a is on c: c is the base the diff starts from.
-    const revs = [entry('m', ['a', 'c']), entry('a', ['c']), entry('c', [])]
-    expect(computeConnectedCommitIds(new Set(['m', 'a']), revs)).toEqual(new Set(['m', 'a']))
-  })
-
-  it('ignores parents outside the visible log', () => {
-    const revs = [entry('a', ['b']), entry('b', ['invisible'])]
-    const result = computeConnectedCommitIds(new Set(['a', 'b']), revs)
-    expect(result).toEqual(new Set(['a', 'b'])) // 'invisible' not added
   })
 })
 

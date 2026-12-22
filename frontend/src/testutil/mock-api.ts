@@ -137,7 +137,10 @@ export function setLogHandler(h: LogHandler | null): void { _logHandler = h }
 
 /** Make one mutation reject. Cleared by resetMockApi. */
 const _mutationErrors = new Map<string, Error>()
-export function setMutationError(method: string, e: Error): void { _mutationErrors.set(method, e) }
+export function setMutationError(method: string, e: Error | null): void {
+  if (e) _mutationErrors.set(method, e)
+  else _mutationErrors.delete(method) // the next call succeeds
+}
 
 /** Answer one api method with your own function — for reads the fixtures don't
  *  model (conflicts, fileShow) or a mutation with a side effect on later reads.
@@ -204,6 +207,8 @@ export const mockApi = new Proxy({} as Record<string, (...args: unknown[]) => Pr
       const a0 = args[0] as string | undefined
       switch (method) {
         case 'log': return _logHandler ? _logHandler(a0) : Promise.resolve(_fixtures.revisions)
+        // What a multi-check diff takes in: nothing else, unless a test says so.
+        case 'rangeCommitIds': return Promise.resolve([])
         case 'info': return Promise.resolve(_fixtures.info)
         case 'workspaces': return Promise.resolve(_fixtures.workspaces)
         case 'aliases': return Promise.resolve(_fixtures.aliases)

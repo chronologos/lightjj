@@ -47,9 +47,10 @@ const press = (key: string) => fireEvent.keyDown(document.body, { key })
 const qs = (sel: string) => document.querySelector(sel)
 const selectedEntry = () => qs('.graph-row.node-row.selected')?.getAttribute('data-entry')
 // Squash's question to jj on entering with several checks (commit ids, in log
-// order): what the diff of them takes in besides them. Matched whole, so a mock
-// answers no other question; multiRevset's own text is pinned in api.test.ts.
-const gapQuery = (...ids: string[]) => `${multiRevset(ids)} ~ (${ids.map(idRevset).join('|')})`
+// order): what lies between them. Matched whole, so a mock answers no other
+// question. ownFiles: the revset it reads their own files by.
+const ownFiles = (...ids: string[]) => ids.map(idRevset).join('|')
+const gapQuery = (...ids: string[]) => `connected(${ownFiles(...ids)}) ~ (${ownFiles(...ids)})`
 
 async function mountApp() {
   const r = render(App)
@@ -1439,7 +1440,7 @@ describe('App write targets', () => {
     expect(writes()).toEqual([])
   })
 
-  // Checks with a revision between them: the diff fills the gap (connected()),
+  // Checks with a revision between them: the diff fills the gap (multiRevset),
   // so the file list offered the middle revision's files "to move", but squash
   // sends only the checked revisions, and those files stayed.
   it('squash refuses checked revisions with an unchecked one between them', async () => {
@@ -1449,7 +1450,8 @@ describe('App write targets', () => {
     const top = mkRevision({ change_id: 'ctop', commit_id: 'ktop', description: 'top', parent_ids: ['kmid'] })
     const wc = mkRevision({ change_id: 'cwc', commit_id: 'kwc', is_working_copy: true, parent_ids: ['ktop'] })
     setFixtures({ revisions: [wc, top, mid, low, trunk] })
-    setLogHandler(async revset => revset === gapQuery('ktop', 'kmid', 'klow') ? [] : [wc, top, mid, low, trunk])
+    setLogHandler(async revset => revset === gapQuery('ktop', 'klow') ? [mid]
+      : revset === gapQuery('ktop', 'kmid', 'klow') ? [] : [wc, top, mid, low, trunk])
     render(App)
     await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 5)
     await fireEvent.click(row(1))
@@ -1475,7 +1477,7 @@ describe('App write targets', () => {
   })
 
   // The same with the revision between hidden by the revset: no row shows it,
-  // but the diff (connected()) still fills it in, so its files were listed "to
+  // but the diff still fills it in, so its files were listed "to
   // move" and stayed. jj is asked what lies between.
   it('squash refuses checked revisions with one between them that the revset hides', async () => {
     const trunk = defaultFixtures().revisions[2]
@@ -1505,8 +1507,86 @@ describe('App write targets', () => {
     await waitFor(() => qs('.message-bar.kind-warning') !== null)
     expect(qs('.message-text')?.textContent).toContain('between the checked ones that the revset hides')
     expect(qs('.statusbar.squash-active')).toBeNull()
-    expect(gapQueries).toEqual([`${multiRevset(['klow', 'ktop'])} ~ (change_id(ktop)|change_id(klow))`])
+    expect(gapQueries).toEqual(['connected(change_id(ktop)|change_id(klow)) ~ (change_id(ktop)|change_id(klow))'])
     expect(writes()).toEqual([])
+  })
+
+  // A merge checked with one of its parents. jj squashes both and leaves the
+  // other parent alone, though the diff takes it in: the list offers the files
+  // of the two checked, not the diff's.
+  it('squash moves a merge and one of its parents, and offers only their files', async () => {
+    const trunk = defaultFixtures().revisions[2]
+    const a = mkRevision({ change_id: 'ca', commit_id: 'ka', description: 'side a', parent_ids: ['ktrunk'] })
+    const b = mkRevision({ change_id: 'cb', commit_id: 'kb', description: 'side b', parent_ids: ['ktrunk'] })
+    const merge = mkRevision({ change_id: 'cm', commit_id: 'km', description: 'merge', parent_ids: ['ka', 'kb'] })
+    const wc = mkRevision({ change_id: 'cwc', commit_id: 'kwc', is_working_copy: true, parent_ids: ['km'] })
+    const log = [wc, merge, b, a, trunk]
+    const range = multiRevset(['ka', 'km'])
+    const [fa, fb, fm] = ['a.ts', 'b.ts', 'm.ts'].map(path => mkFileChange({ path }))
+    setFixtures({ revisions: log, files: { [range]: [fm, fb, fa], [ownFiles('km', 'ka')]: [fm, fa] } })
+    setLogHandler(async revset => revset === gapQuery('km', 'ka') ? [] : log)
+    setApiHandler('rangeCommitIds', async revset => revset === range ? ['km', 'kb', 'ka'] : [])
+    render(App)
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 5)
+    for (const i of [1, 3]) {
+      await fireEvent.click(row(i))
+      await waitFor(() => selectedEntry() === String(i))
+      await press(' ')
+    }
+    // What the diff takes in is marked and counted.
+    await waitFor(() => qs('.graph-row.node-row.implied')?.getAttribute('data-entry') === '2')
+    expect(qs('.diff-panel .panel-title')?.textContent?.replace(/\s+/g, ' ')).toContain('2 checked revisions and 1 other')
+    await sleep(120)
+    await press('S')
+    await waitFor(() => qs('.statusbar.squash-active') !== null)
+    const rows = [...document.querySelectorAll('.file-select-row')]
+    expect(rows.map(r => ['a.ts', 'b.ts', 'm.ts'].find(p => r.textContent?.includes(p)))).toEqual(['m.ts', 'a.ts'])
+    await press('Enter')
+    await waitFor(() => writes().length === 1)
+    expect(writes()[0].args.slice(0, 2)).toEqual([['cm', 'ca'], 'ctrunk'])
+    expect(writes()[0].args[2]).toMatchObject({ files: undefined, expect: { cm: 'km', ca: 'ka' } })
+  })
+
+  // The marks are jj's answer, not a walk of the log's rows: here 'far' is below
+  // the checked ones, but only through a commit the log hides, so a walk took it
+  // for a part of the diff that the merge brings in.
+  it("marks what jj says the checked revisions' diff takes in", async () => {
+    const far = mkRevision({ change_id: 'cfar', commit_id: 'kfar', description: 'far', immutable: true })
+    const a = mkRevision({ change_id: 'ca', commit_id: 'ka', description: 'side a', parent_ids: ['khidden'] })
+    const merge = mkRevision({ change_id: 'cm', commit_id: 'km', description: 'merge', is_working_copy: true, parent_ids: ['ka', 'kfar'] })
+    setFixtures({ revisions: [merge, a, far] })
+    setApiHandler('rangeCommitIds', async () => ['km', 'ka'])
+    render(App)
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 3)
+    for (const i of [0, 1]) {
+      await fireEvent.click(row(i))
+      await waitFor(() => selectedEntry() === String(i))
+      await press(' ')
+    }
+    await waitFor(() => calls.some(c => c.method === 'rangeCommitIds'))
+    await sleep(50)
+    expect(qs('.graph-row.implied')).toBeNull()
+  })
+
+  it('squash with several checks says why it does not open while an operation runs', async () => {
+    const f = defaultFixtures()
+    setLogHandler(async revset => revset === gapQuery('kwc', 'kmid') ? [] : f.revisions)
+    await mountApp()
+    for (const i of [0, 1]) {
+      await fireEvent.click(row(i))
+      await waitFor(() => selectedEntry() === String(i))
+      await press(' ')
+    }
+    await sleep(120)
+    const undo = Promise.withResolvers<object>()
+    setApiHandler('undo', () => undo.promise)
+    await press('u')
+    await waitFor(() => calls.some(c => c.method === 'undo'))
+    await press('S')
+    await waitFor(() => qs('.message-bar.kind-warning') !== null)
+    expect(qs('.message-text')?.textContent).toContain('Operation in progress')
+    expect(qs('.statusbar.squash-active')).toBeNull()
+    undo.resolve({ output: '' })
   })
 
   it("squash's check of what lies between is dropped once the checks change", async () => {
@@ -1626,6 +1706,34 @@ describe('App write targets', () => {
     await waitFor(() => qs('.message-text')?.textContent?.includes('a hidden commit (rewritten or abandoned)') === true)
     expect(qs('.message-text')?.textContent).not.toContain('changed underneath')
     expect(qs('.statusbar.squash-active')?.textContent).toContain('1/2')
+  })
+
+  // Some files of a revision and its child, where jj would leave what is above
+  // on the old copies (checkSquashSplit, expect.go): the refusal says to press e
+  // and squash again, so the mode, its files and that key have to be there.
+  it('a squash refused as squash_splits_history goes through with e and Enter', async () => {
+    const f = defaultFixtures()
+    setFixtures({ files: { ...f.files, kmid: [mkFileChange({ path: 'a.ts' }), mkFileChange({ path: 'b.ts' })] } })
+    setMutationError('squash', new ApiError('Nothing was squashed: this would empty llllllll but only part of a revision below it', 409, 'squash_splits_history'))
+    await mountApp()
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await sleep(120)
+    await press('S')
+    await waitFor(() => qs('.statusbar.squash-active') !== null)
+    await fireEvent.click(document.querySelectorAll('.file-select-row')[0])
+    await waitFor(() => qs('.statusbar')?.textContent?.includes('1/2') === true)
+    await press('Enter')
+    await waitFor(() => qs('.message-text')?.textContent?.includes('Nothing was squashed') === true)
+    expect(qs('.statusbar.squash-active')?.textContent).toContain('1/2')
+    setMutationError('squash', null)
+    await press('e')
+    await press('Enter')
+    await waitFor(() => calls.filter(c => c.method === 'squash').length === 2)
+    const [refused, again] = calls.filter(c => c.method === 'squash').map(c => c.args)
+    expect(refused[2]).toMatchObject({ files: ['b.ts'], keepEmptied: undefined })
+    expect(again).toEqual([refused[0], refused[1], { ...(refused[2] as object), keepEmptied: true }])
+    await waitFor(() => qs('.statusbar.squash-active') === null)
   })
 
   // jj split --message sets the first commit's description: the one that keeps

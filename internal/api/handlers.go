@@ -994,7 +994,11 @@ func (s *Server) handleSquash(w http.ResponseWriter, r *http.Request) {
 	// nothing back (it ends empty, abandoned): part of one leaves the rest,
 	// rewritten, as a copy of its change. Squashing an abandoned commit's
 	// changes into a revision is the evolog's restore, or jj's own squash.
-	s.runMutationOn(w, r, jj.Squash(jj.FromIDs(req.Revisions), req.Destination, req.Files, req.KeepEmptied, req.IgnoreImmutable, message), append(slices.Clone(req.Revisions), req.Destination))
+	hidden := s.hiddenOperands(append(slices.Clone(req.Revisions), req.Destination))
+	s.runMutationReporting(w, r, jj.Squash(jj.FromIDs(req.Revisions), req.Destination, req.Files, req.KeepEmptied, req.IgnoreImmutable, message), "",
+		func(ctx context.Context, w http.ResponseWriter, expected []jj.Expectation) bool {
+			return hidden(ctx, w, expected) && s.checkSquashSplit(ctx, w, req, expected)
+		}, nil)
 }
 
 // composeSquashMessage reads the descriptions a squash will combine and joins
