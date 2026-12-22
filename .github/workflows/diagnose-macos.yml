@@ -7,14 +7,15 @@ permissions:
   statuses: write
 jobs:
   full:
-    name: full ${{ matrix.sha }} ${{ matrix.os }}
+    name: full ${{ matrix.sha }} ${{ matrix.copy }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        sha: [37c456a1962dd5a237566d5e380f6ed017759181, 5cce594724ec5b71510714b4c792865fd621af73]
-        os: [macos-latest, macos-15]
+        sha: [37c456a1962dd5a237566d5e380f6ed017759181]
+        os: [macos-latest]
+        copy: [a, b, c]
     env:
       SHELL_TESTS: '^TestSSHRunner_(LoginShells|RemoteSh|LegacyLocales|WriteFile_.*)$'
     steps:
@@ -39,18 +40,20 @@ jobs:
         working-directory: src
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash ../.github/diag/full.sh "$(echo ${{ matrix.sha }} | cut -c1-7)-${{ matrix.os }}-1"
+        run: bash ../.github/diag/full.sh "$(echo ${{ matrix.sha }} | cut -c1-7)-${{ matrix.copy }}-1"
       - name: Integration tests as CI runs them, 2
         continue-on-error: true
         timeout-minutes: 6
         working-directory: src
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash ../.github/diag/full.sh "$(echo ${{ matrix.sha }} | cut -c1-7)-${{ matrix.os }}-2"
+        run: bash ../.github/diag/full.sh "$(echo ${{ matrix.sha }} | cut -c1-7)-${{ matrix.copy }}-2"
       - name: Integration tests as CI runs them, 3
         continue-on-error: true
         timeout-minutes: 6
         working-directory: src
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash ../.github/diag/full.sh "$(echo ${{ matrix.sha }} | cut -c1-7)-${{ matrix.os }}-3"
+        run: bash ../.github/diag/full.sh "$(echo ${{ matrix.sha }} | cut -c1-7)-${{ matrix.copy }}-3"
+      - name: What is still running
+        run: ps -A -o user=,ppid=,stat=,args= | grep "^runner" | grep -v " /System/\| /usr/libexec/" | cut -c1-160 | sort | uniq -c | sort -rn | head -60
