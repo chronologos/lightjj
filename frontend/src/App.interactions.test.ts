@@ -1182,6 +1182,34 @@ describe('App write targets', () => {
     expect(writes()[2]).toMatchObject({ method: 'describe', args: [id, 'TYPED', 'kwc', 'divergent' in extra ? { kwc: 'kwc' } : {}] })
   })
 
+  // The commit has probably run, so @ is a new change by then: pressing again
+  // must not commit that one with the same message.
+  it('a commit whose answer is cut short keeps the text, and pressing again stays bound to its change', async () => {
+    await mountApp()
+    await press('c')
+    await waitFor(() => editor() !== null)
+    await type('TYPED')
+    setApiHandler('commit', async () => undefined)
+    await save()
+    await waitFor(() => qs('.message-text')?.textContent === 'The answer was cut short — the operation may have completed (check the log)')
+    expect(editor()!.value).toBe('TYPED')
+    // The list is still behind: the server refuses it.
+    setMutationError('commit', new ApiError('the working copy is no longer at cwc', 409, 'wc_moved'))
+    await save()
+    await waitFor(() => qs('.message-text')?.textContent?.includes('Not committed — the working copy is no longer at cwc') === true)
+    expect(writes().map(w => w.args)).toEqual(Array(2).fill(['TYPED', 'kwc', { expectChangeId: 'cwc' }]))
+    // The list shows the new @: nothing is sent.
+    const [wc, ...rest] = defaultFixtures().revisions
+    setFixtures({ revisions: [mkRevision({ change_id: 'cnew', commit_id: 'knew', is_working_copy: true }),
+      { ...wc, commit: { ...wc.commit, commit_id: 'kwc2', is_working_copy: false } }, ...rest] })
+    triggerStale('op-committed')
+    await waitFor(() => qs('.graph-row.wc.node-row')?.textContent?.includes('cnew') === true)
+    await save()
+    await sleep(30)
+    expect(writes()).toHaveLength(2)
+    expect(editor()!.value).toBe('TYPED')
+  })
+
   // The commit closed the editor whatever had been typed since.
   it('text typed while a commit runs stays, as a new description of the committed change', async () => {
     await mountApp()
