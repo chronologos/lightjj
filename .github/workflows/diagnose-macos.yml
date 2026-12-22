@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
   statuses: write
-concurrency: { group: mac-tests-first-step, cancel-in-progress: true }
+concurrency: { group: mac-tests-notes, cancel-in-progress: true }
 jobs:
   part:
     name: part ${{ matrix.part }}
@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [four, six, seven]
+        part: [eight, nine, ten]
     env:
       GH_TOKEN: ${{ github.token }}
       SHELL_TESTS: '^TestSSHRunner_(LoginShells|RemoteSh|LegacyLocales|WriteFile_.*)$'
@@ -35,6 +35,11 @@ jobs:
           echo "8a1d713103bb968c771617c9b2c48b0b5982193090ee74dec935bff710af2082  $f" | shasum -a 256 -c -
           sudo tar xzf "$f" -C /usr/local/bin ./jj
           jj --version
+      - name: Notes
+        working-directory: src
+        run: |
+          python3 ../.github/diag/trace.py
+          echo "TRACE=$RUNNER_TEMP/trace.txt" >> "$GITHUB_ENV"
       - name: Build the tests first
         working-directory: src
         run: for p in api jj runner parser; do go test -tags integration -c -o /dev/null ./internal/$p; done
@@ -55,14 +60,14 @@ jobs:
         run: |
           bash ../.github/diag/full.sh ${{ matrix.part }}-1 -count=1 -timeout 5m -skip "$SHELL_TESTS" ./internal/...
       - name: Next, 2
-        if: matrix.part == 'five'
+        if: matrix.part != 'two'
         continue-on-error: true
         timeout-minutes: 6
         working-directory: src
         run: |
           bash ../.github/diag/full.sh ${{ matrix.part }}-2 -count=1 -timeout 5m -skip "$SHELL_TESTS" ./internal/...
       - name: Next, 3
-        if: matrix.part == 'five'
+        if: matrix.part != 'two'
         continue-on-error: true
         timeout-minutes: 6
         working-directory: src

@@ -5,6 +5,7 @@ n=$1
 shift
 out="$RUNNER_TEMP/full-$n.json"
 : > "$out"
+[ -z "$TRACE" ] || : > "$TRACE"
 # Nothing in the watcher waits for a list of processes: a and b are when one,
 # without and with their arguments, was last read to its end.
 post() {
@@ -58,4 +59,9 @@ for l in open(sys.argv[1]):
         print('PACKAGE', d['Action'], d['Elapsed'], d['Package'])
 print(dict(c))
 E
+if [ $code != 0 ] && [ -n "$TRACE" ]; then
+  echo "NOTES"; cat "$TRACE"
+  echo "PLACES"; grep -oE '(alias_integration_test|integration_test)\.go:[0-9]+' "$out" | sort | uniq -c
+  grep -oE '"?code\\*"?:\\*"[a-z_]+' "$out" | sort | uniq -c
+fi
 exit $code
