@@ -10,7 +10,7 @@ import type { DivergenceGroup } from './divergence'
  *  with empty parents/bookmarks. Tests override only the fields they assert on. */
 export function entry(over: Partial<DivergenceEntry>): DivergenceEntry {
   return {
-    change_id: '', commit_id: '', divergent: true,
+    change_id: '', commit_id: '', divergent: true, change_offset: null,
     parent_commit_ids: [], parent_change_ids: [], parent_descriptions: [],
     wc_reachable: false, any_working_copy: false, bookmarks: [], description: '', empty: false,
     is_working_copy: false,
@@ -23,7 +23,7 @@ export function entry(over: Partial<DivergenceEntry>): DivergenceEntry {
 export function group(over: Partial<DivergenceGroup>): DivergenceGroup {
   const g = {
     rootChangeId: 'X', changeIds: ['X'],
-    versions: [[entry({ commit_id: 'v0' }), entry({ commit_id: 'v1' })]],
+    versions: [[entry({ commit_id: 'v0', change_offset: 0 }), entry({ commit_id: 'v1', change_offset: 1 })]],
     kind: 'same-parent' as const, alignable: true, liveVersion: null,
     descendants: [], conflictedBookmarks: [],
     ...over,

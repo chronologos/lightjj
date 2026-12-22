@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { createFileActions, type FileActionsDeps, type JJMutationLock } from './file-actions.svelte'
 import { ApiError } from './api-error'
+import type { Message } from './MessageBar.svelte'
 import { api, type DiffTarget } from './api'
 
 // Mock api before importing — the factory captures api.* at module eval time.
@@ -903,5 +904,230 @@ describe('a divergent target is bound to its commit_id', () => {
     const fa = createFileActions(deps)
     await fa.discardFile('a.go')
     expect(fa.editError).toBe('Discard failed: changed since you opened it')
+  })
+})
+
+// The panel destroyed while an action was out (a tab switch remounts App, and
+// DiffPanel with it): its banner went with it, and its target is a dead prop.
+describe('an action that lands after the panel is gone', () => {
+  let gone = false
+  const left: Message[] = []
+  const goneDeps: FileActionsDeps = { ...deps, isGone: () => gone, leftBehind: m => left.push(m) }
+  beforeEach(() => { gone = false; left.length = 0 })
+
+  it('a failed save reports through leftBehind, naming the file', async () => {
+    const d = deferred<{ output: string }>()
+    mockApi.fileWrite.mockReturnValueOnce(d.p)
+    const fa = createFileActions(goneDeps)
+    const saving = fa.saveFile('a.ts', 'text')
+    gone = true
+    d.reject(new ApiError('wc moved', 409, 'wc_moved'))
+    await saving
+    // No "your text is still here": the editor went with the panel.
+    expect(left).toEqual([{ kind: 'error', text: 'Save a.ts failed: wc moved' }])
+    expect(fa.editError).toBe('')
+  })
+
+  it('a save that lands runs no step for the dead target', async () => {
+    const d = deferred<{ output: string }>()
+    mockApi.fileWrite.mockReturnValueOnce(d.p)
+    onFileSaved = vi.fn()
+    const read = vi.fn(() => liveTarget)
+    const fa = createFileActions({ ...goneDeps, getDiffTarget: read })
+    const saving = fa.saveFile('a.ts', 'text')
+    gone = true
+    const reads = read.mock.calls.length
+    d.resolve({ output: '' })
+    await saving
+    expect(read).toHaveBeenCalledTimes(reads)
+    expect(onFileSaved).not.toHaveBeenCalled()
+    // The user agreed to drop the editor's text when they left: say it landed.
+    expect(left).toEqual([{ kind: 'success', text: 'Saved a.ts' }])
+  })
+
+  // Edit on a revision other than @ moves @ there first, for the editor it opens.
+  it('says @ moved when the editor it was moved for is gone', async () => {
+    const d = deferred<{ output: string }>()
+    mockApi.edit.mockReturnValueOnce(d.p)
+    const fa = createFileActions(goneDeps)
+    const editing = fa.startEdit('a.ts')
+    await flush()
+    gone = true
+    d.resolve({ output: '' })
+    await editing
+    expect(left).toEqual([{ kind: 'warning', text: 'Working copy moved to ch-A to edit a.ts, but its editor closed before it opened.' }])
+    expect(fa.editingFiles.size).toBe(0)
+  })
+
+  it('a failed discard reports through leftBehind', async () => {
+    const d = deferred<{ output: string }>()
+    mockApi.restore.mockReturnValueOnce(d.p)
+    const fa = createFileActions(goneDeps)
+    const discarding = fa.discardFile('a.ts')
+    gone = true
+    d.reject(new Error('boom'))
+    await discarding
+    expect(left).toEqual([{ kind: 'error', text: 'Discard a.ts failed: boom' }])
+  })
+
+  it('a discard that lands says so', async () => {
+    const d = deferred<{ output: string }>()
+    mockApi.restore.mockReturnValueOnce(d.p)
+    const fa = createFileActions(goneDeps)
+    const discarding = fa.discardFile('a.ts')
+    gone = true
+    d.resolve({ output: '' })
+    await discarding
+    expect(left).toEqual([{ kind: 'success', text: 'Discarded the changes to a.ts' }])
+  })
+})
+
+// Ours/Theirs and the 3-pane Save are writes the user asked for: leaving the
+// panel (another tab, or Branches in the same tab) must not drop them. Each
+// goes on bound to the revision it was started on (the live target is dead, or
+// after a view change another revision: ch-B here, which must never be read or
+// written) and reports what happened. Only opening an editor stops.
+describe('a resolution whose panel goes while it runs', () => {
+  let gone = false
+  const left: Message[] = []
+  let reads = 0
+  const goneDeps: FileActionsDeps = {
+    ...deps,
+    // A dead panel's target must not be read: count reads made once gone.
+    getDiffTarget: () => { if (gone) reads++; return liveTarget },
+    isGone: () => gone,
+    leftBehind: m => left.push(m),
+  }
+  const leave = () => { gone = true; liveTarget = target('co-B', 'ch-B') }
+  beforeEach(() => {
+    gone = false; left.length = 0; reads = 0
+    mockApi.fileShow.mockResolvedValue({ content: conflictContent })
+    onFileSaved = vi.fn()
+  })
+  const held = () => {
+    const d = deferred<{ content: string }>()
+    mockApi.fileShow.mockReturnValueOnce(d.p)
+    return d
+  }
+
+  // The check after the read in fetchFileForEdit.
+  it('Ours/Theirs, the panel gone during the read: resolves the revision clicked, says so', async () => {
+    const d = held()
+    const fa = createFileActions(goneDeps)
+    const resolving = fa.quickResolve('a.go', 'theirs')
+    leave()
+    d.resolve({ content: conflictContent })
+    await resolving
+    expect(mockApi.mergeResolve).toHaveBeenCalledWith('ch-A', 'a.go', 'THEIRS', { baseCommitId: 'co-A' }, {})
+    expect(left).toEqual([{ kind: 'success', text: 'Resolved a.go' }])
+    expect(onFileSaved).not.toHaveBeenCalled() // its reload is for a panel no one sees
+    expect(reads).toBe(0)
+  })
+
+  it('Ours/Theirs at @, the panel gone during the read: writes the working copy', async () => {
+    liveTarget = target('co-A', 'ch-A', { isWorkingCopy: true })
+    const d = held()
+    const fa = createFileActions(goneDeps)
+    const resolving = fa.quickResolve('a.go', 'ours')
+    leave()
+    d.resolve({ content: conflictContent })
+    await resolving
+    expect(mockApi.fileWrite).toHaveBeenCalledWith('a.go', 'OURS', { expectChangeId: 'ch-A', baseCommitId: 'co-A' })
+    expect(left).toEqual([{ kind: 'success', text: 'Resolved a.go' }])
+  })
+
+  // isStale in writeResolution: the SSH fallback's jj edit.
+  it('Ours/Theirs over SSH, the panel gone before the fallback: moves @ as asked, and says so', async () => {
+    const d = deferred<never>()
+    mockApi.mergeResolve.mockReturnValueOnce(d.p)
+    const fa = createFileActions(goneDeps)
+    const resolving = fa.quickResolve('a.go', 'ours')
+    await flush()
+    leave()
+    d.reject(new Error('merge-resolve requires local mode'))
+    await resolving
+    expect(mockApi.edit).toHaveBeenCalledWith('ch-A', false, {})
+    expect(mockApi.fileWrite).toHaveBeenCalledWith('a.go', 'OURS', { expectChangeId: 'ch-A', baseCommitId: 'co-A' })
+    expect(left).toEqual([{ kind: 'warning', text: 'Resolved a.go; working copy moved to ch-A (remote mode).' }])
+    expect(reads).toBe(0)
+  })
+
+  it('3-pane Save over SSH, the panel gone before the fallback: saves the typed result', async () => {
+    const fa = createFileActions(goneDeps)
+    await fa.startMerge('a.go')
+    const d = deferred<never>()
+    mockApi.mergeResolve.mockReturnValueOnce(d.p)
+    const saving = fa.saveMerge('typed by hand')
+    await flush()
+    leave()
+    d.reject(new Error('merge-resolve requires local mode'))
+    expect(await saving).toBe(false) // nothing on screen to close
+    expect(mockApi.edit).toHaveBeenCalledWith('ch-A', false, {})
+    expect(mockApi.fileWrite).toHaveBeenCalledWith('a.go', 'typed by hand', { expectChangeId: 'ch-A', baseCommitId: 'co-A' })
+    expect(left).toEqual([{ kind: 'warning', text: 'Resolved a.go; working copy moved to ch-A (remote mode).' }])
+  })
+
+  it('a failure is reported, naming the file', async () => {
+    const d = held()
+    mockApi.mergeResolve.mockRejectedValueOnce(new Error('jj said no'))
+    const fa = createFileActions(goneDeps)
+    const resolving = fa.quickResolve('a.go', 'ours')
+    leave()
+    d.resolve({ content: conflictContent })
+    await resolving
+    expect(left).toEqual([{ kind: 'error', text: 'Resolve a.go failed: jj said no' }])
+  })
+
+  it('blocked by another operation after the read: says it was not resolved', async () => {
+    const d = held()
+    lock = async () => undefined
+    const fa = createFileActions(goneDeps)
+    const resolving = fa.quickResolve('a.go', 'ours')
+    leave()
+    d.resolve({ content: conflictContent })
+    await resolving
+    expect(mockApi.mergeResolve).not.toHaveBeenCalled()
+    expect(left).toEqual([{ kind: 'warning', text: 'a.go was not resolved: another operation was running. Resolve it again.' }])
+  })
+
+  it('a conflict only the editor can resolve: no @ move, says it was not resolved', async () => {
+    const d = held()
+    const fa = createFileActions(goneDeps)
+    const resolving = fa.quickResolve('a.go', 'ours')
+    leave()
+    d.resolve({ content: '<<<<<<< ours\nA\n=======\nB\n>>>>>>> theirs\n' })
+    await resolving
+    expect(mockApi.edit).not.toHaveBeenCalled()
+    expect(mockApi.fileWrite).not.toHaveBeenCalled()
+    expect(left).toEqual([{ kind: 'warning', text: 'a.go was not resolved: it needs the editor. Open it again to resolve it.' }])
+    expect(reads).toBe(0)
+  })
+
+  it('an editor stops: Edit moves no @, Merge opens nothing', async () => {
+    const fa = createFileActions(goneDeps)
+    for (const open of [() => fa.startEdit('a.go'), () => fa.startMerge('a.go')]) {
+      const d = held()
+      const opening = open()
+      leave()
+      d.resolve({ content: conflictContent })
+      await opening
+      gone = false
+    }
+    expect(mockApi.edit).not.toHaveBeenCalled()
+    expect(fa.editingFiles.size).toBe(0)
+    expect(fa.mergingPath).toBeNull()
+    expect(left).toEqual([])
+  })
+
+  // Unchanged: j/k to another revision while the panel stays up drops it, as before.
+  it('the panel still up on another revision: dropped, as before', async () => {
+    const d = held()
+    const fa = createFileActions(goneDeps)
+    const resolving = fa.quickResolve('a.go', 'ours')
+    liveTarget = target('co-B', 'ch-B')
+    d.resolve({ content: conflictContent })
+    await resolving
+    expect(mockApi.mergeResolve).not.toHaveBeenCalled()
+    expect(left).toEqual([])
   })
 })

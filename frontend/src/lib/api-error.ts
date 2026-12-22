@@ -11,4 +11,23 @@ export class ApiError extends Error {
   }
 }
 
+/** Longest text a StreamError shows; the rest is in its output. */
+const STREAM_ERROR_MAX = 300
+
+/** A streamed command (git push or fetch, an alias) that started and failed.
+ *  The message names it and says what went wrong: jj's error, from the last
+ *  `Error:` line on, or else the last line printed, since a command says why it
+ *  stopped at the end. `output` is all it printed (at most its last 1 MiB). */
+export class StreamError extends ApiError {
+  readonly output: string
+  constructor(what: string, output: string, code?: string) {
+    const lines = output.split('\n').map(l => l.trim()).filter(Boolean)
+    const at = lines.findLastIndex(l => /^error:/i.test(l))
+    const why = (at < 0 ? lines.slice(-1) : lines.slice(at)).join(' ').replace(/^error:\s*/i, '')
+    super(`${what} failed: ${why.length > STREAM_ERROR_MAX ? why.slice(0, STREAM_ERROR_MAX) + '…' : why}`, 200, code)
+    this.name = 'StreamError'
+    this.output = output
+  }
+}
+
 export const apiErrorCode = (e: unknown): string | undefined => e instanceof ApiError ? e.code : undefined

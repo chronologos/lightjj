@@ -25,7 +25,9 @@ export interface Fixtures {
   bookmarks: Bookmark[]
   remotes: string[]
   githubRepo: string
-  /** Unified diff text keyed by commit_id (single) or `connected(...)` revset (multi). */
+  /** Remote name → "owner/repo"; every remote is githubRepo unless given. */
+  remoteRepos?: Record<string, string>
+  /** Unified diff text keyed by commit_id (single) or multiRevset's revset (multi). */
   diffs: Record<string, string>
   /** FileChange[] keyed by commit_id. */
   files: Record<string, FileChange[]>
@@ -47,7 +49,7 @@ const nextId = () => (++_seq).toString(16).padStart(12, '0')
 export function mkRevision(over: {
   change_id?: string; commit_id?: string; description?: string
   is_working_copy?: boolean; immutable?: boolean; divergent?: boolean; hidden?: boolean
-  parent_ids?: string[]
+  parent_ids?: string[]; change_offset?: number
 } = {}): LogEntry {
   const change_id = over.change_id ?? `c${nextId()}`
   const commit_id = over.commit_id ?? `k${nextId()}`
@@ -64,6 +66,7 @@ export function mkRevision(over: {
       empty: false,
       mine: true,
       parent_ids: over.parent_ids,
+      change_offset: over.change_offset,
     },
     description: over.description ?? `commit ${change_id}`,
     graph_lines: [
@@ -134,7 +137,10 @@ export function setLogHandler(h: LogHandler | null): void { _logHandler = h }
 
 /** Make one mutation reject. Cleared by resetMockApi. */
 const _mutationErrors = new Map<string, Error>()
-export function setMutationError(method: string, e: Error): void { _mutationErrors.set(method, e) }
+export function setMutationError(method: string, e: Error | null): void {
+  if (e) _mutationErrors.set(method, e)
+  else _mutationErrors.delete(method) // the next call succeeds
+}
 
 /** Answer one api method with your own function — for reads the fixtures don't
  *  model (conflicts, fileShow) or a mutation with a side effect on later reads.
@@ -155,7 +161,8 @@ export function resetMockApi(): void {
   calls.length = 0
   _seq = 0
   _navCb = null
-  _staleCb = null
+  _staleCbs.clear()
+  _pollFailCb = null
   _logHandler = null
   _evologHandler = null
 }
@@ -200,6 +207,8 @@ export const mockApi = new Proxy({} as Record<string, (...args: unknown[]) => Pr
       const a0 = args[0] as string | undefined
       switch (method) {
         case 'log': return _logHandler ? _logHandler(a0) : Promise.resolve(_fixtures.revisions)
+        // What a multi-check diff takes in: nothing else, unless a test says so.
+        case 'rangeCommitIds': return Promise.resolve([])
         case 'info': return Promise.resolve(_fixtures.info)
         case 'workspaces': return Promise.resolve(_fixtures.workspaces)
         case 'aliases': return Promise.resolve(_fixtures.aliases)
@@ -207,7 +216,9 @@ export const mockApi = new Proxy({} as Record<string, (...args: unknown[]) => Pr
         case 'pullRequests': return Promise.resolve(_fixtures.pullRequests)
         case 'bookmarks': return Promise.resolve(_fixtures.bookmarks)
         case 'remotes': return Promise.resolve({ remotes: _fixtures.remotes, github_repo: _fixtures.githubRepo,
-          forge: _fixtures.githubRepo && 'github', repo_url: _fixtures.githubRepo && `https://github.com/${_fixtures.githubRepo}` })
+          forge: _fixtures.githubRepo && 'github', repo_url: _fixtures.githubRepo && `https://github.com/${_fixtures.githubRepo}`,
+          repo_urls: Object.fromEntries((_fixtures.githubRepo ? _fixtures.remotes : [])
+            .map(r => [r, `https://github.com/${_fixtures.remoteRepos?.[r] ?? _fixtures.githubRepo}`])) })
         case 'revision': return Promise.resolve()
         case 'diff': return Promise.resolve({ diff: _fixtures.diffs[a0!] ?? '' })
         case 'files': return Promise.resolve(_fixtures.files[a0!] ?? [])
@@ -223,7 +234,7 @@ export const mockApi = new Proxy({} as Record<string, (...args: unknown[]) => Pr
         case 'staleImmutable': return Promise.resolve([])
         case 'evolog': return _evologHandler ? _evologHandler(a0!) : Promise.resolve([])
         case 'oplog': return Promise.resolve([])
-        case 'fileHistory': return Promise.resolve([])
+        case 'fileHistory': case 'fileHistoryAt': return Promise.resolve([])
         default: return Promise.resolve(okMutation)
       }
       }
@@ -242,11 +253,18 @@ export function triggerNavigate(p: NavigatePayload): void {
   _navCb?.(p)
 }
 
-let _staleCb: ((opId: string) => void) | null = null
-/** Fire the op-id staleness handler App registered via `onStale(cb)` —
- *  simulates an external operation observed via SSE/header. */
+let _pollFailCb: ((err: string | null) => void) | null = null
+/** Fire the poll-failure handler App registered via `onPollFail(cb)`: the
+ *  error while auto-refresh keeps failing, null once it works again. */
+export function triggerPollFail(err: string | null): void {
+  _pollFailCb?.(err)
+}
+
+const _staleCbs = new Set<(opId: string) => void>()
+/** Fire the op-id staleness handlers registered via `onStale(cb)` (App's, and an
+ *  open file history's) — simulates an external operation observed via SSE/header. */
 export function triggerStale(opId: string): void {
-  _staleCb?.(opId)
+  for (const cb of _staleCbs) cb(opId)
 }
 
 /** Override map for `vi.mock('./lib/api')` — spread on top of importActual.
@@ -255,10 +273,10 @@ export function triggerStale(opId: string): void {
 export const netStubs = {
   api: mockApi,
   wireAutoRefresh: () => () => {},
-  onStale: (cb: (opId: string) => void) => { _staleCb = cb; return () => { _staleCb = null } },
+  onStale: (cb: (opId: string) => void) => { _staleCbs.add(cb); return () => { _staleCbs.delete(cb) } },
   onStaleWC: noopSub,
   onTabsChanged: noopSub,
-  onPollFail: noopSub,
+  onPollFail: (cb: (err: string | null) => void) => { _pollFailCb = cb; return () => { _pollFailCb = null } },
   onSSEState: noopSub,
   onNavigate: (cb: (p: NavigatePayload) => void) => { _navCb = cb; return () => { _navCb = null } },
   clearAllCaches: () => {},

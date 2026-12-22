@@ -4,6 +4,7 @@
   import { effectiveId, prLabel, prRef, type LogEntry, type PullRequest, type RemoteRef, type RemoteVisibility } from './api'
   import { targetModeLabel, type ModeKind, type RebaseMode, type SquashMode, type SplitMode, type MegamergeMode } from './modes.svelte'
   import { relativeTime } from './time-format'
+  import { isRemoteBookmarkVisible } from './remote-visibility'
   import GraphSvg from './GraphSvg.svelte'
 
   // All graph rows are height:18px (enforced below for graph pipe continuity —
@@ -45,7 +46,7 @@
     /** Bumps when ghostty themes lazy-load — see GraphSvg refreshPalette. */
     themeEpoch?: number
     prByBookmark: Map<string, PullRequest>
-    impliedCommitIds: Set<string>
+    impliedCommitIds: ReadonlySet<string>
     remoteVisibility: RemoteVisibility
   }
 
@@ -167,10 +168,7 @@
   // Parser already splits remote bookmarks into {name, remote} and filters
   // the @git colocation synthetic — all we do here is check visibility config.
   function isRemoteVisible(ref: RemoteRef, vis: RemoteVisibility): boolean {
-    const entry = vis[ref.remote]
-    if (!entry?.visible) return false
-    if (entry.hidden?.includes(ref.name)) return false
-    return true
+    return isRemoteBookmarkVisible(vis[ref.remote], ref.name)
   }
 
   // Compute max gutter width across all lines so we can pad gutters
@@ -194,27 +192,6 @@
       ? gutter.slice(0, maxGutterLen)
       : gutter.padEnd(maxGutterLen)
   }
-
-  // Compute divergence offsets: for divergent commits sharing a change_id,
-  // assign /0, /1, ... in jj's emission order (GlobalCommitPosition — NOT
-  // commit_id sort; see divergence.go:65-68). `revisions` is already in that
-  // order, so encounter order during iteration is correct.
-  let divergenceOffsets = $derived.by(() => {
-    const map = new Map<string, string>() // commit_id → "/N"
-    const groups = new Map<string, string[]>() // change_id → [commit_id, ...]
-    for (const entry of revisions) {
-      if (!entry.commit.divergent) continue
-      const cid = entry.commit.change_id
-      if (!groups.has(cid)) groups.set(cid, [])
-      groups.get(cid)!.push(entry.commit.commit_id)
-    }
-    for (const commitIds of groups.values()) {
-      for (let i = 0; i < commitIds.length; i++) {
-        map.set(commitIds[i], `/${i}`)
-      }
-    }
-    return map
-  })
 
   let flatLines = $derived.by(() => {
     const lines: FlatLine[] = []
@@ -410,7 +387,7 @@
           tabindex={line.isNode ? 0 : -1}
           aria-selected={selectedIndex === line.entryIndex}
         >
-          <span class="check-gutter" class:implied={isImplied} title={isImplied ? 'Included via gap-fill (connected)' : ''}>{#if line.isNode && isChecked}✓{:else if line.isNode && isImplied}◌{/if}</span>
+          <span class="check-gutter" class:implied={isImplied} title={isImplied ? 'In the diff of the checked revisions' : ''}>{#if line.isNode && isChecked}✓{:else if line.isNode && isImplied}◌{/if}</span>
           <GraphSvg
             gutter={line.gutter}
             isDivergent={line.isDivergent ?? false}
@@ -522,9 +499,8 @@
               {#if activeMode && showPreview}
                 <span class="rebase-preview">{commandPreview[activeMode.kind](entry.commit.change_id)}</span>
               {:else}
-                {@const divOffset = divergenceOffsets.get(entry.commit.commit_id)}
                 <span class="meta-line">
-                  <span class="change-id">{entry.commit.change_id.slice(0, entry.commit.change_prefix)}<span class="id-rest">{entry.commit.change_id.slice(entry.commit.change_prefix, 12)}</span>{#if divOffset}<span class="div-offset">{divOffset}</span>{/if}</span>
+                  <span class="change-id">{entry.commit.change_id.slice(0, entry.commit.change_prefix)}<span class="id-rest">{entry.commit.change_id.slice(entry.commit.change_prefix, 12)}</span>{#if entry.commit.change_offset != null}<span class="div-offset">/{entry.commit.change_offset}</span>{/if}</span>
                   <span class="commit-id">{entry.commit.commit_id.slice(0, entry.commit.commit_prefix)}<span class="id-rest">{entry.commit.commit_id.slice(entry.commit.commit_prefix, 12)}</span></span>
                   {#if !entry.commit.mine && entry.commit.author_email}
                     <span class="author-chip" title={entry.commit.author_email}>{entry.commit.author_email.split('@')[0]}</span>

@@ -4,7 +4,7 @@
 // a string literal instead of leaving it unquoted) was found in live testing,
 // not a unit test. Now it's locked in.
 
-import type { Bookmark, RemoteVisibility } from './api'
+import type { RemoteVisibility, RemoteVisibilityEntry } from './api'
 
 // jj revset string-literal: backslash + double-quote need escaping. Git ref
 // names forbid both (git-check-ref-format) but remote names are user-chosen;
@@ -32,6 +32,23 @@ export function remoteBookmarkRevset(name: string, remote: string): string {
   return `remote_bookmarks(exact:${revsetQuote(name)}, exact:${revsetQuote(remote)})`
 }
 
+// Is remote bookmark `name` shown by its remote's entry? The one reading of
+// the two lists, shared by the Branches panel's eyes and the graph's badges.
+//   visible: true  — the whole remote, less `hidden` (a branch fetched later
+//                    shows up: the user asked for this remote)
+//   visible: false — only `shown`, the bookmarks picked one by one (a branch
+//                    fetched later stays out: the user asked for these)
+export function isRemoteBookmarkVisible(entry: RemoteVisibilityEntry | undefined, name: string): boolean {
+  if (!entry) return false
+  return entry.visible ? !entry.hidden?.includes(name) : !!entry.shown?.includes(name)
+}
+
+// `exact:"a" | exact:"b"` — a string-pattern expression (jj 0.40–0.48), so a
+// name is never read as a glob and `|` in a name stays inside its quotes.
+function exactNames(names: readonly string[]): string {
+  return names.map(n => `exact:${revsetQuote(n)}`).join(' | ')
+}
+
 // Builds a revset that shows commits reachable from the visible remote bookmarks.
 // Uses remote_bookmarks(remote=exact:"X") — the named `remote=` arg selects by
 // remote name, not bookmark name pattern; exact: because the pattern is a glob
@@ -42,28 +59,22 @@ export function remoteBookmarkRevset(name: string, remote: string): string {
 // log: the working copy and every local stack dropped out of the graph the
 // moment an eye was turned on.
 //
-// Returns null if a hidden-list is set but bookmarks is empty — per-bookmark
-// enumeration needs the bookmark list to know what's NOT hidden. Without it,
-// the output is indeterminate (not the same as '' = genuinely nothing visible).
-// The caller's sync effect skips null so bookmarks-loading doesn't look like a
-// user toggle.
-//
-// Per-bookmark enumeration uses remoteBookmarkRevset, not a symbol (see there).
-export function buildVisibilityRevset(vis: RemoteVisibility, bookmarks: Bookmark[], base = ''): string | null {
+// The result depends on the config alone, never on which bookmarks exist:
+// both lists go to jj as name patterns (`~(…)` for hidden, `(…)` for shown).
+// It used to enumerate every visible bookmark by name, so a fetch that added
+// or removed one changed the revset and resubmitted the log under the user
+// (cursor, checks and a half-typed draft reset), and the result was unknown
+// until the bookmark list had loaded.
+export function buildVisibilityRevset(vis: RemoteVisibility, base = ''): string {
   const parts: string[] = []
   for (const [remote, entry] of Object.entries(vis)) {
-    if (!entry.visible) continue
-    if (!entry.hidden?.length) {
-      parts.push(`remote_bookmarks(remote=exact:${revsetQuote(remote)})`)
-    } else {
-      if (bookmarks.length === 0) return null
-      const hidden = new Set(entry.hidden)
-      const visible = bookmarks
-        .flatMap(bm => (bm.remotes ?? [])
-          .filter(r => r.remote === remote && !hidden.has(bm.name))
-          .map(() => remoteBookmarkRevset(bm.name, remote))
-        )
-      if (visible.length > 0) parts.push(visible.join(' | '))
+    const r = `exact:${revsetQuote(remote)}`
+    if (entry.visible) {
+      parts.push(entry.hidden?.length
+        ? `remote_bookmarks(~(${exactNames(entry.hidden)}), ${r})`
+        : `remote_bookmarks(remote=${r})`)
+    } else if (entry.shown?.length) {
+      parts.push(`remote_bookmarks(${exactNames(entry.shown)}, ${r})`)
     }
   }
   if (parts.length === 0) return ''
@@ -79,19 +90,12 @@ export function buildVisibilityRevset(vis: RemoteVisibility, bookmarks: Bookmark
  *  Returns { nextPrev, apply } — caller threads nextPrev forward and writes
  *  revsetFilter = apply iff apply !== null. */
 export function syncVisibility(
-  vr: string | null,
+  vr: string,
   prev: string | undefined,
   currentFilter: string,
 ): { nextPrev: string | undefined; apply: string | null } {
-  // Indeterminate — bookmarks not loaded, hidden-mode can't enumerate.
-  // RESET prev: repoPath arrives async, so there's a mount fire with
-  // vis={} → vr='' that sets prev='' BEFORE this null. Preserving prev
-  // would mean the next determinate vr sees prev='' === filter='' → apply.
-  // Resetting makes null→determinate a true first-fire (set, don't apply).
-  if (vr === null) return { nextPrev: undefined, apply: null }
-
-  // First determinate fire. loadLog at mount handles the initial load;
-  // applying here would double-request. Also covers null→determinate.
+  // First fire. loadLog at mount handles the initial load; applying here
+  // would double-request.
   if (prev === undefined) return { nextPrev: vr, apply: null }
 
   // Apply only if user is tracking visibility (filter still equals what

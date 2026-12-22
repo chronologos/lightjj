@@ -7,6 +7,7 @@ import { render, fireEvent, cleanup } from '@testing-library/svelte'
 const doc = vi.hoisted(() => ({
   dirty: true, sessions: 0, commit: 'ok' as 'ok' | 'stale' | 'moved', overwrite: 'ok' as 'ok' | 'moved', reloads: 0, divergent: false,
   ranges: [] as [number, number][], added: [] as [number, number, string][],
+  hold: null as Promise<void> | null, // commitBack waits for it
 }))
 vi.mock('./lib/api', async (orig) => {
   const real = await orig<typeof import('./lib/api')>()
@@ -19,7 +20,7 @@ vi.mock('./lib/doc-session.svelte', () => ({
     return {
       doc: null, comments: [], openComments: [], orphanedComments: [], saving: false, error: '', busy: false,
       normalizationDiff: null, baseCommitId: '', boundChangeId: 'kwcchangeidx', get boundDivergent() { return doc.divergent }, get dirty() { return doc.dirty },
-      import_: async () => {}, refreshComments: async () => {}, commitBack: async () => doc.commit, overwrite: async () => doc.overwrite,
+      import_: async () => {}, refreshComments: async () => {}, commitBack: async () => { await doc.hold; return doc.commit }, overwrite: async () => doc.overwrite,
       reload: async () => { doc.reloads++ },
       // Not reactive, so a fixed range: the real session maps it through edits.
       commentRange: { from: 5, to: 9 },
@@ -32,7 +33,8 @@ vi.mock('./lib/DocView.svelte', async () => ({ default: (await import('./testuti
 vi.stubGlobal('fetch', async () => new Response(null, { status: 204 }))
 
 import App from './App.svelte'
-import { resetMockApi, setFixtures, defaultFixtures, mkFileChange, triggerNavigate } from './testutil/mock-api'
+import type { Message } from './lib/MessageBar.svelte'
+import { resetMockApi, setFixtures, defaultFixtures, mkFileChange, triggerNavigate, calls } from './testutil/mock-api'
 import { waitFor } from './testutil/wait-for'
 
 const qs = (s: string) => document.querySelector(s)
@@ -45,18 +47,18 @@ const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 let confirmSpy: ReturnType<typeof vi.spyOn>
 beforeEach(async () => {
   resetMockApi(); cleanup()
-  doc.dirty = true; doc.sessions = 0; doc.commit = 'ok'; doc.overwrite = 'ok'; doc.reloads = 0; doc.ranges = []; doc.added = []; doc.divergent = false
+  doc.dirty = true; doc.sessions = 0; doc.commit = 'ok'; doc.overwrite = 'ok'; doc.reloads = 0; doc.ranges = []; doc.added = []; doc.divergent = false; doc.hold = null
   confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false) as never
 })
 afterEach(() => confirmSpy.mockRestore())
 
-async function openDoc() {
+async function openDoc(props: { onLeftBehind?: (m: Message) => void } = {}) {
   const f = defaultFixtures()
   setFixtures({
     diffs: { ...f.diffs, kwc: 'diff --git a/d.md b/d.md\n--- a/d.md\n+++ b/d.md\n@@ -1 +1 @@\n-a\n+b\n' },
     files: { ...f.files, kwc: [mkFileChange({ path: 'd.md' })] },
   })
-  const r = render(App)
+  const r = render(App, props)
   await waitFor(() => button('.diff-file', 'Doc') !== undefined)
   if (qs('.welcome-modal')) await fireEvent.keyDown(qs('.welcome-modal')!, { key: 'Escape' }) // first mount only
   await fireEvent.click(button('.diff-file', 'Doc')!)
@@ -348,4 +350,40 @@ describe('the working copy moved since the document was opened', () => {
 it('the header names the change the document was read from', async () => {
   await openDoc()
   expect(qs('.doc-mode-change')?.textContent).toBe('saves to kwcchangeidx')
+})
+
+// A tab switch destroys the App ({#key} in AppShell) while a save is out. Its
+// outcome goes to onLeftBehind (AppShell's bar), not to the bar that went with
+// the App, and nothing is reloaded for it: the requests would go to the tab now
+// open.
+describe('a save that lands after the App is gone', () => {
+  async function saveThenLeave(outcome: 'ok' | 'moved' | 'stale') {
+    let land!: () => void
+    doc.hold = new Promise(r => { land = r })
+    const left: Message[] = []
+    const { unmount } = await openDoc({ onLeftBehind: m => left.push(m) })
+    doc.commit = outcome
+    await fireEvent.click(button('.doc-mode-header', 'Save')!)
+    unmount()
+    const logs = calls.filter(c => c.method === 'log').length
+    land()
+    await sleep(20)
+    expect(calls.filter(c => c.method === 'log')).toHaveLength(logs)
+    return left
+  }
+
+  it('says it saved', async () => {
+    expect(await saveThenLeave('ok')).toEqual([{ kind: 'success', text: 'Saved d.md' }])
+  })
+
+  // Without "your text is still here": the document went with the App.
+  it('says it was refused because @ moved', async () => {
+    expect(await saveThenLeave('moved')).toEqual([{ kind: 'error',
+      text: 'Not saved — the working copy is no longer kwcchangeidx, the change d.md was opened in.' }])
+  })
+
+  // The Reload / Overwrite banner that says so went with the App.
+  it('says it was refused because the file changed on disk', async () => {
+    expect(await saveThenLeave('stale')).toEqual([{ kind: 'error', text: 'Not saved — d.md changed on disk since it was opened.' }])
+  })
 })

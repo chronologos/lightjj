@@ -73,7 +73,7 @@ var builderTakesNoRevision = []string{
 	"BookmarkTrack", "BookmarkUntrack", "CommitWorkingCopy", "ConfigGet", "ConfigListAliases",
 	"ConfigRevsetAliases", "ConflictList", "CurrentOpId", "DebugSnapshot", "Divergence", "FileLog",
 	"GitFetch", "GitRemoteList", "IdIdentities", "IndexChangedPaths", "LogGraph", "OpAt", "OpLog", "OpRestore",
-	"OpRevert", "OpShow", "PollOpId", "RemoteBookmarkTargets", "StaleImmutable", "TagList", "Undo", "Version",
+	"OpRevert", "OpShow", "PollOpId", "RemoteBookmarkTargets", "RunAlias", "StaleImmutable", "TagList", "Undo", "Version",
 	"WorkspaceForget", "WorkspaceList", "WorkspaceRename", "WorkspaceUpdateStale", "WorkspaceUpdateStaleAt",
 }
 
@@ -103,10 +103,12 @@ func TestBuilders_PinRevisionIds(t *testing.T) {
 		"Diff":                   {Diff(cmt, "", "never"), []string{pm}},
 		"Restore":                {Restore(chg, []string{"f"}), []string{pc}},
 		"RestoreFromTo":          {RestoreFromTo(cmt, chg), []string{pm, pc}},
+		"RestorePathsFromTo":     {RestorePathsFromTo(cmt, chg, []string{"f"}), []string{pm, pc}},
 		"BookmarkSet":            {BookmarkSet(chg, "b"), []string{pc}},
 		"BookmarkMove":           {BookmarkMove(chg, "b"), []string{pc}},
 		"BookmarkAdvance":        {BookmarkAdvance(chg, "b"), []string{pc}},
 		"Squash":                 {Squash(FromIDs([]string{chg}), cmt, nil, false, false, ""), []string{pc, pm}},
+		"SquashLeavesOldCopies":  {SquashLeavesOldCopies(revs, cmt, []string{"f"}, false), []string{pm, pc, pm}},
 		"DiffRange":              {DiffRange(cmt, chg, nil), []string{pm, pc}},
 		"Rebase":                 {Rebase(FromIDs([]string{chg}), []string{cmt, chg}, "-r", "-d", RebaseOptions{}), []string{pc, pm, pc}},
 		"Evolog":                 {Evolog(chg), []string{pc}},
@@ -117,15 +119,18 @@ func TestBuilders_PinRevisionIds(t *testing.T) {
 		"WorkspaceAdd":           {WorkspaceAdd("dir", "ws", cmt), []string{pm}},
 		"FilesTemplate":          {FilesTemplate(cmt), []string{pm}},
 		"RevisionMeta":           {RevisionMeta(cmt), []string{pm}},
+		"FileLogAt":              {FileLogAt("f", cmt), []string{pm}},
 		"FileList":               {FileList(cmt), []string{pm}},
 		"ResolveCommitId":        {ResolveCommitId(chg), []string{pc}},
 		"SnapshotIdentity":       {SnapshotIdentity(cmt), []string{pm}},
 		"Identity":               {Identity(cmt), []string{pm}},
 		"Parents":                {Parents(cmt), []string{pm}},
-		"DiffNames":              {DiffNames(cmt, cmt), []string{pm, pm}},
+		"DiffPaths":              {DiffPaths(cmt, chg), []string{pm, pc}},
+		"ChangedPaths":           {ChangedPaths(cmt), []string{pm}},
 		"Lineage":                {Lineage(cmt), []string{pm}},
 		"ExpectedIdentities":     {ExpectedIdentities([]Expectation{{chg, "fedcba987654"}, {cmt, "fedcba987654"}}), []string{pc, pm}},
 		"HiddenAmong":            {HiddenAmong([]string{cmt, chg}, false), []string{pm, pc}},
+		"MergeBase":              {MergeBase([]string{cmt, chg}, cmt), []string{pm, pc, pm}},
 	}
 	for _, name := range builderNames(t) {
 		_, pinned := cases[name]

@@ -2,6 +2,7 @@ package jj
 
 import (
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -158,6 +159,40 @@ func TestSquash_Message(t *testing.T) {
 	assert.Equal(t, []string{"squash", "--from", "abc", "--into", "def", "--message=- fix typo\n- second"}, got)
 }
 
+// Each revision and file is written once, so that this look is about as long as
+// the squash it is for; TestIntegrationSquash_PartOfRevisionAndChild runs it.
+func TestSquashLeavesOldCopies(t *testing.T) {
+	got := SquashLeavesOldCopies(FromIDs([]string{"abc", "x|y"}), "def", []string{"a.go", `b"c`}, false)
+	assert.Equal(t, []string{"log", "-r", "lightjj_stranding & ::(lightjj_stranding:: ~ lightjj_moved)",
+		"--no-graph", "--color", "never", "-T", identityTemplate,
+		"--config", `fileset-aliases.lightjj_files=(root-file:"a.go"|root-file:"b\"c")`,
+		"--config", "revset-aliases.lightjj_into=(def)",
+		"--config", "revset-aliases.lightjj_from=(((abc)|(x|y)) ~ lightjj_into)"}, got[:14])
+	assert.Equal(t, "--ignore-working-copy", got[len(got)-1])
+	assert.Equal(t, got[:len(got)-1], SquashLeavesOldCopies(FromIDs([]string{"abc", "x|y"}), "def", []string{"a.go", `b"c`}, true))
+}
+
+// Linux refuses an argument of 128 KiB or more, so a long selection is split.
+func TestSquashLeavesOldCopies_ManyFiles(t *testing.T) {
+	files := make([]string, 5000)
+	for i := range files {
+		files[i] = fmt.Sprintf("vendor/%060d", i)
+	}
+	var seen []string
+	parts := map[string]string{}
+	for _, arg := range SquashLeavesOldCopies(FromIDs([]string{"a", "b"}), "def", files, true) {
+		assert.Less(t, len(arg), 128<<10)
+		if def, ok := strings.CutPrefix(arg, "fileset-aliases."); ok {
+			name, value, _ := strings.Cut(def, "=")
+			parts[name] = strings.Trim(value, "()")
+		}
+	}
+	for _, name := range strings.Split(parts["lightjj_files"], "|") {
+		seen = append(seen, strings.Split(parts[name], "|")...)
+	}
+	assert.Equal(t, escapeFiles(files), seen)
+}
+
 func TestBookmarkSet(t *testing.T) {
 	got := BookmarkSet("abc", "main")
 	assert.Equal(t, []string{"bookmark", "set", "-r", "abc", `"main"`, "--allow-backwards"}, got)
@@ -290,6 +325,25 @@ func TestSetDescription(t *testing.T) {
 	args, stdin := SetDescription("abc", "my description")
 	assert.Equal(t, []string{"describe", "-r", "abc", "--stdin"}, args)
 	assert.Equal(t, "my description", stdin)
+}
+
+func TestParseDescription(t *testing.T) {
+	for _, c := range []struct {
+		name, out, want string
+		ok              bool
+	}{
+		{"one line", `{"description":"subj\n"}`, "subj\n", true},
+		{"trailing blank lines kept", `{"description":"subj\n\nbody\n\n\n"}` + "\n", "subj\n\nbody\n\n\n", true},
+		{"empty", `{"description":""}`, "", true},
+		{"no record", "", "", false},
+		{"not a record", "subj\n", "", false},
+		{"key missing", `{}`, "", false},
+		{"two records", `{"description":"a\n"}` + "\n" + `{"description":"b\n"}`, "", false},
+	} {
+		got, ok := ParseDescription(c.out)
+		assert.Equal(t, c.ok, ok, c.name)
+		assert.Equal(t, c.want, got, c.name)
+	}
 }
 
 func TestSplit(t *testing.T) {
@@ -496,6 +550,17 @@ func TestParseFilesTemplate(t *testing.T) {
 			input: `{"files":[{"status":"R","path":"new_name.go","added":10,"removed":0}],"conflicts":[]}`,
 			want: []FileChange{
 				{Type: "R", Path: "new_name.go", Additions: 10},
+			},
+		},
+		{
+			// Two revisions renamed files to one path, one of them twice over;
+			// a rename to a path the list doesn't hold is nobody's.
+			name: "rename sources, over several revisions",
+			input: `{"files":[{"status":"R","path":"new.go","added":1,"removed":0}],"renames":[{"from":"old.go","to":"new.go"},{"from":"x","to":"y"}],"conflicts":[]}` + "\n" +
+				`{"files":[{"status":"R","path":"new.go","added":0,"removed":0},{"status":"M","path":"old.go","added":2,"removed":0}],"renames":[{"from":"old.go","to":"new.go"},{"from":"older.go","to":"new.go"}],"conflicts":[]}`,
+			want: []FileChange{
+				{Type: "R", Path: "new.go", Additions: 1, RenamedFrom: []string{"old.go", "older.go"}},
+				{Type: "M", Path: "old.go", Additions: 2},
 			},
 		},
 		{
@@ -915,6 +980,13 @@ func TestLogGraph_IgnoresUserGraphConfig(t *testing.T) {
 	}
 }
 
+func TestFileLogAt(t *testing.T) {
+	args := FileLogAt(`a"b.go`, "@-|x")
+	i := slices.Index(args, "-r")
+	require.GreaterOrEqual(t, i, 0)
+	assert.Equal(t, `heads(::(@-|x) & files(root-file:"a\"b.go"))`, args[i+1])
+}
+
 func TestFileLog_EscapesQuotes(t *testing.T) {
 	// Paths with " must be escaped to not break the revset string literal.
 	args := FileLog(`weird"name.go`, 10, false)
@@ -934,4 +1006,47 @@ func TestParseConflictList_EmptyAndMalformed(t *testing.T) {
 	got := ParseConflictList(`{"commit_id":"abc","change_id":"wlyk","description":"desc"}` + "\nmalformed\n")
 	require.Len(t, got, 1)
 	assert.Equal(t, []*ConflictFile{}, got[0].Files)
+}
+
+func TestRestorePathsFromTo(t *testing.T) {
+	assert.Equal(t, []string{"restore", "--from", "abc", "--to", "def", `root-file:"a b"`, `root-file:"q\"x"`},
+		RestorePathsFromTo("abc", "def", []string{"a b", `q"x`}))
+	// No paths restores nothing, never the whole tree.
+	assert.Equal(t, []string{"restore", "--from", "abc", "--to", "def", "none()"}, RestorePathsFromTo("abc", "def", nil))
+}
+
+func TestParseDiffPaths(t *testing.T) {
+	got, ok := ParseDiffPaths(`{"source":"a","target":"a"}` + "\n" + `{"source":"x","target":"y"}` + "\n" + `{"source":"we\"ird\nname","target":"we\"ird\nname"}` + "\n\n")
+	assert.True(t, ok)
+	assert.Equal(t, map[string]bool{"a": true, "x": true, "y": true, "we\"ird\nname": true}, got)
+
+	got, ok = ParseDiffPaths("")
+	assert.True(t, ok)
+	assert.Empty(t, got)
+
+	// A line that isn't a record would leave its path out: refused.
+	for _, bad := range []string{"a\n", `{"source":"a"}` + "\n", `{"source":"a","target":"a"}` + "\nWarning: x\n"} {
+		_, ok = ParseDiffPaths(bad)
+		assert.False(t, ok, bad)
+	}
+}
+
+func TestParseCopySources(t *testing.T) {
+	got, ok := ParseCopySources(`{"source":"a","target":"a"}` + "\n" + `{"source":"x","target":"y"}` + "\n" + `{"source":"c","target":"c2"}` + "\n")
+	assert.True(t, ok)
+	assert.Equal(t, map[string]bool{"x": true, "c": true}, got, "sources only, of renames and copies")
+	_, ok = ParseCopySources("x\n")
+	assert.False(t, ok)
+}
+
+func TestRevisionAt(t *testing.T) {
+	assert.Equal(t, "exactly(exactly(change_id(kxyzwvutsrqp), 1) & commit_id(0123456789abcdef), 1)", RevisionAt("kxyzwvutsrqp", "0123456789abcdef"))
+	assert.Equal(t, "exactly(@ & commit_id(0123456789ab), 1)", RevisionAt("@", "0123456789ab"))
+}
+
+func TestMergeBase(t *testing.T) {
+	args := MergeBase([]string{"@-", "x"}, "@")
+	assert.Equal(t, "heads(::(@- | x) & ::(@))", args[2])
+	assert.Equal(t, []string{"a1", "b2"}, ParseMergeBase(`"a1"`+"\n"+`"b2"`+"\n"))
+	assert.Equal(t, []string{}, ParseMergeBase(""))
 }

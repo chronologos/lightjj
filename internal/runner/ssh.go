@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 )
 
@@ -23,12 +24,14 @@ import (
 // script to sh and runs that argv (remoteCommand). Before its first command a
 // runner checks that the trampoline really delivers argv unchanged
 // (checkShell), and runs nothing if it doesn't. The runners ForRepo derives
-// share that check: it depends on the account, not the repo.
+// share that check, and the ssh options (sshOptions): they depend on the
+// account and the user's ssh config, not the repo.
 type SSHRunner struct {
 	Host     string
 	RepoPath string
 	local    *LocalRunner
 	shellOK  *atomic.Bool // checkShell passed for Host; shared with ForRepo's runners, never reset
+	opts     *sshOptions  // shared with ForRepo's runners
 }
 
 // LogLevel=ERROR suppresses SSH's own Warning:/INFO stderr lines
@@ -39,12 +42,92 @@ type SSHRunner struct {
 // Not `ssh -q`: that silences errors too.
 var sshBaseOpts = []string{"-o", "LogLevel=ERROR"}
 
+// sshDefaults are lightjj's values for options the user's ssh config leaves
+// unset, as `ssh -G <host>` prints them (key, then its value when unset).
+// Options on ssh's command line win over ~/.ssh/config, so each is passed
+// only where the user set nothing: a host reached through a slow jump host
+// keeps the longer ConnectTimeout its user gave it.
+//
+// ConnectTimeout bounds the TCP connect and the banner exchange. Without one,
+// a command sent during a network stall (a dropped Wi-Fi, a laptop waking up)
+// waited for the network to come back and then ran, up to mutationTimeout
+// later, after the browser had given up and the user may have retried: two
+// clicks on New made two commits. With it the command fails before it reaches
+// the remote. ServerAliveInterval (ssh's ServerAliveCountMax defaults to 3)
+// ends a connection that goes silent once established after about 45s with
+// no answer from the server, rather than when the network returns; the
+// command has reached the remote by then and may still finish there. A long
+// push that prints nothing still answers keepalives. Neither applies when
+// the user's config multiplexes (ControlMaster) over a master connection
+// started outside lightjj: lightjj's ssh is then a client of that master.
+var sshDefaults = []struct{ key, unset, opt string }{
+	{"connecttimeout", "none", "ConnectTimeout=10"},
+	{"serveraliveinterval", "0", "ServerAliveInterval=15"},
+}
+
+// sshOptions are the options every ssh call gets: sshBaseOpts, then the
+// sshDefaults the user's config leaves unset. They are read from `ssh -G`
+// once per host (resolveOpts, before checkShell's probe), a local command
+// that touches no network; until then every default applies.
+type sshOptions struct {
+	mu       sync.Mutex
+	resolved bool
+	opts     []string
+}
+
+func allSSHDefaults(set map[string]string) []string {
+	opts := append([]string(nil), sshBaseOpts...)
+	for _, d := range sshDefaults {
+		if v, ok := set[d.key]; !ok || v == d.unset {
+			opts = append(opts, "-o", d.opt)
+		}
+	}
+	return opts
+}
+
+// current is the options to pass now, a copy the caller may append to.
+func (o *sshOptions) current() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if !o.resolved {
+		return allSSHDefaults(nil)
+	}
+	return append([]string(nil), o.opts...)
+}
+
+// resolveOpts reads the user's ssh config for Host (`ssh -G`), once. An
+// `ssh -G` that fails (a config ssh can't parse, which fails every command
+// anyway, or an ssh older than 6.8 without -G) leaves every default in place
+// for good; only a call whose context ran out asks again.
+func (r *SSHRunner) resolveOpts(ctx context.Context) {
+	r.opts.mu.Lock()
+	resolved := r.opts.resolved
+	r.opts.mu.Unlock()
+	if resolved {
+		return
+	}
+	out, err := r.local.Run(ctx, []string{"-G", r.Host})
+	if err != nil && ctx.Err() != nil {
+		return
+	}
+	set := map[string]string{}
+	for _, line := range strings.Split(string(out), "\n") {
+		if k, v, ok := strings.Cut(strings.TrimSpace(line), " "); ok {
+			set[strings.ToLower(k)] = strings.TrimSpace(v)
+		}
+	}
+	r.opts.mu.Lock()
+	r.opts.opts, r.opts.resolved = allSSHDefaults(set), true
+	r.opts.mu.Unlock()
+}
+
 func NewSSHRunner(host string, repoPath string) *SSHRunner {
 	return &SSHRunner{
 		Host:     host,
 		RepoPath: repoPath,
 		local:    &LocalRunner{Binary: "ssh"},
 		shellOK:  new(atomic.Bool),
+		opts:     new(sshOptions),
 	}
 }
 
@@ -55,20 +138,41 @@ func NewSSHRunner(host string, repoPath string) *SSHRunner {
 // Host names: sh starts before any script's cd.
 func (r *SSHRunner) ForRepo(repoPath string) *SSHRunner {
 	local := *r.local
-	return &SSHRunner{Host: r.Host, RepoPath: repoPath, local: &local, shellOK: r.shellOK}
+	return &SSHRunner{Host: r.Host, RepoPath: repoPath, local: &local, shellOK: r.shellOK, opts: r.opts}
 }
 
 // sshArgv runs the sh script on the host.
 func (r *SSHRunner) sshArgv(script string) []string {
-	return append(append([]string(nil), sshBaseOpts...), r.Host, remoteCommand(script))
+	return append(r.opts.current(), r.Host, remoteCommand(script))
 }
 
-// jjScript sets the argv of jj on RepoPath. See local.go:jjNoWrap — injected
-// once at the runner boundary so every jj builder gets wrap-safe output.
-// SSHRunner's inner local uses Binary="ssh", so local.go's prependJJFlags
-// doesn't fire here.
+// remoteDir quotes a remote directory for a script's `cd --`: a leading ~/
+// is the remote home (quoteRemotePath), and a relative path, relative to the
+// remote home where sshd starts the script, gets "./" so cd doesn't search
+// CDPATH (and print where it went, ahead of the command's output). RepoPath
+// is relative only when the startup lookup of the workspace root failed and
+// main.go kept the path as typed.
+func remoteDir(dir string) string {
+	if dir != "~" && !strings.HasPrefix(dir, "~/") && !strings.HasPrefix(dir, "/") {
+		dir = "./" + dir
+	}
+	return quoteRemotePath(dir)
+}
+
+// jjScript sets the argv of jj on RepoPath, run from RepoPath as LocalRunner
+// runs it (cmd.Dir): jj reads the repository's own config (its aliases among
+// it) from the workspace it finds from its working directory, not from -R, and
+// an alias that runs a program (`util exec`) runs it there. From sshd's
+// starting directory, the remote home, a repository alias was an unrecognized
+// subcommand and a script alias acted on ~. `-R .` still pins the workspace to
+// that directory (jj doesn't search upward from it), and doesn't name RepoPath
+// a second time: a relative path would be read from inside itself. A cd that
+// fails stops the script (remoteCommand's `|| exit`). See local.go:jjNoWrap —
+// injected once at the runner boundary so every jj builder gets wrap-safe
+// output. SSHRunner's inner local uses Binary="ssh", so local.go's
+// prependJJFlags doesn't fire here.
 func (r *SSHRunner) jjScript(jjArgs []string) string {
-	return "set -- jj -R " + posixQuote(r.RepoPath) + " " + quoteAll(append([]string{jjNoWrap}, jjArgs...))
+	return "cd -- " + remoteDir(r.RepoPath) + " && set -- jj -R . " + quoteAll(append([]string{jjNoWrap}, jjArgs...))
 }
 
 func (r *SSHRunner) wrapArgs(jjArgs []string) []string {
@@ -80,6 +184,51 @@ func (r *SSHRunner) Run(ctx context.Context, args []string) ([]byte, error) {
 		return nil, err
 	}
 	return r.local.Run(ctx, r.wrapArgs(args))
+}
+
+// firstDone is what runAfterScript prints between its two commands.
+const firstDone = "lightjj-first-done\n"
+
+// runAfterScript runs jj with the args first and, if that succeeds, prints
+// firstDone and sets the argv of jj with args. first runs inside the script, so
+// it gets the user's LC_ALL back here, as the trampoline does for the command it
+// execs (remoteCommand), and its stdout is dropped; in a subshell, so nothing it
+// takes to set its argv reaches the second. A first that fails ends the script
+// with its exit status and stderr.
+func (r *SSHRunner) runAfterScript(first, args []string) string {
+	return "( " + r.jjScript(first) + " && " +
+		`if [ -z "$lightjj_lc_set" ]; then "$@"; else LC_ALL=$lightjj_lc "$@"; fi >/dev/null ) && ` +
+		"echo " + strings.TrimSuffix(firstDone, "\n") + " && " + r.jjScript(args)
+}
+
+// runAfter is RunAfter in one round trip. The two are still two processes, the
+// second started once the first has ended, as with two calls to Run. Which one
+// failed is told by firstDone, also when the connection drops between them.
+func (r *SSHRunner) runAfter(ctx context.Context, first, args []string) (out []byte, firstErr, err error) {
+	if err := r.checkShell(ctx); err != nil {
+		return nil, err, nil
+	}
+	out, err = r.local.Run(ctx, r.sshArgv(r.runAfterScript(first, args)))
+	if err != nil {
+		var exit *exitError
+		if !errors.As(err, &exit) {
+			return nil, err, nil
+		}
+		_, second, ok := bytes.Cut(exit.stdout, []byte(firstDone))
+		if !ok {
+			return nil, err, nil
+		}
+		if exit.output == strings.TrimSpace(string(exit.stdout)) { // no stderr
+			exit.output = strings.TrimSpace(string(second)) // without firstDone
+		}
+		return nil, nil, err
+	}
+	// Run trims the newline that ends firstDone when args prints nothing.
+	_, out, ok := bytes.Cut(append(out, '\n'), []byte(firstDone))
+	if !ok {
+		return nil, fmt.Errorf("ssh %s: the remote didn't run %s", r.Host, strings.Join(first, " ")), nil
+	}
+	return bytes.TrimRight(out, "\n"), nil, nil
 }
 
 func (r *SSHRunner) ReadBytes(ctx context.Context, args []string) ([]byte, error) {
@@ -116,7 +265,7 @@ func (r *SSHRunner) StreamCombined(ctx context.Context, args []string) (io.ReadC
 // equivalent; it infers the repo from cwd, so we cd into RepoPath first.
 // `cd --` stops flag parsing in case RepoPath starts with `-`.
 func (r *SSHRunner) rawScript(argv []string) string {
-	return "cd -- " + posixQuote(r.RepoPath) + " && set -- " + quoteAll(argv)
+	return "cd -- " + remoteDir(r.RepoPath) + " && set -- " + quoteAll(argv)
 }
 
 func (r *SSHRunner) RunRaw(ctx context.Context, argv []string) ([]byte, error) {
@@ -129,10 +278,11 @@ func (r *SSHRunner) RunRaw(ctx context.Context, argv []string) ([]byte, error) {
 // writeFileScript is the remote half of WriteFile. It makes on the remote the
 // checks LocalRunner's checkWriteTarget makes, with the POSIX tools there
 // (writeFileCheck), and, from the file's resolved directory, points sh's own
-// stdout at the file and runs cat, which copies stdin there. The paths are
-// single-quoted: no ~/$VAR expansion, so a file literally named `$HOME`
-// writes as-is under RepoPath. "./" keeps cd from searching CDPATH, and a
-// name from reading as an option or operator.
+// stdout at the file and runs cat, which copies stdin there. The file's
+// paths are single-quoted: no ~/$VAR expansion, so a file literally named
+// `$HOME` writes as-is under RepoPath (itself quoted by remoteDir, as every
+// script's cd is). "./" keeps cd from searching CDPATH, and a name from
+// reading as an option or operator.
 //
 // filepath.ToSlash: the handler passes validateRepoRelativePath output,
 // which goes through filepath.Clean → OS-native separators. On a Windows
@@ -141,7 +291,7 @@ func (r *SSHRunner) RunRaw(ctx context.Context, argv []string) ([]byte, error) {
 // pattern as open.go:127 for the remote-editor substitution path.
 func (r *SSHRunner) writeFileScript(relPath string) string {
 	dir, name := path.Split(filepath.ToSlash(relPath))
-	return "lightjj_repo=" + posixQuote(r.RepoPath) +
+	return "lightjj_repo=" + remoteDir(r.RepoPath) +
 		" lightjj_dir=" + posixQuote("./"+dir) +
 		" lightjj_file=" + posixQuote("./"+name) + "\n" +
 		writeFileCheck +
@@ -245,8 +395,9 @@ func (r *SSHRunner) WriteFile(ctx context.Context, relPath string, content []byt
 
 // ResolveWorkspaceRoot returns the jj workspace root for an arbitrary path on
 // the remote host (NOT r.RepoPath — used for tab-open validation where path
-// is user input). -R lets jj do the upward .jj search, same as the local
-// `cmd.Dir = dir` approach.
+// is user input), which may be a directory inside the workspace: jj is run
+// from it, as local mode does (`cmd.Dir = dir`), so jj searches upward for
+// .jj. (With -R jj doesn't: it refuses a subdirectory, "There is no jj repo".)
 func (r *SSHRunner) ResolveWorkspaceRoot(ctx context.Context, path string) (string, error) {
 	if err := r.checkShell(ctx); err != nil {
 		return "", err
@@ -262,10 +413,10 @@ func (r *SSHRunner) ResolveWorkspaceRoot(ctx context.Context, path string) (stri
 // probeWorkspace: `workspace root` succeeds in a forgotten workspace, resolving @
 // doesn't. The probe runs inside the script, so it gets the C locale if the
 // user's LC_ALL is set (see remoteCommand); it prints nothing, and only its
-// exit status is used.
+// exit status is used. A relative path is relative to the remote home
+// (remoteDir).
 func resolveRootScript(path string) string {
-	p := quoteRemotePath(path)
-	return "jj -R " + p + ` log -r @ --no-graph --ignore-working-copy --color never -T '""' && set -- jj -R ` + p + " workspace root"
+	return "cd -- " + remoteDir(path) + ` && jj log -r @ --no-graph --ignore-working-copy --color never -T '""' && set -- jj workspace root`
 }
 
 // quoteRemotePath quotes a user-supplied remote path for sh, but lets a
@@ -429,8 +580,10 @@ func refusal(ctx context.Context, err error) (*exitError, bool) {
 // that prints a banner on every ssh command doesn't change what the command
 // receives. Only success is remembered — a failed connection, a refusal or a
 // changed result is checked again next call. Concurrent first calls may each
-// probe; that is harmless.
+// probe; that is harmless. Every call reads the user's ssh options first
+// (resolveOpts), which every later ssh call of the host's runners uses.
 func (r *SSHRunner) checkShell(ctx context.Context) error {
+	r.resolveOpts(ctx)
 	if r.shellOK.Load() {
 		return nil
 	}

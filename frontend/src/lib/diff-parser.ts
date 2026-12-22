@@ -39,10 +39,17 @@ export interface DiffFile {
   // a copy of it: `copy from`/`copy to`, with hunks numbered against the
   // source. Unlike a rename the source stays, with its own diff entry, so this
   // is NOT sourcePath: Discard and file-level split take the destination
-  // alone. Read only by hunk review's planner (hunk-apply.ts), for the left
-  // content of a partly selected copy.
+  // alone. Read by hunk review's planner (hunk-apply.ts), for the left
+  // content of a partly selected copy, and by DiffFileView, for ImageDiff's
+  // before side.
   copySource?: string
   hunks: DiffHunk[]
+  // `old mode`/`new mode` of the git header: an executable bit set or cleared,
+  // or a file turned into a symlink (120000). A mode-only change has no hunks.
+  modeChange?: { from: string; to: string }
+  // The new side is a symlink (mode 120000): its "content" is the link's
+  // target, which `jj file show` doesn't print, and no editor can write.
+  symlink?: boolean
   // True when the file has 0 hunks and the header carries a binary marker
   // (jj-style "Binary file differs" or git-style "Binary files a/x and b/x
   // differ"). Detected once at parse time so DiffFileView can render a
@@ -69,6 +76,8 @@ export function expandTabs(s: string, width = 4): string {
 
 // Multiline so the marker matches as its own header line, not mid-string. Its
 // paths may hold newlines (jj writes them raw), so the marker may span lines.
+const MODE_CHANGE_RE = /\nold mode ([0-7]+)\nnew mode ([0-7]+)(?:\n|$)/
+const SYMLINK_RE = /\n(?:new mode|new file mode|index [0-9a-f]+\.\.[0-9a-f]+) 120000(?:\n|$)/
 const BINARY_MARKER_RE = /^(?:Binary files (?:a\/|\/dev\/null)[\s\S]*? and (?:b\/|\/dev\/null)[\s\S]*? differ|Binary file differs)$/m
 
 export function parseDiffContent(raw: string): DiffFile[] {
@@ -179,6 +188,9 @@ export function parseDiffContent(raw: string): DiffFile[] {
     if (file.hunks.length === 0 && BINARY_MARKER_RE.test(file.header)) {
       file.isBinary = true
     }
+    const mode = MODE_CHANGE_RE.exec(file.header)
+    if (mode) file.modeChange = { from: mode[1], to: mode[2] }
+    if (SYMLINK_RE.test(file.header)) file.symlink = true
     // Reconcile newCount with actual parsed lines. context-expand.ts uses
     // newStart+newCount for gap boundaries; a header/content mismatch
     // (truncated diff, malformed input) would duplicate lines on expand.
@@ -288,7 +300,7 @@ export function newSideAddedLines(hunks: readonly DiffHunk[]): Set<number> {
 
 /** The file list of a parsed diff: status from its git header, counts from its
  *  hunks, as jj's own stats count them (a binary or mode-only change has none).
- *  For a diff of several revisions at once (`jj diff -r 'connected(…)'`), whose
+ *  For a diff of several revisions at once (multiRevset, api.ts), whose
  *  per-commit file list (/api/files) sums each revision's own changes: a file
  *  added in one and deleted in a later one isn't in the combined diff, one
  *  added and then edited is an addition. Conflict state comes from `known`,
@@ -321,15 +333,16 @@ function fileStatus(f: DiffFile): string {
   return 'M'
 }
 
-/** Add the source path of every renamed file in `paths`. jj filesets match ONE
- *  path, so moving/splitting only a rename's destination tears it: the add moves,
- *  the delete of the source stays behind. Sources that are themselves a file in
- *  the diff keep their own selection state. */
-export function withRenameSources(paths: readonly string[], files: readonly DiffFile[]): string[] {
-  const own = new Set(files.map(f => f.filePath))
-  const byPath = new Map(files.map(f => [f.filePath, f.sourcePath]))
-  return paths.flatMap(p => {
-    const src = byPath.get(p)
-    return src && src !== p && !own.has(src) ? [src, p] : [p]
-  })
+/** `paths` and the old name of every renamed file among them, for a command that
+ *  takes some of `files`' files. jj filesets match ONE path, so moving/splitting
+ *  only a rename's destination tears it: the add moves, the delete of the source
+ *  stays behind. A source that has a row of its own in the list keeps that row's
+ *  selection: with several revisions, one can edit the file another renames, and
+ *  unticked it must stay. `files` is the list the user chose from, each revision's
+ *  own changes: a diff of several revisions at once shows other renames than they
+ *  hold (it skips the steps between, and what a merge does to a file only an
+ *  unchecked parent has). */
+export function withRenameSources(paths: readonly string[], files: readonly FileChange[]): string[] {
+  const byPath = new Map(files.map(f => [f.path, f]))
+  return [...new Set(paths.flatMap(p => [...(byPath.get(p)?.renamed_from ?? []).filter(src => !byPath.has(src)), p]))]
 }

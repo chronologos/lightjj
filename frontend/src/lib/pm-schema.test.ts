@@ -570,6 +570,60 @@ describe('pm-schema: a save keeps what the document says', () => {
     expect(json(out)).toBe(JSON.stringify(doc.toJSON()))
   })
 
+  // Inside a list item, marked keeps up to 3 columns of a line's extra
+  // indentation as text. A save wrote it back before plain text but dropped it
+  // before a code span, a link or emphasis: lines the user didn't touch changed.
+  // (A loose item's blank lines are written `  `, so the inputs hold them so.)
+  it.each([
+    ['before a code span', '- a\n  \n    `x` y\n'],
+    ['before a link', '- a\n  \n    [l](u) y\n'],
+    ['before emphasis', '- a\n  \n    *x* y\n'],
+    ['before plain text', '- a\n  \n    b\n'],
+    ['on a wrapped line, before a code span', '- a\n    `x` y\n'],
+    ['in an ordered item', '1. a\n   \n     `x` y\n'],
+  ])('indentation in a list item %s: byte for byte', (_, md) => {
+    expect(rt(md)).toBe(md)
+  })
+
+  // ...but not where it would move the paragraph: after the item's marker (the
+  // item's text moves right), after a nested list (it joins that list's last
+  // item, whose indentation a save normalizes), or reaching 4 columns at a
+  // paragraph's start (an indented code block).
+  it.each<[string, Node, string]>([
+    ['after the marker', docSchema.node('doc', null, [docSchema.node('bullet_list', null, [
+      docSchema.node('list_item', null, [docSchema.node('paragraph', null, [docSchema.text('  '), docSchema.text('x', [docSchema.mark('code')])])]),
+    ])]), '- `x`\n'],
+    ['after a nested list', parseMarkdown('* a\n    * b\n\n    `x` y\n'), '- a\n  \n  - b\n  \n  `x` y\n'],
+    ['four spaces starting a paragraph', docSchema.node('doc', null, [docSchema.node('paragraph', null, [docSchema.text('    x')])]), 'x\n'],
+    ['four spaces before a code span', docSchema.node('doc', null, [docSchema.node('paragraph', null, [docSchema.text('    '), docSchema.text('x', [docSchema.mark('code')])])]), '`x`\n'],
+  ])('indentation %s is dropped', (_, doc, want) => {
+    const out = serializeMarkdown(doc)
+    expect(out).toBe(want)
+    expect(rt(out)).toBe(out)
+  })
+
+  // guardBang read the backslashes before a `!` from the last 16 characters
+  // written: 8 or more (16 written) looked like an odd run, and the link after
+  // the `!` became an image.
+  it.each([1, 8, 9, 16, 40])('%i backslashes and a ! before a link stay text', (n) => {
+    const doc = docSchema.node('doc', null, [docSchema.node('paragraph', null, [
+      docSchema.text('x' + '\\'.repeat(n) + '!'), docSchema.text('a', [docSchema.mark('link', { href: 'u' })]),
+    ])])
+    expect(json(serializeMarkdown(doc))).toBe(JSON.stringify(doc.toJSON()))
+  })
+
+  // An escaped footnote reference before a link, or a bare URL (written back as
+  // `[url](url)`): `[^1]` followed by `[` is no footnote reference, so the escape
+  // was read as plain text and dropped, on the first save or the second.
+  it.each([
+    ['before a link', 'See \\[^1][x](u)\n', 'See \\[^1][x](u)\n'],
+    ['before a bare URL', 'See \\[^1]http://x.y\n', 'See \\[^1][http://x.y](http://x.y)\n'],
+    ['with its caret escaped, before a bare URL', 'See [\\^1]http://x.y\n', 'See [\\^1][http://x.y](http://x.y)\n'],
+  ])('an escaped footnote reference %s keeps its backslash', (_, md, once) => {
+    expect(rt(md)).toBe(once)
+    expect(rt(once)).toBe(once)
+  })
+
   // Serializing read the end of the string it was building once per inline
   // node, copying all of it each time: one 200 KB paragraph took seconds.
   it('a paragraph of 50,000 inline nodes saves in linear time', () => {

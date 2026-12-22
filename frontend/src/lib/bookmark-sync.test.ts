@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
-import { classifyBookmark, syncPriority, fmtCount, syncLabel, syncLabelAction, trackOptions, compareBookmarks, bookmarkSortTs, authorMatch, matchBookmark, canCreatePR, bookmarkCreatePREligibility, prCompareUrl, type SortEntry } from './bookmark-sync'
-import type { Bookmark, BookmarkRemote } from './api'
+import { classifyBookmark, syncPriority, fmtCount, syncLabel, syncLabelAction, trackOptions, compareBookmarks, bookmarkSortTs, authorMatch, matchBookmark, canCreatePR, prHeadRepo, bookmarkHeadRepo, matchPRs, prCompareUrl, forgetOp, forgetRemotes, type SortEntry } from './bookmark-sync'
+import type { Bookmark, BookmarkRemote, PullRequest, RemotesResponse } from './api'
 
 const mkRemote = (over: Partial<BookmarkRemote> = {}): BookmarkRemote => ({
   remote: 'origin', commit_id: 'abc', description: '', author_name: '', author_email: '', commit_ts: 0, mine: false, tracked: true, ahead: 0, behind: 0, ...over,
@@ -479,50 +479,121 @@ describe('matchBookmark', () => {
   })
 })
 
+const acme = 'https://github.com/acme/widget'
+const fork = 'https://github.com/me/widget'
+/** origin = the user's fork, upstream = where PRs go, nas = on no forge. */
+const remotes: RemotesResponse = {
+  remotes: ['origin', 'nas', 'upstream'], github_repo: 'acme/widget', forge: 'github',
+  repo_url: acme, repo_urls: { origin: fork, upstream: acme },
+}
+
+const pr = (number: number, mine: boolean, bookmark = 'fix'): PullRequest =>
+  ({ forge: 'github', bookmark, url: `${acme}/pull/${number}`, number, is_draft: false, mine, author: mine ? 'me' : 'bob' })
+
 describe('canCreatePR', () => {
-  it('eligible: local ref, on remote, no open PR', () => {
-    expect(canCreatePR({ hasLocalRef: true, onRemote: true, hasOpenPR: false })).toBe(true)
+  const ok = { hasLocalRef: true, headRepo: acme, pr: undefined }
+  it('eligible: local ref, on the forge, no open PR', () => {
+    expect(canCreatePR(ok, remotes)).toBe(true)
   })
-  it('not eligible: never pushed (compare URL would 404)', () => {
-    expect(canCreatePR({ hasLocalRef: true, onRemote: false, hasOpenPR: false })).toBe(false)
+  it('not eligible: not on the forge, no local ref, or already has an open PR', () => {
+    expect(canCreatePR({ ...ok, headRepo: '' }, remotes)).toBe(false)
+    expect(canCreatePR({ ...ok, hasLocalRef: false }, remotes)).toBe(false)
+    expect(canCreatePR({ ...ok, pr: pr(5, true) }, remotes)).toBe(false)
+    expect(canCreatePR({ ...ok, pr: pr(20, false) }, remotes)).toBe(false)
   })
-  it('not eligible: no local ref', () => {
-    expect(canCreatePR({ hasLocalRef: false, onRemote: true, hasOpenPR: false })).toBe(false)
-  })
-  it('not eligible: already has an open PR', () => {
-    expect(canCreatePR({ hasLocalRef: true, onRemote: true, hasOpenPR: true })).toBe(false)
+  it('a branch in your fork: only a PR of yours counts, a colleague\'s is from another branch', () => {
+    expect(canCreatePR({ ...ok, headRepo: fork, pr: pr(20, false) }, remotes)).toBe(true)
+    expect(canCreatePR({ ...ok, headRepo: fork, pr: pr(5, true) }, remotes)).toBe(false)
   })
 })
 
-describe('bookmarkCreatePREligibility', () => {
-  const prMap = new Map<string, unknown>([['has-pr', {}]])
+describe('prHeadRepo', () => {
+  it.each<[string[], string]>([
+    [['upstream'], acme],
+    [['origin'], fork],
+    [['origin', 'upstream'], acme],
+    [['nas'], ''], // pushed, but not to the forge
+    [['nas', 'origin'], fork],
+    [[], ''],
+  ])('on %j → %s', (on, want) => {
+    expect(prHeadRepo(remotes, on)).toBe(want)
+  })
+  it('several forks: the default remote first', () => {
+    const r = { ...remotes, remotes: ['origin', 'alt'], repo_urls: { alt: 'https://github.com/alt/widget', origin: fork } }
+    expect(prHeadRepo(r, ['alt', 'origin'])).toBe(fork)
+  })
+  it('a remote off the forge named like a member of every object → none', () => {
+    expect(prHeadRepo({ ...remotes, remotes: ['constructor', 'toString'] }, ['constructor', 'toString'])).toBe('')
+  })
+  it('no recognized forge → none', () => {
+    expect(prHeadRepo({ remotes: ['origin'], github_repo: '', forge: '', repo_url: '', repo_urls: {} }, ['origin'])).toBe('')
+  })
+})
 
-  it('pushed + PR-less bookmark is eligible', () => {
-    const bm = mkBm({ name: 'feat', local: mkRemote({ remote: '.' }), remotes: [mkRemote()] })
-    expect(canCreatePR(bookmarkCreatePREligibility(bm, prMap))).toBe(true)
+describe('bookmarkHeadRepo', () => {
+  const local = mkRemote({ remote: '.' })
+  it('tracked, or untracked at the same commit, counts as pushed', () => {
+    expect(bookmarkHeadRepo(mkBm({ local, remotes: [mkRemote()] }), remotes)).toBe(fork)
+    expect(bookmarkHeadRepo(mkBm({ local, remotes: [mkRemote({ tracked: false })] }), remotes)).toBe(fork)
   })
-  it('local-only (never pushed) is not eligible', () => {
-    const bm = mkBm({ name: 'feat', local: mkRemote({ remote: '.' }), remotes: [] })
-    expect(canCreatePR(bookmarkCreatePREligibility(bm, prMap))).toBe(false)
+  it('somebody else\'s same-named branch upstream doesn\'t', () => {
+    const theirs = mkRemote({ remote: 'upstream', tracked: false, commit_id: 'def' })
+    expect(bookmarkHeadRepo(mkBm({ local, remotes: [mkRemote(), theirs] }), remotes)).toBe(fork)
+    expect(bookmarkHeadRepo(mkBm({ local, remotes: [theirs] }), remotes)).toBe('')
   })
-  it('bookmark with an existing PR is not eligible', () => {
-    const bm = mkBm({ name: 'has-pr', local: mkRemote({ remote: '.' }), remotes: [mkRemote()] })
-    expect(canCreatePR(bookmarkCreatePREligibility(bm, prMap))).toBe(false)
+  it('ahead on the fork of a branch it also tracks upstream: the fork, as in the log', () => {
+    const behind = mkRemote({ remote: 'upstream', commit_id: 'old' })
+    expect(bookmarkHeadRepo(mkBm({ local, remotes: [mkRemote(), behind] }), remotes)).toBe(fork)
+    expect(bookmarkHeadRepo(mkBm({ local, remotes: [behind] }), remotes)).toBe(acme)
   })
-  it('remote-only (no local ref) is not eligible', () => {
-    const bm = mkBm({ name: 'feat', local: undefined, remotes: [mkRemote()] })
-    expect(canCreatePR(bookmarkCreatePREligibility(bm, prMap))).toBe(false)
+  it('never pushed, tracked but not created yet included → none', () => {
+    expect(bookmarkHeadRepo(mkBm({ local }), remotes)).toBe('')
+    const absent = mkRemote({ remote: 'upstream', commit_id: '' })
+    expect(bookmarkHeadRepo(mkBm({ local, remotes: [absent] }), remotes)).toBe('')
+    expect(bookmarkHeadRepo(mkBm({ local, remotes: [absent, mkRemote()] }), remotes)).toBe(fork)
+  })
+})
+
+describe('matchPRs', () => {
+  const shown = (...prs: PullRequest[]) => matchPRs(prs).get('fix')?.number
+  it('yours before a colleague\'s, in either order', () => {
+    expect(shown(pr(5, true), pr(20, false))).toBe(5)
+    expect(shown(pr(20, false), pr(5, true))).toBe(5)
+  })
+  it('otherwise the first listed, the newest', () => {
+    expect(shown(pr(9, true), pr(3, true))).toBe(9)
+    expect(shown(pr(20, false), pr(7, false), pr(1, false, 'other'))).toBe(20)
   })
 })
 
 describe('prCompareUrl', () => {
-  it('builds the expand=1 compare URL', () => {
-    expect(prCompareUrl('github', 'https://github.com/owner/repo', 'feature')).toBe('https://github.com/owner/repo/compare/feature?expand=1')
+  it('a branch in the repository PRs go to: its expand=1 compare page', () => {
+    expect(prCompareUrl(remotes, acme, 'feature')).toBe(`${acme}/compare/feature?expand=1`)
+  })
+  it('a branch in a fork: the fork\'s new-PR page, not upstream\'s compare page', () => {
+    expect(prCompareUrl(remotes, fork, 'alice/feature x')).toBe(`${fork}/pull/new/alice/feature%20x`)
   })
   it('preserves slashes in namespaced branch names, encodes each segment', () => {
-    expect(prCompareUrl('github', 'https://github.com/owner/repo', 'alice/feature x')).toBe('https://github.com/owner/repo/compare/alice/feature%20x?expand=1')
+    expect(prCompareUrl(remotes, acme, 'alice/feature x')).toBe(`${acme}/compare/alice/feature%20x?expand=1`)
   })
-  it('GitLab: the branch is a fully encoded query parameter', () => {
-    expect(prCompareUrl('gitlab', 'https://gitlab.com/g/sub/r', 'alice/a&b')).toBe('https://gitlab.com/g/sub/r/-/merge_requests/new?merge_request%5Bsource_branch%5D=alice%2Fa%26b')
+  it('GitLab: the branch is a fully encoded query parameter, in the project that has it', () => {
+    const gl: RemotesResponse = { ...remotes, forge: 'gitlab', repo_url: 'https://gitlab.com/g/sub/r' }
+    const q = '/-/merge_requests/new?merge_request%5Bsource_branch%5D=alice%2Fa%26b'
+    expect(prCompareUrl(gl, 'https://gitlab.com/g/sub/r', 'alice/a&b')).toBe('https://gitlab.com/g/sub/r' + q)
+    expect(prCompareUrl(gl, 'https://gitlab.com/me/r', 'alice/a&b')).toBe('https://gitlab.com/me/r' + q)
+  })
+})
+
+describe('forgetOp / forgetRemotes', () => {
+  it('a local bookmark: plain forget, reaching no remote bookmark', () => {
+    const bm = mkBm({ local: mkRemote({ remote: '.' }), remotes: [mkRemote(), mkRemote({ remote: 'upstream' })] })
+    expect(forgetOp(bm)).toEqual({ action: 'forget', bookmark: 'feat' })
+    expect(forgetRemotes(bm)).toEqual([])
+  })
+
+  it('no local ref: forgets the remote bookmarks, on every remote it is on', () => {
+    const bm = mkBm({ remotes: [mkRemote(), mkRemote({ remote: 'upstream', tracked: false })] })
+    expect(forgetOp(bm)).toEqual({ action: 'forget', bookmark: 'feat', includeRemotes: true })
+    expect(forgetRemotes(bm)).toEqual(['origin', 'upstream'])
   })
 })

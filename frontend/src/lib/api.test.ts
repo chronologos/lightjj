@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { api, isCached, getCached, onStale, onStaleWC, onPollFail, onTabsChanged, wireAutoRefresh, multiRevset, computeConnectedCommitIds, prefetchRevision, setActiveTab, listTabs, MAX_CACHE_SIZE, _testInternals, effectiveId, idRevset, pinRevision, imageBaseRevision, prLabel, guardEffectiveIdCollisions, commitIdOperandsExpect, idOperandsExpect, commitsExpect, targetExpect, type LogEntry, type DiffTarget } from './api'
+import { api, isCached, getCached, onStale, onStaleWC, onPollFail, onTabsChanged, wireAutoRefresh, multiRevset, prefetchRevision, setActiveTab, listTabs, MAX_CACHE_SIZE, _testInternals, effectiveId, idRevset, pinRevision, imageBaseRevision, prLabel, guardEffectiveIdCollisions, commitIdOperandsExpect, idOperandsExpect, commitsExpect, targetExpect, type LogEntry, type DiffTarget } from './api'
 
 // Mock fetch globally
 const mockFetch = vi.fn()
@@ -44,7 +44,7 @@ describe('tab routing', () => {
     await api.diff('sha256abc')
     expect(_testInternals.cache.has('diff:sha256abc')).toBe(true)
 
-    mockFetch.mockResolvedValue(mockResponse({ remotes: ['origin'], github_repo: '', forge: '', repo_url: '' }))
+    mockFetch.mockResolvedValue(mockResponse({ remotes: ['origin'], github_repo: '', forge: '', repo_url: '', repo_urls: {} }))
     await api.remotes()
 
     setActiveTab('1')
@@ -52,7 +52,7 @@ describe('tab routing', () => {
     // commit_id cache survives — SHA-256 is globally unique across repos
     expect(_testInternals.cache.has('diff:sha256abc')).toBe(true)
     // per-repo memo cleared
-    mockFetch.mockResolvedValue(mockResponse({ remotes: ['upstream'], github_repo: '', forge: '', repo_url: '' }))
+    mockFetch.mockResolvedValue(mockResponse({ remotes: ['upstream'], github_repo: '', forge: '', repo_url: '', repo_urls: {} }))
     const r = await api.remotes()
     expect(r.remotes).toEqual(['upstream']) // refetched, not the tab-0 memo
     expect(mockFetch).toHaveBeenLastCalledWith('/tab/1/api/remotes', expect.anything())
@@ -376,7 +376,7 @@ describe('onStale', () => {
 
   it('op-id change drops the aliases/remotes session memos so the next call refetches', async () => {
     // Memoize remotes under op1.
-    mockFetch.mockResolvedValueOnce(mockResponse({ remotes: ['origin'], github_repo: '', forge: '', repo_url: '' }, 'op1'))
+    mockFetch.mockResolvedValueOnce(mockResponse({ remotes: ['origin'], github_repo: '', forge: '', repo_url: '', repo_urls: {} }, 'op1'))
     await api.remotes()
     await api.remotes() // memo hit
     expect(mockFetch).toHaveBeenCalledTimes(1)
@@ -702,7 +702,7 @@ describe('prefetchRevision', () => {
 
 describe('session-cached endpoints', () => {
   it('caches remotes() — second call does not fetch', async () => {
-    mockFetch.mockResolvedValue(mockResponse({ remotes: ['origin', 'upstream'], github_repo: '', forge: '', repo_url: '' }))
+    mockFetch.mockResolvedValue(mockResponse({ remotes: ['origin', 'upstream'], github_repo: '', forge: '', repo_url: '', repo_urls: {} }))
     const r1 = await api.remotes()
     const r2 = await api.remotes()
     expect(r1.remotes).toEqual(['origin', 'upstream'])
@@ -713,7 +713,7 @@ describe('session-cached endpoints', () => {
   it('retries remotes() after failure', async () => {
     mockFetch.mockRejectedValueOnce(new Error('fail'))
     await expect(api.remotes()).rejects.toThrow('fail')
-    mockFetch.mockResolvedValueOnce(mockResponse({ remotes: ['origin'], github_repo: '', forge: '', repo_url: '' }))
+    mockFetch.mockResolvedValueOnce(mockResponse({ remotes: ['origin'], github_repo: '', forge: '', repo_url: '', repo_urls: {} }))
     const r = await api.remotes()
     expect(r.remotes).toEqual(['origin'])
     expect(mockFetch).toHaveBeenCalledTimes(2)
@@ -754,10 +754,11 @@ describe('imageBaseRevision', () => {
     expect(imageBaseRevision({ kind: 'multi', revset: multiRevset(['0123456789ab']), commitIds: ['0123456789ab'] }))
       .toEqual({ rev: 'roots(commit_id(0123456789ab))-' })
   })
-  it('several checked: roots of the connected range', () => {
+  it('several checked: roots of the diffed range', () => {
     const ids = ['0123456789ab', 'abcdef012345']
+    const x = 'commit_id(0123456789ab)|commit_id(abcdef012345)'
     expect(imageBaseRevision({ kind: 'multi', revset: multiRevset(ids), commitIds: ids }))
-      .toEqual({ rev: 'roots(connected(commit_id(0123456789ab)|commit_id(abcdef012345)))-' })
+      .toEqual({ rev: `roots(roots(${x})-..heads(${x}))-` })
   })
   it('single: the one parent (sent bare; the backend pins it), else the child-keyed revset, else a note', () => {
     expect(imageBaseRevision(single({ parentIds: ['fedcba987654'] }))).toEqual({ rev: 'fedcba987654' })
@@ -772,62 +773,16 @@ describe('multiRevset', () => {
   it('returns bare ID for single revision (the single target\'s cache key)', () => {
     expect(multiRevset(['0123456789ab'])).toBe('0123456789ab')
   })
-  it('wraps multiple in connected() — sorted for stable cache keys', () => {
-    expect(multiRevset(['abc', 'def', '012'])).toBe('connected(commit_id(012)|commit_id(abc)|commit_id(def))')
-    expect(multiRevset(['def', '012', 'abc'])).toBe('connected(commit_id(012)|commit_id(abc)|commit_id(def))')
+  it('several: from the roots\' parents to the heads — sorted for stable cache keys', () => {
+    // Not connected(): a merge checked with one of its parents leaves the
+    // other parent out of connected(), and jj refuses that diff ("Cannot
+    // diff revsets with gaps in").
+    const x = 'commit_id(012)|commit_id(abc)|commit_id(def)'
+    expect(multiRevset(['abc', 'def', '012'])).toBe(`roots(${x})-..heads(${x})`)
+    expect(multiRevset(['def', '012', 'abc'])).toBe(`roots(${x})-..heads(${x})`)
   })
   it('returns empty for empty input', () => {
     expect(multiRevset([])).toBe('')
-  })
-})
-
-describe('computeConnectedCommitIds', () => {
-  const entry = (cid: string, parents: string[]): LogEntry => ({
-    commit: {
-      commit_id: cid, parent_ids: parents, change_id: cid,
-      change_prefix: 1, commit_prefix: 1,
-      is_working_copy: false, hidden: false, immutable: false,
-      conflicted: false, divergent: false, empty: false, mine: true,
-    },
-    description: '', graph_lines: [],
-  })
-
-  it('returns a fresh set for <=1 checked', () => {
-    const checked = new Set(['a1'])
-    const result = computeConnectedCommitIds(checked, [entry('a1', [])])
-    expect(result).toEqual(checked)
-    expect(result).not.toBe(checked) // no aliasing
-  })
-
-  it('returns empty set for 0 checked', () => {
-    expect(computeConnectedCommitIds(new Set(), [])).toEqual(new Set())
-  })
-
-  it('fills linear gap', () => {
-    const revs = [entry('a', ['b']), entry('b', ['c']), entry('c', [])]
-    const result = computeConnectedCommitIds(new Set(['a', 'c']), revs)
-    expect(result).toEqual(new Set(['a', 'b', 'c']))
-  })
-
-  it('does not pull in common ancestor of sibling heads', () => {
-    // a → c, b → c (two heads sharing ancestor c)
-    // c is NOT in descendants({a,b}) since a,b are heads — matches jj's connected()
-    const revs = [entry('a', ['c']), entry('b', ['c']), entry('c', [])]
-    const result = computeConnectedCommitIds(new Set(['a', 'b']), revs)
-    expect(result).toEqual(new Set(['a', 'b']))
-  })
-
-  it('fills gap on one branch when checking across a merge', () => {
-    // m has parents a,b; a→c, b→c. Check m and c: gap is a+b.
-    const revs = [entry('m', ['a', 'b']), entry('a', ['c']), entry('b', ['c']), entry('c', [])]
-    const result = computeConnectedCommitIds(new Set(['m', 'c']), revs)
-    expect(result).toEqual(new Set(['m', 'a', 'b', 'c']))
-  })
-
-  it('ignores parents outside the visible log', () => {
-    const revs = [entry('a', ['b']), entry('b', ['invisible'])]
-    const result = computeConnectedCommitIds(new Set(['a', 'b']), revs)
-    expect(result).toEqual(new Set(['a', 'b'])) // 'invisible' not added
   })
 })
 
@@ -978,12 +933,50 @@ describe('namespaced annotation client (api.annotations.*)', () => {
   })
 })
 
+describe('rangeCommitIds', () => {
+  it('caches the ids alone, not the rows, whose bookmarks and flags can change', async () => {
+    const rows = ['k2', 'k1'].map(commit_id => ({ commit: { commit_id, change_id: 'c' + commit_id }, description: 'd', bookmarks: [] }))
+    mockFetch.mockResolvedValue(mockResponse(rows))
+    expect(await api.rangeCommitIds('R')).toEqual(['k2', 'k1'])
+    expect(_testInternals.cache.get('range:R')).toEqual(['k2', 'k1'])
+    expect(await api.rangeCommitIds('R')).toEqual(['k2', 'k1'])
+    expect(mockFetch).toHaveBeenCalledTimes(1)
+  })
+})
+
+function cutShort() {
+  const res = mockResponse(null)
+  res.json = () => Promise.reject(new SyntaxError('Unterminated string in JSON'))
+  return res
+}
+
+// Handed on as undefined, it broke the divergence panel's check without a word:
+// copy numbers that had swapped stayed on the page with no warning.
+describe('divergence', () => {
+  it('a body cut short is an error, not an answer', async () => {
+    mockFetch.mockResolvedValueOnce(cutShort())
+    await expect(api.divergence()).rejects.toThrow('cut short')
+  })
+
+  it('no divergence is an answer', async () => {
+    mockFetch.mockResolvedValueOnce(mockResponse([]))
+    await expect(api.divergence()).resolves.toEqual([])
+  })
+})
+
 describe('diffRange caching', () => {
   it('caches by commit_id pair', async () => {
     mockFetch.mockResolvedValue(mockResponse({ diff: 'd1' }))
     await api.diffRange('a', 'b')
     await api.diffRange('a', 'b')
     expect(mockFetch).toHaveBeenCalledTimes(1)
+  })
+
+  it('a body cut short is an error, and the next call asks again', async () => {
+    mockFetch.mockResolvedValueOnce(cutShort())
+    await expect(api.diffRange('a', 'b')).rejects.toThrow('cut short')
+    mockFetch.mockResolvedValueOnce(mockResponse({ diff: 'd1' }))
+    await expect(api.diffRange('a', 'b')).resolves.toEqual({ diff: 'd1' })
   })
 
   it('file order does not affect cache key', async () => {
@@ -1124,6 +1117,7 @@ describe('prLabel', () => {
     expect(prLabel({ ...pr, forge: 'github' })).toBe('PR #12')
     expect(prLabel({ ...pr, forge: 'gitlab' })).toBe('MR !12')
     expect(prLabel({ ...pr, forge: 'gitlab', is_draft: true, mine: false, author: 'bob' })).toBe('Draft MR !12 by bob')
+    expect(prLabel({ ...pr, forge: 'github', stale: true })).toBe('PR #12 (may be out of date)')
   })
 })
 
@@ -1211,5 +1205,44 @@ describe('one-shot mutations carry their expectation', () => {
   it('an empty expectation sends no header', async () => {
     await api.newRevision(['kabc'], {})
     expect(header()).toBeUndefined()
+  })
+})
+
+describe('restoreFrom', () => {
+  beforeEach(() => mockFetch.mockResolvedValue(mockResponse({ output: '' })))
+  const body = () => JSON.parse(mockFetch.mock.calls[0][1].body)
+  it("the evolog's restore asks for the version's own changes", async () => {
+    await api.restoreFrom('k0', 'k1', undefined, true)
+    expect(body()).toEqual({ from: 'k0', to: 'k1', own_changes: true })
+  })
+  it('otherwise the whole tree', async () => {
+    await api.restoreFrom('k0', 'k1')
+    expect(body()).toEqual({ from: 'k0', to: 'k1' })
+  })
+})
+
+describe('streamed commands', () => {
+  // A stream as the server sends it: one JSON object per line.
+  const stream = (frames: unknown[]) => new Response(frames.map(f => JSON.stringify(f) + '\n').join(''))
+
+  it('runAlias hands over the run id before the first line, and cancelAlias sends it', async () => {
+    const seen: string[] = []
+    mockFetch.mockResolvedValueOnce(stream([{ run: 'r1' }, { line: 'a' }, { done: true, output: 'a' }]))
+    const result = await api.runAlias('x', l => seen.push(`line ${l}`), id => seen.push(`run ${id}`))
+    expect(seen).toEqual(['run r1', 'line a'])
+    expect(result.output).toBe('a')
+
+    mockFetch.mockResolvedValueOnce(mockResponse({}))
+    await api.cancelAlias('r1')
+    const [url, init] = mockFetch.mock.lastCall!
+    expect([url, init.method, init.body]).toEqual(['/tab/0/api/alias/cancel', 'POST', '{"run":"r1"}'])
+  })
+
+  it('a failure names the command and carries its output and code', async () => {
+    mockFetch.mockResolvedValueOnce(stream([{ done: true, error: 'one\nError: two', code: 'needs_editor' }]))
+    await expect(api.runAlias('x', () => {}, () => {})).rejects.toMatchObject({
+      message: 'Alias x failed: two', output: 'one\nError: two', code: 'needs_editor' })
+    mockFetch.mockResolvedValueOnce(stream([{ done: true, error: 'Error: rejected' }]))
+    await expect(api.gitPush([], () => {})).rejects.toThrow('git push failed: rejected')
   })
 })

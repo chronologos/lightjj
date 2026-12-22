@@ -1,12 +1,13 @@
 <script lang="ts">
   import { untrack } from 'svelte'
   import { prLabel, prRef, type Bookmark, type PullRequest, type RemoteVisibility, type RemoteVisibilityEntry } from './api'
-  import { classifyBookmark, forgetOp, syncLabel, syncLabelAction, trackOptions, compareBookmarks, bookmarkSortTs, matchBookmark, type SyncState, type SortMode, type SortEntry, type TrackOption } from './bookmark-sync'
+  import { classifyBookmark, forgetOp, forgetRemotes, syncLabel, syncLabelAction, trackOptions, compareBookmarks, bookmarkSortTs, matchBookmark, type SyncState, type SortMode, type SortEntry, type TrackOption } from './bookmark-sync'
   import { fuzzyMatch } from './fuzzy'
   import { relativeTime } from './time-format'
   import { createConfirmGate } from './confirm-gate.svelte'
   import { createListCursor } from './list-cursor.svelte'
   import { isChord } from './keyboard-gate'
+  import { isRemoteBookmarkVisible } from './remote-visibility'
   import type { BookmarkOp } from './BookmarkModal.svelte'
 
   /** Gates for context-menu items — same source of truth as the d/f/t keys.
@@ -140,44 +141,28 @@
 
   let expandedGroups = $state(new Set<string>(['.']))
 
-  // Group-level toggle. OFF→ON clears `hidden` (intent of the big toggle is
-  // "show all of this remote"); ON→OFF preserves it (re-enabling later
-  // remembers per-bookmark selections). Without the OFF→ON clear, toggling
-  // the group after a single-bookmark flip would claim "visible" while
-  // still hiding N-1 bookmarks.
+  // Group-level toggle: the whole remote on, or all of it off. Either way the
+  // per-bookmark lists go — ON means "show all of this remote" (a leftover
+  // hidden list would claim "visible" while still hiding some), OFF means none.
   function toggleGroupVisibility(remote: string) {
-    const vis = { ...remoteVisibility }
-    const current = vis[remote]
-    const next = !current?.visible
-    vis[remote] = { visible: next, hidden: next ? [] : (current?.hidden ?? []) }
-    onvisibilitychange(vis)
+    onvisibilitychange({ ...remoteVisibility, [remote]: { visible: !remoteVisibility[remote]?.visible } })
   }
 
-  // Toggle a single bookmark's visibility. Three cases:
-  //  - remote hidden → enable remote with hidden=[all_other_bookmarks]
-  //    (flip on JUST this bookmark without flooding the log — the original
-  //    design required enabling the whole remote first then hiding N-1)
-  //  - remote visible + bookmark shown → add to hidden
-  //  - remote visible + bookmark hidden → remove from hidden
+  // Toggle a single bookmark's visibility. Which list it lands in follows the
+  // remote's group eye (isRemoteBookmarkVisible):
+  //  - remote shown as a whole → `hidden`, the exceptions; a branch fetched
+  //    later shows up, as the rest of the remote does
+  //  - remote off → `shown`, the bookmarks picked one by one; a branch fetched
+  //    later stays out (it used to be recorded as "everything else hidden",
+  //    so anything fetched afterwards appeared by itself)
   function toggleBookmarkVisibility(remote: string, name: string) {
-    const vis = { ...remoteVisibility }
-    const entry = vis[remote]
-    if (!entry?.visible) {
-      // All bookmarks that have a presence on this remote, except the one
-      // we're turning on. Computed fresh at click time (bookmarks prop may
-      // lag behind a concurrent fetch; stale = worst case one bookmark
-      // briefly appears that wasn't in the snapshot — benign).
-      const others = bookmarks
-        .filter(bm => bm.name !== name && bm.remotes?.some(r => r.remote === remote))
-        .map(bm => bm.name)
-      vis[remote] = { visible: true, hidden: others }
-    } else {
-      const hidden = new Set(entry.hidden ?? [])
-      if (hidden.has(name)) hidden.delete(name)
-      else hidden.add(name)
-      vis[remote] = { ...entry, hidden: [...hidden] }
-    }
-    onvisibilitychange(vis)
+    const entry = remoteVisibility[remote]
+    const flip = (list: string[] | undefined) =>
+      list?.includes(name) ? list.filter(n => n !== name) : [...(list ?? []), name]
+    const next: RemoteVisibilityEntry = entry?.visible
+      ? { visible: true, hidden: flip(entry.hidden) }
+      : { visible: false, shown: flip(entry?.shown) }
+    onvisibilitychange({ ...remoteVisibility, [remote]: next })
   }
 
   // Auto-expand newly discovered remote groups
@@ -237,13 +222,12 @@
       if (expandedGroups.has(remote)) {
         for (const entry of sortedEntries(filtered, remote)) {
           const bm = entry.bm
-          const hidden = visEntry?.hidden?.includes(bm.name) ?? false
           // jumpTarget is the scoped remote's commit_id: display and click
           // must agree on which commit they mean.
           const scoped = bm.remotes?.find(r => r.remote === remote)
           result.push({
             kind: 'bookmark', bm, sync: entry.sync, remote,
-            visibleInLog: (visEntry?.visible ?? false) && !hidden,
+            visibleInLog: isRemoteBookmarkVisible(visEntry, bm.name),
             jumpTarget: scoped?.commit_id ?? bm.commit_id,
           })
         }
@@ -547,9 +531,12 @@
             <span class="bp-group-label">{row.label}</span>
             <span class="bp-group-count">({row.count})</span>
             {#if row.visibility}
-              <button class="bp-eye" class:bp-eye-off={!row.visibility.visible}
+              {@const some = row.visibility.visible ? !!row.visibility.hidden?.length : !!row.visibility.shown?.length}
+              <button class="bp-eye" class:bp-eye-off={!row.visibility.visible} class:bp-eye-some={some}
                 onclick={(ev: MouseEvent) => { ev.stopPropagation(); toggleGroupVisibility(row.remote) }}
-                title={row.visibility.visible ? 'Hide from revision graph' : 'Show in revision graph'}>
+                title={row.visibility.visible
+                  ? (some ? 'Some bookmarks hidden — hide the whole remote from revision graph' : 'Hide from revision graph')
+                  : (some ? 'Some bookmarks shown — show the whole remote in revision graph' : 'Show in revision graph')}>
                 {@render eyeIcon(row.visibility.visible)}
               </button>
             {/if}
@@ -677,7 +664,10 @@
         · Esc to cancel
       </span>
     {:else if confirm.armed === 'f'}
-      <span class="bp-confirm"><kbd>f</kbd> again to forget <b>{selected?.kind === 'bookmark' ? selected.bm.name : ''}</b>{selected?.kind === 'bookmark' && !selected.bm.local ? ' and its remote bookmarks' : ''} · Esc to cancel</span>
+      <!-- Names each remote bookmark the forget reaches, whichever remote's row this is. -->
+      {@const bm = selected?.kind === 'bookmark' ? selected.bm : undefined}
+      {@const target = bm ? forgetRemotes(bm).map(r => `${bm.name}@${r}`).join(', ') || bm.name : ''}
+      <span class="bp-confirm"><kbd>f</kbd> again to forget <b>{target}</b> · Esc to cancel</span>
     {:else if confirm.armed === 't'}
       <span class="bp-confirm"><kbd>t</kbd> again to untrack <b>{selected?.kind === 'bookmark' ? selected.bm.name : ''}</b>@{trackInfo[0]?.remote} · Esc to cancel</span>
     {:else}
@@ -810,7 +800,10 @@
   }
   .bp-eye:hover { opacity: 1; color: var(--mauve); }
   .bp-eye-off { opacity: 0.35; }
+  /* The group eye of a remote with per-bookmark picks or exceptions. */
+  .bp-eye-off.bp-eye-some { opacity: 0.6; }
   .bp-eye-off:hover { opacity: 0.6; }
+  .bp-eye-off.bp-eye-some:hover { opacity: 0.85; }
   .bp-eye-inline {
     flex-shrink: 0;
   }

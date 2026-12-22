@@ -29,10 +29,10 @@ happened" is the only signal that they might have changed.
 
 | # | Cache | Location | Key format | Keyed by | Size | Invalidation |
 |---|---|---|---|---|---|---|
-| 1 | `cache` (response) | api.ts module | `diff:${cid}` · `files:${cid}` · `desc:${cid}` · `diff:${id}:${file}:ctx${n}` · `range:${from}\x1F${to}\x1F${sortedFiles}` | commit_id | `MAX_CACHE_SIZE` | self-invalidating |
+| 1 | `cache` (response) | api.ts module | `diff:${cid}` · `files:${cid}` · `desc:${cid}` · `diff:${id}:${file}:ctx${n}` · `range:${from}\x1F${to}\x1F${sortedFiles}` · `range:${multiRevset}` | commit_id | `MAX_CACHE_SIZE` | self-invalidating |
 | 2 | `_remotes`/`_aliases`/`_info` | api.ts module | promise memo | repo identity | single-slot | `clearSessionMemos()` on tab-switch / hard-refresh; `_remotes`/`_aliases` (NOT `_info`) also dropped on op-id change |
 | 3 | Browser HTTP disk cache | browser | `/api/revision-meta?...&immutable=1` URL | commit_id | browser-managed | `Cache-Control: immutable` — never |
-| 4 | `derivedCache` | diff-cache.ts | `diffTargetKey(t)` = commit_id OR `connected(a\|b\|c)` | commit_id-embedding | `DERIVED_CACHE_SIZE` | self-invalidating · `clearDiffCaches()` on hard-refresh |
+| 4 | `derivedCache` | diff-cache.ts | `diffTargetKey(t)` = commit_id OR multiRevset's `roots(…)-..heads(…)` | commit_id-embedding | `DERIVED_CACHE_SIZE` | self-invalidating · `clearDiffCaches()` on hard-refresh |
 | 5 | `parsedDiffCache` | diff-cache.ts | raw diff string | content | `DERIVED_CACHE_SIZE` | self-invalidating (same content → same parse) · `clearDiffCaches()` |
 | 6 | `collapseStateCache` | diff-cache.ts | **change_id** | change_id | `COLLAPSE_CACHE_SIZE` | none — preferences intentionally survive rewrites · `clearDiffCaches()` |
 
@@ -60,6 +60,7 @@ callers**:
 | `files:${cid}` | `api.files()`, `fetchRevisionMeta()` |
 | `desc:${cid}` | `api.description()`, `fetchRevisionMeta()` |
 | `range:${from}\x1F${to}\x1F...` | `api.diffRange()` — uses `\x1F` delimiter since paths can contain `:`; file list sorted via `[...files].sort()` so caller argument order doesn't matter |
+| `range:${multiRevset}` | `api.rangeCommitIds()` — the commit_ids that revset names, not the log rows they came in (bookmarks and flags change without a new commit_id). No `\x1F`, so it can't meet a `diffRange()` key |
 
 **Shape coherence.** `fetchRevisionMeta()` must seed each key with the shape the
 individual endpoint returns. If `/api/files` adds a field but
@@ -67,7 +68,9 @@ individual endpoint returns. If `/api/files` adds a field but
 depending on which path populated the slot.
 
 **LRU mechanics.** `storeInCache` does delete-then-set so rewrites bump
-recency (`Map.set` on an existing key does not reorder).
+recency (`Map.set` on an existing key does not reorder). A body that
+can't be read (cut short on the way) is an error and is never stored: a retry
+asks the server again.
 
 **Cross-tab.** Module-global, shared across all tabs. commit_id is SHA-256 —
 collision across repos is cryptographically negligible. `setActiveTab` does
@@ -214,6 +217,7 @@ policy lives in the syncs).
 | `prsSync` / `aliasesSync` / `remotesSync` | mirror loaders | throttled 60s (per-resource timestamps) |
 | `revsetSymbolsSync` | `revsetSymbols.load()` | throttled 60s; enabled while the revset filter is focused or its help is open. `bookmarksSync` is also enabled while it is focused |
 | `staleImmSync` | `staleImm` | throttled 60s + `startFresh` (the scan never runs at mount) |
+| `historySync` (FileHistoryRail) | a file's `history` | eager, with its own `onStale` subscription and no gate: App's holds while a modal is open, and the history overlay is one |
 
 Throttled means at most one auto refresh per window, never a dropped one: an
 op-id that lands inside the window is fetched when the window ends (for
@@ -243,12 +247,31 @@ Per sync, the staleness comparison is
   duplicate when a post-mutation flow already called `refresh()` explicitly.
 
 The auto-refresh `$effect` is suppressed by the gate
-(`loading || mutating || anyModalOpen || inlineMode`) and the `enabled`
+(`loading || mutating || otherModalOpen || inlineMode`, or the divergence panel
+holding the graph, below) and the `enabled`
 predicate — but suppression retains staleness: the gates are dependencies only
 while stale, so the effect re-fires the moment one clears. **Explicit
 `refresh()` bypasses gate/enabled/throttle** (post-mutation refreshes run while
 `mutating` is still true) and resolves only after the value is applied, so
 callers can read the mirror right after the await.
+
+**A held-back refresh whose old value can mislead must say so, and only then.**
+jj renumbers a divergent change's copies on any rewrite of one, so while the
+divergence panel is open an old `/N` in the graph or the panel can name the other
+copy. The panel doesn't reload by itself, because its columns are a choice the
+user is making. Its op-sync fetches the data again after each operation and
+compares it with what is on screen (`shownState`, divergence.ts). The panel is
+part of the shared gate (`holdsGraph()`):
+
+- nothing changed → the gate opens and the graph refreshes beside the panel, with
+  no warning (most operations; one after each would teach people to ignore it);
+- something changed → the gate stays shut, and a warning offers Reload: a new
+  mount plus `logSync.refresh()`;
+- it can't tell (the check failed, or it and the graph's refresh haven't both
+  landed after 5 seconds) → the same warning, until a later check settles it.
+
+The graph's side of that is `logSync.stale`: the same comparison, for display only
+(a graph whose load failed is empty, so it shows nothing old).
 
 **Critical implementation rule: the effect reads its staleness inputs RAW**
 (`opId()`, `reflectsOpId`, the completion `epoch`) — never through a memoized

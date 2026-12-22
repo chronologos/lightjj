@@ -97,14 +97,11 @@ func applyHunkSpec(specPath, leftDir, rightDir string) error {
 
 		switch f.Action {
 		case "write":
-			// A link has one hunk (its target text), so no partial selection
-			// writes one; this refusal is the guard, not a path real specs take.
-			if isSymlink(right) {
-				return fmt.Errorf("%s: target is a symlink", f.Path)
-			}
 			// $right/path exists (jj materialized the current tree) —
-			// os.WriteFile truncates the inode, preserving its mode bits.
-			// Verified: mode arg to WriteFile is ignored when file exists.
+			// runner.OpenForRewrite truncates the inode, preserving its mode bits.
+			// It refuses a symlink there: a link has one hunk (its target
+			// text), so no partial selection writes one, and that refusal is
+			// the guard, not a path real specs take.
 			// MkdirAll is defensive for the A+some case where we're writing
 			// a partial new file — but jj materialized the full file in
 			// $right already, so the dir exists. Keeping MkdirAll anyway:
@@ -113,7 +110,11 @@ func applyHunkSpec(specPath, leftDir, rightDir string) error {
 			if err := os.MkdirAll(filepath.Dir(right), 0755); err != nil {
 				return fmt.Errorf("mkdir for %s: %w", f.Path, err)
 			}
-			if err := os.WriteFile(right, []byte(f.Content), 0644); err != nil {
+			df, _, err := runner.OpenForRewrite(right, 0644)
+			if err == nil {
+				err = runner.WriteAndClose(df, []byte(f.Content))
+			}
+			if err != nil {
 				return fmt.Errorf("write %s: %w", f.Path, err)
 			}
 
@@ -148,13 +149,6 @@ func applyHunkSpec(specPath, leftDir, rightDir string) error {
 		}
 	}
 	return nil
-}
-
-// isSymlink reports whether path itself is a symlink. Lstat, not Stat: we
-// want to detect the link, not follow it.
-func isSymlink(path string) bool {
-	fi, err := os.Lstat(path)
-	return err == nil && fi.Mode()&os.ModeSymlink != 0
 }
 
 // parentsAreDirs verifies that every directory between root and the entry at
@@ -248,23 +242,18 @@ func copyPreserve(src, dst string) error {
 			return err
 		}
 	}
-	// O_TRUNC: if dst exists (M+none — file present in both trees), truncate
-	// keeps its mode, so it's set to $left's below; if not (D+none —
-	// restoring, or the link just removed), O_CREATE uses fi.Mode(), and
-	// O_EXCL refuses to follow a link that appeared there since.
-	flags := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
-	_, statErr := os.Lstat(dst)
-	if statErr != nil {
-		flags |= os.O_EXCL
-	}
-	df, err := os.OpenFile(dst, flags, fi.Mode())
+	// If dst exists (M+none — file present in both trees), truncating keeps
+	// its mode, so it's set to $left's below; if not (D+none — restoring, or
+	// the link just removed), it's created with fi.Mode(). Either way a link
+	// that appeared there since is refused, not written through.
+	df, existed, err := runner.OpenForRewrite(dst, fi.Mode())
 	if err != nil {
 		return err
 	}
 	// Reverting restores $left's mode too: the commit may have changed the
 	// executable bit, and a file put back in $left's state must not carry that
 	// change into the selected half (jj reads the bit back from $right).
-	if statErr == nil {
+	if existed {
 		if err := df.Chmod(fi.Mode().Perm()); err != nil {
 			df.Close()
 			return err

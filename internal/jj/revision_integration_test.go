@@ -44,12 +44,17 @@ func TestBuilders_IdShadowedByTagAndBookmark(t *testing.T) {
 	}
 
 	runArgs := func(args jj.CommandArgs) string { return run(args...) }
+	desc := func(rev string) string {
+		d, ok := jj.ParseDescription(runArgs(jj.GetDescription(rev)))
+		require.True(t, ok, rev)
+		return d
+	}
 	for _, id := range []string{chg, cmt, fullChg, fullCmt} {
 		got, ok := jj.ParseIdentity(runArgs(jj.SnapshotIdentity(id)))
 		require.True(t, ok, id)
 		assert.Equal(t, cmt, got.CommitId, "SnapshotIdentity(%s)", id)
 		assert.Equal(t, "target\n", runArgs(jj.FileShow(id, "f", false)), "FileShow(%s)", id)
-		assert.Equal(t, "target\n", runArgs(jj.GetDescription(id)), "GetDescription(%s)", id)
+		assert.Equal(t, "target\n", desc(id), "GetDescription(%s)", id)
 		diff := runArgs(jj.Diff(id, "", "never"))
 		assert.Contains(t, diff, "target", "Diff(%s)", id)
 		assert.NotContains(t, diff, "other", "Diff(%s)", id)
@@ -59,12 +64,12 @@ func TestBuilders_IdShadowedByTagAndBookmark(t *testing.T) {
 	args, stdin := jj.SetDescription(chg, "renamed")
 	out, err := jjRaw(dir, stdin, args...)
 	require.NoError(t, err, out)
-	assert.Equal(t, "renamed\n", runArgs(jj.GetDescription(chg)))
-	assert.Equal(t, "other\n", runArgs(jj.GetDescription(otherCmt)))
+	assert.Equal(t, "renamed\n", desc(chg))
+	assert.Equal(t, "other\n", desc(otherCmt))
 
 	runArgs(jj.Abandon(jj.FromIDs([]string{chg}), false))
 	assert.Empty(t, strings.TrimSpace(run("log", "--no-graph", "--ignore-working-copy", "-r", "description(substring:renamed)", "-T", "commit_id")))
-	assert.Equal(t, "other\n", runArgs(jj.GetDescription(otherCmt)), "abandon must not touch the tagged commit")
+	assert.Equal(t, "other\n", desc(otherCmt), "abandon must not touch the tagged commit")
 }
 
 // A change id names one revision, as a bare id did: once the change has become
@@ -148,4 +153,36 @@ func TestIdIdentities_OnRealJJ(t *testing.T) {
 	run("describe", "-r", chg, "-m", "target v3")
 	run("describe", "-r", chg, "-m", "target v4", "--at-op", before)
 	assert.Equal(t, []string{chg, chg}, changes(resolve(chg[:8])))
+}
+
+// The revision a file's history pins when it is opened from one that didn't
+// touch the file: the one whose content that revision shows, never a later one.
+func TestFileLogAt_NewestRevisionAtOrBefore(t *testing.T) {
+	dir := t.TempDir()
+	run := jjIn(t, dir)
+	run("git", "init")
+	commit := func(name, file string) string {
+		require.NoError(t, os.WriteFile(dir+"/"+file, []byte(name+"\n"), 0o644))
+		run("describe", "-m", name)
+		_, id := idsOf(run, "@")
+		run("new")
+		return id
+	}
+	first := commit("first", "f")
+	other := commit("other", "g")
+	second := commit("second", "f")
+
+	rows := func(rev string) []string {
+		var ids []string
+		for _, id := range []string{first, other, second} {
+			if strings.Contains(run(jj.FileLogAt("f", rev)...), `"commit_id":"`+id+`"`) {
+				ids = append(ids, id)
+			}
+		}
+		return ids
+	}
+	assert.Equal(t, []string{first}, rows(other), "a revision that left the file alone")
+	assert.Equal(t, []string{second}, rows(second), "one that changed it is its own answer")
+	assert.Equal(t, []string{second}, rows("@"))
+	assert.Empty(t, rows("root()"), "the file wasn't there yet")
 }

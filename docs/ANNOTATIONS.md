@@ -73,9 +73,9 @@ If delta-adjusted line's content doesn't match the snapshot and no spanning hunk
 
 | Surface | Trigger | Location |
 |---|---|---|
-| 💬 Gutter badge | Line has annotations | `DiffFileView` — right-edge absolute positioned, severity-colored, dashed outline = orphaned |
+| Gutter bubble | Line has annotations | `DiffFileView` — severity-colored, dashed outline = orphaned; click shows or hides the comment card under the line |
 | Context menu "💬 Annotate" | Right-click diff line | `DiffPanel:openDiffLineContextMenu` — single-rev + single-line only |
-| `AnnotationBubble` popup | Click badge / Annotate menu | Overlay dialog: severity select + textarea + ⌘Enter save |
+| `AnnotationBubble` | Alt+click a line / Annotate menu | Opens inline, under the line: severity select + textarea + ⌘Enter (Ctrl+Enter) save |
 | Summary bar | `openAnns.length > 0` | Between file-list-bar and diff-toolbar. Clickable chips + "Export ↗" button |
 | Palette commands | "Export annotations (markdown/JSON)" | `App.svelte:staticCommands` — copies to clipboard |
 
@@ -83,7 +83,7 @@ If delta-adjusted line's content doesn't match the snapshot and no spanning hunk
 
 **Markdown** (for text-prompt agents): groups by file, sorts by line, skips resolved, notes orphaned.
 
-**JSON** (programmatic): `{changeId, commitId, annotations: [{file, line, context, comment, severity, status}]}`
+**JSON** (programmatic): `{changeId, commitId, annotations: [{file, line, side, context, comment, severity, status}]}`
 
 ## API
 
@@ -98,4 +98,3 @@ If delta-adjusted line's content doesn't match the snapshot and no spanning hunk
 
 - **Evolog badge counts** — `💬 5→3` per evolog step showing how many annotations each iteration addressed
 - **Levenshtein re-anchor** — current `reanchor()` does exact content match only; edited-but-similar lines orphan
-- **Inline bubble** — currently overlay popup. True inline insertion between diff lines needs `DiffFileView` hunk-loop changes

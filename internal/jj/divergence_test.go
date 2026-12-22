@@ -122,6 +122,18 @@ func TestParseDivergence_IsWorkingCopy(t *testing.T) {
 	assert.True(t, got[0].IsWorkingCopy)
 }
 
+func TestParseDivergence_ChangeOffset(t *testing.T) {
+	// The number is jj's, not the position: /0 is a copy the revset left out.
+	got := ParseDivergence(`{"change_id":"X","commit_id":"a","divergent":true,"change_offset":1}` + "\n" +
+		`{"change_id":"X","commit_id":"b","divergent":true,"change_offset":2}` + "\n" +
+		`{"change_id":"D","commit_id":"d","divergent":false,"change_offset":null}` + "\n")
+	require.Len(t, got, 3)
+	require.NotNil(t, got[0].ChangeOffset)
+	require.NotNil(t, got[1].ChangeOffset)
+	assert.Equal(t, []int{1, 2}, []int{*got[0].ChangeOffset, *got[1].ChangeOffset})
+	assert.Nil(t, got[2].ChangeOffset)
+}
+
 func TestParseDivergence_AnyWorkingCopy(t *testing.T) {
 	// Some workspace's @, the current one or not: Keep holds an empty
 	// descendant up on it (buildKeepPlan). The revset, not the working_copies

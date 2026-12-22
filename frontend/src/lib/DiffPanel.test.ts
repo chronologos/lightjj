@@ -571,6 +571,44 @@ describe('DiffPanel', () => {
       expect(container.querySelector('[data-file-path="conflict.go"] [data-search-match-current]')).not.toBeNull()
     })
 
+    it('a conflicted file in the diff takes its marker width from the whole file', async () => {
+      // jj 0.48: a descendant of a conflicted commit replaces line 38 with a
+      // 9-wide lookalike. Its markers, 16 wide for the 12-wide lookalike on
+      // line 20, are unchanged and outside the one hunk, whose only `<` run is
+      // the new lookalike: read from the hunk alone, that is a conflict.
+      const m = (ch: string) => ch.repeat(16)
+      const n = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => `line ${from + i}`)
+      const whole = [
+        'line 1',
+        `${m('<')} conflict 1 of 1`,
+        `${m('%')} diff from: srotsmvx 4d7ce075 "base" (parents of rebased revision)`,
+        `${m('\\')}        to: lnskwszn ece124e9 "left" (rebase destination)`,
+        '-line 2', '+left 2',
+        `${m('+')} vyymkmkl 41df57b2 "right" (rebased revision)`,
+        'right 2',
+        `${m('>')} conflict 1 of 1 ends`,
+        ...n(3, 19), '<<<<<<<<<<<<', ...n(21, 37), '<<<<<<<<< sample text', ...n(39, 40), '',
+      ].join('\n')
+      const diffContent = [
+        'diff --git a/f.txt b/f.txt', '--- a/f.txt', '+++ b/f.txt', '@@ -42,6 +42,6 @@ line 35',
+        ' line 35', ' line 36', ' line 37', '-line 38', '+<<<<<<<<< sample text', ' line 39', ' line 40', '',
+      ].join('\n')
+      mockFileShow.mockResolvedValue({ content: whole })
+      const { container } = render(DiffPanel, { props: props({
+        diffTarget: target('co-A', 'ch-X'),
+        diffContent,
+        changedFiles: [mkFile('f.txt', { conflict: true, conflict_sides: 2 })],
+      }) })
+      await settle()
+      expect(mockFileShow).toHaveBeenCalledWith('co-A', 'f.txt')
+      const el = container.querySelector('[data-file-path="f.txt"]')!
+      expect(el.querySelector('.conflict-indicator')?.textContent).toContain('conflicted')
+      expect(el.querySelector('.conflict-indicator')?.textContent).not.toContain('1 conflict')
+      expect(el.querySelectorAll('.conflict-region-start')).toHaveLength(0)
+      const shown = [...el.querySelectorAll('.diff-line')].map(e => e.textContent ?? '')
+      expect(shown.some(t => t.includes('<<<<<<<<< sample text'))).toBe(true)
+    })
+
     it('partial failure — allSettled keeps successful entries', async () => {
       mockFileShow
         .mockResolvedValueOnce({ content: 'good file' })
@@ -625,6 +663,86 @@ describe('DiffPanel', () => {
       await settle()
       const marks = [...container.querySelectorAll('.diff-line mark.search-match')].map(m => m.textContent)
       expect(marks).toEqual(['common', 'common', 'common'])
+    })
+  })
+
+  describe('conflict-only files follow the large-file rules', () => {
+    // jj's diff-style markers around one region, then `extra` plain lines.
+    const conflictBody = (extra: number) => [
+      '<<<<<<< Conflict 1 of 1',
+      '%%%%%%% Changes from base to side #1',
+      '-line 2',
+      '+left 2',
+      '+++++++ Contents of side #2',
+      'right 2',
+      '>>>>>>> Conflict 1 of 1 ends',
+      ...Array.from({ length: extra }, (_, i) => `line ${i + 3}`),
+    ].join('\n') + '\n'
+    const manyFiles = (n: number, lines: number) => Array.from({ length: n }, (_, f) =>
+      `diff --git a/f${f}.go b/f${f}.go\n--- a/f${f}.go\n+++ b/f${f}.go\n@@ -0,0 +1,${lines} @@\n` +
+      Array.from({ length: lines }, (_, i) => `+v${i}`).join('\n') + '\n').join('')
+    const fileEl = (c: HTMLElement, path: string) => c.querySelector(`[data-file-path="${path}"]`)!
+    const expandedAttr = (c: HTMLElement, path: string) =>
+      fileEl(c, path).querySelector('.diff-file-header')!.getAttribute('aria-expanded')
+
+    it('one past the line limit arrives collapsed, keeps its conflict count, and opens on demand', async () => {
+      // A lockfile the selected commit doesn't touch, conflicted in its parent.
+      mockFileShow.mockResolvedValue({ content: conflictBody(600) })
+      const { container, component } = render(DiffPanel, { props: props({
+        diffTarget: target('co-A', 'ch-X'),
+        diffContent: '',
+        changedFiles: [mkFile('big.lock', { conflict: true, conflict_sides: 2 })],
+      }) })
+      await settle()
+      const big = fileEl(container, 'big.lock')
+      expect(expandedAttr(container, 'big.lock')).toBe('false')
+      expect(big.querySelector('.diff-line')).toBeNull()                       // header only
+      expect(big.querySelector('.conflict-indicator')!.textContent).toContain('1 conflict')
+      // Expand-all is offered even though the commit's own diff is empty.
+      expect(container.querySelector('.diff-toolbar button[aria-label="Expand all files"]')).not.toBeNull()
+
+      await fireEvent.click(big.querySelector('.diff-file-header')!)
+      await settle()
+      expect(big.querySelector('.diff-line')).not.toBeNull()
+
+      // A programmatic jump (file tab, search, annotation) reveals it too.
+      await fireEvent.click(big.querySelector('.diff-file-header')!)
+      await settle()
+      expect(big.querySelector('.diff-line')).toBeNull()
+      component.scrollToFile('big.lock')
+      await settle()
+      expect(big.querySelector('.diff-line')).not.toBeNull()
+    })
+
+    it('count toward the total only for themselves: diff files on screen stay open', async () => {
+      // 4 × 400 = 1600 diff lines (each file and the total under the limits),
+      // plus a 457-line conflict-only file: 2057 in all, over the 2000 total.
+      mockFileShow.mockResolvedValue({ content: conflictBody(450) })
+      const { container } = render(DiffPanel, { props: props({
+        diffTarget: target('co-A', 'ch-X'),
+        diffContent: manyFiles(4, 400),
+        changedFiles: [
+          ...[0, 1, 2, 3].map(f => mkFile(`f${f}.go`, { additions: 400 })),
+          mkFile('c.txt', { conflict: true, conflict_sides: 2 }),
+        ],
+      }) })
+      await settle()
+      // aria-expanded, not body rows: c.txt is past the eager-mount budget, so an
+      // open body would still be a placeholder here.
+      expect(expandedAttr(container, 'c.txt')).toBe('false')   // over the total
+      for (const f of [0, 1, 2, 3]) expect(expandedAttr(container, `f${f}.go`)).toBe('true') // not snapped shut
+    })
+
+    it('a small one still renders open', async () => {
+      mockFileShow.mockResolvedValue({ content: conflictBody(10) })
+      const { container } = render(DiffPanel, { props: props({
+        diffTarget: target('co-A', 'ch-X'),
+        diffContent: '',
+        changedFiles: [mkFile('c.txt', { conflict: true, conflict_sides: 2 })],
+      }) })
+      await settle()
+      expect(expandedAttr(container, 'c.txt')).toBe('true')
+      expect(fileEl(container, 'c.txt').querySelector('.diff-line')).not.toBeNull()
     })
   })
 
@@ -955,6 +1073,58 @@ describe('DiffPanel', () => {
     })
   })
 
+  describe('CRLF lines: Copy reference and Annotate', () => {
+    // jj 0.40/0.48 `diff --git` of a CRLF file: every line ends in "\r".
+    const crlfDiff = 'diff --git a/crlf.txt b/crlf.txt\nindex 1..2 100644\n--- a/crlf.txt\n+++ b/crlf.txt\n@@ -1,3 +1,3 @@\n one\r\n-two\r\n+TWO\r\n three\r\n'
+    const crlfProps = (o = {}) => props({ diffContent: crlfDiff, changedFiles: [mkFile('crlf.txt')], ...o })
+    const row = (c: HTMLElement, text: string) => [...c.querySelectorAll('.diff-line')].find(l => l.textContent?.includes(text))!
+    const menuOn = async (c: HTMLElement, el: Element, oncontextmenu: Mock) => {
+      await fireEvent.contextMenu(el)
+      return oncontextmenu.mock.calls.at(-1)![0] as { label?: string; action?: () => void }[]
+    }
+    const saveComment = async (text: string) => {
+      const ta = document.querySelector('.annotation-bubble textarea') as HTMLTextAreaElement
+      await fireEvent.input(ta, { target: { value: text } })
+      await fireEvent.keyDown(ta, { key: 'Enter', ctrlKey: true })
+      await settle()
+    }
+
+    it('Copy reference copies each line once, without its line ending', async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined)
+      Object.assign(navigator, { clipboard: { writeText } })
+      const oncontextmenu = vi.fn()
+      const { container } = render(DiffPanel, { props: crlfProps({ oncontextmenu }) })
+      await settle()
+      const rows = container.querySelectorAll('[data-file-path="crlf.txt"] .diff-line')
+      const range = document.createRange()
+      range.setStart(rows[0], 0)
+      range.setEnd(rows[3], rows[3].childNodes.length)
+      window.getSelection()!.removeAllRanges()
+      window.getSelection()!.addRange(range)
+      const items = await menuOn(container, rows[0], oncontextmenu)
+      window.getSelection()!.removeAllRanges()
+      items.find(i => i.label === 'Copy reference')!.action!()
+      expect(writeText).toHaveBeenCalledWith('crlf.txt:1-3 @ ch-A\none\ntwo\nTWO\nthree')
+    })
+
+    it('Annotate from the menu stores the line as Alt+click does, ending included (reanchor compares it)', async () => {
+      const save = api.annotations.save as Mock
+      save.mockImplementation(async (a: unknown) => a)
+      const oncontextmenu = vi.fn()
+      const { container } = render(DiffPanel, { props: crlfProps({ oncontextmenu }) })
+      await settle()
+      const items = await menuOn(container, row(container, 'TWO'), oncontextmenu)
+      items.find(i => i.label === '💬 Annotate')!.action!()
+      await settle()
+      await saveComment('from the menu')
+      await fireEvent.click(row(container, 'three'), { altKey: true })
+      await settle()
+      await saveComment('from alt-click')
+      const stored = save.mock.calls.map(c => (c[0] as { lineContent: string }).lineContent)
+      expect(stored).toEqual(['TWO\r', 'three\r'])
+    })
+  })
+
   describe('reviewed checkbox — collapse on check, no expand on uncheck', () => {
     it('checking collapses the file; unchecking leaves it collapsed', async () => {
       const { container } = render(DiffPanel, { props: props() })
@@ -1026,7 +1196,7 @@ describe('DiffPanel', () => {
     // multiA adds g.txt and mf.txt; multiB deletes g.txt and appends to mf.txt.
     // /api/files sums each revision's own changes (what squash moves); the
     // diff shown is the combined one (jj 0.40/0.48 output below).
-    const multi: DiffTarget = { kind: 'multi', revset: 'connected(co-A|co-B)', commitIds: ['co-A', 'co-B'] }
+    const multi: DiffTarget = { kind: 'multi', revset: 'roots(co-A|co-B)-..heads(co-A|co-B)', commitIds: ['co-A', 'co-B'] }
     const perCommit = [mkFile('g.txt', { type: 'D', additions: 1, deletions: 1 }), mkFile('mf.txt', { additions: 2 })]
     const combined = 'diff --git a/mf.txt b/mf.txt\nnew file mode 100644\nindex 0000000000..b5692e52ea\n--- /dev/null\n+++ b/mf.txt\n@@ -0,0 +1,2 @@\n+m1\n+m2\n'
     const tabs = (c: HTMLElement) => [...c.querySelectorAll('.file-tab')].map(t => t.textContent!.replace(/\s+/g, ' ').trim())
@@ -1045,6 +1215,19 @@ describe('DiffPanel', () => {
       const { container } = render(DiffPanel, { props: props({ diffTarget: multi, changedFiles: perCommit, diffContent: '', diffContentKey: 'co-Z' }) })
       await settle()
       expect(tabs(container)).toEqual([])
+    })
+
+    it('the header counts the revisions the diff takes in besides the checked ones', async () => {
+      const title = (c: HTMLElement) => c.querySelector('.panel-title')!.textContent!.replace(/\s+/g, ' ').trim()
+      const base = { diffTarget: multi, changedFiles: perCommit, diffContent: combined }
+      const { container, rerender } = render(DiffPanel, { props: props(base) })
+      expect(title(container)).toBe('Changes in 2 checked revisions')
+      await rerender(props({ ...base, pulledInCount: 1 }))
+      expect(title(container)).toBe('Changes in 2 checked revisions and 1 other')
+      await rerender(props({ ...base, pulledInCount: 998 })) // jj was asked for 1000 at most
+      expect(title(container)).toBe('Changes in 2 checked revisions and 998+ others')
+      await rerender(props({ ...base, pulledInCount: 0, pulledInFailed: true }))
+      expect(title(container)).toBe('Changes in 2 checked revisions and maybe others')
     })
 
     it('a single revision keeps its own file list', async () => {
@@ -1220,6 +1403,8 @@ describe('DiffPanel', () => {
     // Conflicted files are shown unified whatever the setting.
     it.each([false, true])('opens on a conflict line (split=%s)', async (splitView) => {
       const diffContent = 'diff --git a/c.go b/c.go\n--- a/c.go\n+++ b/c.go\n@@ -0,0 +1,6 @@\n+<<<<<<< conflict 1 of 1\n+%%%%%%% diff from: base\n++mine\n++++++++ side 2\n+theirs\n+>>>>>>> conflict 1 of 1 ends\n'
+      // The file as `jj file show` reads it: DiffPanel takes the marker width from it.
+      mockFileShow.mockResolvedValue({ content: diffContent.split('\n').slice(4).map(l => l.slice(1)).join('\n') })
       const { container } = render(DiffPanel, { props: props({ splitView, diffContent, changedFiles: [mkFile('c.go', { conflict: true, conflict_sides: 2 })] }) })
       await settle()
       await open(container.querySelector('.conflict-line.conflict-snap-line .diff-line')!)

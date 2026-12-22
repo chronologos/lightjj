@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import * as fc from 'fast-check'
-import { classify, refineRebaseKind, buildKeepPlan, bookmarksOffAbandoned, keepSteps, carriedOff, computeRefinedKind, findCrossColumnMerge, type DivergenceGroup, type RefinedKind } from './divergence'
+import { classify, shownState, refineRebaseKind, buildKeepPlan, bookmarksOffAbandoned, keepSteps, carriedOff, computeRefinedKind, findCrossColumnMerge, type DivergenceGroup, type RefinedKind } from './divergence'
 import type { DivergenceEntry } from './api'
 import { entry as e, group as g, groupEntries } from './divergence.fixtures'
 
@@ -376,6 +376,78 @@ describe('classify — liveVersion tautology guard', () => {
     const gY = groups.find(g => g.rootChangeId === 'Y')!
     expect(gX.liveVersion).toBe(0)   // unaffected
     expect(gY.liveVersion).toBeNull() // guard fires
+  })
+})
+
+describe('shownState — did an operation change what the panel shows?', () => {
+  // X/0 ← work ← further ← top, X/1, and another change's copies elsewhere.
+  const v0 = e({ change_id: 'X', commit_id: 'v0', change_offset: 0, parent_commit_ids: ['p'], parent_change_ids: ['P'] })
+  const v1 = e({ change_id: 'X', commit_id: 'v1', change_offset: 1, parent_commit_ids: ['p'], parent_change_ids: ['P'] })
+  const on = (change_id: string, commit_id: string, parent: DivergenceEntry, over: Partial<DivergenceEntry> = {}) =>
+    e({ change_id, commit_id, divergent: false, parent_commit_ids: [parent.commit_id], parent_change_ids: [parent.change_id], ...over })
+  const work = on('W', 'work', v0)
+  const further = on('F', 'further', work)
+  const top = on('T', 'top', further)
+  const other = e({ change_id: 'Z', commit_id: 'z0', change_offset: 0, parent_commit_ids: ['p'], parent_change_ids: ['P'] })
+  const all = [top, further, work, v1, v0, other]
+  const swap = (was: DivergenceEntry, over: Partial<DivergenceEntry>) => all.map(x => x === was ? { ...x, ...over } : x)
+  // `further` was edited: it and what sits on it have new commit ids.
+  const editedFurther = [on('T', 'top2', { ...further, commit_id: 'further2' }), { ...further, commit_id: 'further2' }, ...all.slice(2)]
+
+  it.each<[string, DivergenceEntry[]]>([
+    ['the same response', structuredClone(all)],
+    ["another change's copies rewritten", swap(other, { commit_id: 'z1', change_offset: 1 })],
+    ["another change's copies gone", all.filter(x => x !== other)],
+    ['an edit further up', editedFurther],
+    ['new work further up', [on('N', 'new', top), ...all]],
+    ['a bookmark further up', swap(top, { bookmarks: ['b'] })],
+    ['@ moved from one copy to the other', swap(v0, { is_working_copy: true, any_working_copy: true, wc_reachable: true })],
+    ['@ moved onto work that a Keep moves either way', swap(work, { is_working_copy: true, any_working_copy: true, wc_reachable: true })],
+  ])('same: %s', (_, entries) => {
+    expect(shownState(entries, 'X')).toBe(shownState(all, 'X'))
+  })
+
+  it.each<[string, DivergenceEntry[]]>([
+    ['a copy rewritten', swap(v1, { commit_id: 'v2' })],
+    ['a number moved', swap(v1, { change_offset: 2 })],
+    ['a copy gone', all.filter(x => x !== v1)],
+    ['the live marker moved', swap(v0, { wc_reachable: true })],
+    ['a bookmark on a copy', swap(v0, { bookmarks: ['b'] })],
+    ['work directly on a copy rewritten', swap(work, { commit_id: 'work2' })],
+    ['new work on the other copy', [on('N', 'new', v1), ...all]],
+    ['nothing left to resolve', []],
+  ])('differs: %s', (_, entries) => {
+    expect(shownState(entries, 'X')).not.toBe(shownState(all, 'X'))
+  })
+
+  it('counts new work on an empty commit that a Keep would have dropped', () => {
+    const empty = all.slice(2).map(x => x === work ? { ...x, empty: true } : x)
+    expect(shownState([further, ...empty], 'X')).not.toBe(shownState(empty, 'X'))
+  })
+
+  it('counts @ on an empty commit, which a Keep then moves instead of dropping it', () => {
+    const at = (any_working_copy: boolean) => [{ ...work, empty: true, any_working_copy }, v1, v0]
+    expect(shownState(at(true), 'X')).not.toBe(shownState(at(false), 'X'))
+  })
+
+  it('counts an edit further up while a confirm names that work', () => {
+    expect(shownState(editedFurther, 'X', true)).not.toBe(shownState(all, 'X', true))
+    expect(shownState(structuredClone(all), 'X', true)).toBe(shownState(all, 'X', true))
+  })
+
+  it('takes a group whose columns do not line up, and one that Keep refuses', () => {
+    const w = on('W', 'w0', v0, { divergent: true, change_offset: 0 })
+    const uneven = [{ ...w, commit_id: 'w1', change_offset: 1 }, w, v1, v0]
+    expect(classify(uneven).find(x => x.changeIds.includes('X'))!.alignable).toBe(false)
+    expect(shownState(uneven, 'X')).toBe(shownState(structuredClone(uneven), 'X'))
+    expect(shownState(uneven.slice(1), 'X')).not.toBe(shownState(uneven, 'X'))
+  })
+
+  it('follows a stack from any of its changes', () => {
+    const w1 = on('W', 'w1', v1, { divergent: true, change_offset: 1 })
+    const stack = [{ ...work, divergent: true, change_offset: 0 }, w1, v1, v0]
+    const edited = stack.map(x => x === w1 ? { ...x, commit_id: 'w2' } : x)
+    for (const id of ['X', 'W']) expect(shownState(edited, id)).not.toBe(shownState(stack, id))
   })
 })
 
@@ -1531,75 +1603,88 @@ describe('computeRefinedKind — decision table', () => {
   const table: Array<{
     name: string
     group: DivergenceGroup | null
-    diffLoading: boolean
-    crossDiffFiles: string[]
+    treeDelta: string[] | 'pending' | 'unknown'
     fileUnion: Set<string>
     expect: RefinedKind
   }> = [
     // ── Gating conditions (override everything below) ─────────────────────
     {
       name: 'group=null → pending (initial mount state)',
-      group: null, diffLoading: false, crossDiffFiles: [], fileUnion: new Set(),
+      group: null, treeDelta: [], fileUnion: new Set(),
       expect: 'pending',
     },
     {
-      name: 'non-alignable → compound (overrides kind, overrides diffLoading)',
-      group: g({ kind: 'diff-parent', alignable: false }), diffLoading: true,
-      crossDiffFiles: ['f.go'], fileUnion: new Set(['f.go']),
+      name: 'non-alignable → compound (overrides kind and a pending delta)',
+      group: g({ kind: 'diff-parent', alignable: false }), treeDelta: 'pending', fileUnion: new Set(['f.go']),
       expect: 'compound',
     },
     {
       name: 'kind=compound → compound (overrides tree delta)',
-      group: g({ kind: 'compound' }), diffLoading: false, crossDiffFiles: [], fileUnion: new Set(),
+      group: g({ kind: 'compound' }), treeDelta: [], fileUnion: new Set(),
       expect: 'compound',
     },
     {
-      name: 'diffLoading → pending (same-parent, tree delta not landed)',
-      group: g({ kind: 'same-parent' }), diffLoading: true, crossDiffFiles: [], fileUnion: new Set(),
+      name: 'delta pending → pending (same-parent, tree delta not landed)',
+      group: g({ kind: 'same-parent' }), treeDelta: 'pending', fileUnion: new Set(),
       expect: 'pending',
     },
     {
-      name: 'diffLoading → pending (diff-parent too — fileUnion subtraction can\'t run without delta)',
-      // diffLoading check fires before the kind branch. A diff-parent with
-      // stale crossDiffFiles from a previous render would otherwise
-      // misclassify until the new fetch lands.
-      group: g({ kind: 'diff-parent' }), diffLoading: true,
-      crossDiffFiles: ['stale.go'], fileUnion: new Set(['stale.go']),
+      name: 'delta pending → pending (diff-parent too — fileUnion subtraction can\'t run without delta)',
+      group: g({ kind: 'diff-parent' }), treeDelta: 'pending', fileUnion: new Set(['stale.go']),
       expect: 'pending',
+    },
+    {
+      name: 'delta unknown → unknown (same-parent: a failed diff is not an empty one)',
+      group: g({ kind: 'same-parent' }), treeDelta: 'unknown', fileUnion: new Set(['f.go']),
+      expect: 'unknown',
+    },
+    {
+      name: 'delta unknown → unknown (diff-parent)',
+      group: g({ kind: 'diff-parent' }), treeDelta: 'unknown', fileUnion: new Set(['f.go']),
+      expect: 'unknown',
+    },
+    {
+      name: '3 copies, the two compared alike → unknown (the third was not compared)',
+      group: g({ versions: [[e({ commit_id: 'v0' }), e({ commit_id: 'v1' }), e({ commit_id: 'v2' })]] }),
+      treeDelta: [], fileUnion: new Set(['f.go']),
+      expect: 'unknown',
+    },
+    {
+      name: '3 copies, the two compared differ → edit-conflict',
+      group: g({ versions: [[e({ commit_id: 'v0' }), e({ commit_id: 'v1' }), e({ commit_id: 'v2' })]] }),
+      treeDelta: ['f.go'], fileUnion: new Set(['f.go']),
+      expect: 'edit-conflict',
     },
 
     // ── same-parent branch ───────────────────────────────────────────────
     {
       name: 'same-parent + empty delta → metadata-only',
-      group: g({ kind: 'same-parent' }), diffLoading: false, crossDiffFiles: [], fileUnion: new Set(),
+      group: g({ kind: 'same-parent' }), treeDelta: [], fileUnion: new Set(),
       expect: 'metadata-only',
     },
     {
       name: 'same-parent + non-empty delta → edit-conflict',
-      group: g({ kind: 'same-parent' }), diffLoading: false,
-      crossDiffFiles: ['f.go'], fileUnion: new Set(['f.go']),
+      group: g({ kind: 'same-parent' }), treeDelta: ['f.go'], fileUnion: new Set(['f.go']),
       expect: 'edit-conflict',
     },
     {
       name: 'same-parent: fileUnion is IGNORED (no subtraction on same-parent)',
       // fileUnion is for diff-parent trunk-churn filtering. same-parent means
       // both versions came from the same commit — there IS no trunk churn.
-      // Non-empty crossDiffFiles = real edit conflict regardless of fileUnion.
-      group: g({ kind: 'same-parent' }), diffLoading: false,
-      crossDiffFiles: ['f.go'], fileUnion: new Set(),  // empty fileUnion
+      // Non-empty treeDelta = real edit conflict regardless of fileUnion.
+      group: g({ kind: 'same-parent' }), treeDelta: ['f.go'], fileUnion: new Set(),  // empty fileUnion
       expect: 'edit-conflict',
     },
 
     // ── diff-parent branch (the fileUnion-subtraction row) ───────────────
     {
       name: 'diff-parent + empty delta → pure-rebase (identical trees)',
-      group: g({ kind: 'diff-parent' }), diffLoading: false, crossDiffFiles: [], fileUnion: new Set(),
+      group: g({ kind: 'diff-parent' }), treeDelta: [], fileUnion: new Set(),
       expect: 'pure-rebase',
     },
     {
       name: 'diff-parent + delta all in fileUnion → rebase-edit (real content drift)',
-      group: g({ kind: 'diff-parent' }), diffLoading: false,
-      crossDiffFiles: ['f.go'], fileUnion: new Set(['f.go']),
+      group: g({ kind: 'diff-parent' }), treeDelta: ['f.go'], fileUnion: new Set(['f.go']),
       expect: 'rebase-edit',
     },
     {
@@ -1607,8 +1692,7 @@ describe('computeRefinedKind — decision table', () => {
       // This is the subtraction: neither version touched trunk.go, but the
       // cross-diff shows it (trunk moved between the two parent commits).
       // Subtracting leaves nothing → trees are identical modulo trunk → pure.
-      group: g({ kind: 'diff-parent' }), diffLoading: false,
-      crossDiffFiles: ['trunk.go'], fileUnion: new Set(['f.go']),
+      group: g({ kind: 'diff-parent' }), treeDelta: ['trunk.go'], fileUnion: new Set(['f.go']),
       expect: 'pure-rebase',
     },
     {
@@ -1617,8 +1701,7 @@ describe('computeRefinedKind — decision table', () => {
       // trunk.go is trunk churn. The old one-bit "any file outside fileUnion"
       // check would say "trunk noise, pure rebase" — WRONG, loses f.go edit.
       // Subtraction: remove trunk.go → f.go remains → rebase-edit.
-      group: g({ kind: 'diff-parent' }), diffLoading: false,
-      crossDiffFiles: ['f.go', 'trunk.go'], fileUnion: new Set(['f.go', 'bar.go']),
+      group: g({ kind: 'diff-parent' }), treeDelta: ['f.go', 'trunk.go'], fileUnion: new Set(['f.go', 'bar.go']),
       expect: 'rebase-edit',
     },
     {
@@ -1628,15 +1711,14 @@ describe('computeRefinedKind — decision table', () => {
       // the danger path DivergencePanel.svelte:141-144 documents — which is why
       // api.files failure must BUBBLE to error, not silently leave fileUnion={}.
       // When fileUnion IS legitimately empty (rare), trunk churn is all there is.
-      group: g({ kind: 'diff-parent' }), diffLoading: false,
-      crossDiffFiles: ['trunk.go', 'other.go'], fileUnion: new Set(),
+      group: g({ kind: 'diff-parent' }), treeDelta: ['trunk.go', 'other.go'], fileUnion: new Set(),
       expect: 'pure-rebase',
     },
   ]
 
   for (const row of table) {
     it(row.name, () => {
-      expect(computeRefinedKind(row.group, row.diffLoading, row.crossDiffFiles, row.fileUnion))
+      expect(computeRefinedKind(row.group, row.treeDelta, row.fileUnion))
         .toBe(row.expect)
     })
   }

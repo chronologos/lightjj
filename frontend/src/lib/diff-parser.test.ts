@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { parseDiffContent, filePathFromHeader, newSideAddedLines, expandTabs, hunkIndexForLine, oldCount, withRenameSources, fileChangesOf } from './diff-parser'
+import type { FileChange } from './api'
 
 describe('expandTabs', () => {
   it('passes through tab-free strings unchanged', () => {
@@ -855,6 +856,23 @@ index abc123..def456 100644
   })
 })
 
+describe('parseDiffContent — mode changes', () => {
+  it('reads old and new mode from the git header (jj 0.40/0.48)', () => {
+    const files = parseDiffContent([
+      'diff --git a/mode.sh b/mode.sh', 'old mode 100644', 'new mode 100755',
+      'diff --git a/tofile b/tofile', 'old mode 100644', 'new mode 120000', 'index 6a69f92020..f98eb10ae8',
+      '--- a/tofile', '+++ b/tofile', '@@ -1,1 +1,1 @@ elsewhere', '-f', '+elsewhere', '\\ No newline at end of file',
+      'diff --git a/new.sh b/new.sh', 'new file mode 100755', 'index 0000000000..3e757656cf', '--- /dev/null', '+++ b/new.sh', '@@ -0,0 +1,1 @@', '+x', '',
+    ].join('\n'))
+    expect(files.map(f => [f.filePath, f.modeChange])).toEqual([
+      ['mode.sh', { from: '100644', to: '100755' }],
+      ['tofile', { from: '100644', to: '120000' }],
+      ['new.sh', undefined],
+    ])
+    expect(files[0].hunks).toEqual([])
+  })
+})
+
 describe('newSideAddedLines', () => {
   const hunk = (newStart: number, types: ('add' | 'remove' | 'context')[]) => ({
     header: '@@', oldStart: 1, newStart, newCount: 0,
@@ -920,10 +938,9 @@ describe('hunkIndexForLine', () => {
 })
 
 describe('withRenameSources', () => {
-  const files = parseDiffContent([
-    'diff --git a/old.ts b/new.ts', 'rename from old.ts', 'rename to new.ts',
-    'diff --git a/c.ts b/c.ts', '--- a/c.ts', '+++ b/c.ts', '@@ -1 +1 @@', '-a', '+b',
-  ].join('\n'))
+  const file = (path: string, renamed_from?: string[]): FileChange =>
+    ({ type: renamed_from ? 'R' : 'M', path, additions: 1, deletions: 0, conflict: false, conflict_sides: 0, renamed_from })
+  const files = [file('new.ts', ['old.ts']), file('c.ts')]
 
   it('adds the source path of a selected rename so both halves move together', () => {
     expect(withRenameSources(['new.ts'], files)).toEqual(['old.ts', 'new.ts'])
@@ -931,9 +948,15 @@ describe('withRenameSources', () => {
   it('leaves ordinary and unknown paths alone', () => {
     expect(withRenameSources(['c.ts', 'nope.ts'], files)).toEqual(['c.ts', 'nope.ts'])
   })
-  it('does not pull in a source that is its own entry in the diff', () => {
-    const both = [...files, { ...files[1], filePath: 'old.ts', sourcePath: undefined }]
+  // One revision edits old.ts, another renames it: old.ts has a row of its own.
+  it('leaves a source with a row of its own to that row', () => {
+    const both = [...files, file('old.ts')]
     expect(withRenameSources(['new.ts'], both)).toEqual(['new.ts'])
+    expect(withRenameSources(['new.ts', 'old.ts'], both)).toEqual(['new.ts', 'old.ts'])
+  })
+  it('names each source once, and all of a file that several revisions renamed to', () => {
+    const several = [file('x.ts', ['a.ts', 'b.ts']), file('y.ts', ['a.ts'])]
+    expect(withRenameSources(['x.ts', 'y.ts'], several)).toEqual(['a.ts', 'b.ts', 'x.ts', 'y.ts'])
   })
 })
 

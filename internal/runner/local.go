@@ -128,17 +128,17 @@ func ResolveLocalTabPath(path string) (string, error) {
 }
 
 func (r *LocalRunner) Run(ctx context.Context, args []string) ([]byte, error) {
-	return r.run(ctx, args, "")
+	return r.run(ctx, args, "", nil)
 }
 
 func (r *LocalRunner) RunWithInput(ctx context.Context, args []string, stdin string) ([]byte, error) {
-	return r.run(ctx, args, stdin)
+	return r.run(ctx, args, stdin, nil)
 }
 
 // runSeparate executes a jj command and returns stdout and stderr separately
 // on success. On non-zero exit, stderr is baked into the error message
-// (stdout/stderr are nil).
-func (r *LocalRunner) runSeparate(ctx context.Context, args []string, stdin string) ([]byte, []byte, error) {
+// (stdout/stderr are nil). prepare, when not nil, gets the command before it starts.
+func (r *LocalRunner) runSeparate(ctx context.Context, args []string, stdin string, prepare func(*exec.Cmd)) ([]byte, []byte, error) {
 	args = r.prependJJFlags(args)
 	cmd := exec.CommandContext(ctx, r.Binary, args...)
 	cmd.Dir = r.RepoDir
@@ -155,6 +155,9 @@ func (r *LocalRunner) runSeparate(ctx context.Context, args []string, stdin stri
 	// with empty output and the user never sees why nothing happened.
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
+	if prepare != nil {
+		prepare(cmd)
+	}
 	output, err := cmd.Output()
 	// ErrWaitDelay = process exited 0 but pipe-drain timed out. Only
 	// returned on clean exit (process killed → ExitError instead). output
@@ -173,7 +176,7 @@ func (r *LocalRunner) runSeparate(ctx context.Context, args []string, stdin stri
 			if msg == "" {
 				msg = strings.TrimSpace(string(output))
 			}
-			return nil, nil, &exitError{code: exitErr.ExitCode(), output: msg, cmd: r.Binary + " " + strings.Join(args, " ")}
+			return nil, nil, &exitError{code: exitErr.ExitCode(), output: msg, stdout: output, cmd: r.Binary + " " + strings.Join(args, " ")}
 		}
 		return nil, nil, err
 	}
@@ -188,6 +191,7 @@ func (r *LocalRunner) runSeparate(ctx context.Context, args []string, stdin stri
 type exitError struct {
 	code   int
 	output string // stderr, else stdout, trimmed
+	stdout []byte // as printed, which output leaves out when there is stderr
 	cmd    string // binary and args
 }
 
@@ -208,13 +212,28 @@ func (e *exitError) Error() string {
 	return fmt.Sprintf("%s: exit code %d (no output)", cmd, e.code)
 }
 
-func (r *LocalRunner) run(ctx context.Context, args []string, stdin string) ([]byte, error) {
-	stdout, _, err := r.runSeparate(ctx, args, stdin)
+// CommandMissing reports whether err, from RunRaw, means the program isn't
+// installed where the repo lives: not on this machine's PATH, or, over SSH, the
+// remote sh's "command not found" status.
+func CommandMissing(err error) bool {
+	var exit *exitError
+	return errors.Is(err, exec.ErrNotFound) || errors.As(err, &exit) && exit.code == 127
+}
+
+// Killed reports whether err, from RunRaw or RunSession on this machine, means that
+// a signal ended the program (exitError: code).
+func Killed(err error) bool {
+	var exit *exitError
+	return errors.As(err, &exit) && exit.code == -1
+}
+
+func (r *LocalRunner) run(ctx context.Context, args []string, stdin string, prepare func(*exec.Cmd)) ([]byte, error) {
+	stdout, _, err := r.runSeparate(ctx, args, stdin, prepare)
 	return stdout, err
 }
 
 func (r *LocalRunner) RunForMutation(ctx context.Context, args []string, stdin string) ([]byte, []byte, error) {
-	return r.runSeparate(ctx, args, stdin)
+	return r.runSeparate(ctx, args, stdin, nil)
 }
 
 // ReadBytes executes a jj command and returns stdout byte-exact. Unlike Run,
@@ -247,10 +266,14 @@ func (r *LocalRunner) ReadBytes(ctx context.Context, args []string) ([]byte, err
 }
 
 func (r *LocalRunner) RunRaw(ctx context.Context, argv []string) ([]byte, error) {
+	return r.raw(ctx, argv, nil)
+}
+
+func (r *LocalRunner) raw(ctx context.Context, argv []string, prepare func(*exec.Cmd)) ([]byte, error) {
 	// Fresh struct rather than mutating r.Binary — Server.Runner is shared
 	// across HTTP handler goroutines. Reuses run()'s exit-code/stderr handling.
 	sub := &LocalRunner{Binary: argv[0], RepoDir: r.RepoDir}
-	return sub.run(ctx, argv[1:], "")
+	return sub.run(ctx, argv[1:], "", prepare)
 }
 
 // WriteFile writes content to relPath under RepoDir. relPath MUST be
@@ -262,10 +285,28 @@ func (r *LocalRunner) WriteFile(_ context.Context, relPath string, content []byt
 		return err
 	}
 	target := filepath.Join(r.RepoDir, relPath)
-	if err := checkWriteTarget(r.RepoDir, target); err != nil {
+	f, err := openWriteTarget(r.RepoDir, target)
+	if errors.Is(err, errReplaced) || errors.Is(err, fs.ErrNotExist) {
+		// Check again, once, what is there now. An editor may have saved by
+		// putting a new file in place, or be about to. And an overlay file
+		// system (a container's) gives some files a new identity when they
+		// are first opened for writing.
+		f, err = openWriteTarget(r.RepoDir, target)
+	}
+	if err != nil {
 		return err
 	}
-	return os.WriteFile(target, content, 0o644)
+	return WriteAndClose(f, content)
+}
+
+// openWriteTarget opens target for a write, emptied, once checkWriteTarget
+// has accepted it, and only if the file it opened is the one checked.
+func openWriteTarget(root, target string) (*os.File, error) {
+	checked, err := checkWriteTarget(root, target)
+	if err != nil {
+		return nil, err
+	}
+	return RewriteChecked(target, checked)
 }
 
 // CheckLocalName refuses a repo-relative path, already through the API's
@@ -336,23 +377,25 @@ func trimmedOnWindows(relPath string) bool {
 //     compared by identity (os.SameFile), never by name, so every name the
 //     file system accepts for a store, and every symlink leading into one,
 //     counts. A file that doesn't exist yet is created empty first, so the
-//     check sees the entry the file system really made, and removed again if
-//     refused (an error if that fails).
+//     check sees the entry the file system really made, and that file is
+//     removed again if refused (an error if that fails).
 //   - the file may not be a link of any kind (`link.txt → /etc/shadow`, or a
 //     junction): looked at as itself (os.Lstat) and through it (os.Stat), it
 //     must be one entry.
-func checkWriteTarget(root, target string) error {
+//
+// It returns the file it accepted, for the caller to hold the one it opens to.
+func checkWriteTarget(root, target string) (os.FileInfo, error) {
 	resolvedRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
-		return fmt.Errorf("cannot resolve repository path")
+		return nil, fmt.Errorf("cannot resolve repository path")
 	}
 	parent, err := filepath.EvalSymlinks(filepath.Dir(target))
 	if err != nil {
-		return fmt.Errorf("parent directory does not exist")
+		return nil, fmt.Errorf("parent directory does not exist")
 	}
 	rel, err := filepath.Rel(resolvedRoot, parent)
 	if err != nil || !filepath.IsLocal(rel) {
-		return fmt.Errorf("path escapes repository")
+		return nil, fmt.Errorf("path escapes repository")
 	}
 	dir := resolvedRoot
 	if rel != "." {
@@ -363,16 +406,16 @@ func checkWriteTarget(root, target string) error {
 			// keeps as the last name) was read differently from the path
 			// resolving followed, or leads where the walk can't check.
 			if l, err := os.Lstat(below); err != nil {
-				return err
+				return nil, err
 			} else if !l.IsDir() {
-				return fmt.Errorf("cannot write through a link")
+				return nil, fmt.Errorf("cannot write through a link")
 			}
 			info, err := os.Stat(below)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if err := notStore(info, dir); err != nil {
-				return err
+				return nil, err
 			}
 			dir = below
 		}
@@ -382,66 +425,92 @@ func checkWriteTarget(root, target string) error {
 	// differently from both. So the directory checked must be, by identity,
 	// the one the write opens; the file itself is held to the same once it
 	// exists, below.
-	if same, err := sameEntry(os.Stat, filepath.Dir(target), dir); err != nil {
-		return err
+	opens, err := os.Stat(filepath.Dir(target))
+	if err != nil {
+		return nil, err
+	}
+	if same, err := sameEntry(os.Stat, opens, dir); err != nil {
+		return nil, err
 	} else if !same {
-		return fmt.Errorf("path escapes repository")
+		return nil, fmt.Errorf("path escapes repository")
 	}
 
 	if self, err := os.Lstat(target); err == nil {
 		if self.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("cannot write to symlink")
+			return nil, fmt.Errorf("cannot write to symlink")
 		}
 		// Nor any other link (a junction): refused before the create below,
 		// which can fail on one for its own reasons.
 		if _, err := throughOneEntry(target, self); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	// O_EXCL: never opens an existing entry, so it creates only what wasn't
-	// there, and the removal below can only undo that.
-	f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-	created := err == nil
-	if created {
-		f.Close()
-	} else if !errors.Is(err, fs.ErrExist) {
+	made, err := createEmpty(target)
+	if err != nil && !errors.Is(err, fs.ErrExist) {
+		return nil, err
+	}
+	checked, err := checkFile(target, parent, dir)
+	if err != nil && made != nil {
+		if rmErr := removeCreated(target, made); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+			return nil, fmt.Errorf("%w (and the empty file it created stays: %w)", err, rmErr)
+		}
+	}
+	return checked, err
+}
+
+// createEmpty creates an empty file at path, never opening an existing entry
+// (O_EXCL), and returns the file it made; a var so tests can change the path
+// right after.
+var createEmpty = func(path string) (os.FileInfo, error) {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return f.Stat()
+}
+
+// removeCreated removes made, the empty file checkWriteTarget created at
+// target. Another file there by now, one that a program saved by putting it in
+// place, stays. That one can have made's identity, if made was deleted first
+// (a file system uses a freed inode again), so one that isn't empty stays too.
+func removeCreated(target string, made os.FileInfo) error {
+	now, err := os.Lstat(target)
+	if err != nil {
 		return err
 	}
-	err = checkFile(target, parent, dir)
-	if err != nil && created {
-		if rmErr := removeFile(target); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
-			return fmt.Errorf("%w (and the empty file it created stays: %w)", err, rmErr)
-		}
+	if same, err := sameIdentity(made, now); err != nil || !same || now.Size() != 0 {
+		return err
 	}
-	return err
+	return removeFile(target)
 }
 
 // checkFile holds target, which exists now, to checkWriteTarget's rules for
 // the file itself: parent is its resolved directory, dir the one the walk
-// reached.
-func checkFile(target, parent, dir string) error {
+// reached. It returns the file it checked.
+func checkFile(target, parent, dir string) (os.FileInfo, error) {
 	// Once more now that it exists: a file that was new had no entry for
 	// the test before the create to look at.
 	self, err := os.Lstat(target)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	info, err := throughOneEntry(target, self)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := notStore(info, parent); err != nil {
-		return err
+		return nil, err
 	}
 	// A name can read differently as the last in a path than inside one,
 	// so the directory check can't speak for the file's own directory.
 	// Lstat: the entry itself, not where a link there leads.
-	if same, err := sameEntry(os.Lstat, target, filepath.Join(dir, filepath.Base(target))); err != nil {
-		return err
+	if same, err := sameEntry(os.Lstat, self, filepath.Join(dir, filepath.Base(target))); err != nil {
+		return nil, err
 	} else if !same {
-		return fmt.Errorf("the file the write opens is not the one checked (it may have been replaced meanwhile)")
+		return nil, fmt.Errorf("the file the write opens is not the one checked (it may have been replaced meanwhile)")
 	}
-	return nil
+	return info, nil
 }
 
 // throughOneEntry refuses target, whose own entry is self (os.Lstat), unless
@@ -463,24 +532,20 @@ func throughOneEntry(target string, self os.FileInfo) (os.FileInfo, error) {
 // removeFile is os.Remove; a var so tests can make the removal fail.
 var removeFile = os.Remove
 
-// sameEntry reports whether opens, the path a write opens, and checked, the
-// path the checks looked at, name one entry, each looked at with stat and
+// sameEntry reports whether opens, the entry a write opens, is the one at
+// checked, the path the checks looked at, itself looked at with stat; they are
 // compared by identity. A checked path that doesn't exist names another; one
 // whose identity the file system won't give is an error, so the check fails
 // closed.
-func sameEntry(stat func(string) (os.FileInfo, error), opens, checked string) (bool, error) {
-	a, err := stat(opens)
-	if err != nil {
-		return false, err
-	}
-	b, err := stat(checked)
+func sameEntry(stat func(string) (os.FileInfo, error), opens os.FileInfo, checked string) (bool, error) {
+	at, err := stat(checked)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	return sameIdentity(a, b)
+	return sameIdentity(opens, at)
 }
 
 // sameIdentity reports whether a and b are one file. One whose identity the
@@ -520,10 +585,11 @@ func notStore(info os.FileInfo, dir string) error {
 }
 
 func (r *LocalRunner) StreamCombined(ctx context.Context, args []string) (io.ReadCloser, error) {
-	return r.stream(ctx, args, true)
+	return r.stream(ctx, args, nil)
 }
 
-func (r *LocalRunner) stream(ctx context.Context, args []string, mergeStderr bool) (io.ReadCloser, error) {
+// stream is StreamCombined; prepare, when not nil, gets the command before it starts.
+func (r *LocalRunner) stream(ctx context.Context, args []string, prepare func(*exec.Cmd)) (io.ReadCloser, error) {
 	args = r.prependJJFlags(args)
 	cmd := exec.CommandContext(ctx, r.Binary, args...)
 	cmd.Dir = r.RepoDir
@@ -536,11 +602,12 @@ func (r *LocalRunner) stream(ctx context.Context, args []string, mergeStderr boo
 	if err != nil {
 		return nil, err
 	}
-	if mergeStderr {
-		// StdoutPipe() set cmd.Stdout to the pipe's write end — reuse it
-		// for stderr so both fds write to the same pipe. OS-level dup;
-		// both close on process exit.
-		cmd.Stderr = cmd.Stdout
+	// StdoutPipe() set cmd.Stdout to the pipe's write end — reuse it
+	// for stderr so both fds write to the same pipe. OS-level dup;
+	// both close on process exit.
+	cmd.Stderr = cmd.Stdout
+	if prepare != nil {
+		prepare(cmd)
 	}
 	if err := cmd.Start(); err != nil {
 		return nil, err

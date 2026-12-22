@@ -82,7 +82,8 @@ func TestExpectationBatchesFitWindowsCommandLine(t *testing.T) {
 			assert.Greater(t, len(batches), 1)
 			for _, batch := range batches {
 				args := jj.ExpectedIdentities(batch)
-				sshArgv := append([]string{longPath + `OpenSSH\ssh.exe`}, ssh.wrapArgs(args)...)
+				// The first batch's command line, which holds the snapshot too.
+				sshArgv := append([]string{longPath + `OpenSSH\ssh.exe`}, ssh.sshArgv(ssh.runAfterScript(jj.DebugSnapshot(), args))...)
 				assert.Less(t, windowsCmdLineLen(sshArgv), windowsCmdLineMax, "SSH mode")
 				localArgv := append([]string{longPath + `jj\jj.exe`}, local.prependJJFlags(args)...)
 				assert.Less(t, windowsCmdLineLen(localArgv), windowsCmdLineMax, "local mode")

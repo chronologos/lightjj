@@ -1,4 +1,4 @@
-import type { Bookmark, BookmarkRemote, Forge } from './api'
+import type { Bookmark, BookmarkRemote, LogEntry, PullRequest, RemotesResponse } from './api'
 
 /**
  * Classified sync state of a bookmark vs. its default tracked remote.
@@ -234,49 +234,79 @@ export function syncLabel(s: SyncState, remote: string): string {
 
 // --- Create PR (issue #32) -------------------------------------------------
 
+/** Web page of the repository a PR for a branch on the remotes `on` comes from:
+ *  the one PRs go to if the branch is there, else the fork it was pushed to
+ *  (the default remote first). '' = on no remote of the forge. */
+export function prHeadRepo(r: RemotesResponse, on: string[]): string {
+  // hasOwn: a remote may be called "constructor".
+  const urls = r.remotes.filter(name => on.includes(name) && Object.hasOwn(r.repo_urls, name)).map(name => r.repo_urls[name])
+  return urls.includes(r.repo_url) ? r.repo_url : urls[0] ?? ''
+}
+
+/** prHeadRepo for a BookmarksPanel `Bookmark`: from the remotes at the local
+ *  commit, as in the log, else from the tracked ones. An untracked branch
+ *  elsewhere that only shares the name is somebody else's, and a remote
+ *  bookmark without a commit isn't there to open a PR from (tracked but never
+ *  pushed) or is conflicted. */
+export function bookmarkHeadRepo(bm: Bookmark, r: RemotesResponse): string {
+  const pushed = (bm.remotes ?? []).filter(b => b.commit_id)
+  const on = (keep: (b: BookmarkRemote) => boolean) => prHeadRepo(r, pushed.filter(keep).map(b => b.remote))
+  return on(b => b.commit_id === bm.local?.commit_id) || on(b => b.tracked)
+}
+
+/** The remotes that have each of the entry's local bookmarks at this commit. */
+export function bookmarkRemotes(entry: LogEntry): Map<string, string[]> {
+  return new Map((entry.bookmarks ?? []).map(b =>
+    [b.name, (entry.remote_bookmarks ?? []).filter(r => r.name === b.name).map(r => r.remote)]))
+}
+
+/** The open PR to show on each bookmark. They are matched by name alone, and
+ *  your fork and the repository PRs go to can each have a branch of that name:
+ *  yours goes before a colleague's. Otherwise the first listed, the newest. */
+export function matchPRs(prs: PullRequest[]): Map<string, PullRequest> {
+  const out = new Map<string, PullRequest>()
+  for (const pr of prs) {
+    const shown = out.get(pr.bookmark)
+    if (!shown || (pr.mine && !shown.mine)) out.set(pr.bookmark, pr)
+  }
+  return out
+}
+
 /** Inputs to the "Create PR" eligibility check, in primitive terms so every
  *  surface can supply them from its own data model — a BookmarksPanel
- *  `Bookmark` (via `bookmarkCreatePREligibility`) or a per-commit local/remote
- *  ref pair from the revision log. */
+ *  `Bookmark` or a per-commit local/remote ref pair from the revision log. */
 export interface CreatePREligibility {
   /** A local branch exists — something to open a PR *from*. */
   hasLocalRef: boolean
-  /** The branch has been pushed to a remote. Required: the forge's
-   *  compare page 404s for a branch that isn't on the remote. */
-  onRemote: boolean
-  /** An open PR already tracks this branch (from the `prByBookmark` map). */
-  hasOpenPR: boolean
+  /** Where the branch has been pushed (prHeadRepo). Required: the forge's
+   *  compare page 404s for a branch the forge doesn't have. */
+  headRepo: string
+  /** The open PR shown on the bookmark (matchPRs). */
+  pr: PullRequest | undefined
 }
 
 /** Can we offer "Create PR" for this branch? Needs a local ref that has been
- *  pushed and has no open PR yet. Callers must ALSO check that a forge
- *  resolved (empty `repo_url` from /api/remotes hides the affordance). */
-export function canCreatePR(e: CreatePREligibility): boolean {
-  return e.hasLocalRef && e.onRemote && !e.hasOpenPR
+ *  pushed to the forge and has no open PR yet. A colleague's PR comes from the
+ *  repository PRs go to (the server drops other people's forks), so it says
+ *  nothing about a branch in your fork. */
+export function canCreatePR(e: CreatePREligibility, r: RemotesResponse): boolean {
+  const hasOpenPR = !!e.pr && (e.pr.mine || e.headRepo === r.repo_url)
+  return e.hasLocalRef && !!e.headRepo && !hasOpenPR
 }
 
-/** Eligibility for a BookmarksPanel `Bookmark` (has full local/remote refs). */
-export function bookmarkCreatePREligibility(
-  bm: Bookmark,
-  prByBookmark: Map<string, unknown>,
-): CreatePREligibility {
-  return {
-    hasLocalRef: !!bm.local,
-    onRemote: (bm.remotes?.length ?? 0) > 0,
-    hasOpenPR: prByBookmark.has(bm.name),
-  }
-}
-
-/** "New PR/MR" page for a pushed bookmark. GitHub takes the branch as a path:
- *  per-segment encoding preserves the `/` separators in namespaced names
- *  (`alice/feature`) while escaping any other URL-unsafe characters git allows
- *  in ref names. GitLab takes it as a query parameter. */
-export function prCompareUrl(forge: Forge | '', repoUrl: string, bookmark: string): string {
-  if (forge === 'gitlab') {
-    return `${repoUrl}/-/merge_requests/new?merge_request%5Bsource_branch%5D=${encodeURIComponent(bookmark)}`
+/** "New PR/MR" page for a bookmark pushed to the repository `headRepo`. For a
+ *  branch in a fork it is the fork's own page, the one `git push` prints: the
+ *  forge knows the parent and offers it as the base, while the parent's compare
+ *  page finds no such branch. GitHub takes the branch as a path: per-segment
+ *  encoding preserves the `/` separators in namespaced names (`alice/feature`)
+ *  while escaping any other URL-unsafe characters git allows in ref names.
+ *  GitLab takes it as a query parameter. */
+export function prCompareUrl(r: RemotesResponse, headRepo: string, bookmark: string): string {
+  if (r.forge === 'gitlab') {
+    return `${headRepo}/-/merge_requests/new?merge_request%5Bsource_branch%5D=${encodeURIComponent(bookmark)}`
   }
   const branch = bookmark.split('/').map(encodeURIComponent).join('/')
-  return `${repoUrl}/compare/${branch}?expand=1`
+  return headRepo === r.repo_url ? `${headRepo}/compare/${branch}?expand=1` : `${headRepo}/pull/new/${branch}`
 }
 
 export interface TrackOption {
@@ -302,4 +332,14 @@ export function trackOptions(bm: Bookmark): TrackOption[] {
  *  untracks them, and the row stays. */
 export function forgetOp(bm: Bookmark): { action: 'forget'; bookmark: string; includeRemotes?: true } {
   return bm.local ? { action: 'forget', bookmark: bm.name } : { action: 'forget', bookmark: bm.name, includeRemotes: true }
+}
+
+/** The remotes whose bookmark of this name forgetOp(bm) forgets too, for the
+ *  confirm and the menu to name: every remote the bookmark is on, whichever
+ *  remote's row was picked — `jj bookmark forget` takes names only, so the
+ *  name goes on all of them at once (0.40 through 0.48; a fetch brings back
+ *  any still on its remote). None for a local bookmark: its plain forget only
+ *  untracks them. */
+export function forgetRemotes(bm: Bookmark): string[] {
+  return bm.local ? [] : (bm.remotes ?? []).map(r => r.remote)
 }

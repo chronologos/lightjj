@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -455,7 +456,25 @@ func TestIntegrationDescription(t *testing.T) {
 	w := apiGet(t, srv, "/api/description?revision=@")
 	var resp map[string]string
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
-	assert.Equal(t, "test description with special chars: <>&\"", resp["description"])
+	assert.Equal(t, "test description with special chars: <>&\"\n", resp["description"])
+}
+
+// /api/description gives the description as jj holds it, as /api/revision-meta
+// does, trailing blank lines included: the runner trims trailing newlines from
+// jj's output, and a split sends this text back for the half that stays.
+func TestIntegrationDescription_TrailingBlankLines(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	jjExec("describe", "--message=subj\n\nbody\n\n\n\n")
+	srv := NewServer(r, "")
+	cid := findRow(t, getLogRows(t, srv, ""), "subj").Commit.CommitId
+
+	var desc, meta map[string]any
+	require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/description?revision="+cid).Body.Bytes(), &desc))
+	require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/revision-meta?revision="+cid).Body.Bytes(), &meta))
+	assert.Equal(t, "subj\n\nbody\n\n\n\n", desc["description"])
+	assert.Equal(t, meta["description"], desc["description"])
 }
 
 func TestIntegrationOplog(t *testing.T) {
@@ -525,59 +544,399 @@ func TestIntegrationEvolog(t *testing.T) {
 	assert.Empty(t, entries[len(entries)-1].PredecessorIds)
 }
 
-// The evolog's restore (same_parents) of a version from before a rebase: jj
-// restore would copy its whole tree, undoing inside the change what the new
-// parent brought (a: "up" back to "base"). Refused; a version on the same
-// parents, or on a parent that was only reworded since, restores.
-func TestIntegrationRestoreFrom_SameParents(t *testing.T) {
-	r, jjExec := jjTestRepo(t)
-	t.Parallel()
-	logId := func(rev, tmpl string) string {
-		return strings.TrimSpace(jjExec("log", "-r", rev, "--no-graph", "--ignore-working-copy", "-T", tmpl))
+// restoreOwnKey is the request field of the evolog's restore.
+const restoreOwnKey = "own_changes"
+
+// The evolog's restore (own_changes) brings back a version's own changes on the
+// parents the change has now: after a rebase onto a moved trunk, the trunk's
+// changes stay (a: "up", r renamed to r2), and the version's own files come
+// back as they were in it (f), including what it had deleted (d) or not yet
+// renamed (g) and dropping what only later versions added (h). A plain
+// restore-from (an agent asking for the tree copy) still copies the whole tree.
+// beforeRestore runs `before`, once, just ahead of the next `jj restore`: a
+// change outside between a plan's reads and the command.
+type beforeRestore struct {
+	*runner.LocalRunner
+	before func()
+}
+
+func (b *beforeRestore) RunForMutation(ctx context.Context, args []string, stdin string) ([]byte, []byte, error) {
+	if f := b.before; f != nil && len(args) > 0 && args[0] == "restore" {
+		b.before = nil
+		f()
 	}
-	fileAt := func(rev, path string) string {
-		return jjExec("file", "show", "-r", rev, "--ignore-working-copy", path)
+	return b.LocalRunner.RunForMutation(ctx, args, stdin)
+}
+
+func TestIntegrationRestoreFrom_OwnChanges(t *testing.T) {
+	type repo struct {
+		srv    *Server
+		hook   *beforeRestore
+		dir    string
+		jjExec func(args ...string) string
+		logId  func(rev, tmpl string) string
+		fileAt func(rev, path string) string
+		files  func(rev string) []string
+		post   func(from, to, expect string, own bool) *httptest.ResponseRecorder
+	}
+	newRepo := func(t *testing.T) repo {
+		r, jjExec := jjTestRepo(t)
+		hook := &beforeRestore{LocalRunner: r}
+		srv := NewServer(hook, "")
+		rp := repo{srv: srv, hook: hook, dir: r.RepoDir, jjExec: jjExec}
+		rp.logId = func(rev, tmpl string) string {
+			return strings.TrimSpace(jjExec("log", "-r", rev, "--no-graph", "--ignore-working-copy", "-T", tmpl))
+		}
+		rp.fileAt = func(rev, path string) string {
+			return jjExec("file", "show", "-r", rev, "--ignore-working-copy", "root-file:"+strconv.Quote(path))
+		}
+		rp.files = func(rev string) []string {
+			return strings.Fields(jjExec("file", "list", "-r", rev, "--ignore-working-copy"))
+		}
+		rp.post = func(from, to, expect string, own bool) *httptest.ResponseRecorder {
+			t.Helper()
+			body := map[string]any{"from": from, "to": to}
+			if own {
+				body[restoreOwnKey] = true
+			}
+			data, err := json.Marshal(body)
+			require.NoError(t, err)
+			req := httptest.NewRequest("POST", "/api/restore-from", bytes.NewReader(data))
+			req.Header.Set("Content-Type", "application/json")
+			if expect != "" {
+				req.Header.Set(expectHeader, expect)
+			}
+			w := httptest.NewRecorder()
+			srv.Mux.ServeHTTP(w, req)
+			return w
+		}
+		return rp
+	}
+	codeOf := func(t *testing.T, w *httptest.ResponseRecorder) string {
+		t.Helper()
+		var resp map[string]string
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp), w.Body.String())
+		return resp["code"]
+	}
+	ops := func(rp repo) string {
+		return rp.jjExec("op", "log", "--no-graph", "--ignore-working-copy", "-T", `id ++ "\n"`)
 	}
 
-	writeFile(t, r.RepoDir, "a", "base\n")
-	jjExec("commit", "-m", "base")
-	writeFile(t, r.RepoDir, "f", "v1\n")
-	jjExec("describe", "-m", "work")
-	work := logId("@", "change_id.short()")
-	v1 := logId("@", "commit_id.short()")
-	writeFile(t, r.RepoDir, "f", "v2\n")
-	jjExec("util", "snapshot")
-	// A reworded parent: same tree, new commit.
-	jjExec("describe", "-r", "@-", "-m", "base, reworded")
-	reworded := logId(work, "commit_id.short()")
-	writeFile(t, r.RepoDir, "f", "v3\n")
-	jjExec("util", "snapshot")
+	// base: a, d, g, r. work: f=v1, d deleted (v1); rebased onto upstream
+	// (a: up, r renamed to r2); then f=v3, g renamed to g2, h added (current).
+	rebased := func(t *testing.T, workEditsA, currentEditsA bool) (rp repo, work, v1 string) {
+		rp = newRepo(t)
+		writeFile(t, rp.dir, "a", "1\n2\n3\nbase\n")
+		writeFile(t, rp.dir, "d", "d\n")
+		writeFile(t, rp.dir, "g", "g\n")
+		writeFile(t, rp.dir, "r", "r\n")
+		rp.jjExec("commit", "-m", "base")
+		writeFile(t, rp.dir, "f", "v1\n")
+		require.NoError(t, os.Remove(filepath.Join(rp.dir, "d")))
+		if workEditsA {
+			writeFile(t, rp.dir, "a", "mine\n2\n3\nbase\n")
+		}
+		rp.jjExec("describe", "-m", "work")
+		work = rp.logId("@", "change_id")
+		v1 = rp.logId("@", "commit_id")
+		rp.jjExec("new", "-r", "@-", "-m", "upstream")
+		writeFile(t, rp.dir, "a", "1\n2\n3\nup\n")
+		require.NoError(t, os.Rename(filepath.Join(rp.dir, "r"), filepath.Join(rp.dir, "r2")))
+		rp.jjExec("util", "snapshot")
+		rp.jjExec("rebase", "-r", work, "-d", "@")
+		rp.jjExec("edit", work)
+		writeFile(t, rp.dir, "f", "v3\n")
+		writeFile(t, rp.dir, "h", "h\n")
+		require.NoError(t, os.Rename(filepath.Join(rp.dir, "g"), filepath.Join(rp.dir, "g2")))
+		if currentEditsA {
+			writeFile(t, rp.dir, "a", "1\n2\nnow\nup\n")
+		}
+		rp.jjExec("util", "snapshot")
+		return rp, work, v1
+	}
 
-	srv := NewServer(r, "")
-	w := apiPost(t, srv, "/api/restore-from", restoreFromRequest{From: reworded, To: work, SameParents: true})
-	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-	assert.Equal(t, "v2\n", fileAt(work, "f"))
-	w = apiPost(t, srv, "/api/restore-from", restoreFromRequest{From: v1, To: work, SameParents: true})
-	require.Equal(t, http.StatusOK, w.Code, "a parent only reworded since: %s", w.Body.String())
-	assert.Equal(t, "v1\n", fileAt(work, "f"))
+	t.Run("after a rebase", func(t *testing.T) {
+		t.Parallel()
+		rp, work, v1 := rebased(t, false, false)
+		before := ops(rp)
+		w := rp.post(v1, work, "", true)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.Equal(t, "1\n2\n3\nup\n", rp.fileAt(work, "a"), "upstream's change stays")
+		assert.Equal(t, "v1\n", rp.fileAt(work, "f"))
+		assert.ElementsMatch(t, []string{"a", "f", "g", "r2"}, rp.files(work))
+		assert.Equal(t, 1, strings.Count(ops(rp), "\n")-strings.Count(before, "\n"), "one operation")
+		assert.Equal(t, "work", rp.logId(work, "description.first_line()"))
+		assert.Empty(t, rp.logId("divergent()", "commit_id"))
 
-	// The parent's content moves on: `work` is rebased onto a commit that changes a.
-	jjExec("new", "-r", work+"-", "-m", "upstream")
-	writeFile(t, r.RepoDir, "a", "up\n")
-	jjExec("util", "snapshot")
-	jjExec("rebase", "-r", work, "-d", "@")
-	before := logId(work, "commit_id")
+		// Without own_changes: the whole tree, as before.
+		w = rp.post(v1, work, "", false)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.Equal(t, "1\n2\n3\nbase\n", rp.fileAt(work, "a"))
+	})
 
-	w = apiPost(t, srv, "/api/restore-from", restoreFromRequest{From: v1, To: work, SameParents: true})
-	assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
-	assert.Contains(t, w.Body.String(), codeParentsChanged)
-	assert.Equal(t, before, logId(work, "commit_id"), "nothing restored")
-	assert.Equal(t, "up\n", fileAt(work, "a"))
+	// A file the version changed and the new parents changed too needs a merge,
+	// which a restore can't do: refused, naming it, and with the way that keeps
+	// both rather than the restore that would undo the parents' change.
+	t.Run("version and parents changed the same file", func(t *testing.T) {
+		t.Parallel()
+		rp, work, v1 := rebased(t, true, false)
+		cur := rp.logId(work, "commit_id")
+		w := rp.post(v1, work, "", true)
+		require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+		assert.Equal(t, codeParentsChanged, codeOf(t, w))
+		assert.Contains(t, w.Body.String(), `\"a\"`)
+		assert.Contains(t, w.Body.String(), "jj duplicate")
+		assert.NotContains(t, w.Body.String(), "jj restore --from "+v1+" --to")
+		assert.Equal(t, cur, rp.logId(work, "commit_id"), "nothing restored")
+	})
 
-	// Without same_parents (an agent asking for the tree copy) it still restores the whole tree.
-	w = apiPost(t, srv, "/api/restore-from", restoreFromRequest{From: v1, To: work})
-	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-	assert.Equal(t, "base\n", fileAt(work, "a"))
+	// The current version changed a file the new parents changed and the
+	// version didn't: its content should be the parents', which a restore from
+	// the version can't give either.
+	t.Run("current version and parents changed the same file", func(t *testing.T) {
+		t.Parallel()
+		rp, work, v1 := rebased(t, false, true)
+		cur := rp.logId(work, "commit_id")
+		w := rp.post(v1, work, "", true)
+		require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+		assert.Equal(t, codeParentsChanged, codeOf(t, w))
+		assert.Equal(t, cur, rp.logId(work, "commit_id"), "nothing restored")
+	})
+
+	// The X-JJ-Expect binding answers first: a rebase outside since the list
+	// was read is a change to what the user saw, not a question about parents.
+	t.Run("rebased outside after the list was read", func(t *testing.T) {
+		t.Parallel()
+		rp := newRepo(t)
+		writeFile(t, rp.dir, "a", "base\n")
+		rp.jjExec("commit", "-m", "base")
+		writeFile(t, rp.dir, "f", "v1\n")
+		rp.jjExec("describe", "-m", "work")
+		work := rp.logId("@", "change_id")
+		v1 := rp.logId("@", "commit_id")
+		writeFile(t, rp.dir, "f", "v2\n")
+		rp.jjExec("util", "snapshot")
+		// As the evolog lists it: the server compares 12-character ids.
+		seen := rp.logId(work, "commit_id.short(12)")
+		rp.jjExec("new", "-r", "@-", "-m", "upstream")
+		writeFile(t, rp.dir, "a", "up\n")
+		rp.jjExec("util", "snapshot")
+		rp.jjExec("rebase", "-r", work, "-d", "@")
+		w := rp.post(v1, work, work+"="+seen, true)
+		require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+		assert.Equal(t, codeRevisionChanged, codeOf(t, w))
+	})
+
+	// jj merges a merge's parents from their merge base. One parent rebased
+	// onto a copy of the trunk commit both were on (its own content kept)
+	// moves the base back to the commit before it, so where the parents
+	// disagree (p: b on one, y on the other) the merged parents change (from
+	// y to a conflict) though each parent kept p. A version that changed p
+	// would silently replace that conflict: refused.
+	t.Run("merge whose merge base moved", func(t *testing.T) {
+		t.Parallel()
+		rp := newRepo(t)
+		writeFile(t, rp.dir, "p", "c\n")
+		rp.jjExec("commit", "-m", "t0")
+		writeFile(t, rp.dir, "p", "b\n")
+		rp.jjExec("commit", "-m", "t1")
+		t1 := rp.logId("@-", "change_id")
+		writeFile(t, rp.dir, "A.txt", "A\n")
+		rp.jjExec("commit", "-m", "A")
+		a := rp.logId("@-", "change_id")
+		rp.jjExec("new", t1, "-m", "B")
+		writeFile(t, rp.dir, "p", "y\n")
+		rp.jjExec("new", a, "@", "-m", "merge")
+		writeFile(t, rp.dir, "p", "mine\n")
+		writeFile(t, rp.dir, "f", "v1\n")
+		rp.jjExec("util", "snapshot")
+		merge := rp.logId("@", "change_id")
+		v1 := rp.logId("@", "commit_id")
+		writeFile(t, rp.dir, "f", "v2\n")
+		rp.jjExec("util", "snapshot")
+		rp.jjExec("duplicate", t1, "-d", t1+"-")
+		dup := rp.logId("description(exact:\"t1\\n\") ~ "+t1, "change_id")
+		rp.jjExec("rebase", "-s", a, "-d", dup)
+		cur := rp.logId(merge, "commit_id")
+		w := rp.post(v1, merge, "", true)
+		require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+		assert.Equal(t, codeParentsChanged, codeOf(t, w))
+		assert.Contains(t, w.Body.String(), `\"p\"`)
+		assert.Equal(t, cur, rp.logId(merge, "commit_id"), "nothing restored")
+	})
+
+	// The version added a file where the new parents added a directory:
+	// restoring the file would replace the directory. Refused.
+	t.Run("a file where the parents added a directory", func(t *testing.T) {
+		t.Parallel()
+		rp := newRepo(t)
+		writeFile(t, rp.dir, "a", "a\n")
+		rp.jjExec("commit", "-m", "base")
+		writeFile(t, rp.dir, "d", "file\n")
+		rp.jjExec("describe", "-m", "work")
+		work := rp.logId("@", "change_id")
+		v1 := rp.logId("@", "commit_id")
+		rp.jjExec("new", "-r", "@-", "-m", "upstream")
+		writeFile(t, rp.dir, "d/x", "x\n")
+		rp.jjExec("util", "snapshot")
+		rp.jjExec("rebase", "-r", work, "-d", "@")
+		// The clash resolved since by keeping the directory: the change's
+		// current version adds nothing to its parents.
+		rp.jjExec("restore", "--from", "@", "--into", work)
+		cur := rp.logId(work, "commit_id")
+		w := rp.post(v1, work, "", true)
+		require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+		assert.Equal(t, codeParentsChanged, codeOf(t, w))
+		assert.Equal(t, cur, rp.logId(work, "commit_id"), "nothing restored")
+		assert.Equal(t, "x\n", rp.fileAt(work, "d/x"))
+	})
+
+	// A merge whose parent was only reworded since: the same content, so the
+	// version restores as it was.
+	t.Run("merge with a reworded parent", func(t *testing.T) {
+		t.Parallel()
+		rp := newRepo(t)
+		writeFile(t, rp.dir, "a", "a\n")
+		rp.jjExec("commit", "-m", "p1")
+		p1 := rp.logId("@-", "change_id")
+		rp.jjExec("new", "root()", "-m", "p2")
+		writeFile(t, rp.dir, "b", "b\n")
+		rp.jjExec("new", p1, "@", "-m", "merge")
+		writeFile(t, rp.dir, "f", "v1\n")
+		rp.jjExec("util", "snapshot")
+		merge := rp.logId("@", "change_id")
+		v1 := rp.logId("@", "commit_id")
+		rp.jjExec("describe", "-r", p1, "-m", "p1, reworded")
+		writeFile(t, rp.dir, "f", "v2\n")
+		rp.jjExec("util", "snapshot")
+		w := rp.post(v1, merge, "", true)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.Equal(t, "v1\n", rp.fileAt(merge, "f"))
+
+		// Made a single-parent change since: refused, as which changes are the
+		// version's own can't be told.
+		rp.jjExec("rebase", "-r", merge, "-d", p1)
+		w = rp.post(v1, merge, "", true)
+		require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+		assert.Equal(t, codeParentsChanged, codeOf(t, w))
+	})
+
+	// Rewritten outside between the plan's reads and the restore: the
+	// restore names the commit the plan read, so it fails and writes
+	// nothing, rather than undo what the rewrite brought (the parent's new
+	// content). Both ways the plan restores: the whole tree, on the same
+	// parents, and the paths, after a rebase.
+	for _, rebase := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rewritten outside before the restore ran, rebased %v", rebase), func(t *testing.T) {
+			t.Parallel()
+			rp := newRepo(t)
+			writeFile(t, rp.dir, "f", "f\n")
+			writeFile(t, rp.dir, "g", "g\n")
+			rp.jjExec("commit", "-m", "base")
+			writeFile(t, rp.dir, "f", "v1\n")
+			rp.jjExec("describe", "-m", "work")
+			work := rp.logId("@", "change_id")
+			v1 := rp.logId("@", "commit_id")
+			if rebase {
+				rp.jjExec("new", "-r", "@-", "-m", "upstream")
+				writeFile(t, rp.dir, "a", "up\n")
+				rp.jjExec("util", "snapshot")
+				rp.jjExec("rebase", "-r", work, "-d", "@")
+				rp.jjExec("edit", work)
+			}
+			writeFile(t, rp.dir, "f", "v2\n")
+			rp.jjExec("util", "snapshot")
+			parent := rp.logId(work+"-", "change_id")
+			rp.hook.before = func() {
+				rp.jjExec("new", "root()")
+				rp.jjExec("edit", parent)
+				writeFile(t, rp.dir, "g", "outside\n")
+				rp.jjExec("util", "snapshot")
+				rp.jjExec("edit", work)
+			}
+			w := rp.post(v1, work, work+"="+rp.logId(work, "commit_id.short(12)"), true)
+			require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+			assert.Equal(t, codeNotOneRevision, codeOf(t, w))
+			assert.Equal(t, "outside\n", rp.fileAt(work, "g"), "the parent's change kept")
+			assert.Equal(t, "v2\n", rp.fileAt(work, "f"), "nothing restored")
+		})
+	}
+
+	// A merge (of p1, which edited x, and p2, which added y, both on a
+	// commit with a and x) whose parent p2 then gets z, rebasing it. jj diff
+	// -r on a merge leaves out a path it deleted that a parent's copy
+	// record names as its source (jj 0.40 for a rename, 0.40 and 0.48 for a
+	// copy), so the version's own change to it must come from each parent's
+	// diff.
+	const alpha = "alpha line one\nalpha line two\nalpha line three\nalpha line four\n"
+	mergeRepo := func(t *testing.T, p1Copies bool) (rp repo, p2, merge string) {
+		rp = newRepo(t)
+		writeFile(t, rp.dir, "a", alpha)
+		writeFile(t, rp.dir, "x", "x\n")
+		rp.jjExec("commit", "-m", "t0")
+		t0 := rp.logId("@-", "change_id")
+		writeFile(t, rp.dir, "x", "x edited\n")
+		if p1Copies {
+			writeFile(t, rp.dir, "b", alpha)
+		}
+		rp.jjExec("commit", "-m", "p1")
+		p1 := rp.logId("@-", "change_id")
+		rp.jjExec("new", t0, "-m", "p2")
+		writeFile(t, rp.dir, "y", "y\n")
+		p2 = rp.logId("@", "change_id")
+		rp.jjExec("new", p1, p2, "-m", "merge")
+		return rp, p2, rp.logId("@", "change_id")
+	}
+	moveP2 := func(t *testing.T, rp repo, p2, merge string) {
+		rp.jjExec("edit", p2)
+		writeFile(t, rp.dir, "z", "z\n")
+		rp.jjExec("util", "snapshot")
+		rp.jjExec("edit", merge)
+	}
+	rename := func(t *testing.T, rp repo, from, to string) {
+		require.NoError(t, os.Rename(filepath.Join(rp.dir, from), filepath.Join(rp.dir, to)))
+		rp.jjExec("util", "snapshot")
+	}
+
+	t.Run("merge: restore the version from before a rename in it", func(t *testing.T) {
+		t.Parallel()
+		rp, p2, merge := mergeRepo(t, false)
+		rp.jjExec("util", "snapshot")
+		v1 := rp.logId("@", "commit_id")
+		rename(t, rp, "a", "b")
+		moveP2(t, rp, p2, merge)
+		w := rp.post(v1, merge, "", true)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.ElementsMatch(t, []string{"a", "x", "y", "z"}, rp.files(merge))
+		assert.Equal(t, alpha, rp.fileAt(merge, "a"))
+	})
+
+	t.Run("merge: restore a version that renamed a file, renamed back since", func(t *testing.T) {
+		t.Parallel()
+		rp, p2, merge := mergeRepo(t, false)
+		rename(t, rp, "a", "b")
+		v1 := rp.logId("@", "commit_id")
+		rename(t, rp, "b", "a")
+		moveP2(t, rp, p2, merge)
+		w := rp.post(v1, merge, "", true)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.ElementsMatch(t, []string{"b", "x", "y", "z"}, rp.files(merge))
+	})
+
+	t.Run("merge: restore a file deleted since that a parent copied", func(t *testing.T) {
+		t.Parallel()
+		rp, p2, merge := mergeRepo(t, true)
+		writeFile(t, rp.dir, "f", "v1\n")
+		rp.jjExec("util", "snapshot")
+		v1 := rp.logId("@", "commit_id")
+		require.NoError(t, os.Remove(filepath.Join(rp.dir, "a")))
+		rp.jjExec("util", "snapshot")
+		moveP2(t, rp, p2, merge)
+		w := rp.post(v1, merge, "", true)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.ElementsMatch(t, []string{"a", "b", "f", "x", "y", "z"}, rp.files(merge))
+		assert.Equal(t, alpha, rp.fileAt(merge, "a"))
+	})
 }
 
 func TestIntegrationWorkspaces(t *testing.T) {
@@ -681,7 +1040,7 @@ func TestIntegrationDescribePost(t *testing.T) {
 	gw := apiGet(t, srv, "/api/description?revision=@")
 	var resp map[string]string
 	require.NoError(t, json.Unmarshal(gw.Body.Bytes(), &resp))
-	assert.Equal(t, "described via API", resp["description"])
+	assert.Equal(t, "described via API\n", resp["description"])
 }
 
 func TestIntegrationEdit(t *testing.T) {
@@ -1563,6 +1922,237 @@ func TestIntegrationSquash(t *testing.T) {
 	assert.Contains(t, byPath, "b.txt", "parent should now have squashed b.txt")
 }
 
+// Several checked revisions where one is a merge and only one of its parents is
+// checked, by the revsets the frontend composes (multiRevset, enterSquashMode).
+// jj diffs the range (it refuses connected(X), which has a gap), nothing lies between the
+// two, and squashing them moves their own files and leaves the other parent, and
+// what is built on the merge, as they were.
+func TestIntegrationSquash_MergeWithOneParent(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	writeFile(t, r.RepoDir, "base.txt", "base")
+	jjExec("describe", "-m", "base")
+	jjExec("bookmark", "create", "base", "-r", "@")
+	for _, side := range []string{"a", "b"} {
+		jjExec("new", "base", "-m", "side "+side)
+		writeFile(t, r.RepoDir, side+".txt", side)
+		jjExec("bookmark", "create", side, "-r", "@")
+	}
+	jjExec("new", "a", "b", "-m", "merge")
+	writeFile(t, r.RepoDir, "m.txt", "m")
+	jjExec("new", "-m", "top")
+	jjExec("status") // snapshots
+
+	srv := NewServer(r, "")
+	rows := getLogRows(t, srv, "")
+	id := func(desc string) string { return findRow(t, rows, desc).Commit.CommitId }
+	paths := func(revset string) []string {
+		var files []jj.FileChange
+		w := apiGet(t, srv, "/api/files?revision="+url.QueryEscape(revset))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &files))
+		got := []string{}
+		for _, f := range files {
+			got = append(got, f.Path)
+		}
+		slices.Sort(got)
+		return got
+	}
+	x := "commit_id(" + id("merge") + ")|commit_id(" + id("side a") + ")"
+	span := "roots(" + x + ")-..heads(" + x + ")"
+
+	apiGet(t, srv, "/api/diff?revision="+url.QueryEscape(span)) // jj takes it
+	assert.Len(t, getLogRows(t, srv, "revset="+url.QueryEscape(span)), 3, "the range takes in side b")
+	assert.Empty(t, getLogRows(t, srv, "revset="+url.QueryEscape("connected("+x+") ~ ("+x+")")))
+	assert.Equal(t, []string{"a.txt", "m.txt"}, paths(x))
+
+	treeBefore := jjExec("file", "list", "-r", "@")
+	w := apiPost(t, srv, "/api/squash", map[string]any{
+		"revisions":   []string{findRow(t, rows, "merge").Commit.ChangeId, findRow(t, rows, "side a").Commit.ChangeId},
+		"destination": findRow(t, rows, "base").Commit.ChangeId,
+	})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	after := getLogRows(t, srv, "")
+	assert.Equal(t, []string{"a.txt", "base.txt", "m.txt"}, paths(findRow(t, after, "base").Commit.CommitId))
+	assert.Equal(t, []string{"b.txt"}, paths(findRow(t, after, "side b").Commit.CommitId))
+	assert.Equal(t, treeBefore, jjExec("file", "list", "-r", "@"))
+	for _, row := range after {
+		assert.NotContains(t, []string{"merge", "side a"}, row.Description)
+		assert.False(t, row.Commit.Divergent)
+	}
+}
+
+// Squashing some files of several revisions, where jj can leave everything above
+// on the old copies: refused before anything changes, exactly in that shape
+// (jj.SquashLeavesOldCopies), and the way the refusal names works. Every other
+// squash goes, with nothing divergent and the working copy's files as they were.
+func TestIntegrationSquash_PartOfRevisionAndChild(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	// base ─ a ─ b ─ m ─ empty ─ n ─ merge ─ last (@), and side: base ─ side ─ merge.
+	for i, rev := range []struct{ name, parents, files string }{
+		{"base", "", "base1"}, {"side", "base", "side1"}, {"a", "base", "a1 a2"}, {"b", "a", "b1 b2"},
+		{"m", "b", "m1 m2"}, {"empty", "m", ""}, {"n", "empty", "n1 n2"}, {"merge", "n side", "merge1 merge2"}, {"last", "merge", "last1"},
+	} {
+		if i > 0 {
+			jjExec(append([]string{"new"}, strings.Fields(rev.parents)...)...)
+		}
+		jjExec("describe", "-m", rev.name)
+		for _, f := range strings.Fields(rev.files) {
+			writeFile(t, r.RepoDir, f, f)
+		}
+		jjExec("bookmark", "create", rev.name, "-r", "@")
+	}
+	jjExec("status") // snapshots
+
+	for _, tt := range []struct {
+		name, from, into, files string
+		emptied                 string // what the refusal names; "" = the squash goes
+	}{
+		{"a revision and its child into the parent", "b m", "a", "b2 m1 m2", "m"},
+		{"into an ancestor further down", "b m", "base", "b2 m1 m2", "m"},
+		{"several emptied in a row", "b m empty n", "a", "b2 m1 m2 n1 n2", "n empty m"},
+		{"a child that was empty already", "m empty", "b", "m1", "empty"},
+		{"a merge and one of its parents", "n merge", "empty", "n1 merge1 merge2", "merge"},
+		{"one further down emptied too", "a b m", "base", "a1 a2 b1 m1 m2", "m"}, // a is kept with m
+		{"into another branch, over another source", "a b m", "side", "a1 b1 m1 m2", "m"},
+		{"into a descendant, over another source", "a b m", "n", "a1 b1 m1 m2", "m"},
+
+		{"into another branch", "b m", "side", "b2 m1 m2", ""},
+		{"into a descendant", "b m", "n", "b2 m1 m2", ""},
+		{"the parent changes nothing", "b m", "a", "m1 m2", ""},
+		{"the parent is emptied, the child isn't", "b m", "a", "b1 b2 m1", ""},
+		{"none emptied", "b m", "a", "b1 m1", ""},
+		{"an unchecked revision between", "b empty", "a", "b1", ""},
+		{"nothing above", "merge last", "n", "merge1 last1", ""},
+		{"whole revisions", "b m", "a", "", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			require.NoError(t, os.CopyFS(dir, os.DirFS(r.RepoDir)))
+			run := runner.NewLocalRunner(dir)
+			srv := NewServer(run, "")
+			log := func() map[string]jj.Commit { // by description
+				got := map[string]jj.Commit{}
+				for _, row := range getLogRows(t, srv, "revset="+url.QueryEscape("all()")) {
+					assert.False(t, row.Commit.Divergent, "%s is divergent", row.Description)
+					got[row.Description] = row.Commit
+				}
+				return got
+			}
+			before := log()
+			ids := func(names string) (ids []string) {
+				for _, name := range strings.Fields(names) {
+					ids = append(ids, before[name].ChangeId)
+				}
+				return ids
+			}
+			sameFiles := func() {
+				t.Helper()
+				out, err := run.Run(t.Context(), []string{"diff", "--summary", "--from", before["last"].CommitId, "--to", "@"})
+				require.NoError(t, err)
+				assert.Empty(t, string(out), "the working copy's files changed")
+			}
+			req := squashRequest{Revisions: ids(tt.from), Destination: before[tt.into].ChangeId, Files: strings.Fields(tt.files)}
+
+			w := apiPost(t, srv, "/api/squash", req)
+			if tt.emptied == "" {
+				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+				assert.NotEqual(t, before[tt.into].CommitId, log()[tt.into].CommitId)
+				sameFiles()
+				return
+			}
+			require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+			assert.Contains(t, w.Body.String(), codeSquashSplits)
+			short := ids(tt.emptied)
+			for i := range short {
+				short[i] = short[i][:8]
+			}
+			assert.Contains(t, w.Body.String(), "would empty "+strings.Join(short, ", ")+" but")
+			assert.Equal(t, before, log(), "a refusal changes nothing")
+
+			// What the refusal says to do, and undo of each step.
+			req.KeepEmptied = true
+			w = apiPost(t, srv, "/api/squash", req)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			kept := log()
+			sameFiles()
+			var empty []string
+			for _, name := range strings.Fields(tt.from) {
+				if kept[name].Empty {
+					empty = append(empty, kept[name].ChangeId)
+				}
+			}
+			assert.Subset(t, empty, ids(tt.emptied))
+			w = apiPost(t, srv, "/api/abandon", abandonRequest{Revisions: empty})
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			after := log()
+			assert.Len(t, after, len(before)-len(empty))
+			for _, name := range strings.Fields(tt.from) {
+				assert.False(t, after[name].Empty, "%s is left empty", name)
+			}
+			sameFiles()
+			for _, want := range []map[string]jj.Commit{kept, before} {
+				w = apiPost(t, srv, "/api/undo", nil)
+				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+				assert.Equal(t, want, log())
+			}
+
+			// The shape is refused because jj gets it wrong. Not a failure once a
+			// jj doesn't: then checkSquashSplit can go when MinVersion reaches it.
+			// In a copy of its own: jj refuses to write a commit it wrote within
+			// the same second and undid.
+			dir = t.TempDir()
+			require.NoError(t, os.CopyFS(dir, os.DirFS(r.RepoDir)))
+			raw := runner.NewLocalRunner(dir)
+			_, err := raw.Run(t.Context(), jj.Squash(jj.FromIDs(req.Revisions), req.Destination, req.Files, false, false, ""))
+			require.NoError(t, err)
+			out, err := raw.Run(t.Context(), []string{"log", "--no-graph", "-r", "divergent()", "-T", `"x"`})
+			require.NoError(t, err)
+			if len(out) == 0 {
+				t.Log("this jj squashes it correctly: checkSquashSplit isn't needed for it")
+			}
+		})
+	}
+}
+
+// More files than one argument holds (128 KiB on Linux): the look at the squash
+// still tells the two shapes apart, and the squash runs.
+func TestIntegrationSquash_ManyFilesOfTwoRevisions(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	// base ─ a ─ b ─ top (@); all but one file of a, all of b.
+	var files []string
+	jjExec("describe", "-m", "base")
+	for _, rev := range []string{"a", "b"} {
+		jjExec("new", "-m", rev)
+		require.NoError(t, os.MkdirAll(filepath.Join(r.RepoDir, rev), 0o755))
+		for i := range 1300 {
+			f := fmt.Sprintf("%s/%060d", rev, i)
+			writeFile(t, r.RepoDir, f, f)
+			files = append(files, f)
+		}
+	}
+	jjExec("new", "-m", "top")
+	srv := NewServer(r, "")
+	ids := map[string]string{}
+	for _, row := range getLogRows(t, srv, "revset="+url.QueryEscape("all()")) {
+		ids[row.Description] = row.Commit.ChangeId
+	}
+	req := squashRequest{Revisions: []string{ids["a"], ids["b"]}, Destination: ids["base"], Files: files[1:]}
+	w := apiPost(t, srv, "/api/squash", req)
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "would empty "+ids["b"][:8]+" but")
+
+	req.Files = files[:len(files)-1] // b keeps one: nothing to refuse
+	w = apiPost(t, srv, "/api/squash", req)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+}
+
 // A description that opens with a "- " bullet must survive every path that
 // hands it to jj as an option value; as a separate argument jj's parser reads
 // it as an option and refuses the whole command.
@@ -1577,7 +2167,7 @@ func TestIntegration_MessagesStartingWithDash(t *testing.T) {
 	gw := apiGet(t, srv, "/api/description?revision=@-")
 	var resp map[string]string
 	require.NoError(t, json.Unmarshal(gw.Body.Bytes(), &resp))
-	assert.Equal(t, "- fix typo\n- add test", resp["description"])
+	assert.Equal(t, "- fix typo\n- add test\n", resp["description"])
 
 	// Squash in "source" mode passes the source's description as the message.
 	writeFile(t, r.RepoDir, "b.txt", "bbb")
@@ -1593,7 +2183,7 @@ func TestIntegration_MessagesStartingWithDash(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	gw = apiGet(t, srv, "/api/description?revision="+parent.Commit.ChangeId)
 	require.NoError(t, json.Unmarshal(gw.Body.Bytes(), &resp))
-	assert.Equal(t, "- child bullet", resp["description"])
+	assert.Equal(t, "- child bullet\n", resp["description"])
 }
 
 func TestIntegrationUndo(t *testing.T) {
@@ -1619,7 +2209,7 @@ func TestIntegrationUndo(t *testing.T) {
 	gw := apiGet(t, srv, "/api/description?revision=@")
 	var resp map[string]string
 	require.NoError(t, json.Unmarshal(gw.Body.Bytes(), &resp))
-	assert.Equal(t, "original description", resp["description"])
+	assert.Equal(t, "original description\n", resp["description"])
 }
 
 // lightjj snapshots a background workspace tab now and then, and an agent may
@@ -1650,7 +2240,7 @@ func TestIntegrationUndo_OtherWorkspaceOperation(t *testing.T) {
 
 	desc := map[string]string{}
 	require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/description?revision=@").Body.Bytes(), &desc))
-	assert.Equal(t, "changed description", desc["description"], "nothing was undone")
+	assert.Equal(t, "changed description\n", desc["description"], "nothing was undone")
 	got, err := os.ReadFile(filepath.Join(twoDir, "agent.txt"))
 	require.NoError(t, err)
 	assert.Equal(t, "agent's work", string(got))
@@ -1683,7 +2273,7 @@ func TestIntegrationUndo_FileEditsSinceLastOperation(t *testing.T) {
 	assert.Equal(t, "unsaved to jj", string(got))
 	desc := map[string]string{}
 	require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/description?revision=@").Body.Bytes(), &desc))
-	assert.Equal(t, "changed description", desc["description"])
+	assert.Equal(t, "changed description\n", desc["description"])
 }
 
 // saveAt saves path in lightjj as the UI does: bound to @'s change.
@@ -1763,7 +2353,7 @@ func TestIntegrationUndo_Repeated(t *testing.T) {
 		assert.Contains(t, resp["undone"], "describe commit")
 		desc := map[string]string{}
 		require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/description?revision=@").Body.Bytes(), &desc))
-		assert.Equal(t, want, desc["description"])
+		assert.Equal(t, want+"\n", desc["description"])
 	}
 }
 
@@ -2311,7 +2901,7 @@ func TestJourneyDescribeMultiline(t *testing.T) {
 	gw := apiGet(t, srv, "/api/description?revision=@")
 	var resp map[string]string
 	require.NoError(t, json.Unmarshal(gw.Body.Bytes(), &resp))
-	assert.Equal(t, multiline, resp["description"])
+	assert.Equal(t, multiline+"\n", resp["description"]) // jj ends a description with a newline
 
 	// Log should show only the first line.
 	rows := getLogRows(t, srv, "revset=@")
@@ -2752,6 +3342,59 @@ func TestIntegrationFilesFromSubdirectory(t *testing.T) {
 		"conflict.txt should appear exactly once (not duplicated from path mismatch)")
 }
 
+// lightjj started in a directory reached through a symlink, as a shell leaves
+// it (PWD holds the linked path, which os.Getwd returns): the workspace root it
+// resolves is the repo's real path, a tab opened by the linked path is the
+// same tab, and a save lands in the real file, where jj sees it. macOS covered
+// this only by accident (its temp dir is a link); this sets the link up, so it
+// runs on Linux too.
+func TestIntegrationSymlinkedWorkingDirectory(t *testing.T) {
+	_, jjExec := jjTestRepo(t)
+	realRoot := strings.TrimSpace(jjExec("workspace", "root"))
+	resolvedRoot, err := filepath.EvalSymlinks(realRoot)
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Join(realRoot, "sub"), 0o755))
+	writeFile(t, realRoot, "sub/a.txt", "old\n")
+	jjExec("commit", "-m", "base")
+
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(realRoot, link); err != nil {
+		t.Skip("symlinks unavailable:", err)
+	}
+	linkedSub := filepath.Join(link, "sub")
+
+	// main.go's default: the runner starts from os.Getwd. t.Chdir sets PWD to
+	// the linked path, as a shell does, so Getwd returns it unresolved.
+	t.Chdir(linkedSub)
+	wd, err := os.Getwd()
+	require.NoError(t, err)
+	require.Equal(t, linkedSub, wd, "the test must start from the linked path, or it tests nothing")
+
+	r := runner.NewLocalRunner(wd)
+	assert.Equal(t, resolvedRoot, r.RepoDir, "the workspace root is the real path")
+	tabRoot, err := runner.ResolveLocalTabPath(link)
+	require.NoError(t, err)
+	assert.Equal(t, r.RepoDir, tabRoot, "a tab opened by the linked path is the same tab")
+
+	srv := NewServer(r, r.RepoDir)
+	var wsResp workspacesResponse
+	require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/workspaces").Body.Bytes(), &wsResp))
+	require.Len(t, wsResp.Workspaces, 1)
+	assert.Equal(t, r.RepoDir, wsResp.Workspaces[0].Path, "the workspace menu opens the same tab")
+
+	// A save is anchored at the workspace root, not the cwd: the path is
+	// repo-relative.
+	saveAt(t, srv, jjExec, "sub/a.txt", "new\n")
+	got, err := os.ReadFile(filepath.Join(realRoot, "sub", "a.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "new\n", string(got))
+	assert.NoFileExists(t, filepath.Join(realRoot, "sub", "sub", "a.txt"))
+	var files []jj.FileChange
+	require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/files?revision=@").Body.Bytes(), &files))
+	require.Len(t, files, 1)
+	assert.Equal(t, jj.FileChange{Type: "M", Path: "sub/a.txt", Additions: 1, Deletions: 1}, files[0])
+}
+
 // ---------------------------------------------------------------------------
 // Split tests
 // ---------------------------------------------------------------------------
@@ -2941,6 +3584,109 @@ func TestIntegrationDivergentLogChangeIdRevset(t *testing.T) {
 		assert.Equal(t, changeId, row.Commit.ChangeId)
 		assert.True(t, row.Commit.Divergent)
 	}
+}
+
+// copyNumbers fetches path and returns, for each copy of changeId in it, the
+// change_offset by commit id, in row order (commits); absent and null are -1.
+// It reads the raw JSON, which is what the frontend gets.
+func copyNumbers(t *testing.T, srv *Server, path, changeId string) (commits []string, offset map[string]int) {
+	t.Helper()
+	type commit struct {
+		ChangeId     string `json:"change_id"`
+		CommitId     string `json:"commit_id"`
+		ChangeOffset *int   `json:"change_offset"`
+	}
+	var rows []struct {
+		commit         // /api/divergence
+		Commit *commit `json:"commit"` // /api/log
+	}
+	require.NoError(t, json.Unmarshal(apiGet(t, srv, path).Body.Bytes(), &rows))
+	offset = map[string]int{}
+	for _, r := range rows {
+		c := r.commit
+		if r.Commit != nil {
+			c = *r.Commit
+		}
+		if c.ChangeId != changeId {
+			continue
+		}
+		id := c.CommitId[:12]
+		commits = append(commits, id)
+		offset[id] = -1
+		if c.ChangeOffset != nil {
+			offset[id] = *c.ChangeOffset
+		}
+	}
+	return commits, offset
+}
+
+// The number shown on a copy must be the one jj takes: `jj abandon X/1` typed
+// from the graph acted on the other copy. The graph counted its rows, and jj's
+// graph puts the working copy's branch first; the divergence panel counted its
+// entries, which leave out the hidden and immutable copies that jj counts.
+func TestIntegrationCopyNumbersAreJJs(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+	srv := NewServer(r, "")
+
+	id := func(rev string) string {
+		return strings.TrimSpace(jjExec("log", "--no-graph", "--ignore-working-copy", "-r", rev, "-T", "commit_id.short()"))
+	}
+	logPath := func(revset string) string { return "/api/log?revset=" + url.QueryEscape(revset) }
+	// Every numbered copy is the commit jj resolves `<change id>/N` to.
+	check := func(path, changeId string, want int) []string {
+		t.Helper()
+		commits, offset := copyNumbers(t, srv, path, changeId)
+		require.Len(t, commits, want, path)
+		for _, c := range commits {
+			require.GreaterOrEqual(t, offset[c], 0, "%s: no number on %s", path, c)
+			assert.Equal(t, c, id(fmt.Sprintf("%s/%d", changeId, offset[c])), "%s: %s/%d", path, changeId, offset[c])
+		}
+		return commits
+	}
+
+	lastOp := func() string {
+		return strings.TrimSpace(jjExec("op", "log", "--no-graph", "--limit", "1", "-T", "self.id().short()"))
+	}
+
+	x := createDivergence(t, r, jjExec) // @ sits on version A, the older copy
+	jjExec("status")                    // reconciles the two operations
+	a, b := id(`description(substring:"version A")`), id(`description(substring:"version B")`)
+	require.Equal(t, []string{b, a}, []string{id(x + "/0"), id(x + "/1")})
+	assert.Equal(t, []string{a, b}, check(logPath("change_id("+x+") | @"), x, 2), "the graph lists /1 first")
+	check("/api/divergence", x, 2)
+	// The filter hides one copy; the other keeps its number.
+	check(logPath(a), x, 1)
+	check(logPath(b), x, 1)
+
+	// One visible copy, older than a hidden one (an undone describe): jj calls
+	// it /1, but the bare change id names it, so it gets no number.
+	jjExec("new", "root()", "-m", "y")
+	y, op := strings.TrimSpace(jjExec("log", "--no-graph", "-r", "@", "-T", "change_id.short()")), lastOp()
+	jjExec("describe", "-m", "y A")
+	jjExec("describe", "-m", "y undone")
+	undone := id(y)
+	jjExec("undo")
+	yA := id(y)
+	require.Equal(t, []string{undone, yA}, []string{id(y + "/0"), id(y + "/1")})
+	_, offset := copyNumbers(t, srv, logPath("change_id("+y+")"), y)
+	assert.Equal(t, map[string]int{yA: -1}, offset)
+	// The hidden one does: the bare change id names the other.
+	_, offset = copyNumbers(t, srv, logPath("change_id("+y+") | "+undone), y)
+	assert.Equal(t, map[string]int{yA: -1, undone: 0}, offset)
+
+	// Divergent, with that hidden copy between the two visible ones.
+	jjExec("describe", "--at-op", op, "-r", y, "-m", "y B")
+	jjExec("status")
+	yB := id(`description(substring:"y B")`)
+	require.Equal(t, []string{yB, undone, yA}, []string{id(y + "/0"), id(y + "/1"), id(y + "/2")})
+	assert.Equal(t, []string{yB, yA}, check("/api/divergence", y, 2))
+	check(logPath("change_id("+y+")"), y, 2)
+	check(logPath("change_id("+y+") | "+undone), y, 3)
+
+	// An immutable copy isn't in the panel's list, but jj counts it.
+	jjExec("config", "set", "--repo", `revset-aliases."immutable_heads()"`, "commit_id("+yB+")")
+	assert.Equal(t, []string{yA}, check("/api/divergence", y, 1))
 }
 
 // A hidden commit resurrected by an explicit revset reference renders with a
@@ -4593,7 +5339,7 @@ func TestIntegration_IdShadowedByTagOrBookmark(t *testing.T) {
 		w := apiGet(t, srv, "/api/description?revision="+id)
 		var desc map[string]string
 		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &desc))
-		assert.Equal(t, "target", desc["description"], id)
+		assert.Equal(t, "target\n", desc["description"], id)
 		assert.Contains(t, apiGet(t, srv, "/api/diff?revision="+id).Body.String(), "+target", id)
 		w = apiGet(t, srv, "/api/file-show?revision="+id+"&path=f.txt")
 		assert.Contains(t, w.Body.String(), `"content":"target\n"`, id)

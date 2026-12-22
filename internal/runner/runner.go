@@ -52,8 +52,45 @@ type CommandRunner interface {
 	// ASSUMED lexically-validated (the handler does `..`/`.jj`/absolute
 	// checks). Both check where the write really lands first (no escape
 	// from the repo, no .git/.jj at any depth, by identity): local with
-	// os.SameFile, then os.WriteFile; SSH on the remote with its POSIX
-	// tools (cd -P, pwd -P, test -ef), then pipes content to `cat` with
-	// stdout pointed at the file.
+	// os.SameFile, then writing only to the file it checked
+	// (RewriteChecked); SSH on the remote with its POSIX tools (cd -P,
+	// pwd -P, test -ef), then pipes content to `cat` with stdout pointed at
+	// the file.
 	WriteFile(ctx context.Context, relPath string, content []byte) error
+}
+
+// RunAfter runs two jj commands on r, one after the other: first, for its
+// effect, and args only if first worked. It returns what r.Run returns for
+// args, and first's own error apart, as firstErr. For a check that snapshots
+// and then looks: SSHRunner makes one round trip of the two (runAfter), every
+// other runner calls Run twice. In one round trip, a warning from first comes
+// along in args' error.
+func RunAfter(ctx context.Context, r CommandRunner, first, args []string) (out []byte, firstErr, err error) {
+	if ssh, ok := r.(*SSHRunner); ok {
+		return ssh.runAfter(ctx, first, args)
+	}
+	if _, firstErr = r.Run(ctx, first); firstErr != nil {
+		return nil, firstErr, nil
+	}
+	out, err = r.Run(ctx, args)
+	return out, nil, err
+}
+
+// StreamSession is r.StreamCombined for a command that gets a session of its own
+// on this machine (OwnSession), so that it can be ended together with all it
+// starts, by process group. Over SSH the remote's sshd makes one for every command.
+func StreamSession(ctx context.Context, r CommandRunner, args []string) (io.ReadCloser, error) {
+	if local, ok := r.(*LocalRunner); ok {
+		return local.stream(ctx, args, OwnSession)
+	}
+	return r.StreamCombined(ctx, args)
+}
+
+// RunSession is r.RunRaw for a command that must outlive a Ctrl-C at lightjj's
+// terminal, or its closing: on this machine it gets a session of its own (OwnSession).
+func RunSession(ctx context.Context, r CommandRunner, argv []string) ([]byte, error) {
+	if local, ok := r.(*LocalRunner); ok {
+		return local.raw(ctx, argv, OwnSession)
+	}
+	return r.RunRaw(ctx, argv)
 }

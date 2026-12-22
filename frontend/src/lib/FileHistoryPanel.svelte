@@ -7,14 +7,16 @@
   import { relativeTime, firstLine } from './time-format'
   import DiffFileView from './DiffFileView.svelte'
   import FileHistoryRail from './FileHistoryRail.svelte'
+  import { findRevision, type RevisionRef } from './file-history'
   import SplitToggle from './SplitToggle.svelte'
 
   interface Props {
     path: string
-    /** commit_id to pre-pin as A. When set the rail skips the mutable tier
-     *  and loads full history directly (the target is rarely WIP); if it's
-     *  not in that list either, A falls back to the newest row. */
-    initialPin?: string | null
+    /** The revision the panel was opened from, to pin as A. When set the rail
+     *  skips the mutable tier and loads full history directly (the target is
+     *  rarely WIP). One that didn't touch the file pins the revision whose
+     *  version of the file it shows. */
+    initialPin?: RevisionRef | null
     onclose: () => void
   }
 
@@ -22,24 +24,58 @@
 
   // ── Two-cursor state ─────────────────────────────────────────────────────
   // cursorB moves with j/k (rail owns it, identity-stable across list swaps);
-  // pin A is keyed by commit_id and its index DERIVED, so whichever history
-  // tier lands (and any later refetch) can't re-bind A to a different commit
-  // (CLAUDE.md: key selection by identity). initialPin seeds it; when set the
-  // rail gets startFull — the target is rarely mutable WIP. Not found (or no
-  // pin) → row 0, the newest. Space re-pins to the cursor's commit.
+  // pin A is a revision and its index DERIVED, so whichever history tier lands
+  // (and any later refetch) can't re-bind A to a different one (CLAUDE.md: key
+  // selection by identity). Space re-pins to the cursor's revision.
   let revisions: LogEntry[] = $state([])
   let cursorB = $state(0)
   // untrack: seed only — the prop never changes mid-lifetime ({#key} remounts
   // per open); silences state_referenced_locally like App's initialState.
-  let pinnedId: string | null = $state(untrack(() => initialPin ?? null))
-  const pinIdx = (id: string | null) => id ? revisions.findIndex(r => r.commit.commit_id === id) : -1
-  let pinnedA = $derived(Math.max(0, pinIdx(pinnedId)))
-  // Latch an unresolved pin (none given, or initialPin absent from the list)
-  // onto the row it's displayed as — so a later list swap ("Load full
-  // history") carries A with that commit instead of re-binding to the new row 0.
+  let pin: RevisionRef | null = $state.raw(untrack(() => initialPin ?? null))
+  // A's revision when the list stops short of it (500 rows, newest first), so
+  // it is older than every row.
+  let beyondList: LogEntry | null = $state.raw(null)
+  let pinnedA = $derived(findRevision(revisions, pin))
+  // A pin the list doesn't hold: initialPin, the first time, goes to the
+  // revision whose version of the file it shows. Anything else (no pin given,
+  // or its revision has left the list) latches onto the newest row — so a later
+  // list swap ("Load full history") carries A with that commit instead of
+  // re-binding to the new row 0. pinNote says when A isn't simply what was pinned.
+  let resolvePin = untrack(() => !!initialPin)
+  let resolving = $state(false)
+  let pinNote = $state('')
   $effect(() => {
-    if (revisions.length > 0 && pinIdx(pinnedId) < 0) pinnedId = revisions[0].commit.commit_id
+    if (revisions.length === 0 || resolving || beyondList) return
+    const first = resolvePin
+    resolvePin = false
+    const row = revisions[pinnedA]?.commit
+    if (row) {
+      // Follow the revision by what it is now, for the next rewrite. By field:
+      // `row` is a $state proxy, never the object that was assigned.
+      if (row.commit_id !== pin?.commit_id || row.change_id !== pin.change_id || row.divergent !== pin.divergent) pin = row
+    } else if (first && pin) {
+      void pinVersionShownBy(pin)
+    } else {
+      if (pin) pinNote = "The pinned revision isn't in this list, so A moved to another one."
+      pin = revisions[0].commit
+    }
   })
+  async function pinVersionShownBy(target: RevisionRef) {
+    resolving = true
+    try {
+      const versions = (await api.fileHistoryAt(path, target.commit_id)).filter(r => !r.commit.hidden)
+      const shown = versions[0]
+      if (pin !== target || !shown) return // Space re-pinned meanwhile; or no such revision
+      pin = shown.commit
+      // A merge took changes from each: no row has the content it was opened on.
+      if (versions.length > 1) pinNote = `The version you opened merges ${versions.length} revisions of this file. A is only one of them.`
+      if (pinnedA < 0) beyondList = shown
+    } catch (e) {
+      console.warn('file history: resolving the pinned revision failed:', e)
+    } finally {
+      resolving = false // re-runs the effect, which latches a pin still unresolved
+    }
+  }
   // bug_015: per-file collapse — diffRange can return multiple entries on renames.
   let collapsed = $state(new Set<string>())
   let railRef: FileHistoryRail | undefined = $state()
@@ -49,7 +85,7 @@
   // write would flip it via the $bindable and silently discard those edits.
   let splitView = $state(untrack(() => config.splitView))
 
-  let revA = $derived(revisions[pinnedA])
+  let revA = $derived(revisions[pinnedA] ?? beyondList)
   let revB = $derived(revisions[cursorB])
   let sameRev = $derived(pinnedA === cursorB)
 
@@ -62,17 +98,21 @@
     [] as ReturnType<typeof parseDiffContent>,
   )
 
-  // bug_001: diffRange(from, to) shows "what changed going from→to". With
-  // A=newest (pinned) and B=cursor moving DOWN to older commits, the intuitive
-  // read is "what did A add relative to B?" → from=B, to=A. Green = additions.
+  // The diff always runs from the older of the two to the newer, whichever is
+  // A: green = what was added since. Rows are newest first (children before
+  // parents), so the higher index is the older; an A beyond the list is older still.
+  let aIsNewer = $derived(pinnedA >= 0 && pinnedA < cursorB)
+  // Ids, not entries: a refetch replaces every entry, and an unchanged pair
+  // needs no new diff.
+  let idA = $derived(revA?.commit.commit_id)
+  let idB = $derived(revB?.commit.commit_id)
   // bug_027: 50ms debounce so rapid j/k doesn't fire N requests.
   let debounce: ReturnType<typeof setTimeout> | undefined
   $effect(() => {
-    if (sameRev || !revA || !revB) { diff.reset(); return }
-    const a = revA.commit.commit_id
-    const b = revB.commit.commit_id
+    if (sameRev || !idA || !idB) { diff.reset(); return }
+    const [from, to] = aIsNewer ? [idB, idA] : [idA, idB]
     clearTimeout(debounce)
-    debounce = setTimeout(() => diff.load(b, a), DIFF_LOAD_DEBOUNCE_MS)
+    debounce = setTimeout(() => diff.load(from, to), DIFF_LOAD_DEBOUNCE_MS)
     return () => clearTimeout(debounce)
   })
 
@@ -81,7 +121,12 @@
     if (railRef?.handleKeydown(e)) return true
     switch (e.key) {
       case ' ':
-        pinnedId = revisions[cursorB]?.commit.commit_id ?? null
+        if (revisions[cursorB]) {
+          pin = revisions[cursorB].commit
+          beyondList = null
+          resolving = false
+          pinNote = ''
+        }
         return true
       case '|':
         splitView = !splitView
@@ -127,7 +172,7 @@
             <span class="fh-card-desc truncate">{firstLine(revA.description) || '(no description)'}</span>
             <span class="fh-card-age">{relativeTime(revA.commit.timestamp)}</span>
           </div>
-          <span class="fh-swap">⇄</span>
+          <span class="fh-direction" title={aIsNewer ? 'Changes from B to A' : 'Changes from A to B'}>{aIsNewer ? '←' : '→'}</span>
           <div class="fh-card fh-card-b">
             <div class="fh-card-label">B <span class="fh-card-hint">(cursor — j/k)</span></div>
             <code class="fh-card-id">{revB.commit.change_id.slice(0, 8)}</code>
@@ -137,8 +182,15 @@
         </div>
       {/if}
 
+      {#if pinNote}
+        <div class="fh-pin-note">{pinNote}</div>
+      {/if}
       <div class="fh-diff-scroll">
-        {#if sameRev}
+        {#if resolving}
+          <div class="fh-empty-state">Finding the revision this file came from…</div>
+        {:else if !revA || !revB}
+          <!-- no rows (yet): the rail says why -->
+        {:else if sameRev}
           <div class="fh-empty-state">Same revision — press <kbd>j</kbd>/<kbd>k</kbd> to compare</div>
         {:else if diff.loading}
           <div class="fh-empty-state">Loading diff…</div>
@@ -241,10 +293,16 @@
     font-size: var(--fs-2xs);
     color: var(--subtext0);
   }
-  .fh-swap {
+  .fh-direction {
     align-self: center;
     color: var(--subtext0);
     font-size: var(--fs-lg);
+  }
+  .fh-pin-note {
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--surface0);
+    color: var(--amber);
+    font-size: var(--fs-sm);
   }
   .fh-diff-scroll {
     flex: 1;

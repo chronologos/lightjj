@@ -3,9 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io/fs"
 	"mime"
 	"net/http"
 	"os"
@@ -265,7 +263,8 @@ func (s *Server) handleConflicts(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, r, http.StatusOK, jj.ParseConflictList(string(output)))
 }
 
-// handleFileHistory is handleLog scoped to commits touching one file.
+// handleFileHistory is handleLog scoped to commits touching one file. With
+// `at`, only the one whose version of the file that revision shows (FileLogAt).
 // Separate endpoint so EscapeFileName's root-file: escaping stays server-side.
 // full=1 assumes the changed-path index is built (via /api/index-paths) —
 // without it files() is O(commits×tree-diff) and can exceed the read timeout.
@@ -275,8 +274,11 @@ func (s *Server) handleFileHistory(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "path query param required")
 		return
 	}
-	full := r.URL.Query().Get("full") == "1"
-	output, err := s.Runner.Run(r.Context(), jj.FileLog(path, 500, full))
+	args := jj.FileLog(path, 500, r.URL.Query().Get("full") == "1")
+	if at := r.URL.Query().Get("at"); at != "" {
+		args = jj.FileLogAt(path, at)
+	}
+	output, err := s.Runner.Run(r.Context(), args)
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -306,13 +308,17 @@ func (s *Server) handleGetDescription(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	args := jj.GetDescription(revision)
-	output, err := s.Runner.Run(r.Context(), args)
+	output, err := s.Runner.Run(r.Context(), jj.GetDescription(revision))
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.writeJSON(w, r, http.StatusOK, map[string]string{"description": string(output)})
+	desc, ok := jj.ParseDescription(string(output))
+	if !ok {
+		s.writeError(w, http.StatusInternalServerError, "unexpected description output for "+revision)
+		return
+	}
+	s.writeJSON(w, r, http.StatusOK, map[string]string{"description": desc})
 }
 
 // remoteListOutput runs `jj git remote list` with a `git remote -v` fallback.
@@ -365,7 +371,11 @@ type remotesResponse struct {
 	Remotes    []string `json:"remotes"`
 	GitHubRepo string   `json:"github_repo"` // "owner/repo"; "" = no GitHub remote
 	Forge      string   `json:"forge"`       // "github" | "gitlab"; "" = no recognized forge
-	RepoURL    string   `json:"repo_url"`    // the repository's web page; "" = no recognized forge
+	RepoURL    string   `json:"repo_url"`    // web page of the repository PRs go to; "" = no recognized forge
+	// RepoURLs: remote name → its repository's web page, for the remotes on
+	// RepoURL's forge. A branch pushed only to a fork is in that remote's
+	// repository, not in RepoURL's.
+	RepoURLs map[string]string `json:"repo_urls"`
 }
 
 func (s *Server) handleRemotes(w http.ResponseWriter, r *http.Request) {
@@ -376,9 +386,10 @@ func (s *Server) handleRemotes(w http.ResponseWriter, r *http.Request) {
 	}
 	f := s.forgeRepo(output)
 	resp := remotesResponse{
-		Remotes: jj.ParseRemoteListOutput(string(output), s.DefaultRemote),
-		Forge:   f.kind,
-		RepoURL: f.url(),
+		Remotes:  jj.ParseRemoteListOutput(string(output), s.DefaultRemote),
+		Forge:    f.kind,
+		RepoURL:  f.url(),
+		RepoURLs: f.repoURLs(jj.ParseRemoteURLs(string(output))),
 	}
 	if f.kind == forgeGitHub {
 		resp.GitHubRepo = f.path
@@ -987,7 +998,11 @@ func (s *Server) handleSquash(w http.ResponseWriter, r *http.Request) {
 	// nothing back (it ends empty, abandoned): part of one leaves the rest,
 	// rewritten, as a copy of its change. Squashing an abandoned commit's
 	// changes into a revision is the evolog's restore, or jj's own squash.
-	s.runMutationOn(w, r, jj.Squash(jj.FromIDs(req.Revisions), req.Destination, req.Files, req.KeepEmptied, req.IgnoreImmutable, message), append(slices.Clone(req.Revisions), req.Destination))
+	hidden := s.hiddenOperands(append(slices.Clone(req.Revisions), req.Destination))
+	s.runMutationReporting(w, r, jj.Squash(jj.FromIDs(req.Revisions), req.Destination, req.Files, req.KeepEmptied, req.IgnoreImmutable, message), "",
+		func(ctx context.Context, w http.ResponseWriter, expected []jj.Expectation) bool {
+			return hidden(ctx, w, expected) && s.checkSquashSplit(ctx, w, req, expected)
+		}, nil)
 }
 
 // composeSquashMessage reads the descriptions a squash will combine and joins
@@ -1012,7 +1027,11 @@ func (s *Server) composeSquashMessage(ctx context.Context, mode, destination str
 		if err != nil {
 			return "", err
 		}
-		if d := strings.TrimRight(string(out), "\n"); d != "" {
+		desc, ok := jj.ParseDescription(string(out))
+		if !ok {
+			return "", fmt.Errorf("%s does not name exactly one revision", rev)
+		}
+		if d := strings.TrimRight(desc, "\n"); d != "" {
 			parts = append(parts, d)
 		}
 	}
@@ -1152,12 +1171,12 @@ func (s *Server) bookmarkRemoteTargetMutation(build func(name, remote string) jj
 type restoreFromRequest struct {
 	From string `json:"from"`
 	To   string `json:"to"`
-	// SameParents (the evolog's restore): refuse, 409 parents_changed, unless
-	// From was made on parents with the content To's parents have now
-	// (checkSameParents). `jj restore` copies From's whole tree, so a version
-	// from before a rebase would also undo, inside To, every change the new
-	// parents brought.
-	SameParents bool `json:"same_parents,omitempty"`
+	// OwnChanges (the evolog's restore): bring back From's own changes on the
+	// parents To has now (planOwnChanges), not From's whole tree, which for a
+	// version from before a rebase would also undo, inside To, every change the
+	// new parents brought. Refused, 409 parents_changed, where that takes a
+	// merge.
+	OwnChanges bool `json:"own_changes,omitempty"`
 }
 
 func (q restoreFromRequest) validate() error {
@@ -1185,11 +1204,17 @@ func (s *Server) handleRestoreFrom(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if req.SameParents && !s.checkSameParents(r.Context(), w, req.From, req.To) {
+	if !req.OwnChanges {
+		args, _ := req.build()
+		s.runMutationOn(w, r, args, req.operands())
 		return
 	}
-	args, _ := req.build()
-	s.runMutationOn(w, r, args, req.operands())
+	s.runMutationPlanned(w, r, "", func(ctx context.Context, w http.ResponseWriter, expected []jj.Expectation) ([]string, bool) {
+		if !s.checkHidden(ctx, w, req.operands(), expected) {
+			return nil, false
+		}
+		return s.planOwnChanges(ctx, w, req.From, req.To, expected)
+	}, nil)
 }
 
 // handleSnapshot asks jj to observe the working copy on demand. Called by the
@@ -1444,40 +1469,6 @@ func (s *Server) clearStale() {
 	if s.Watcher != nil {
 		s.Watcher.setStale(false)
 	}
-}
-
-// handleUnlockRepo removes a stale .git/index.lock from the colocated git repo.
-// This is the common cause of persistent poll/snapshot failures when jj runs
-// against a colocated backend and a git/jj process was killed mid-operation.
-//
-// Path is hardcoded (.git/index.lock under the repo root) — no user input, no
-// traversal surface. Local mode removes it directly (no `rm` on Windows) from the
-// PRIMARY workspace's root: that is where a colocated .git lives, whichever
-// workspace this tab shows. SSH mode runs `rm -f` in RepoPath. A missing file —
-// already gone, or a native backend with no .git — is success.
-func (s *Server) handleUnlockRepo(w http.ResponseWriter, r *http.Request) {
-	if err := decodeBody(w, r, &struct{}{}); err != nil {
-		s.writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	var err error
-	if s.hasLocalFS() {
-		err = os.Remove(filepath.Join(s.repoRoot(), ".git", "index.lock"))
-	} else {
-		_, err = s.Runner.RunRaw(r.Context(), []string{"rm", "-f", ".git/index.lock"})
-	}
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		s.writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	// Clear the failure state immediately so the UI unsticks. If the real
-	// problem wasn't this lockfile, the next poll will re-trigger setPollFail
-	// within one tick (same self-heal logic as clearStale).
-	if s.Watcher != nil {
-		s.Watcher.setPollFail("")
-	}
-	// Standard MutationResult envelope (empty output) — see handleNavigate.
-	s.writeJSON(w, r, http.StatusOK, map[string]string{"output": ""})
 }
 
 type commitRequest struct {
@@ -2005,7 +1996,8 @@ func (s *Server) handleRunAlias(w http.ResponseWriter, r *http.Request) {
 	// Stream rather than buffer: aliases are user-defined and can wrap slow
 	// network ops (fetch+rebase on a large repo) that outlive the 120s
 	// WriteTimeout a buffered runMutation response is bound to.
-	s.streamMutation(w, r, []string{req.Name})
+	run := newAliasRun()
+	s.stream(w, r, jj.RunAlias(req.Name, run.id), nil, run)
 }
 
 // --- File write handler ---

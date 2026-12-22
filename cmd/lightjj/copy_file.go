@@ -1,8 +1,9 @@
 package main
 
 import (
-	"fmt"
 	"os"
+
+	"github.com/chronologos/lightjj/internal/runner"
 )
 
 // copyOver replaces the contents of the existing regular file dst with src's.
@@ -12,12 +13,13 @@ func copyOver(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	if !fi.Mode().IsRegular() {
-		return fmt.Errorf("%s is not a regular file", dst)
-	}
 	data, err := os.ReadFile(src)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(dst, data, fi.Mode().Perm())
+	f, err := runner.RewriteChecked(dst, fi)
+	if err != nil {
+		return err
+	}
+	return runner.WriteAndClose(f, data)
 }

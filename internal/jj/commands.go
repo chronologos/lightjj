@@ -35,10 +35,10 @@ func Version() CommandArgs {
 
 // EscapeFileName wraps a path as a jj fileset pattern. Uses root-file: (not
 // file:) — callers pass paths from diff/template output, which are workspace-
-// root-relative. file: is cwd-relative and breaks in secondary workspaces AND
-// SSH mode (wrapArgs uses -R, no cd → remote cwd is ~): jj walks .. →
-// "Invalid component '..' in repo-relative path". Not root: — that's
-// prefix-recursive (root:"a" matches a/ too), not exact-file.
+// root-relative. file: is cwd-relative, so it names the file only while jj runs
+// from the workspace root; from elsewhere (SSH mode once ran jj from the remote
+// home) jj walks .. → "Invalid component '..' in repo-relative path". Not
+// root: — that's prefix-recursive (root:"a" matches a/ too), not exact-file.
 func EscapeFileName(fileName string) string {
 	fileName = strings.ReplaceAll(fileName, "\\", "\\\\")
 	fileName = strings.ReplaceAll(fileName, "\"", "\\\"")
@@ -106,11 +106,15 @@ func LogGraph(revset string, limit int) CommandArgs {
 // `ancestors(OLD, 20) | @`) renders with a NORMAL `○` glyph, so without it two
 // rows can share a change_id yet both report divergent=false && hidden=false →
 // identical effectiveId() → duplicate Svelte each-keys → crashed reactive flush.
+//
+// change_offset is the N of the `/N` that tells a change's copies apart (see
+// Commit.ChangeOffset). It is asked of jj, never counted from the rows.
 const logGraphTemplate = `'` + JJUIPrefix + `{"change_shortest":' ++ json(change_id.shortest().prefix()) ++ ` +
 	`',"commit_shortest":' ++ json(commit_id.shortest().prefix()) ++ ` +
 	`',"change_id":' ++ json(change_id.short()) ++ ` +
 	`',"commit_id":' ++ json(commit_id.short()) ++ ` +
 	`',"divergent":' ++ json(divergent) ++ ` +
+	`',"change_offset":' ++ if(divergent || self.hidden(), json(change_offset), "null") ++ ` +
 	`',"empty":' ++ json(empty) ++ ` +
 	`',"mine":' ++ json(mine) ++ ` +
 	`',"author_email":' ++ json(author.email()) ++ ` +
@@ -184,8 +188,28 @@ func SetDescription(revision string, description string) (CommandArgs, string) {
 	return []string{"describe", "-r", PinRevision(revision), "--stdin"}, description
 }
 
+// GetDescription reads one revision's description as a json() record, so it
+// comes back byte for byte: the runner trims trailing newlines from what jj
+// prints, which took a bare description's trailing blank lines with them.
+// ParseDescription reads it.
 func GetDescription(revision string) CommandArgs {
-	return []string{"log", "-r", PinRevision(revision), "--template", "description", "--no-graph", "--ignore-working-copy", "--color", "never", "--quiet"}
+	return []string{"log", "-r", PinRevision(revision), "--template", `'{"description":' ++ json(description) ++ "}\n"`, "--no-graph", "--ignore-working-copy", "--color", "never", "--quiet"}
+}
+
+// ParseDescription reads GetDescription's output: ok only for exactly one record.
+func ParseDescription(output string) (string, bool) {
+	var descs []string
+	for rec := range decodeLines[struct {
+		Description *string `json:"description"`
+	}](output) {
+		if rec.Description != nil {
+			descs = append(descs, *rec.Description)
+		}
+	}
+	if len(descs) != 1 {
+		return "", false
+	}
+	return descs[0], true
 }
 
 // MetaeditUpdateChangeId gives one commit a fresh change_id — the jj-guide
@@ -260,6 +284,17 @@ func OpShow(id string) CommandArgs {
 // file-scoped restore is Restore()'s job.
 func RestoreFromTo(from, to string) CommandArgs {
 	return []string{"restore", "--from", PinRevision(from), "--to", PinRevision(to)}
+}
+
+// RestorePathsFromTo is RestoreFromTo for the named paths only. No paths
+// restores nothing (`none()`), never the whole tree, as a restore naming no
+// path would.
+func RestorePathsFromTo(from, to string, paths []string) CommandArgs {
+	args := RestoreFromTo(from, to)
+	if len(paths) == 0 {
+		return append(args, "none()")
+	}
+	return append(args, escapeFiles(paths)...)
 }
 
 // exactName is the string pattern matching exactly one bookmark name.
@@ -410,6 +445,100 @@ func Squash(from SelectedRevisions, destination string, files []string, keepEmpt
 	if len(files) > 0 {
 		args = append(args, escapeFiles(files)...)
 	}
+	return args
+}
+
+// SquashLeavesOldCopies lists, as identity rows (ParseIdentities reads them),
+// the sources a squash of files would empty in the shape jj gets wrong (jj 0.40
+// through 0.48, the newest; https://github.com/jj-vcs/jj/issues/9785). None:
+// the squash is safe. --keep-emptied avoids it, as does one source at a time.
+//
+// jj rewrites every source that keeps something, abandons every one it empties,
+// then rebases what is above, parents first. To order that it follows a rewrite
+// one step only: a revision on an emptied source (gone, replaced by its parent)
+// isn't seen to depend on the new copy of that parent. It lands there before
+// the copy itself is rebased, and so stays on the old destination: the kept
+// source and the destination end up divergent, and in a straight line the
+// files that moved vanish from everything above, @ included. It takes
+//
+//   - a source that keeps part of itself (kept) and will itself be rebased: the
+//     destination or another source it changes is among its ancestors. A
+//     destination above a source is written after everything else has been
+//     rebased, so it doesn't count (moved);
+//   - on it, an emptied source, or several in a row (stranding). A source that
+//     changes nothing counts as emptied, whatever the files: jj abandons it;
+//   - above those, a revision that isn't a source.
+//
+// Without files every source is emptied and none is kept, so a whole squash is
+// never affected. One case is listed though jj happens to get it right: when
+// what is above can also be reached another way (a merge with the kept source
+// itself, an older branch off it), jj may visit the copy in time. That depends
+// on the order the commits were made in, which no revset tells.
+//
+// files() compares with the parents as squash does, and tells a rename as its
+// two paths, as squash's file arguments do. The parts are --config aliases, so
+// that each revision and file is written once: this command is about as long as
+// the squash itself. An alias's value isn't TOML (it begins with a parenthesis),
+// so jj takes it as the string it is. snapshot false adds
+// --ignore-working-copy, for a caller that has just taken one.
+func SquashLeavesOldCopies(from SelectedRevisions, destination string, files []string, snapshot bool) CommandArgs {
+	sources := make([]string, len(from.Revisions))
+	for i, rev := range from.Revisions {
+		sources[i] = "(" + PinRevision(rev.GetChangeId()) + ")"
+	}
+	args := []string{"log", "-r", "lightjj_stranding & ::(lightjj_stranding:: ~ lightjj_moved)",
+		"--no-graph", "--color", "never", "-T", identityTemplate}
+	args = append(args, filesAlias("lightjj_files", files)...)
+	for _, alias := range [][2]string{
+		{"into", PinRevision(destination)},
+		{"from", "(" + strings.Join(sources, "|") + ") ~ lightjj_into"},
+		{"more", "lightjj_from & files(~lightjj_files)"}, // changes files that stay
+		{"emptied", "lightjj_from ~ lightjj_more"},
+		{"kept", "lightjj_more & files(lightjj_files)"},
+		{"moved", "lightjj_emptied | lightjj_kept | (lightjj_into ~ lightjj_from::)"},
+		{"rebased", "lightjj_kept & (lightjj_moved+)::"},
+		{"stranding", "reachable(lightjj_rebased+ & lightjj_emptied, lightjj_emptied) & lightjj_rebased::"},
+	} {
+		args = append(args, "--config", "revset-aliases.lightjj_"+alias[0]+"=("+alias[1]+")")
+	}
+	if !snapshot {
+		args = append(args, "--ignore-working-copy")
+	}
+	return args
+}
+
+// maxFilesAlias is where filesAlias begins another alias: Linux takes at most
+// 128 KiB in one argument, however long the command line may be.
+const maxFilesAlias = 64 << 10
+
+// filesAlias defines name as the union of files, as --config arguments; more
+// than fit in one go in parts (name_1, name_2, …) that name puts together.
+func filesAlias(name string, files []string) []string {
+	parts := []string{""}
+	for _, f := range escapeFiles(files) {
+		last := &parts[len(parts)-1]
+		switch {
+		case *last == "":
+			*last = f
+		case len(*last)+len(f) < maxFilesAlias:
+			*last += "|" + f
+		default:
+			parts = append(parts, f)
+		}
+	}
+	var args, names []string
+	define := func(name, value string) {
+		args = append(args, "--config", "fileset-aliases."+name+"=("+value+")")
+	}
+	if len(parts) == 1 {
+		define(name, parts[0])
+		return args
+	}
+	for i, part := range parts {
+		names = append(names, fmt.Sprintf("%s_%d", name, i+1))
+		define(names[i], part)
+	}
+	define(name, strings.Join(names, "|"))
 	return args
 }
 
@@ -876,6 +1005,14 @@ func FileLog(path string, limit int, full bool) CommandArgs {
 	return LogGraph(revset, limit)
 }
 
+// FileLogAt returns LogGraph args for the revision whose version of path a
+// revision shows: the newest one at or before it that touched the file. That is
+// the revision itself when it changed the file; a merge can name one on each
+// side. Same cost caveat as FileLog's full tier, so build the index first.
+func FileLogAt(path, revision string) CommandArgs {
+	return LogGraph("heads(::("+PinRevision(revision)+") & files("+EscapeFileName(path)+"))", 0)
+}
+
 // IndexChangedPaths builds jj's changed-path index (per-commit path Bloom
 // filter, .jj/repo/index/changed_paths/). Once built, files() revsets use it
 // automatically — ~70× speedup on merge-heavy repos per jj#4674. The index is
@@ -1012,7 +1149,7 @@ func WorkspaceUpdateStale() CommandArgs {
 // WorkspaceUpdateStaleAt returns `jj workspace update-stale` args scoped to
 // ANOTHER workspace via -R <path> (issue #21: recover a sibling workspace
 // without switching tabs). The caller MUST run this through RunRaw, prepending
-// "jj" — NOT Run/RunForMutation. Those inject the tab's own -R RepoDir
+// "jj" — NOT Run/RunForMutation. In SSH mode those inject the tab's own -R
 // (SSHRunner.wrapArgs), and jj rejects two --repository flags as a hard error;
 // RunRaw passes argv verbatim (local: cwd=RepoDir, the explicit -R overrides;
 // SSH: `cd RepoPath && <argv>`, the explicit -R targets the sibling).

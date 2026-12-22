@@ -138,8 +138,8 @@ jobs:
       # inputs (installed locales and shells) Go's test cache doesn't track.
       # SSH mode's per-shell tests run verbosely in a step of their own, so the
       # log names every shell they ran under; the next two steps skip them
-      # rather than run them again (internal/runner has no integration-tagged
-      # files, so the tag changes nothing for them).
+      # rather than run them again (internal/runner's integration-tagged file,
+      # ssh_integration_test.go, adds real-jj tests that aren't per shell).
       - name: SSH-mode tests, per shell
         run: go test -count=1 -v -run "$SHELL_TESTS" ./internal/runner/
       - run: go test -count=1 -skip "$SHELL_TESTS" ./...
@@ -154,6 +154,7 @@ jobs:
       # minutes for no coverage. Hunk review (split mode's per-hunk selection)
       # runs in the same step: the frontend's planner and the --apply-hunks
       # re-entry, through jj split (frontend/src/lib/hunk-review.jj.test.ts).
+      # So do the files squash mode sends (frontend/src/lib/squash-files.jj.test.ts).
       - uses: pnpm/action-setup@v6
         if: runner.os == 'Linux'
         with:
@@ -164,13 +165,13 @@ jobs:
           node-version: 22
           cache: pnpm
           cache-dependency-path: frontend/pnpm-lock.yaml
-      - name: Keep and hunk review on real jj
+      - name: Keep, hunk review and squash files on real jj
         if: runner.os == 'Linux'
         working-directory: frontend
         run: |
           pnpm install --frozen-lockfile
           go build -o "$RUNNER_TEMP/lightjj" ../cmd/lightjj
-          LIGHTJJ_BIN="$RUNNER_TEMP/lightjj" pnpm exec vitest run --reporter=verbose src/lib/divergence-keep.jj.test.ts src/lib/hunk-review.jj.test.ts
+          LIGHTJJ_BIN="$RUNNER_TEMP/lightjj" pnpm exec vitest run --reporter=verbose src/lib/divergence-keep.jj.test.ts src/lib/hunk-review.jj.test.ts src/lib/squash-files.jj.test.ts
 
   # Windows ships as experimental. A trial: its failures show on the pull
   # request but don't fail the workflow (continue-on-error), so they block no
