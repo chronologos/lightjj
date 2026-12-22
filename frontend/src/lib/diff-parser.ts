@@ -205,40 +205,49 @@ export function parseDiffContent(raw: string): DiffFile[] {
 // jj writes paths raw (0.40 through 0.48): no quoting, so `diff --git a/a b/c
 // b/a b/c` is one file `a b/c`, and a path holding a newline goes on over the
 // header's next lines. Read whole, the header still names each path, because
-// each appears twice:
+// each appears twice or more:
+//   - one name: `diff --git a/P b/P`, then jj's own lines (gitRest, after
+//     `new file mode` or `deleted file mode` for those), each only where it
+//     applies: between two conflicts there is no `index`;
 //   - a rename or copy: `diff --git a/S b/D`, then at once `rename from S` (or
-//     `copy from S`) and `rename to D` (`copy to D`);
-//   - a new file: `diff --git a/S b/D`, `new file mode`, `index`, then D once
-//     more to the header's end, `+++ b/D` (or `Binary files … and b/D differ`).
-//     S is D, except on a merge that takes a file from one parent under
-//     another name than that parent has, when another parent has renamed or
-//     deleted it: jj calls that a rename, but the old file S is already gone
-//     from the merged parents, so it writes a new file and no `rename from`;
-//   - any other file: `diff --git a/P b/P`, then a header line of jj's own
-//     (deletions, mode changes, binaries, and an empty new file, which has no
-//     last line to read and which jj never calls a rename).
+//     `copy from S`), `rename to D` (`copy to D`) and gitRest;
+//   - a new file under two names: `diff --git a/S b/D`, `new file mode`,
+//     `index`, then D again. Usually on a merge, which takes a file from one
+//     parent under a new name when another parent renamed or deleted it: jj
+//     calls that a rename, but the old file S is already gone from the merged
+//     parents, so there is no `rename from`.
 // The backreferences pin each path where it repeats, across lines and with
-// " b/" in it. GIT_SAME_RE takes the shortest P followed by one of jj's header
-// lines, which tells `x b/x` + a second path line apart from a file `x`;
-// GIT_SAME_ANY_RE, the shortest followed by any line, reads a header line jj
+// " b/" in it. A path can hold lines like the header's own too, so each pattern
+// accounts for the header to its end: one that stopped early, or took the last
+// " b/" that fits, would read the tail of such a name as the whole of it.
+// GIT_SAME_ANY_RE, the shortest P followed by any line, reads a header line jj
 // doesn't write today. A path line that itself begins like a line the parser
-// acts on (`diff --git `, `@@`, a jj-style `Modified ` header) still splits
-// the file: no line-based reading can tell it apart.
-const GIT_MOVED_RE = /^diff --git a\/([\s\S]*) b\/([\s\S]*)\n(?:similarity index \d+%\n)?(rename|copy) from \1\n\3 to \2(?:\n|$)/
-const GIT_NEW_RE = /^diff --git a\/[\s\S]* b\/([\s\S]*)\nnew file mode [0-7]+\nindex [0-9a-f]+\.\.[0-9a-f]+\n(?:--- \/dev\/null\n\+\+\+ b\/\1|Binary files \/dev\/null and b\/\1 differ)$/
-const GIT_SAME_RE = /^diff --git a\/([\s\S]*?) b\/\1(?:$|\n(?=(?:new file|deleted file|old) mode [0-7]+\n|index [0-9a-f]+\.\.[0-9a-f]+|Binary files a\/|--- (?:a\/|\/dev\/null)))/
+// acts on (`diff --git `, `@@`, a jj-style `Modified ` header) still splits the
+// file: no line-based reading can tell it apart.
+// Left open: a new file under two names with no content to show ends at `index`,
+// so only the first line has D. jj writes that for an empty file whose whole
+// directory moved, and for a conflict between making the file executable and
+// deleting it. Ordinary names are read right there; with " b/" in S or a newline
+// in either, the name is a guess. Only the revision's file list could settle it.
+const GIT_MODES = String.raw`old mode [0-7]+\nnew mode [0-7]+`
+const GIT_INDEX = String.raw`index [0-9a-f]+\.\.[0-9a-f]+(?: [0-7]+)?`
+const gitContent = (a: string, b: string) => String.raw`(?:--- ${a}\n\+\+\+ ${b}|Binary files ${a} and ${b} differ)`
+const gitRest = (a: string, b: string) => String.raw`(?:\n${GIT_MODES})?(?:\n${GIT_INDEX})?(?:\n${gitContent(a, b)})?$`
+const GIT_ONE_RE = new RegExp(String.raw`^diff --git a/([\s\S]*) b/\1(?:\n(?:new|deleted) file mode [0-7]+)?${gitRest('(?:a/\\1|/dev/null)', '(?:b/\\1|/dev/null)')}`)
+const GIT_MOVED_RE = new RegExp(String.raw`^diff --git a/([\s\S]*) b/([\s\S]*)\n(?:similarity index \d+%\n)?(rename|copy) from \1\n\3 to \2${gitRest('a/\\1', 'b/\\2')}`)
+const GIT_NEW_RE = new RegExp(String.raw`^diff --git a/[\s\S]*? b/([\s\S]*)\nnew file mode [0-7]+\n${GIT_INDEX}\n${gitContent('/dev/null', 'b/\\1')}$`)
 const GIT_SAME_ANY_RE = /^diff --git a\/([\s\S]*?) b\/\1(?:$|\n)/
 
 /** A git header's paths, or undefined when it fits none of the shapes above (the
  *  caller falls back to the first line alone). A new file's S isn't returned: it
  *  is not in the merged parents, so nothing of it is there to restore with D. */
 function gitHeaderPaths(header: string): { path: string; renamedFrom?: string; copiedFrom?: string } | undefined {
+  const one = GIT_ONE_RE.exec(header)
+  if (one) return { path: one[1] }
   const moved = GIT_MOVED_RE.exec(header)
   if (moved) return moved[3] === 'rename' ? { path: moved[2], renamedFrom: moved[1] } : { path: moved[2], copiedFrom: moved[1] }
-  const added = GIT_NEW_RE.exec(header)
-  if (added) return { path: added[1] }
-  const same = GIT_SAME_RE.exec(header) ?? GIT_SAME_ANY_RE.exec(header)
-  if (same) return { path: same[1] }
+  const other = GIT_NEW_RE.exec(header) ?? GIT_SAME_ANY_RE.exec(header)
+  if (other) return { path: other[1] }
   return undefined
 }
 
