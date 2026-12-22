@@ -30,7 +30,7 @@ import {
   resetMockApi, calls, triggerNavigate, triggerStale,
   setFixtures, defaultFixtures, mkRevision, setLogHandler, setEvologHandler, setMutationError, setApiDelay, setApiHandler, mkInfo, mkFileChange,
 } from './testutil/mock-api'
-import type { LogEntry } from './lib/api'
+import { multiRevset, idRevset, type LogEntry } from './lib/api'
 import { waitFor, waitForFrame } from './testutil/wait-for'
 import { EditorView } from '@codemirror/view'
 import { ApiError } from './lib/api-error'
@@ -46,8 +46,10 @@ const press = (key: string) => fireEvent.keyDown(document.body, { key })
 
 const qs = (sel: string) => document.querySelector(sel)
 const selectedEntry = () => qs('.graph-row.node-row.selected')?.getAttribute('data-entry')
-// Squash's question to jj on entering with several checks: what lies between them.
-const isGapQuery = (revset?: string) => !!revset?.startsWith('connected(') && revset.includes(') ~ (')
+// Squash's question to jj on entering with several checks (commit ids, in log
+// order): what the diff of them takes in besides them. Matched whole, so a mock
+// answers no other question; multiRevset's own text is pinned in api.test.ts.
+const gapQuery = (...ids: string[]) => `${multiRevset(ids)} ~ (${ids.map(idRevset).join('|')})`
 
 async function mountApp() {
   const r = render(App)
@@ -1231,7 +1233,7 @@ describe('App write targets', () => {
     const top = mkRevision({ change_id: 'ctop', commit_id: 'ktop', description: 'top', parent_ids: ['kmid'] })
     const wc = mkRevision({ change_id: 'cwc', commit_id: 'kwc', is_working_copy: true, parent_ids: ['ktop'] })
     setFixtures({ revisions: [wc, top, mid, low, trunk] })
-    setLogHandler(async revset => isGapQuery(revset) ? [] : [wc, top, mid, low, trunk])
+    setLogHandler(async revset => revset === gapQuery('ktop', 'kmid', 'klow') ? [] : [wc, top, mid, low, trunk])
     render(App)
     await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 5)
     await fireEvent.click(row(1))
@@ -1268,8 +1270,8 @@ describe('App write targets', () => {
     const gapQueries: string[] = []
     setFixtures({ revisions: [wc, top, low, trunk] })
     setLogHandler(async revset => {
-      if (!isGapQuery(revset)) return [wc, top, low, trunk]
-      gapQueries.push(revset!)
+      if (!revset?.includes(') ~ (')) return [wc, top, low, trunk]
+      gapQueries.push(revset)
       return [mid]
     })
     render(App)
@@ -1287,14 +1289,14 @@ describe('App write targets', () => {
     await waitFor(() => qs('.message-bar.kind-warning') !== null)
     expect(qs('.message-text')?.textContent).toContain('between the checked ones that the revset hides')
     expect(qs('.statusbar.squash-active')).toBeNull()
-    expect(gapQueries).toEqual(['connected(change_id(klow)|change_id(ktop)) ~ (change_id(ktop)|change_id(klow))'])
+    expect(gapQueries).toEqual([`${multiRevset(['klow', 'ktop'])} ~ (change_id(ktop)|change_id(klow))`])
     expect(writes()).toEqual([])
   })
 
   it("squash's check of what lies between is dropped once the checks change", async () => {
     const f = defaultFixtures()
     const answer = Promise.withResolvers<LogEntry[]>()
-    setLogHandler(revset => isGapQuery(revset) ? answer.promise : Promise.resolve(f.revisions))
+    setLogHandler(revset => revset === gapQuery('kwc', 'kmid') ? answer.promise : Promise.resolve(f.revisions))
     await mountApp()
     await fireEvent.click(row(0))
     await waitFor(() => selectedEntry() === '0')
@@ -1305,6 +1307,7 @@ describe('App write targets', () => {
     await waitFor(() => document.querySelectorAll('.graph-row.node-row.checked').length === 2)
     await sleep(120)
     await press('S')
+    await waitFor(() => calls.some(c => c.method === 'log' && c.args[0] === gapQuery('kwc', 'kmid')))
     await press(' ') // unchecks the second while jj is asked
     await waitFor(() => document.querySelectorAll('.graph-row.node-row.checked').length === 1)
     answer.resolve([])
@@ -1315,7 +1318,7 @@ describe('App write targets', () => {
   it("squash's check of what lies between is dropped once the view changes", async () => {
     const f = defaultFixtures()
     const answer = Promise.withResolvers<LogEntry[]>()
-    setLogHandler(revset => isGapQuery(revset) ? answer.promise : Promise.resolve(f.revisions))
+    setLogHandler(revset => revset === gapQuery('kwc', 'kmid') ? answer.promise : Promise.resolve(f.revisions))
     await mountApp()
     await fireEvent.click(row(0))
     await waitFor(() => selectedEntry() === '0')
@@ -1326,6 +1329,7 @@ describe('App write targets', () => {
     await waitFor(() => document.querySelectorAll('.graph-row.node-row.checked').length === 2)
     await sleep(120)
     await press('S')
+    await waitFor(() => calls.some(c => c.method === 'log' && c.args[0] === gapQuery('kwc', 'kmid')))
     await press('2') // the branches view, while jj is asked
     await waitFor(() => qs('nav.seg .seg-btn.active')?.textContent?.includes('Branches') === true)
     answer.resolve([])
@@ -1457,7 +1461,7 @@ describe('App write targets', () => {
     const chain = Array.from({ length: n + 1 }, (_, i) => mkRevision({ change_id: `cs${i}`, commit_id: `ks${i}`, parent_ids: i < n ? [`ks${i + 1}`] : [] }))
     const wc = mkRevision({ change_id: 'cwc', commit_id: 'kwc', is_working_copy: true, parent_ids: ['ks0'] })
     setFixtures({ revisions: [wc, ...chain], files: {} })
-    setLogHandler(async revset => isGapQuery(revset) ? [] : [wc, ...chain])
+    setLogHandler(async revset => revset === gapQuery(...chain.slice(0, n).map(r => r.commit.commit_id)) ? [] : [wc, ...chain])
     render(App)
     await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === n + 2)
     for (let i = 1; i <= n; i++) {
