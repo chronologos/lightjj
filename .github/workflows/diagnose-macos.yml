@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
   statuses: write
-concurrency: { group: mac-tests, cancel-in-progress: true }
+concurrency: { group: mac-tests-first-step, cancel-in-progress: true }
 jobs:
   part:
     name: part ${{ matrix.part }}
@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [two, three, four, five]
+        part: [four, six, seven]
     env:
       GH_TOKEN: ${{ github.token }}
       SHELL_TESTS: '^TestSSHRunner_(LoginShells|RemoteSh|LegacyLocales|WriteFile_.*)$'
@@ -55,14 +55,14 @@ jobs:
         run: |
           bash ../.github/diag/full.sh ${{ matrix.part }}-1 -count=1 -timeout 5m -skip "$SHELL_TESTS" ./internal/...
       - name: Next, 2
-        if: matrix.part != 'two'
+        if: matrix.part == 'five'
         continue-on-error: true
         timeout-minutes: 6
         working-directory: src
         run: |
           bash ../.github/diag/full.sh ${{ matrix.part }}-2 -count=1 -timeout 5m -skip "$SHELL_TESTS" ./internal/...
       - name: Next, 3
-        if: matrix.part != 'two'
+        if: matrix.part == 'five'
         continue-on-error: true
         timeout-minutes: 6
         working-directory: src
