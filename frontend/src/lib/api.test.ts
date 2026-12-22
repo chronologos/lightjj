@@ -934,6 +934,26 @@ describe('rangeCommitIds', () => {
   })
 })
 
+function cutShort() {
+  const res = mockResponse(null)
+  res.json = () => Promise.reject(new SyntaxError('Unterminated string in JSON'))
+  return res
+}
+
+// Handed on as undefined, it broke the divergence panel's check without a word:
+// copy numbers that had swapped stayed on the page with no warning.
+describe('divergence', () => {
+  it('a body cut short is an error, not an answer', async () => {
+    mockFetch.mockResolvedValueOnce(cutShort())
+    await expect(api.divergence()).rejects.toThrow('cut short')
+  })
+
+  it('no divergence is an answer', async () => {
+    mockFetch.mockResolvedValueOnce(mockResponse([]))
+    await expect(api.divergence()).resolves.toEqual([])
+  })
+})
+
 describe('diffRange caching', () => {
   it('caches by commit_id pair', async () => {
     mockFetch.mockResolvedValue(mockResponse({ diff: 'd1' }))
@@ -943,9 +963,7 @@ describe('diffRange caching', () => {
   })
 
   it('a body cut short is an error, and the next call asks again', async () => {
-    const cut = mockResponse(null)
-    cut.json = () => Promise.reject(new SyntaxError('Unterminated string in JSON'))
-    mockFetch.mockResolvedValueOnce(cut)
+    mockFetch.mockResolvedValueOnce(cutShort())
     await expect(api.diffRange('a', 'b')).rejects.toThrow('cut short')
     mockFetch.mockResolvedValueOnce(mockResponse({ diff: 'd1' }))
     await expect(api.diffRange('a', 'b')).resolves.toEqual({ diff: 'd1' })

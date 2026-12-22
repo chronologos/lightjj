@@ -854,6 +854,14 @@ async function streamPost(
   throw new Error('stream ended without completion marker')
 }
 
+/** request() for a read that always has an answer. request() gives undefined for
+ *  a body it can't read, so one was cut short on the way: an error, not data. */
+async function requestAnswer<T>(url: string): Promise<T> {
+  const answer = await request<T | undefined>(url)
+  if (answer === undefined) throw new Error('The answer was cut short')
+  return answer
+}
+
 async function cachedRequest<T>(cacheId: string, url: string): Promise<T>
 /** `keep` picks the part of the answer to cache and return. */
 async function cachedRequest<R, T>(cacheId: string, url: string, keep: (answer: R) => T): Promise<T>
@@ -866,11 +874,8 @@ async function cachedRequest<T>(cacheId: string, url: string, keep = (answer: T)
     return v
   }
   return inFlight(url, async () => {
-    const answer = await request<T>(url)
-    // request() gives undefined for a body it can't read. Every cacheable read
-    // has one, so it was cut short: cached, it would fail every later try too.
-    if (answer === undefined) throw new Error('The answer was cut short')
-    const result = keep(answer)
+    // A cut-short answer throws here: cached, it would fail every later try too.
+    const result = keep(await requestAnswer<T>(url))
     storeInCache(cacheId, result)
     return result
   })
@@ -1491,8 +1496,9 @@ export const api = {
 
   // Uncached: depends on op state (a mutation can create/resolve divergence
   // without changing any commit_id the panel already holds). Fetched on panel
-  // open + after any mutation — same cadence as evolog.
-  divergence: () => request<DivergenceEntry[]>('/api/divergence'),
+  // open + after any mutation — same cadence as evolog. A cut-short answer must
+  // fail: the panel warns about old copy numbers only when its check says so.
+  divergence: () => requestAnswer<DivergenceEntry[]>('/api/divergence'),
 
   // Uncached: same reasoning as divergence — any mutation can resolve/create
   // conflicts without changing commit_ids the merge-mode queue already holds.
