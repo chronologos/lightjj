@@ -62,8 +62,7 @@ describe('FileSelectionPanel', () => {
       const ontoggle = vi.fn()
       const { container } = render(FileSelectionPanel, {
         props: props({
-          files: [mkFile('pkg/new.go', { type: 'R' }), mkFile('b.go')],
-          renameSources: new Map([['pkg/new.go', 'src/old.go']]),
+          files: [mkFile('pkg/new.go', { type: 'R', renamed_from: ['src/old.go'] }), mkFile('b.go')],
           ontoggle,
         }),
       })

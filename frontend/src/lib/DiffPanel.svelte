@@ -831,8 +831,8 @@
   let fileStatsMap = $derived(new Map(listedFiles.map(f => [f.path, f])))
 
   // Rename destination → source (issue #44), from the parser's `rename from`
-  // header — the file list (FileChange) only carries the destination path.
-  // Display-only: file-tab tooltip + FileSelectionPanel's `old →` prefix.
+  // header: the diff shown can hold other renames than changedFiles' revisions
+  // do one by one (FileChange.renamed_from). Display-only: file-tab tooltip.
   // Empty until the diff loads (diff and file-list load independently).
   let renameSources = $derived.by(() => {
     const m = new Map<string, string>()
@@ -1876,7 +1876,7 @@
     </div>
   {/if}
   {#if fileSelectionMode}
-    <FileSelectionPanel mode={fileSelectionMode} files={selectionFiles ?? changedFiles} selected={selectedFiles} ontoggle={ontogglefile} {oncontextmenu} {renameSources} />
+    <FileSelectionPanel mode={fileSelectionMode} files={selectionFiles ?? changedFiles} selected={selectedFiles} ontoggle={ontogglefile} {oncontextmenu} />
   {/if}
   {#if diffTarget && listedFiles.length > 0 && !fileSelectionMode}
     <div class="file-list-bar">

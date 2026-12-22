@@ -1232,7 +1232,7 @@ describe('App write targets', () => {
   it('squashing part of a commit with a rename moves both halves of the rename', async () => {
     const f = defaultFixtures()
     setFixtures({
-      files: { ...f.files, kmid: [mkFileChange({ path: 'new.ts', type: 'R' }), mkFileChange({ path: 'c.ts' })] },
+      files: { ...f.files, kmid: [mkFileChange({ path: 'new.ts', type: 'R', renamed_from: ['old.ts'] }), mkFileChange({ path: 'c.ts' })] },
       diffs: { ...f.diffs, kmid: 'diff --git a/old.ts b/new.ts\nrename from old.ts\nrename to new.ts\ndiff --git a/c.ts b/c.ts\n--- a/c.ts\n+++ b/c.ts\n@@ -1 +1 @@\n-a\n+b\n' },
     })
     await mountApp()
@@ -1246,6 +1246,39 @@ describe('App write targets', () => {
     await press('Enter')
     await waitFor(() => writes().length === 1)
     expect(writes()[0].args[2]).toMatchObject({ files: ['old.ts', 'new.ts'] })
+  })
+
+  // Checked together: one revision edits old.ts, the next renames it. The diff
+  // of the two shows only the rename, and old.ts went along though unticked.
+  // What jj then does is in squash-files.jj.test.ts.
+  it('squash leaves an unticked file where it is, though a ticked one was renamed from it', async () => {
+    const trunk = defaultFixtures().revisions[2]
+    const a = mkRevision({ change_id: 'ca', commit_id: 'ka', description: 'edits', parent_ids: ['ktrunk'] })
+    const b = mkRevision({ change_id: 'cb', commit_id: 'kb', description: 'renames', parent_ids: ['ka'] })
+    const wc = mkRevision({ change_id: 'cwc', commit_id: 'kwc', is_working_copy: true, parent_ids: ['kb'] })
+    const log = [wc, b, a, trunk]
+    const own = [mkFileChange({ path: 'new.ts', type: 'R', renamed_from: ['old.ts'] }), mkFileChange({ path: 'old.ts' }), mkFileChange({ path: 'a.ts' })]
+    setFixtures({
+      revisions: log, files: { [multiRevset(['kb', 'ka'])]: own, [ownFiles('kb', 'ka')]: own },
+      diffs: { [multiRevset(['kb', 'ka'])]: 'diff --git a/old.ts b/new.ts\nrename from old.ts\nrename to new.ts\n' },
+    })
+    setLogHandler(async revset => revset === gapQuery('kb', 'ka') ? [] : log)
+    render(App)
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 4)
+    for (const i of [1, 2]) {
+      await fireEvent.click(row(i))
+      await waitFor(() => selectedEntry() === String(i))
+      await press(' ')
+    }
+    await sleep(120)
+    await press('S')
+    await waitFor(() => qs('.statusbar.squash-active') !== null)
+    const rows = [...document.querySelectorAll('.file-select-row')]
+    expect(rows.map(r => r.querySelector('.file-select-path')!.textContent)).toEqual(['old.ts → new.ts', 'old.ts', 'a.ts'])
+    await fireEvent.click(rows[1])
+    await press('Enter')
+    await waitFor(() => writes().length === 1)
+    expect(writes()[0].args[2]).toMatchObject({ files: ['new.ts', 'a.ts'] })
   })
 
   // jj squash's destination is the parent. The cursor used to start on the row

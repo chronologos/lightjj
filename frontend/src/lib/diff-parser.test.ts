@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { parseDiffContent, filePathFromHeader, newSideAddedLines, expandTabs, hunkIndexForLine, oldCount, withRenameSources, fileChangesOf } from './diff-parser'
+import type { FileChange } from './api'
 
 describe('expandTabs', () => {
   it('passes through tab-free strings unchanged', () => {
@@ -937,10 +938,9 @@ describe('hunkIndexForLine', () => {
 })
 
 describe('withRenameSources', () => {
-  const files = parseDiffContent([
-    'diff --git a/old.ts b/new.ts', 'rename from old.ts', 'rename to new.ts',
-    'diff --git a/c.ts b/c.ts', '--- a/c.ts', '+++ b/c.ts', '@@ -1 +1 @@', '-a', '+b',
-  ].join('\n'))
+  const file = (path: string, renamed_from?: string[]): FileChange =>
+    ({ type: renamed_from ? 'R' : 'M', path, additions: 1, deletions: 0, conflict: false, conflict_sides: 0, renamed_from })
+  const files = [file('new.ts', ['old.ts']), file('c.ts')]
 
   it('adds the source path of a selected rename so both halves move together', () => {
     expect(withRenameSources(['new.ts'], files)).toEqual(['old.ts', 'new.ts'])
@@ -948,9 +948,15 @@ describe('withRenameSources', () => {
   it('leaves ordinary and unknown paths alone', () => {
     expect(withRenameSources(['c.ts', 'nope.ts'], files)).toEqual(['c.ts', 'nope.ts'])
   })
-  it('does not pull in a source that is its own entry in the diff', () => {
-    const both = [...files, { ...files[1], filePath: 'old.ts', sourcePath: undefined }]
+  // One revision edits old.ts, another renames it: old.ts has a row of its own.
+  it('leaves a source with a row of its own to that row', () => {
+    const both = [...files, file('old.ts')]
     expect(withRenameSources(['new.ts'], both)).toEqual(['new.ts'])
+    expect(withRenameSources(['new.ts', 'old.ts'], both)).toEqual(['new.ts', 'old.ts'])
+  })
+  it('names each source once, and all of a file that several revisions renamed to', () => {
+    const several = [file('x.ts', ['a.ts', 'b.ts']), file('y.ts', ['a.ts'])]
+    expect(withRenameSources(['x.ts', 'y.ts'], several)).toEqual(['a.ts', 'b.ts', 'x.ts', 'y.ts'])
   })
 })
 

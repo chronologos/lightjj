@@ -2914,7 +2914,7 @@
       try {
         // W3: compare against snapshotted total, not live changedFiles
         const files = fileSel.set.size < fileSel.total
-          ? withRenameSources([...fileSel.set], parseDiffCached(diffContent))
+          ? withRenameSources([...fileSel.set], squashFiles)
           : undefined
         const { sources, keepEmptied, ignoreImmutable, descMode } = squash
         // Order sources by graph position so multi-source "combine" composes a
@@ -3075,7 +3075,7 @@
     return withMutation(async () => {
       try {
         const kept = fileSel.set.size
-        const files = withRenameSources([...fileSel.set], parseDiffCached(diffContent))
+        const files = withRenameSources([...fileSel.set], changedFiles)
         const revision = split.revision
         // The diff is frozen on the source, so this is its description, which
         // the commit that keeps its change id and the checked files keeps.
@@ -3123,7 +3123,7 @@
       if (!mayLeaveFrozenMode()) return
       return withMutation(async () => {
         try {
-          const result = await api.split(revision, withRenameSources(acceptedPaths, reviewParsedDiff), undefined, splitExpect, sourceDesc)
+          const result = await api.split(revision, withRenameSources(acceptedPaths, changedFiles), undefined, splitExpect, sourceDesc)
           cancelInlineModes()
           setMessage(mutationMessage(`Reviewed ${revision.slice(0, 8)} (${accepted}/${total} hunks)`, result))
           clearChecks()

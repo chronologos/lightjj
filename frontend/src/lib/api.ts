@@ -977,6 +977,9 @@ export interface FileChange {
   deletions: number
   conflict: boolean
   conflict_sides: number // 2 for 2-sided, 3+ for N-way. 0 if unknown.
+  /** The paths it was renamed from, where the rename deletes them. Absent for
+   *  any other file; several when several revisions each renamed one to it. */
+  renamed_from?: string[]
 }
 
 export const FILE_TYPE_LABELS: Record<string, string> = { A: 'Added', D: 'Deleted', M: 'Modified', R: 'Renamed', C: 'Copied' }
