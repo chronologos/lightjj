@@ -150,14 +150,14 @@ const aliasFinished = "finished"
 // either. No process of the script's own holds the key and the id side by side,
 // so it can't match itself.
 //
-//   - look lists the run's processes in $all, those of the last look that still
-//     run included, since jj may have gone, each with its group: an id that was
-//     given to another program meanwhile comes with another one. $rest are the
-//     ones that don't hold the run's id, $single the ones outside its group. A
-//     ps that fails (no process left to start one) says nothing: all of them
-//     stay. The second ps is busybox's, which has neither option. A zombie has
-//     ended. The group counts only while it has a member, for its number can be
-//     another's after that.
+//   - look lists the run's processes in $all: $rest are the ones that don't hold
+//     its id, $single the ones outside its group. Those stay in the list while
+//     they run ($known), also once their parent has gone, each with the group it
+//     was in: an id that was given to another program comes with another one. The
+//     run's group counts only while it has a member, for its number can be
+//     another's after that. A ps that fails (no process left to start one) says
+//     nothing: all of them stay. The second ps is busybox's, which has neither
+//     option. A zombie has ended.
 //   - All are asked to end (TERM) at once, and what is there after two seconds is
 //     killed: git takes its lock files away, a script runs its trap. The script
 //     exits 1 when some are still there after that (another user's, started
@@ -178,6 +178,7 @@ const aliasFinished = "finished"
 //     started may not be there yet.
 const stopAliasScript = `id=$1
 all=
+known=
 group=
 CDPATH=
 t0=$(date +%s)
@@ -198,8 +199,8 @@ locks() (
 ) 2>/dev/null
 look() {
   eval "$({ ps -A -ww -o pid= -o ppid= -o pgid= -o stat= -o args= 2>/dev/null || ps -o pid,ppid,pgid,stat,args; } |
-  awk -v id="$id" -v known="$all" -v group="$group" '
-BEGIN { n = split(known, k, " "); for (i = 1; i <= n; i++) was[k[i]] = 1 }
+  awk -v id="$id" -v known="$known" -v group="$group" '
+BEGIN { n = split(known, k, " "); for (i = 1; i <= n; i++) was[k[i]] = 1; known = "" }
 $1 ~ /^[0-9]+$/ { seen = 1 }
 $1 ~ /^[0-9]+$/ && $4 !~ /^Z/ {
   up[$1] = $2
@@ -217,11 +218,11 @@ END {
     for (p in up) if (!(p in ours) && (up[p] in ours)) more = ours[p] = 1
   } while (more)
   for (p in up) if (p in ours) {
-    all = all p ":" of[p] " "
+    all = all p " "
     if (!(p in holds)) rest = rest p " "
-    if (group == "" || of[p] != group) single = single p " "
+    if (group == "" || of[p] != group) { single = single p " "; known = known p ":" of[p] " " }
   }
-  printf "all=\"%s\" rest=\"%s\" single=\"%s\" group=\"%s\"", all, rest, single, group
+  printf "all=\"%s\" rest=\"%s\" single=\"%s\" known=\"%s\" group=\"%s\"", all, rest, single, known, group
 }')"
 }
 signal() { kill -s $1 -- ${group:+-$group} $single 2>/dev/null; }
