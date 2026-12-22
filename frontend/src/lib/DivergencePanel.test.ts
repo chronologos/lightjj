@@ -17,7 +17,7 @@ vi.mock('./api', async (importOriginal) => {
 })
 
 import DivergencePanel from './DivergencePanel.svelte'
-import { api } from './api'
+import { api, type DivergenceEntry } from './api'
 import { entry as e } from './divergence.fixtures'
 
 const mockDivergence = api.divergence as Mock
@@ -104,9 +104,8 @@ describe('DivergencePanel — mount flow', () => {
     expect(container.querySelector('.error-message')?.textContent).toContain('backend 500')
   })
 
-  it('api.files failure → bubbles to error (NOT silent empty fileUnion)', async () => {
-    // DivergencePanel.svelte:141-144: silently-empty fileUnion would make
-    // refineRebaseKind → pure-rebase → HIGH-confidence WRONG recommendation.
+  it('api.files failure → bubbles to error (NOT a silently empty list)', async () => {
+    // Its files would be left out of the comparison: a WRONG recommendation.
     // Failure must bubble to the outer catch → panel error.
     mockDivergence.mockResolvedValue(twoColumn)
     mockFiles.mockRejectedValue(new Error('files API down'))
@@ -125,6 +124,7 @@ describe("DivergencePanel — jj's numbers", () => {
       e({ change_id: 'X', commit_id: 'x1', change_offset: 1, parent_commit_ids: ['p'], parent_change_ids: ['P'] }),
       e({ change_id: 'X', commit_id: 'x3', change_offset: 3, parent_commit_ids: ['q'], parent_change_ids: ['Q'], wc_reachable: true }),
     ])
+    mockFiles.mockResolvedValue([{ path: 'f.go' }])
     const { container } = render(DivergencePanel, { props: { changeId: 'X', ...handlers() } })
     await settle()
     const text = (sel: string) => [...container.querySelectorAll(sel)].map(el => el.textContent?.trim())
@@ -351,20 +351,56 @@ describe('DivergencePanel — out of date', () => {
   })
 })
 
-describe('DivergencePanel — fileUnion ordering', () => {
-  it('diffRange called exactly once, WITH fileUnion filter', async () => {
-    // Observable effect of the ordering invariant (fileUnion set BEFORE group):
-    // the diff effect fires once with a non-undefined filter. If ordering were
-    // wrong, either (a) 2 calls (first unfiltered, second filtered after
-    // fileUnion lands), or (b) 1 call with undefined filter (fileUnion never
-    // reached diffRange). Both would fail this assertion.
-    mockDivergence.mockResolvedValue(twoColumn)
-    // The panel only reads f.path — other FileChange fields are irrelevant here.
-    mockFiles.mockResolvedValue([{ path: 'f.go' }])
-    render(DivergencePanel, { props: { changeId: 'X', ...handlers() } })
+describe('DivergencePanel — which files are compared', () => {
+  const rebased = [twoColumn[0], { ...twoColumn[1], parent_commit_ids: ['q'], parent_change_ids: ['Q'] }]
+  const merge = { parent_commit_ids: ['p', 'q'], parent_change_ids: ['P', 'Q'] }
+  const FILE = 'diff --git a/f.go b/f.go\nindex 0000000000..1111111111 100644\n--- a/f.go\n+++ b/f.go\n@@ -1,1 +1,1 @@\n-a\n+b\n'
+
+  async function open(entries: DivergenceEntry[], files: Record<string, object[]>, diff = '') {
+    mockDivergence.mockResolvedValue(entries)
+    mockFiles.mockImplementation(async (id: string) => files[id])
+    mockDiffRange.mockResolvedValue({ diff })
+    const { container } = render(DivergencePanel, { props: { changeId: 'X', ...handlers() } })
     await settle()
-    expect(mockDiffRange).toHaveBeenCalledTimes(1)
-    expect(mockDiffRange.mock.calls[0][2]).toEqual(['f.go'])
+    return {
+      badge: container.querySelector('.kind-badge')!.textContent!.trim(),
+      card: container.querySelector('.strategy-card'),
+      text: container.querySelector('.compare-section')!.textContent!,
+    }
+  }
+
+  // Once: a call before the lists are in would have no limit, or a second follow.
+  it('different parents: what the copies changed, a rename under its old name too', async () => {
+    await open(rebased, { x0: [{ path: 'new.go', renamed_from: ['old.go'] }], x1: [{ path: 'new.go' }, { path: 'f.go' }] })
+    expect(mockDiffRange.mock.calls).toEqual([['x0', 'x1', ['new.go', 'old.go', 'f.go']]])
+  })
+
+  it('same parent: everything, whatever the lists say', async () => {
+    const { badge } = await open(twoColumn, { x0: [{ path: 'f.go' }], x1: [] })
+    expect(mockDiffRange.mock.calls).toEqual([['x0', 'x1', undefined]])
+    expect(badge).toBe('metadata only')
+  })
+
+  it.each<[string, Partial<DivergenceEntry>, object[]]>([
+    ["a merge's list can lack a deletion", merge, [{ path: 'f.go' }]],
+    ["a copy that isn't empty lists nothing", {}, []],
+  ])('different parents, no difference, but %s: not compared', async (_, over, list) => {
+    const { badge, card, text } = await open([rebased[0], { ...rebased[1], ...over }], { x0: [{ path: 'f.go' }], x1: list })
+    expect(badge).toBe('not compared')
+    expect(card).toBeNull()
+    expect(text).toContain('may still differ')
+    expect(text).not.toMatch(/identical|No content drift/i)
+  })
+
+  it('a difference found in such a list counts', async () => {
+    const { badge } = await open([rebased[0], { ...rebased[1], ...merge }], { x0: [{ path: 'f.go' }], x1: [{ path: 'f.go' }] }, FILE)
+    expect(badge).toBe('rebase + edit')
+  })
+
+  it('copies that changed nothing: nothing to ask, and no trunk changes shown', async () => {
+    const { badge } = await open([{ ...rebased[0], empty: true }, { ...rebased[1], ...merge, empty: true }], { x0: [], x1: [] }, FILE)
+    expect(mockDiffRange).not.toHaveBeenCalled()
+    expect(badge).toBe('pure rebase')
   })
 })
 

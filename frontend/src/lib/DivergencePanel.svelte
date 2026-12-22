@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick, untrack } from 'svelte'
   import { api, type DivergenceEntry } from './api'
-  import { classify, copyLabel, shownState, buildKeepPlan, bookmarksOffAbandoned, carriedOff, computeRefinedKind, findCrossColumnMerge, type DivergenceGroup, type KeepPlan, type RefinedKind } from './divergence'
+  import { classify, copyLabel, shownState, buildKeepPlan, bookmarksOffAbandoned, carriedOff, comparedFiles, computeRefinedKind, findCrossColumnMerge, type ComparedFiles, type DivergenceGroup, type KeepPlan, type RefinedKind } from './divergence'
   import { createLoader } from './loader.svelte'
   import { createOpSync } from './op-sync.svelte'
   import { recommend, immutableSiblingCopy, type Strategy } from './divergence-strategy'
@@ -85,10 +85,12 @@
   // null = no answer (not in yet, failed, or nothing to compare). '' is an
   // answer: no difference in the files compared. Never let the first stand for it.
   const crossDiff = createLoader<string | null, [from: string, to: string, files?: string[]]>(
-    (from, to, files) => api.diffRange(from, to, files).then(r => r.diff),
+    // No files is no difference, not no limit: that would show trunk's changes.
+    async (from, to, files) => files?.length === 0 ? '' : (await api.diffRange(from, to, files)).diff,
     null,
   )
-  let fileUnion = $state<Set<string>>(new Set())
+  let compared = $state.raw<ComparedFiles>({ union: new Set(), limit: undefined, incomplete: false })
+  let maybeMissed = $derived(crossDiff.value === '' && compared.incomplete)
 
   let parsedCrossDiff = $derived(parseDiffContent(crossDiff.value ?? ''))
 
@@ -105,9 +107,9 @@
   let refinedKind = $derived(
     computeRefinedKind(
       group,
-      crossDiff.value !== null ? parsedCrossDiff.map(f => f.filePath)
+      maybeMissed ? 'unknown' : crossDiff.value !== null ? parsedCrossDiff.map(f => f.filePath)
         : comparedPair && !crossDiff.error ? 'pending' : 'unknown',
-      fileUnion,
+      compared.union,
     )
   )
 
@@ -220,30 +222,21 @@
         loading = false
         return
       }
-      // fileUnion BEFORE group: the diff effect depends on both. Setting
-      // group first would fire it with fileUnion empty → unfiltered fetch
-      // (large, includes trunk churn), then fileUnion lands → fires again
-      // filtered → first response discarded but wasted round trip.
-      // With this order: fileUnion set → diff effect checks `if (!group)` →
-      // bails. group set → single filtered fetch.
-      // No per-call .catch(): a silently-empty fileUnion makes refineRebaseKind
-      // unconditionally return 'pure-rebase' (filter against empty set → []),
-      // triggering a HIGH-confidence keep recommendation when trees may
-      // actually differ. Let failures bubble to the outer catch → panel error.
+      // `compared` BEFORE group: the diff effect depends on both. Setting group
+      // first would fire it with no limit → a large fetch, trunk churn included,
+      // then again with the limit → the first response discarded.
+      // No per-call .catch(): a file list that silently came back empty would
+      // leave its files out of the comparison → 'pure-rebase' + HIGH confidence
+      // when trees may differ. Let failures bubble to the outer catch → panel error.
       //
       // ALL levels, not just tip — diffRange(tip0, tip1) compares full trees
-      // which inherit changes from intermediate levels. Tip-only fileUnion
-      // would exclude those from the filterFiles → refineRebaseKind
-      // subtraction is a no-op (every returned file is tip-touched) →
-      // 'pure-rebase' + HIGH confidence when stacked content differs.
-      // Rare (stacked divergence + non-tip edits) but the failure mode is
-      // "recommend destructive action with false confidence".
-      const fileResults = await Promise.all(
+      // which inherit changes from intermediate levels. The tips' files alone
+      // would leave those out → the same false 'pure-rebase' when stacked
+      // content differs. Rare (stacked divergence + non-tip edits) but the
+      // failure mode is "recommend destructive action with false confidence".
+      compared = comparedFiles(found, await Promise.all(
         found.versions.flat().map(v => api.files(v.commit_id))
-      )
-      const paths = new Set<string>()
-      for (const files of fileResults) for (const f of files) paths.add(f.path)
-      fileUnion = paths
+      ))
 
       group = found
       shown = entries
@@ -254,7 +247,7 @@
 
   // Cross-diff between selected version-tips. createLoader's gen invalidates
   // in-flight fetches when compareFrom/compareTo toggle. Separate from version
-  // load — a shared counter would kill the fileUnion continuation when this
+  // load — a shared counter would kill the file lists' continuation when this
   // effect fires on group becoming non-null (mid-way through version load's async).
   $effect(() => {
     // reset() first: bumps gen (invalidates prior in-flight) and clears value
@@ -266,9 +259,7 @@
 
   async function compare(): Promise<boolean> {
     if (!comparedPair) return false
-    // fileUnion filter reduces diff size; full-diff would include trunk churn
-    // that refineRebaseKind subtracts anyway. Empty Set → don't filter (still loading).
-    return crossDiff.load(comparedPair.from, comparedPair.to, fileUnion.size > 0 ? [...fileUnion] : undefined)
+    return crossDiff.load(comparedPair.from, comparedPair.to, compared.limit)
   }
 
   // The error stays until the answer (load() clears it only on success), and
@@ -388,7 +379,7 @@
   // RefinedKind → badge text. Shown in the header; updates as cross-diff lands.
   const kindLabel: Record<RefinedKind, { text: string; hint: string }> = {
     'pending':       { text: '…',               hint: 'Loading tree diff to refine classification…' },
-    'unknown':       { text: 'not compared',    hint: 'How the copies differ isn\'t known: comparing them failed, or not all of them have been compared.' },
+    'unknown':       { text: 'not compared',    hint: 'How the copies differ isn\'t known: comparing them failed, not all of them have been compared, or a file that differs may be missing from jj\'s lists.' },
     'metadata-only': { text: 'metadata only',   hint: 'Same tree, same parent — only description/author differ.' },
     'edit-conflict': { text: 'edit conflict',   hint: 'Both versions have unique edits from the same base.' },
     'pure-rebase':   { text: 'pure rebase',     hint: 'Trees identical (modulo trunk). Either version is safe.' },
@@ -650,8 +641,8 @@
                 {#each Array(nVersions) as _, i}<option value={i}>{colLabel(i)}</option>{/each}
               </select>
             {/if}
-            {#if fileUnion.size > 0}
-              <span class="file-count">{fileUnion.size} file{fileUnion.size !== 1 ? 's' : ''} in union</span>
+            {#if compared.union.size > 0}
+              <span class="file-count">{compared.union.size} file{compared.union.size !== 1 ? 's' : ''} in union</span>
             {/if}
           </div>
 
@@ -664,12 +655,13 @@
               <div class="diff-empty">Nothing to compare: one of these columns has no copy of the top change</div>
             {/if}
           {:else if crossDiff.value === ''}
-            <!-- Diff is filtered to fileUnion — empty means the files THIS
-                 change owns are identical. For same-parent that's "only
-                 metadata"; for differing parents the trees may still differ via
-                 trunk churn (which was filtered out). -->
+            <!-- For same-parent the whole trees were compared: "only metadata".
+                 For differing parents only the files THIS change owns: the trees
+                 may still differ via trunk churn (which was filtered out). -->
             <div class="diff-empty">
-              {#if group.kind === 'same-parent'}
+              {#if maybeMissed}
+                No difference in the files jj lists for these copies, but its lists can lack a deleted file, so they may still differ
+              {:else if group.kind === 'same-parent'}
                 Trees identical — only metadata differs
               {:else}
                 No content drift in change-owned files — differences are trunk churn only
