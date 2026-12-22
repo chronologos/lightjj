@@ -764,7 +764,10 @@
   // '' when no remote is on a recognized forge: hides every "Create PR"
   // affordance.
   let forge = $derived(remotes.value.forge)
-  const prs = createLoader(() => api.pullRequests(), [] as PullRequest[], undefined, { keepValueOnError: true })
+  // no_pr_list: the server has no listing of the repository the remotes name now,
+  // so the badges on show may be of the one they named before.
+  const prs = createLoader(() => api.pullRequests(), [] as PullRequest[],
+    e => { if (apiErrorCode(e) === 'no_pr_list') prs.set([]) }, { keepValueOnError: true })
   let pullRequests = $derived(prs.value)
   // Badges + Create-PR eligibility key on EVERY open PR (yours and same-repo
   // colleagues'); the "PRs" chip/revset/palette aggregate only your own —
