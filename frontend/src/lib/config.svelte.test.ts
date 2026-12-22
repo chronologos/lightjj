@@ -289,6 +289,29 @@ describe('remote eyes and hidden authors are saved one choice at a time', () => 
     expect((await reload()).remoteVisibility).toEqual(remoteConfig.remoteVisibility) // deleted by hand since
   })
 
+  it('a refused choice goes along with the next change to its key after a reload, and only with that', async () => {
+    status = 500
+    let config = await loadConfig()
+    config.hiddenCommentAuthors = [...config.hiddenCommentAuthors, 'al']
+    config.remoteVisibility = { ...config.remoteVisibility, '/c': { origin: on } }
+    config.tutorialVersion = '1.2.3'
+    await settle()
+    config = await reload()
+    status = 200
+    fetchCalls = []
+    config.theme = 'light'
+    await settle()
+    config.hiddenCommentAuthors = [...config.hiddenCommentAuthors, 'bo']
+    await settle()
+    config.hiddenCommentAuthors = [...config.hiddenCommentAuthors, 'cy']
+    await settle()
+    expect(bodies()).toEqual([
+      { theme: 'light' },
+      { hiddenCommentAuthors: { al: true, bo: true } },
+      { hiddenCommentAuthors: { cy: true } }, // 'al' is saved now
+    ])
+  })
+
   it('Edit config decides the choices in its text; a refused one it never showed is posted again', async () => {
     status = 422
     const config = await loadConfig()

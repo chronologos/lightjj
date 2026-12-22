@@ -2,7 +2,7 @@
 import { tick } from 'svelte'
 import type { RemoteVisibilityByRepo, RecentActionsState } from './api'
 import { recentActionsStore } from './recent-actions.svelte'
-import { fromSlots, hasChoices, saveBody, toSlots, type Slots } from './config-slots'
+import { fromSlots, hasChoices, keyOf, saveBody, toSlots, type Slots } from './config-slots'
 //
 // Primary storage: $XDG_CONFIG_HOME/lightjj/config.json via the backend.
 // Survives port changes — spawned workspace instances on different ports
@@ -336,13 +336,18 @@ function createConfig() {
     // localStorage gets the FULL snapshot (it's this browser's cache of the
     // whole config); the network write gets only the dirty slots.
     saveLocal(pendingSnap)
-    const flushed = [...dirtySlots]
-    const partial = saveBody(flushed, toSlots(pendingSnap))
+    const here = toSlots(pendingSnap)
+    const flushed = new Set(dirtySlots)
+    // A choice the file never accepted, known only to this browser since a
+    // reload, goes along with the next change to its key.
+    const keys = new Set([...dirtySlots].map(keyOf).filter(hasChoices))
+    for (const slot of loadUnsaved()) if (here.has(slot) && keys.has(keyOf(slot))) flushed.add(slot)
+    const partial = saveBody(flushed, here)
     dirtySlots.clear()
     pendingSnap = undefined
     // Nothing locally changed (hydration / raw save / storage-sync write)
     // → no POST. This also kills the old "one post-hydration save" echo.
-    if (flushed.length === 0) return
+    if (flushed.size === 0) return
     // Before the POST: a closing page never sees its answer.
     markUnsaved(flushed, true)
     // Gen-guard: overlapping flushes (panel-drag burst) resolving out-of-order
