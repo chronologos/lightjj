@@ -11,14 +11,24 @@ export class ApiError extends Error {
   }
 }
 
-/** ApiError code, never the server's: an operation's answer was cut short. */
+/** ApiError code, never the server's: an operation was sent, and its answer was
+ *  cut short or never came (connection lost, timed out). Whether it ran isn't
+ *  known, so whoever handles it claims neither. */
 export const ANSWER_CUT = 'answer_cut'
+
+/** What an ANSWER_CUT error says. `status`: 200 when an answer began, 408 when
+ *  the wait for one ended, 0 when the connection did. `outcome`: what may have
+ *  become of the operation, where that isn't only "completed". */
+export const answerCut = (why: string, status: number, outcome = 'have completed') =>
+  new ApiError(`${why} — the operation may ${outcome} (check the log)`, status, ANSWER_CUT)
+
+export const CONNECTION_LOST = 'The connection was lost before an answer came'
 
 /** An operation's answer, for whoever reads it. api.ts gives undefined for one it
  *  can't read (cut short on the way): an error, as for a read (request),
  *  but the operation itself may well have run, so it says that. */
 export function operationAnswer<T>(answer: T | undefined): T {
-  if (answer === undefined) throw new ApiError('The answer was cut short — the operation may have completed (check the log)', 200, ANSWER_CUT)
+  if (answer === undefined) throw answerCut('The answer was cut short', 200)
   return answer
 }
 

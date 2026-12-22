@@ -857,7 +857,9 @@ func (s *Server) handleDescribe(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "base_commit_id must be a commit id")
 		return
 	}
-	if !s.checkDescriptionBase(r.Context(), w, req.Revision, req.BaseCommitId) {
+	s.describeMu.Lock()
+	defer s.describeMu.Unlock()
+	if !s.checkDescriptionBase(r.Context(), w, req.Revision, req.BaseCommitId, req.Description) {
 		return
 	}
 	args, stdin := jj.SetDescription(req.Revision, req.Description)
@@ -1509,7 +1511,7 @@ func (s *Server) handleCommit(w http.ResponseWriter, r *http.Request) {
 				return true // the same commit has the same description
 			}
 		}
-		return s.checkDescriptionBase(ctx, w, "@", req.BaseCommitId)
+		return s.checkDescriptionBase(ctx, w, "@", req.BaseCommitId, req.Message)
 	}
 	s.runMutationReporting(w, r, jj.CommitWorkingCopy(req.Message), "", check, nil)
 }

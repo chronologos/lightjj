@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -3938,6 +3939,17 @@ func TestIntegration_FileWritePreconditions(t *testing.T) {
 		assert.Equal(t, http.StatusOK, apiPost(t, srv, "/api/file-write", next).Code)
 		assert.Equal(t, "again\n", read(t, dir))
 	})
+	t.Run("sent again with the same base: accepted, and no operation of its own", func(t *testing.T) {
+		srv, dir, jjExec, id := setup(t)
+		first := apiPost(t, srv, "/api/file-write", req(id))
+		require.Equal(t, http.StatusOK, first.Code, first.Body.String())
+		op := jjExec(jj.CurrentOpId()...)
+		again := apiPost(t, srv, "/api/file-write", req(id))
+		require.Equal(t, http.StatusOK, again.Code, again.Body.String())
+		assert.JSONEq(t, first.Body.String(), again.Body.String())
+		assert.Equal(t, op, jjExec(jj.CurrentOpId()...))
+		assert.Equal(t, "mine\n", read(t, dir))
+	})
 	t.Run("edited on disk, not yet snapshotted: refused, bytes kept and recoverable", func(t *testing.T) {
 		srv, dir, jjExec, id := setup(t)
 		writeFile(t, dir, "f.txt", "agent\n")
@@ -4421,6 +4433,27 @@ func TestIntegration_DescriptionBase(t *testing.T) {
 			assert.Equal(t, http.StatusOK, write.post(t, srv, "").Code)
 		})
 	}
+}
+
+// The page sends a describe again when its answer never came. The first may
+// still be running then: both succeed, and the change stays one.
+func TestIntegration_DescribeSentTwice(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	jjExec("describe", "-m", "opened with")
+	id, ok := jj.ParseIdentity(jjExec(jj.SnapshotIdentity("@")...))
+	require.True(t, ok)
+	jjExec("new")
+	srv := NewServer(r, "")
+	req := describeRequest{Revision: id.ChangeId, Description: "mine", BaseCommitId: id.CommitId}
+
+	codes := make([]int, 2)
+	var wg sync.WaitGroup
+	for i := range codes {
+		wg.Go(func() { codes[i] = apiPost(t, srv, "/api/describe", req).Code })
+	}
+	wg.Wait()
+	assert.Equal(t, []int{200, 200}, codes)
+	assert.Equal(t, "mine\n", jjExec("log", "--no-graph", "-r", "change_id("+id.ChangeId+")", "-T", "description"))
 }
 
 // commit's expect_change_id / expect_commit_id against real jj: the message goes

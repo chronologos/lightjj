@@ -125,10 +125,15 @@ export type ResolveOutcome =
       error?: unknown
       /** True when the failure happened AFTER the SSH fallback's `jj edit` —
        *  the working copy has already moved even though the resolution did
-       *  not complete (the worst state: relocated @ AND a still-conflicted
-       *  file). Callers MUST surface this alongside the error. */
+       *  not complete. Callers MUST surface this in the same message as the
+       *  error (movedWorkingCopyText). */
       movedWorkingCopy?: boolean
     }
+
+/** What a caller says of a movedWorkingCopy whose write failed. Not that the file
+ *  is still conflicted: a write is refused when the file changed since, which
+ *  may have resolved it. */
+export const movedWorkingCopyText = (changeId: string) => `The working copy was moved to ${changeId.slice(0, 8)} (remote mode).`
 
 /** True for the backend's "requires local mode" 501 rejection (api.ts post()
  *  surfaces the response body's error string as Error.message). */

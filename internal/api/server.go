@@ -58,6 +58,12 @@ type Server struct {
 	savedOps   []string
 	savedOpsMu sync.Mutex
 
+	// describeMu makes a describe wait for the one before it. The page sends one
+	// again when the connection is lost before the answer, while the first may
+	// still be running: two jj processes rewriting the same commit at once leave
+	// it divergent.
+	describeMu sync.Mutex
+
 	// aliasRuns are the alias runs in progress, by id (*aliasRun; alias_run.go).
 	aliasRuns sync.Map
 

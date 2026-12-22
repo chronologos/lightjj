@@ -189,7 +189,9 @@
   // baseCommitId: the commit the prefill was read from, sent with the save so
   // a description changed outside meanwhile is refused instead of overwritten.
   // Cleared by that refusal: the next save overwrites (FileEditor's rule).
-  interface DescEdit { kind: 'describe' | 'commit'; targetId: string; prefill: string; draft: string; focus: boolean; hiddenNoted?: boolean; baseCommitId?: string }
+  interface DescEdit { kind: 'describe' | 'commit'; targetId: string; prefill: string; draft: string; focus: boolean; hiddenNoted?: boolean; baseCommitId?: string
+    /** The text of a commit sent from here whose answer was lost (settleCommit). */
+    unanswered?: string }
   let descEdit = $state<DescEdit | null>(null)
   const descEditDirty = () => descEdit !== null && descEdit.draft !== descEdit.prefill
 
@@ -660,7 +662,7 @@
     const path = docFilePath ?? docSession.filePath
     const changeId = docSession.boundChangeId
     const divergent = docSession.boundDivergent
-    const result = await withMutation(() => docSession!.commitBack()).catch(showError)
+    const result = await withMutation(() => docSession!.commitBack()).catch(e => showChangedUnderneathError(e))
     // Refused because the file changed on disk: the banner that offers Reload
     // and Overwrite went with the App if a tab switch took it meanwhile.
     if (result === 'stale' && destroyed) setMessage({ kind: 'error', text: `Not saved — ${path} changed on disk since it was opened.` })
@@ -682,7 +684,7 @@
     const divergent = docSession.boundDivergent
     // undefined = blocked by another mutation (already reported) or failed: the
     // file was NOT written, so keep the banner. So does 'moved'.
-    const result = await withMutation(() => docSession!.overwrite()).catch(showError)
+    const result = await withMutation(() => docSession!.overwrite()).catch(e => showChangedUnderneathError(e))
     if (result === 'moved') setMessage({ kind: 'error', text: docMovedMessage(path, changeId, divergent) })
     if (result !== 'ok') return
     docStale = false
@@ -1372,7 +1374,8 @@
     const name = prompt(promptMsg)?.trim()
     if (!name) return
     try {
-      const res = await withMutation(() => api.workspaceAdd(name, revision, revision ? operandsExpect([revision]) : undefined))
+      // Read inside the lock: undefined out of it means that it was refused.
+      const res = await withMutation(async () => operationAnswer(await api.workspaceAdd(name, revision, revision ? operandsExpect([revision]) : undefined)))
       if (!res) return
       // refresh() resolves only after the new list is applied — openWorkspaceTab
       // reads workspaceList right after this await.
@@ -1382,7 +1385,7 @@
       if (destroyed) return setMessage({ kind: 'success', text: `Added workspace '${name}'` })
       openWorkspaceTab(name)
     } catch (e) {
-      showChangedUnderneathError(e, { modeOpen: false })
+      showChangedUnderneathError(e)
     }
   }
 
@@ -2173,7 +2176,7 @@
       } catch (e) {
         const failure = opts?.failure?.(e)
         if (failure) setMessage(failure)
-        else showChangedUnderneathError(e, { modeOpen: false, text: opts?.changedText })
+        else showChangedUnderneathError(e, { text: opts?.changedText })
       }
     })
   }
@@ -2451,7 +2454,7 @@
         if (cid) nav.setDescription(cid, draft)
         await descEditSaved('describe', edit, draft)
       } catch (e) {
-        if (!descriptionChangedOutside(e, targetId, 'Not saved')) showChangedUnderneathError(e, { modeOpen: false })
+        if (!descriptionChangedOutside(e, targetId, 'Not saved')) showChangedUnderneathError(e)
       }
     })
   }
@@ -2522,6 +2525,23 @@
     await openDescEditor('commit').catch(showReadError)
   }
 
+  /** Settles a commit whose answer was lost, from the reloaded log: it went
+   *  through if its change has the text now and @ is a new one on top of it,
+   *  which is all `jj commit` does. Then the editor is done with it, as after an answer.
+   *  False when that isn't so, or can't be told (the change isn't in view). */
+  async function settleCommit(edit: DescEdit): Promise<boolean> {
+    const { targetId, unanswered: sent } = edit
+    const row = revisions.find(r => effectiveId(r.commit) === targetId)?.commit
+    if (sent === undefined || !row || !workingCopyEntry?.commit.parent_ids?.includes(row.commit_id)) return false
+    const now = await api.description(row.commit_id).catch(() => undefined)
+    const text = (s?: string) => s?.replace(/\n+$/, '') // jj ends it with a newline
+    if (destroyed || text(now?.description) !== text(sent)) return false
+    edit.unanswered = undefined
+    setMessage({ kind: 'warning', text: 'Committed working copy, but the answer was lost, so a warning may be missing (check the log)' })
+    await descEditSaved('commit', edit, sent)
+    return true
+  }
+
   async function executeCommit() {
     if (!descEdit) return
     const edit = descEdit
@@ -2531,7 +2551,10 @@
     // it yet, so the server checks again (409 wc_moved).
     // Gone (a tab switch): the editor and its text went with the App.
     const moved = () => setMessage({ kind: 'warning', text: `Not committed — the working copy is no longer at ${targetId.slice(0, 8)}.${destroyed ? '' : ' Your text is still here: choose Describe to save it there.'}` })
-    if (!workingCopyEntry || effectiveId(workingCopyEntry.commit) !== targetId) return moved()
+    if (!workingCopyEntry || effectiveId(workingCopyEntry.commit) !== targetId) {
+      if (!await settleCommit(edit)) moved()
+      return
+    }
     const at = shownWorkingCopy()
     return withMutation(async () => {
       try {
@@ -2539,8 +2562,14 @@
         setMessage(mutationMessage('Committed working copy', result))
         await descEditSaved('commit', edit, draft)
       } catch (e) {
-        if (apiErrorCode(e) === 'wc_moved') moved()
-        else if (!descriptionChangedOutside(e, targetId, 'Not committed')) showError(e)
+        if (apiErrorCode(e) === ANSWER_CUT) {
+          edit.unanswered = draft
+          await logSync.refresh()
+          if (!await settleCommit(edit)) setMessage({ kind: 'warning', text: errorMessage(e).text })
+        } else if (apiErrorCode(e) === 'wc_moved') {
+          if (edit.unanswered !== undefined) await logSync.refresh()
+          if (!await settleCommit(edit)) moved()
+        } else if (!descriptionChangedOutside(e, targetId, 'Not committed')) showError(e)
       }
     })
   }
@@ -2647,10 +2676,13 @@
       try {
         const { text, results } = await run()
         divergence.cancel()
-        results.forEach(operationAnswer)
-        const warnings = results.map(r => r.warnings).filter(Boolean).join('\n')
-        const outputs = results.map(r => r.output).filter(Boolean).join('\n')
-        setMessage(mutationMessage(text, { output: outputs, warnings: warnings || undefined }))
+        const answers = results.filter(r => r !== undefined)
+        if (answers.length === 0) operationAnswer(undefined)
+        const warnings = answers.map(r => r.warnings).filter(Boolean).join('\n')
+        const outputs = answers.map(r => r.output).filter(Boolean).join('\n')
+        const result = { output: outputs, warnings: warnings || undefined }
+        setMessage(answers.length === results.length ? mutationMessage(text, result)
+          : { ...mutationMessage(`${text} (every step ran, but an answer was cut short, so a warning may be missing: check the log)`, result), kind: 'warning' })
         await logSync.refresh()
       } catch (e) {
         if (e instanceof KeepStopped) {
@@ -2659,6 +2691,7 @@
           divergence.cancel()
           const why = changedOutside(e.failure)
             ? 'A commit it acts on changed outside lightjj while it ran.'
+            : e.unknown ? 'No answer came to that step: check the log.'
             : errorMessage(e.failure).text
           // A step whose answer was cut short has none (operationAnswer).
           const details = e.results.flatMap(r => [r?.warnings, r?.output]).filter(Boolean).join('\n') || undefined
@@ -2669,6 +2702,10 @@
           // again. Close it; opening it again loads the divergence as it is now.
           divergence.cancel()
           setMessage({ kind: 'warning', text: 'Cancelled — this divergence changed since the panel opened. Open it again to see it as it is now.' })
+        } else if (apiErrorCode(e) === ANSWER_CUT) {
+          // It may have run: what the panel shows, and a retry, may be out of date.
+          divergence.cancel()
+          setMessage({ kind: 'warning', text: errorMessage(e).text })
         } else {
           // Don't close panel on error — let user see state and retry
           showError(e)
@@ -2827,7 +2864,7 @@
         clearChecks()
         await logSync.refresh()
       } catch (e) {
-        showChangedUnderneathError(e, { modeOpen: false })
+        showChangedUnderneathError(e)
       }
     })
   }
@@ -2902,7 +2939,7 @@
         clearChecks()
         await logSync.refresh()
       } catch (e) {
-        showError(e)
+        showChangedUnderneathError(e)
       }
     })
   }
@@ -2932,7 +2969,7 @@
         clearChecks()
         await logSync.refresh()
       } catch (e) {
-        showError(e)
+        showChangedUnderneathError(e)
       }
     })
   }
@@ -2955,7 +2992,7 @@
         await logSync.refresh()
         selectByChangeId(changeId)
       } catch (e) {
-        showChangedUnderneathError(e, { modeOpen: false })
+        showChangedUnderneathError(e)
       }
     })
   }
@@ -3036,6 +3073,7 @@
     if (!typedDest && !selectedRevision) return
     const destCommit = typedDest ? undefined : selectedRevision!.commit
     const destination = typedDest ?? effectiveId(destCommit!)
+    const sent = squashExpect // names this mode once the answer is in
     // A destination picked on a row is bound to it when it goes by commit_id
     // (squashing into a hidden commit brings it back); a typed one goes as typed.
     const expect = typedDest ? squashExpect : { ...squashExpect, ...commitIdOperandsExpect([destCommit!]) }
@@ -3085,7 +3123,7 @@
         })), files ?? [], squashFiles)
         const op = currentOpId // the squash's own: its response brought it
         // W1: only exit mode after successful API call
-        cancelInlineModes()
+        endSentMode(sent)
         const msg = sources.length > 1
           ? `Squashed ${sources.length} revisions into ${destLabel ?? destination.slice(0, 8)}`
           : `Squashed ${sources[0].slice(0, 8)} into ${destLabel ?? destination.slice(0, 8)}`
@@ -3098,7 +3136,7 @@
       } catch (e) {
         // W1: keep squash mode active so user can retry or Escape — unless a
         // source changed: then its file list is stale, and the mode ends.
-        showChangedUnderneathError(e)
+        showChangedUnderneathError(e, { sent })
       }
     })
   }
@@ -3204,15 +3242,15 @@
    *  squashExpect, rebaseExpect) or the rows it was invoked on (runMutation,
    *  operandsExpect): revision_changed ends the mode and reloads the log, as
    *  does wc_moved, for a push bound to where @ was (handleGitOp). So does an
-   *  answer cut short: the operation has probably run, and the mode would offer
-   *  to run it again.
-   *  Rebase mode closes before its request is sent, so by the answer another
-   *  mode may be open, which isn't the rebase's to end: modeOpen false, as for
-   *  every one-shot action. */
-  function showChangedUnderneathError(e: unknown, { modeOpen = true, text = 'Cancelled — the revision changed underneath. Review it again.' }: { modeOpen?: boolean, text?: string } = {}) {
+   *  answer that never came or was cut short: the operation has probably run,
+   *  and the mode would offer to run it again.
+   *  `sent` names the mode to end (endSentMode). Omitted by whatever has none
+   *  open by then: every one-shot action, and rebase and edit parents, whose
+   *  mode closes before the request is sent. */
+  function showChangedUnderneathError(e: unknown, { sent, text = 'Cancelled — the revision changed underneath. Review it again.' }: { sent?: Expect, text?: string } = {}) {
     const cut = apiErrorCode(e) === ANSWER_CUT
     if (!cut && !['revision_changed', 'wc_moved'].includes(apiErrorCode(e) ?? '')) return showError(e)
-    if (modeOpen) cancelInlineModes()
+    if (sent) endSentMode(sent)
     setMessage({ kind: 'warning', text: cut ? errorMessage(e).text : text })
     void logSync.refresh()
   }
@@ -3248,6 +3286,7 @@
   async function executeSplit() {
     if (!split.revision) return
     if (split.review) return executeHunkReview()
+    const sent = splitExpect
 
     // File-level split (unchanged)
     if (fileSel.set.size === fileSel.total) {
@@ -3267,17 +3306,18 @@
         // The diff is frozen on the source, so this is its description, which
         // the commit that keeps its change id and the checked files keeps.
         const result = await api.split(revision, files, split.parallel || undefined, splitExpect, fullDescription)
-        cancelInlineModes()
+        endSentMode(sent)
         setMessage(mutationMessage(`Split ${revision.slice(0, 8)} (${kept} files stay)`, result))
         clearChecks()
         await logSync.refresh()
       } catch (e) {
-        showChangedUnderneathError(e)
+        showChangedUnderneathError(e, { sent })
       }
     })
   }
 
   async function executeHunkReview() {
+    const sent = splitExpect
     const total = allHunks.length
     const accepted = selectedHunks.size
     if (accepted === total) {
@@ -3311,11 +3351,11 @@
       return withMutation(async () => {
         try {
           const result = await api.split(revision, withRenameSources(acceptedPaths, changedFiles), undefined, splitExpect, sourceDesc)
-          cancelInlineModes()
+          endSentMode(sent)
           setMessage(mutationMessage(`Reviewed ${revision.slice(0, 8)} (${accepted}/${total} hunks)`, result))
           clearChecks()
           await logSync.refresh()
-        } catch (e) { showChangedUnderneathError(e) }
+        } catch (e) { showChangedUnderneathError(e, { sent }) }
       })
     }
 
@@ -3365,14 +3405,14 @@
         // accepted commit's description → user loses their message on the
         // half that matters. Pass what we already have loaded.
         const result = await tabApi.splitHunks(revision, spec, sourceDesc, splitExpect)
-        cancelInlineModes()
+        endSentMode(sent)
         setMessage(mutationMessage(`Reviewed ${revision.slice(0, 8)} (${accepted}/${total} hunks)`, result))
         clearChecks()
         await logSync.refresh()
       } catch (e) {
         // 501 in SSH lands here with a clear backend message. User can
         // a/n to whole-file granularity and Enter again.
-        showChangedUnderneathError(e)
+        showChangedUnderneathError(e, { sent })
       }
     })
   }
@@ -3415,7 +3455,7 @@
     if (welcomeOpen) dismissWelcome()
   }
 
-  function cancelInlineModes() {
+  function endInlineModes() {
     rebase.cancel()
     squash.cancel()
     split.cancel()
@@ -3424,6 +3464,21 @@
     fileSel.clear()
     selectedHunks.clear()
     hunkCursor = 0
+  }
+
+  /** The answer to what squash or split mode sent is in: ends that mode, if it
+   *  is still the one open. `sent` is its squashExpect or splitExpect, a new
+   *  object at each entry: while the answer was out, Escape may have closed the
+   *  mode and another one opened. The focus stays where it is: if it is in a
+   *  field, the user put it there while they waited, and what they type next
+   *  would run as shortcuts. */
+  function endSentMode(sent: Expect) {
+    if ((squash.active && squashExpect === sent) || (split.active && splitExpect === sent)) endInlineModes()
+  }
+
+  /** The user leaves the inline mode, or enters one. */
+  function cancelInlineModes() {
+    endInlineModes()
     // Restore focus to the revision list so j/k keys work immediately
     blurActiveInput()
   }
@@ -4712,7 +4767,7 @@
             ontogglefile={fileSel.toggle}
             onfilesaved={async () => { await logSync.refresh() }}
             onjjmutation={withMutation}
-            onrevisionchanged={(e) => showChangedUnderneathError(e, { modeOpen: false })}
+            onrevisionchanged={(e) => showChangedUnderneathError(e)}
             onleftbehind={setMessage}
             oncontextmenu={showContextMenu}
             onopenfile={editorConfigured ? handleOpenFile : undefined}

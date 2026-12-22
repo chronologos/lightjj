@@ -79,7 +79,7 @@ flowchart TD
 | GET | `/api/file-tree` | One directory's children in a revision's FULL tree (dirs first; per-commit cached `jj file list` index) |
 | GET | `/api/file-tree/search` | Ranked fuzzy path search over a revision's full tree (same cached index) |
 | POST | `/api/index-paths` | Build jj's changed-path index (streamed output) |
-| POST | `/api/file-write` | Write file to working copy (path-validated). Optional `expect_change_id` / `expect_commit_id` (one copy of a divergent change: `@` is that commit or a later version of it that no other copy also comes from) / `base_commit_id` preconditions → 409 `wc_moved` / `content_changed`; returns the resulting `commit_id` |
+| POST | `/api/file-write` | Write file to working copy (path-validated). Optional `expect_change_id` / `expect_commit_id` (one copy of a divergent change: `@` is that commit or a later version of it that no other copy also comes from) / `base_commit_id` preconditions → 409 `wc_moved` / `content_changed`; a file that already holds `content` is no conflict, so a save can be sent again; returns the resulting `commit_id` |
 | POST | `/api/open-file` | Open file in the user's editor (`{file}`/`{urlpath}`/`{line}` substitution) |
 
 **Mutations**
@@ -90,7 +90,7 @@ flowchart TD
 | POST | `/api/edit` | Check out a revision (`jj edit`) |
 | POST | `/api/abandon` | Abandon revisions |
 | POST | `/api/metaedit-change-id` | Assign fresh change-id (divergence "split identity") |
-| POST | `/api/describe` | Set description (stdin via `RunWithInput`); optional `base_commit_id` refuses it if the description changed since (409 `content_changed`) |
+| POST | `/api/describe` | Set description (stdin via `RunWithInput`); optional `base_commit_id` refuses it if the description changed since (409 `content_changed`), unless it is already the one sent; one runs at a time |
 | POST | `/api/restore` | Reset listed files to parent content |
 | POST | `/api/restore-from` | Restore content from one revision into another (its whole tree). Optional `own_changes` (the evolog's restore): `from`'s own changes on `to`'s current parents, keeping what they brought → 409 `parents_changed` where that needs a merge (a path both the parents and either version changed, or another number of parents) |
 | POST | `/api/rebase` | Rebase (`-r`/`-s`/`-b` × `-d`/`--insert-after`/`--insert-before`); `destination` (single) or `destinations[]` (megamerge edit-parents — repeated `-d` per parent); a source or destination naming a hidden commit is 409 `hidden_revision` |

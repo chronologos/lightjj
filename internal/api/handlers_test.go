@@ -16,6 +16,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2594,6 +2596,19 @@ func TestHandleDescribeCommit_BaseCommitId(t *testing.T) {
 			w := post(newTestServer(runner), c.path, c.body)
 			assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
 		})
+		// The first send's answer was lost and the page sent it again.
+		t.Run(c.name+": already the text sent (jj ends it with a newline) writes", func(t *testing.T) {
+			runner := testutil.NewMockRunner(t)
+			runner.Expect(jj.GetDescription(c.rev)).SetOutput(descRecord("mine\n"))
+			runner.Expect(jj.GetDescription("c1")).SetOutput(descRecord("theirs\n"))
+			runner.Expect(c.write).SetExpectedStdin(c.stdin).SetOutput([]byte(""))
+			if c.path == "/api/describe" {
+				expectVisible(runner, c.rev)
+			}
+			defer runner.Verify()
+			w := post(newTestServer(runner), c.path, c.body)
+			assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		})
 		t.Run(c.name+": changed outside is refused, nothing written", func(t *testing.T) {
 			runner := testutil.NewMockRunner(t)
 			runner.Expect(jj.GetDescription(c.rev)).SetOutput(descRecord("written outside\n"))
@@ -2614,6 +2629,39 @@ func TestHandleDescribeCommit_BaseCommitId(t *testing.T) {
 		assert.Equal(t, http.StatusBadRequest, post(srv, "/api/describe", describeRequest{Revision: "abc", BaseCommitId: "all()"}).Code)
 		assert.Equal(t, http.StatusBadRequest, post(srv, "/api/commit", commitRequest{BaseCommitId: "@-"}).Code)
 	})
+}
+
+// slowDescribe keeps each jj describe running a moment, and notes whether two
+// ran at the same time.
+type slowDescribe struct {
+	*testutil.MockRunner
+	running    atomic.Int32
+	overlapped atomic.Bool
+}
+
+func (r *slowDescribe) RunForMutation(context.Context, []string, string) ([]byte, []byte, error) {
+	if r.running.Add(1) > 1 {
+		r.overlapped.Store(true)
+	}
+	time.Sleep(20 * time.Millisecond)
+	r.running.Add(-1)
+	return nil, nil, nil
+}
+
+// The page sends a describe again when the connection is lost, with the first
+// maybe still running: two at once can leave the commit divergent.
+func TestHandleDescribe_OneAtATime(t *testing.T) {
+	r := &slowDescribe{MockRunner: testutil.NewMockRunner(t)}
+	r.Allow(jj.HiddenAmong([]string{"abc"}, true))
+	r.Allow(jj.CurrentOpId())
+	srv := NewServer(r, "")
+	body, _ := json.Marshal(describeRequest{Revision: "abc", Description: "mine"})
+	var wg sync.WaitGroup
+	for range 3 {
+		wg.Go(func() { srv.Mux.ServeHTTP(httptest.NewRecorder(), jsonPost("/api/describe", body)) })
+	}
+	wg.Wait()
+	assert.False(t, r.overlapped.Load())
 }
 
 // expect_change_id / expect_commit_id: `jj commit` takes whatever @ is, so the
@@ -4582,6 +4630,13 @@ func TestHandleFileWrite_RoundTrips(t *testing.T) {
 		r.Expect(jj.FileShow("c1", "f.txt", false)).SetOutput([]byte("same"))
 		defer r.Verify()
 		assert.Equal(t, "c10", post(t, r)["commit_id"])
+	})
+	t.Run("the file already holds what is sent (a save sent again): writes", func(t *testing.T) {
+		r := &replyRunner{MockRunner: testutil.NewMockRunner(t), replies: []runReply{ident("c9"), ident("c9"), op}}
+		r.Expect(jj.FileShow("@", "f.txt", false)).SetOutput([]byte("mine"))
+		r.Expect(jj.FileShow("c1", "f.txt", false)).SetOutput([]byte("old"))
+		defer r.Verify()
+		assert.Equal(t, "c9", post(t, r)["commit_id"])
 	})
 	t.Run("snapshot failed after the write: no base to hand out", func(t *testing.T) {
 		r := &replyRunner{MockRunner: testutil.NewMockRunner(t), replies: []runReply{ident("c1"), {err: errors.New("locked")}, op}}

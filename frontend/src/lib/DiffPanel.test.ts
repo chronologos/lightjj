@@ -136,7 +136,7 @@ describe('DiffPanel', () => {
     })
 
     it('navigation during api.fileShow await → stale content NOT written', async () => {
-      mockEdit.mockResolvedValue(undefined)
+      mockEdit.mockResolvedValue({ output: '' })
       let resolveShow!: (v: { content: string }) => void
       mockFileShow.mockReturnValue(new Promise(r => { resolveShow = r }))
 
@@ -165,7 +165,7 @@ describe('DiffPanel', () => {
     })
 
     it('no navigation → editor opens normally (happy path)', async () => {
-      mockEdit.mockResolvedValue(undefined)
+      mockEdit.mockResolvedValue({ output: '' })
       mockFileShow.mockResolvedValue({ content: 'file body' })
 
       const { container } = render(DiffPanel, { props: props() })
@@ -200,7 +200,7 @@ describe('DiffPanel', () => {
     // otherwise restore succeeds, then the resumed fileShow writes pre-discard
     // content.
     it('Discard while startEdit has editBusy → no-op (restore NOT called)', async () => {
-      mockEdit.mockResolvedValue(undefined)
+      mockEdit.mockResolvedValue({ output: '' })
       let resolveShow!: (v: { content: string }) => void
       mockFileShow.mockReturnValue(new Promise(r => { resolveShow = r }))
       const mockRestore = api.restore as Mock
@@ -272,7 +272,7 @@ describe('DiffPanel', () => {
 
   describe('reset effect — DiffPanel nav-identity reset', () => {
     it('navigation clears editing state', async () => {
-      mockEdit.mockResolvedValue(undefined)
+      mockEdit.mockResolvedValue({ output: '' })
       mockFileShow.mockResolvedValue({ content: 'body' })
 
       const { container, rerender } = render(DiffPanel, { props: props() })
@@ -1719,7 +1719,7 @@ describe('DiffPanel', () => {
       // open editor's stale conflict-marker buffer would survive and a later
       // Save would re-introduce the resolved-away conflict. Gating on !editing
       // makes that click impossible.
-      mockEdit.mockResolvedValue(undefined)
+      mockEdit.mockResolvedValue({ output: '' })
       mockFileShow.mockResolvedValue({ content: conflictContent })
       const { container } = render(DiffPanel, { props: conflictProps() })
       await settle()
@@ -1733,7 +1733,7 @@ describe('DiffPanel', () => {
     })
 
     it('unparseable conflict (N-way / git-style) → falls back to editor, no fileWrite', async () => {
-      mockEdit.mockResolvedValue(undefined)
+      mockEdit.mockResolvedValue({ output: '' })
       // Git-style markers — reconstructSides returns null.
       mockFileShow.mockResolvedValue({ content: '<<<<<<< ours\nA\n=======\nB\n>>>>>>> theirs\n' })
       mockFileWrite.mockResolvedValue({ ok: true })
@@ -1750,7 +1750,7 @@ describe('DiffPanel', () => {
       // conflicted.go is conflicted but absent from the diff (a.go is the diff) →
       // must render the editor too, or openFileEditor (the N-way fallback) sets
       // editingFiles and nothing appears.
-      mockEdit.mockResolvedValue(undefined)
+      mockEdit.mockResolvedValue({ output: '' })
       // Git-style markers → reconstructSides null → fallback. Serves both the
       // conflictFetch display-load and quickResolve's re-fetch.
       mockFileShow.mockResolvedValue({ content: '<<<<<<< ours\nA\n=======\nB\n>>>>>>> theirs\n' })

@@ -33,7 +33,7 @@ import {
 import { multiRevset, idRevset, type LogEntry, type PullRequest } from './lib/api'
 import { waitFor, waitForFrame } from './testutil/wait-for'
 import { EditorView } from '@codemirror/view'
-import { ApiError } from './lib/api-error'
+import { ApiError, answerCut } from './lib/api-error'
 import { config } from './lib/config.svelte'
 import { APP_VERSION } from './lib/version'
 import { setActiveBase } from './lib/tab-scope'
@@ -1210,6 +1210,49 @@ describe('App write targets', () => {
     expect(editor()!.value).toBe('TYPED')
   })
 
+  /** The list once `jj commit` has run: the change is described, @ a new one on it. */
+  function committed(text: string) {
+    const f = defaultFixtures()
+    const [wc, ...rest] = f.revisions
+    setFixtures({
+      revisions: [mkRevision({ change_id: 'cnew', commit_id: 'knew', is_working_copy: true, parent_ids: ['kwc2'] }),
+        { ...wc, commit: { ...wc.commit, commit_id: 'kwc2', is_working_copy: false } }, ...rest],
+      descriptions: { ...f.descriptions, kwc2: text },
+    })
+  }
+
+  // The log tells: no second press is needed, and none can be sent astray.
+  it('a commit that went through though its answer was cut short closes the editor and says so', async () => {
+    await mountApp()
+    await press('c')
+    await waitFor(() => editor() !== null)
+    await type('TYPED')
+    setApiHandler('commit', async () => { committed('TYPED\n'); return undefined })
+    await save()
+    await waitFor(() => editor() === null)
+    expect(qs('.message-bar.kind-warning .message-text')?.textContent)
+      .toBe('Committed working copy, but the answer was lost, so a warning may be missing (check the log)')
+  })
+
+  // The list couldn't be read either (the connection is down). Pressing again
+  // used to advise Describe, though the text was saved.
+  it('a commit whose answer and list were both lost is settled by the next press, not sent again', async () => {
+    await mountApp()
+    await press('c')
+    await waitFor(() => editor() !== null)
+    await type('TYPED')
+    setMutationError('commit', answerCut('No answer', 0))
+    await save()
+    await waitFor(() => qs('.message-text')?.textContent?.startsWith('No answer') === true)
+    expect(editor()!.value).toBe('TYPED')
+    committed('TYPED\n')
+    setMutationError('commit', new ApiError('the working copy is no longer at cwc', 409, 'wc_moved'))
+    await save()
+    await waitFor(() => editor() === null)
+    expect(qs('.message-text')?.textContent).toContain('Committed working copy, but the answer was lost')
+    expect(writes().every(w => w.method === 'commit')).toBe(true)
+  })
+
   // The commit closed the editor whatever had been typed since.
   it('text typed while a commit runs stays, as a new description of the committed change', async () => {
     await mountApp()
@@ -2189,6 +2232,91 @@ describe('App write targets', () => {
     await waitFor(() => calls.filter(c => c.method === 'log').length > logsBefore)
   })
 
+  // The answer's landing used to blur whatever had the focus: the next letters
+  // typed into the empty filter field ran as shortcuts.
+  it.each([
+    ['squash', 'S', 'lands'], ['squash', 'S', 'is refused'], ['squash', 'S', 'is cut short'],
+    ['split', 's', 'lands'], ['split', 's', 'is refused'],
+    ['splitHunks', 'v', 'lands'],
+  ])('%s (%s) that %s leaves the focus in the field it was moved to', async (method, key, how) => {
+    const f = defaultFixtures()
+    setFixtures({
+      files: { ...f.files, kmid: [mkFileChange({ path: 'a.ts' }), mkFileChange({ path: 'b.ts' })] },
+      diffs: { ...f.diffs, kmid: ['a.ts', 'b.ts'].map(p => `diff --git a/${p} b/${p}\n--- a/${p}\n+++ b/${p}\n@@ -1 +1 @@\n-a\n+b\n@@ -9 +9 @@\n-c\n+d\n`).join('') },
+    })
+    let answer!: () => void
+    setApiHandler(method, () => new Promise((resolve, reject) => { answer = () =>
+      how === 'lands' ? resolve({ output: '' }) : how === 'is refused' ? reject(new ApiError('cmid changed since you opened it', 409, 'revision_changed')) : resolve(undefined) }))
+    await mountApp()
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await sleep(120)
+    await press(key)
+    const bar = method === 'squash' ? '.statusbar.squash-active' : '.statusbar.split-active'
+    await waitFor(() => qs(bar) !== null)
+    if (method === 'split') await fireEvent.click(qs('.file-select-row')!)
+    if (method === 'splitHunks') await press(' ')
+    await press('Enter')
+    await waitFor(() => answer !== undefined)
+    const field = qs('.revset-input') as HTMLInputElement
+    field.focus()
+    answer()
+    await waitFor(() => qs(bar) === null)
+    await waitFor(() => qs('.message-bar') !== null)
+    await sleep(50)
+    expect(document.activeElement).toBe(field)
+  })
+
+  // Escape closes the mode while its answer is out, and another may be open by then.
+  it.each([['whole', { output: '' }], ['cut short', undefined]])('a squash answered (%s) after another mode was opened leaves that mode alone', async (_, result) => {
+    let answer!: (v: unknown) => void
+    setApiHandler('squash', () => new Promise(r => { answer = r }))
+    await mountApp()
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await sleep(120)
+    await press('S')
+    await waitFor(() => qs('.statusbar.squash-active') !== null)
+    await press('Enter')
+    await waitFor(() => answer !== undefined)
+    await press('Escape')
+    await waitFor(() => qs('.statusbar.squash-active') === null)
+    await press('R')
+    await waitFor(() => qs('.statusbar.rebase-active') !== null)
+    answer(result)
+    await waitFor(() => qs('.message-bar') !== null)
+    await sleep(50)
+    expect(qs('.statusbar.rebase-active')).not.toBeNull()
+  })
+
+  it('editing the parents of @: an answer cut short says that it may be done, and reloads', async () => {
+    setApiHandler('rebase', async () => undefined)
+    await mountApp()
+    await press('M')
+    await waitFor(() => qs('.statusbar.megamerge-active') !== null)
+    await press('j'); await press('j')
+    await waitFor(() => selectedEntry() === '2')
+    await press(' ')
+    await waitFor(() => document.querySelectorAll('.badge-target').length === 2)
+    const logsBefore = calls.filter(c => c.method === 'log').length
+    await press('Enter')
+    await waitFor(() => qs('.message-bar') !== null)
+    expect(qs('.message-bar.kind-warning .message-text')?.textContent).toBe('The answer was cut short — the operation may have completed (check the log)')
+    await waitFor(() => calls.filter(c => c.method === 'log').length > logsBefore)
+  })
+
+  it('adding a parent from the menu: an answer cut short says that it may be done, and reloads', async () => {
+    setApiHandler('rebase', async () => undefined)
+    await mountApp()
+    await fireEvent.contextMenu(row(2))
+    await waitFor(() => [...document.querySelectorAll('.ctx-item')].some(b => b.textContent?.includes('Add as parent of @')))
+    const logsBefore = calls.filter(c => c.method === 'log').length
+    await fireEvent.click([...document.querySelectorAll('.ctx-item')].find(b => b.textContent?.includes('Add as parent of @'))!)
+    await waitFor(() => qs('.message-bar') !== null)
+    expect(qs('.message-bar.kind-warning .message-text')?.textContent).toBe('The answer was cut short — the operation may have completed (check the log)')
+    await waitFor(() => calls.filter(c => c.method === 'log').length > logsBefore)
+  })
+
   it.each([['undo', 'u'], ['newRevision', 'n'], ['rebase', 'J']])('%s: an answer cut short says that it may be done', async (method, key) => {
     setApiHandler(method, async () => undefined)
     await mountApp()
@@ -2633,6 +2761,17 @@ describe('App write targets', () => {
     expect(expectArg('workspaceAdd')).toEqual({ kmid2: 'kmid2' })
   })
 
+  it('adding a workspace: an answer cut short says that it may be done', async () => {
+    const prompt = vi.spyOn(window, 'prompt').mockReturnValue('ws2')
+    onTestFinished(() => prompt.mockRestore())
+    setApiHandler('workspaceAdd', async () => undefined)
+    await mountDivergent()
+    await fireEvent.contextMenu(row(1))
+    await fireEvent.click(await menuItem('Add workspace here'))
+    await waitFor(() => qs('.message-bar.kind-warning') !== null)
+    expect(qs('.message-text')?.textContent).toBe('The answer was cut short — the operation may have completed (check the log)')
+  })
+
   // The panel's actions are bound to the commits it loaded (divergence-actions.ts).
   // Refused, a retry from the same panel would be refused again: it closes, and
   // says why.
@@ -2656,12 +2795,12 @@ describe('App write targets', () => {
   })
 
   /** Keeps kmid2 and drops kmid3, which has a bookmark: an abandon, then a bookmark move. */
-  async function keepFirst() {
+  async function keepFirst(bookmarks = ['feat']) {
     const version = (commit: string, bookmarks: string[]) => ({
       change_id: 'cmid', commit_id: commit.padEnd(40, '0'), divergent: true, parent_commit_ids: ['ktrunk'.padEnd(40, '0')],
       parent_change_ids: ['ctrunk'], wc_reachable: false, bookmarks, description: 'mid', empty: false, is_working_copy: false,
     })
-    setApiHandler('divergence', async () => [version('kmid2', []), version('kmid3', ['feat'])])
+    setApiHandler('divergence', async () => [version('kmid2', []), version('kmid3', bookmarks)])
     await mountDivergent()
     await fireEvent.click(row(1).querySelector('.alert-badge-click')!)
     await waitFor(() => qs('.divergence-panel .keep-btn') !== null)
@@ -2696,11 +2835,34 @@ describe('App write targets', () => {
     expect(qs('.message-text')!.textContent).toContain('Keep stopped partway: abandoned 1 commit; not done: move bookmark feat.')
   })
 
-  it('a Keep with an answer cut short runs to its end, and says that it may be done', async () => {
+  // One step, so nothing was stopped partway; the panel's versions may be gone.
+  it('a Keep of a single step that gets no answer closes the panel and says that it may be done', async () => {
+    setMutationError('abandon', answerCut('No answer', 0))
+    await keepFirst([])
+    await waitFor(() => qs('.message-bar.kind-warning') !== null)
+    expect(qs('.message-text')!.textContent).toBe('No answer — the operation may have completed (check the log)')
+  })
+
+  // The server answers 200 only once the step has run, so all of them did.
+  it("a Keep with an answer cut short runs to its end, says so, and keeps the other steps' warnings", async () => {
     setApiHandler('abandon', async () => undefined)
+    setApiHandler('bookmarkSet', async () => ({ output: '', warnings: 'Warning: from the bookmark' }))
     await keepFirst()
-    expect(calls.some(c => c.method === 'bookmarkSet')).toBe(true)
-    expect(qs('.message-text')!.textContent).toBe('The answer was cut short — the operation may have completed (check the log)')
+    await waitFor(() => qs('.message-bar.kind-warning') !== null)
+    expect(qs('.message-text')!.textContent).toBe(
+      'Resolved divergence — kept kmid2000 (every step ran, but an answer was cut short, so a warning may be missing: check the log) — Warning: from the bookmark')
+  })
+
+  it.each([
+    ['its first step', 'abandon', 'Keep stopped partway: may or may not be done: abandon 1 commit; not done: move bookmark feat. No answer came to that step: check the log. '
+      + 'Check where bookmark feat is before you push. If the divergence is still there, open it again to see it as it is now.'],
+    ['its last step', 'bookmarkSet', 'Keep stopped partway: abandoned 1 commit; may or may not be done: move bookmark feat. No answer came to that step: check the log. '
+      + 'Check where bookmark feat is before you push.'],
+  ])('a Keep that gets no answer to %s claims neither, and closes the panel', async (_, method, text) => {
+    setMutationError(method, answerCut('No answer', 0))
+    await keepFirst()
+    await waitFor(() => qs('.message-bar') !== null)
+    expect(qs('.message-text')!.textContent).toBe(text)
   })
 })
 

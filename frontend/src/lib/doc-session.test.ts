@@ -328,6 +328,18 @@ describe('createDocSession', () => {
     expect(s.dirty).toBe(false)
   })
 
+  it('an answer cut short: an error that says so, and the document stays unsaved', async () => {
+    mockApi.__setContent('# H\n\npara\n')
+    const s = createDocSession('a.md', wc('cid'))
+    await s.import_()
+    applyEdit(s, tr => tr.insertText('X', 1, 1))
+    for (const save of [s.commitBack, s.overwrite]) {
+      vi.mocked(api.fileWrite).mockResolvedValueOnce(undefined as never)
+      await expect(save()).rejects.toMatchObject({ code: 'answer_cut' })
+      expect(s.dirty).toBe(true)
+    }
+  })
+
   // The document belongs to the change it was read from. With only the content
   // check, a save after `jj edit` of another change outside (whose file held
   // the same bytes) went into that change, and Overwrite after one whose file

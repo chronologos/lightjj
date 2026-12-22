@@ -8,12 +8,14 @@
 // wrapper stays in App (it owns withMutation/setMessage/loadLog closures).
 import { api as sharedApi, commitsExpect, type MutationResult } from './api'
 import { bindTab } from './tab-scope'
-import { apiErrorCode } from './api-error'
+import { ANSWER_CUT, apiErrorCode } from './api-error'
 import { keepSteps, type KeepPlan, type KeepStep } from './divergence'
 
 export interface DivergenceActionResult {
   text: string
-  results: MutationResult[]
+  /** undefined for a step whose answer was cut short (operationAnswer): the
+   *  server answers 200 only once the step has run. */
+  results: (MutationResult | undefined)[]
 }
 
 // Keep (Strategy 1): abandon the losing columns, rebase their descendants
@@ -40,11 +42,13 @@ export interface DivergenceActionResult {
 // each later step checks the commits it names that lightjj hasn't rewritten
 // itself. A step that fails after others went through throws KeepStopped,
 // which says what was done: the panel's plan no longer matches the repo, so
-// it can't simply be retried.
+// it can't simply be retried. So does a step whose answer never came: it may
+// have run, and going on would need to know. (One whose answer began, but was cut
+// short, did run: the Keep goes on, and says so at the end.)
 export async function executeKeepPlan(plan: KeepPlan): Promise<DivergenceActionResult> {
   const api = bindTab(sharedApi) // rebase → abandon → repoint must all hit one repo
   const steps = keepSteps(plan) // throws, before anything runs, on a shape it can't name safely
-  const results: MutationResult[] = []
+  const results: DivergenceActionResult['results'] = []
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i]
     const expect = commitsExpect(step.bound)
@@ -54,13 +58,16 @@ export async function executeKeepPlan(plan: KeepPlan): Promise<DivergenceActionR
         : step.kind === 'abandon' ? api.abandon(step.revisions, false, expect)
         : api.bookmarkSet(step.target, step.name, expect)))
     } catch (e) {
-      if (i === 0) throw e
-      const done = steps.slice(0, i), left = steps.slice(i)
+      const unanswered = apiErrorCode(e) === ANSWER_CUT
+      if (i === 0 && !(unanswered && steps.length > 1)) throw e
+      const done = steps.slice(0, i), left = steps.slice(unanswered ? i + 1 : i)
       const abandoned = done.some(s => s.kind === 'abandon')
+      const bookmarks = (of: KeepStep[]) => of.flatMap(s => s.kind === 'bookmark' ? [{ name: s.name, at: s.leftOn }] : [])
       throw new KeepStopped(
         done.map(s => stepLabel(s).done), left.map(s => stepLabel(s).todo), results, e,
-        abandoned ? left.flatMap(s => s.kind === 'bookmark' ? [{ name: s.name, at: s.leftOn }] : []) : [],
+        abandoned ? bookmarks(left) : [],
         abandoned,
+        unanswered ? { step: stepLabel(step).todo, bookmarks: bookmarks(step.kind === 'abandon' ? left : [step]).map(b => b.name) } : undefined,
       )
     }
   }
@@ -104,17 +111,23 @@ export function changedOutside(e: unknown): boolean {
  *  Once the abandon has run (`abandoned`) the dropped copies are gone, and a
  *  bookmark whose step didn't run sits where the abandon left it (`stranded`):
  *  the dropped copy's parent, trunk for a stack's root — a push from there
- *  would move the remote branch back. */
+ *  would move the remote branch back. `unknown`: the step whose answer never
+ *  came, in neither list, with the bookmarks whose place depends on it. */
 export class KeepStopped extends Error {
   constructor(
     readonly done: string[],
     readonly left: string[],
-    readonly results: MutationResult[],
+    readonly results: DivergenceActionResult['results'],
     readonly failure: unknown,
     readonly stranded: { name: string; at: string[] }[] = [],
     readonly abandoned = false,
+    readonly unknown?: { step: string; bookmarks: string[] },
   ) {
-    super(`Keep stopped partway: ${done.join(', ')}; not done: ${left.join(', ')}.`)
+    super(`Keep stopped partway: ${[
+      ...(done.length > 0 ? [done.join(', ')] : []),
+      ...(unknown ? [`may or may not be done: ${unknown.step}`] : []),
+      ...(left.length > 0 ? [`not done: ${left.join(', ')}`] : []),
+    ].join('; ')}.`)
     this.name = 'KeepStopped'
   }
 }
@@ -130,7 +143,8 @@ export function keepStoppedText(e: KeepStopped, why: string): string {
       ? `Bookmark ${name} is on ${ids[0]}, where the abandon left it, not on the kept version: set it before you push.`
       : `Bookmark ${name} is conflicted, on ${ids.join(' and ')}, where the abandon left it: set it before you push.`)
   }
-  if (!e.abandoned) parts.push('Open the divergence again to see it as it is now.')
+  for (const name of e.unknown?.bookmarks ?? []) parts.push(`Check where bookmark ${name} is before you push.`)
+  if (!e.abandoned) parts.push(e.unknown ? 'If the divergence is still there, open it again to see it as it is now.' : 'Open the divergence again to see it as it is now.')
   return parts.join(' ')
 }
 

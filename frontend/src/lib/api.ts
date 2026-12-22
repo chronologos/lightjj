@@ -1,4 +1,4 @@
-import { ApiError, StreamError } from './api-error'
+import { ANSWER_CUT, ApiError, CONNECTION_LOST, StreamError, answerCut, apiErrorCode, operationAnswer } from './api-error'
 import { getActiveBase, setActiveBase, requestBase, requestRun, adoptRun as adoptTabRun, _resetRuns } from './tab-scope'
 import { revsetQuote } from './remote-visibility'
 
@@ -676,6 +676,12 @@ interface RequestOpts {
    *  refusal after a restart is no news to them. */
   background?: boolean
   onResponse?: (res: Response) => void
+  /** A write that may be sent twice: the server accepts it when what it writes is
+   *  already there, and still refuses it over anything else (file-write and
+   *  describe with a base_commit_id). An answer cut short, or a connection lost
+   *  before one, is then settled by sending it once more, instead of leaving the
+   *  user to find out whether it was saved. */
+  again?: boolean
 }
 
 /** Adds the run token (RUN_HEADER) to a request's headers. Reads tab-scope's
@@ -711,9 +717,21 @@ function userWriteSent(isRead: boolean, opts?: RequestOpts): () => void {
 }
 
 async function request<T>(url: string, init?: RequestInit, opts?: RequestOpts): Promise<T> {
+  // Before the first await: both attempts go to the same tab, for the same action.
   const full = tabScoped(url)
-  init = withRun(init)
   const action = userInputs
+  init = withRun(init)
+  if (!opts?.again) return send<T>(full, init, action, opts)
+  try {
+    return operationAnswer(await send<T>(full, init, action, opts))
+  } catch (e) {
+    // Not after a timeout: the server is stuck, and the user has waited enough.
+    if (apiErrorCode(e) !== ANSWER_CUT || (e as ApiError).status === 408) throw e
+  }
+  return operationAnswer(await send<T>(full, init, action, opts))
+}
+
+async function send<T>(full: string, init: RequestInit | undefined, action: number, opts?: RequestOpts): Promise<T> {
   // All non-streaming requests get a timeout. Streaming (gitPush/gitFetch)
   // bypasses this function entirely so "push can take minutes" is handled
   // structurally, not by special-casing POST here. DELETE counts as a
@@ -728,9 +746,11 @@ async function request<T>(url: string, init?: RequestInit, opts?: RequestOpts): 
     timeoutId = setTimeout(() => controller.abort(), isRead ? READ_TIMEOUT_MS : MUTATION_TIMEOUT_MS)
   }
   const settled = userWriteSent(isRead, opts)
+  let answered = false
 
   try {
     const res = await fetch(full, signal ? { ...init, signal } : init)
+    answered = true
     if (timeoutId !== undefined) clearTimeout(timeoutId) // disarm after headers arrive
     if (fromActiveTab(full)) trackOpId(res)
     opts?.onResponse?.(res)
@@ -762,10 +782,11 @@ async function request<T>(url: string, init?: RequestInit, opts?: RequestOpts): 
       // before response delivery stalled (esp. SSH). The SSE watcher will
       // still fire the op-id update → log refresh picks it up. Tell the
       // user to check rather than assume the operation failed.
-      throw new Error(isRead
-        ? 'Request timed out'
-        : 'Request timed out — the operation may have completed (check the log)')
+      throw isRead ? new Error('Request timed out') : answerCut('Request timed out', 408)
     }
+    // fetch rejected ("Failed to fetch"): the browser doesn't say whether the
+    // request got there before the connection went, so neither can we.
+    if (!isRead && !answered) throw answerCut(CONNECTION_LOST, 0)
     throw e
   } finally {
     settled()
@@ -799,7 +820,9 @@ function post<T>(url: string, body: unknown, expect?: Expect, opts?: RequestOpts
  *  as it arrives (live status-bar update). Resolves/rejects on the terminal
  *  message — same `{output}` shape as runMutation so callers stay unchanged.
  *  what names the command in the error (StreamError). onStart gets the id of
- *  a command that can be cancelled (`{"run":id}`, before any line). */
+ *  a command that can be cancelled (`{"run":id}`, before any line). A stream
+ *  that never begins, or ends before the terminal message, is an ANSWER_CUT:
+ *  the server lets the command run on, so it may even still be running. */
 async function streamPost(
   what: string,
   url: string,
@@ -809,13 +832,14 @@ async function streamPost(
 ): Promise<MutationResult> {
   const full = tabScoped(url)
   const action = userInputs
+  const lost = (why: string, status: number) => answerCut(`${what}: ${why}`, status, 'still be running or have completed')
   // Not counted in flight (userWriteSent): every stream is an action of one step,
   // and what the user does during a push that takes minutes is another action.
   const res = await fetch(full, withRun({
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
-  }))
+  })).catch(() => { throw lost(CONNECTION_LOST.toLowerCase(), 0) })
   if (!res.ok) {
     // Pre-stream rejection (400 validation) — still JSON, not NDJSON.
     const data = await res.json().catch(() => null) as { error?: string; code?: string } | null
@@ -829,7 +853,7 @@ async function streamPost(
   let buf = ''
   try {
     for (;;) {
-      const { done, value } = await reader.read()
+      const { done, value } = await reader.read().catch(() => { throw lost('the answer was cut short', 200) })
       if (done) break
       buf += value
       let nl: number
@@ -860,7 +884,7 @@ async function streamPost(
     // writing to a body nobody reads, and jj behind it on a full pipe.
     reader.cancel().catch(() => {})
   }
-  throw new Error('stream ended without completion marker')
+  throw lost('the answer was cut short', 200)
 }
 
 async function cachedRequest<T>(cacheId: string, url: string): Promise<T>
@@ -1436,11 +1460,14 @@ export const api = {
    *  divergent change, which its change_id can't name: every copy has it
    *  (409 wc_moved).
    *  baseCommitId: the file must still equal its content there (409
-   *  content_changed). Returns the resulting @ commit_id — the next write's base. */
+   *  content_changed), or already hold `content`. Such a write is sent again
+   *  when its answer is lost (RequestOpts.again); one without it could replace
+   *  what came in between. Returns the resulting @ commit_id — the next write's
+   *  base. */
   fileWrite: (path: string, content: string, guard?: FileWriteGuard) =>
     post<MutationResult & { commit_id?: string }>('/api/file-write', {
       path, content, expect_change_id: guard?.expectChangeId, expect_commit_id: guard?.expectCommitId, base_commit_id: guard?.baseCommitId,
-    }),
+    }, undefined, { again: !!guard?.baseCommitId }),
 
   /** Commit MergePanel's resolved content at any mutable revision via
    *  `jj resolve --tool` (cp). Local-only — 501 in SSH; caller should fall
@@ -1568,7 +1595,9 @@ export const api = {
    *  write is refused (409 content_changed) if the description changed
    *  since — outside, by the CLI or an agent. Omit it to overwrite. */
   describe: (revision: string, description: string, baseCommitId?: string, expect?: Expect) =>
-    post<MutationResult>('/api/describe', { revision, description, base_commit_id: baseCommitId }, expect),
+    // Not with an expect: the first try would have rewritten the commit it binds.
+    post<MutationResult>('/api/describe', { revision, description, base_commit_id: baseCommitId }, expect,
+      { again: !!baseCommitId && Object.keys(expect ?? {}).length === 0 }),
 
   // destination: a single revision (rebase/squash/slide) OR an array of
   // revisions that becomes the target's whole parent set in place (megamerge

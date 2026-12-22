@@ -26,17 +26,17 @@
 //     lands reports it.
 //   - mutation lock (deps.getMutationLock): jj mutations route through App's
 //     withMutation when present; an `undefined` result means blocked → bail.
-//     The `&& lock` on the bail checks is load-bearing: without a lock
-//     (test mounts) a mock resolving `undefined` must NOT read as "blocked".
+//     An answer that was cut short is undefined too, so it is read inside the
+//     lock (operationAnswer), where it throws ANSWER_CUT instead.
 
 import { tick, untrack } from 'svelte'
 import { SvelteSet } from 'svelte/reactivity'
-import { apiErrorCode } from './api-error'
+import { ANSWER_CUT, apiErrorCode, operationAnswer } from './api-error'
 import { api as sharedApi, diffTargetKey, IMAGE_RE, targetExpect, type DiffTarget } from './api'
 import { bindTab } from './tab-scope'
 import { notUtf8Message, withEol } from './eol'
 import { reconstructSides, type MergeSides } from './conflict-extract'
-import { resolveConflictFile } from './conflict-resolve'
+import { movedWorkingCopyText, resolveConflictFile } from './conflict-resolve'
 import type { Message } from './MessageBar.svelte'
 
 /** App's withMutation shape (DiffPanel's onjjmutation prop). Returns undefined
@@ -212,6 +212,12 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
       if (also) report(also)
       return
     }
+    if (apiErrorCode(e) === ANSWER_CUT) {
+      // It may have gone through: say so, and show what became of it.
+      report(`${prefix}: ${(e as Error).message}.` + (also && ` ${also}`), 'warning')
+      if (!deps.isGone?.()) void deps.getOnFileSaved()?.()
+      return
+    }
     report(`${prefix} failed: ${e instanceof Error ? e.message : String(e)}` + (also && ` ${also}`))
   }
 
@@ -309,12 +315,11 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
     try {
       const lock = deps.getMutationLock()
       const expect = targetExpect(target)
-      const result = lock
-        ? await lock(() => api.restore(revId, files, expect))
-        : await api.restore(revId, files, expect)
+      const restore = async () => operationAnswer(await api.restore(revId, files, expect))
+      const result = lock ? await lock(restore) : await restore()
       // undefined = withMutation rejected (busy). It already setMessage'd the
       // warning at App.svelte — don't duplicate it in editError.
-      if (result === undefined && lock) return
+      if (result === undefined) return
       if (!stillOn(revId)) return landed(`Discarded the changes to ${path}`)
       // Explicit refresh — onjjmutation is withMutation (lock only, no log refresh).
       // The log's op-sync also sees the header-driven op-id, but its auto-refresh
@@ -334,12 +339,13 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
    *  file. The file list says (cached: the panel shows it); no list is no reason
    *  to refuse. For several revisions it is each one's own changes, which can lack
    *  a file that their one diff has (the source of a rename that a revision
-   *  outside the set edited), so jj is asked for the diff of that file alone. */
+   *  outside the set edited), so jj is asked for the diff of that file alone.
+   *  Rejects when that can't be read: then neither is known. */
   async function isOwnFile(target: DiffTarget, path: string): Promise<boolean> {
     const rev = diffTargetKey(target)
     const files = await api.files(rev).catch(() => null)
     if (!files || files.some(f => f.path === path)) return true
-    return target.kind === 'multi' && !!(await api.diff(rev, path).catch(() => null))?.diff
+    return target.kind === 'multi' && !!(await api.diff(rev, path)).diff
   }
 
   function refuseNotOwn(target: DiffTarget, path: string, errorPrefix: string): void {
@@ -351,12 +357,21 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
     const target = deps.getDiffTarget()
     if (!target) return
     editError = ''
-    const own = await isOwnFile(target, path)
+    const own = await isOwnFile(target, path).catch((e: unknown) => ({ unread: e instanceof Error ? e.message : String(e) }))
     // Moved on while a late list was out: nothing opens over what is shown now.
-    const now = deps.getDiffTarget()
-    if (target.kind === 'single' ? !stillOn(target.changeId)
-      : deps.isGone?.() || !now || diffTargetKey(now) !== diffTargetKey(target)) return
-    if (own) open()
+    if (target.kind === 'single') {
+      if (!stillOn(target.changeId)) return
+    } else {
+      const now = deps.getDiffTarget()
+      if (deps.isGone?.() || now?.kind !== 'multi') return
+      // Its key is its commits, which an edit outside changes too: the user may
+      // have done nothing, and is waiting for the file to open.
+      if (diffTargetKey(now) !== diffTargetKey(target)) {
+        return report(`${errorPrefix}: the selected revisions changed before ${path} could open. Try again.`)
+      }
+    }
+    if (typeof own === 'object') report(`${errorPrefix} failed: couldn't check that these revisions change ${path} (${own.unread}). Try again.`)
+    else if (own) open()
     else refuseNotOwn(target, path, errorPrefix)
   }
 
@@ -413,10 +428,9 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
         // api.edit is a jj mutation — goes through App's mutation lock to
         // prevent races with keyboard-triggered mutations (e.g. 'u' undo).
         const lock = deps.getMutationLock()
-        const result = lock
-          ? await lock(() => api.edit(revId, false, expect))
-          : await api.edit(revId, false, expect)
-        if (result === undefined && lock) return undefined
+        const edit = async () => operationAnswer(await api.edit(revId, false, expect))
+        const result = lock ? await lock(edit) : await edit()
+        if (result === undefined) return undefined
         // @ moved, and the editor it was moved for went with the panel.
         if (deps.isGone?.()) {
           report(`Working copy moved to ${revId.slice(0, 8)} to edit ${path}, but its editor closed before it opened.`, 'warning')
@@ -494,9 +508,8 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
         path, content,
       )
       // jj mutations (resolve/edit) go through App's mutation lock, same as
-      // startEdit/discardFile. undefined = blocked (App already warned).
-      // No `&& lock` here: resolveConflictFile never resolves undefined, so
-      // undefined uniquely means "blocked".
+      // startEdit/discardFile. undefined = blocked (App already warned):
+      // resolveConflictFile itself never resolves undefined.
       const lock = deps.getMutationLock()
       const outcome = lock ? await lock(run) : await run()
       if (outcome === undefined) {
@@ -511,8 +524,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
           // The SSH fallback's `jj edit` may have run BEFORE the failure —
           // the working copy moved even though the write failed. Say so too,
           // so the user isn't left with a silently relocated @.
-          const moved = outcome.movedWorkingCopy
-            ? `Working copy was moved to ${revId.slice(0, 8)} (remote mode); the file there is still conflicted.` : ''
+          const moved = outcome.movedWorkingCopy ? movedWorkingCopyText(revId) : ''
           if (deps.isGone?.()) {
             // The panel and its result are gone: no "save again" to offer.
             failed(what(errorPrefix, path), e, moved)
@@ -684,14 +696,14 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
     editBusy.add(path)
     editError = ''
     try {
-      const write = () => api.fileWrite(path, content, {
+      const write = async () => operationAnswer(await api.fileWrite(path, content, {
         expectChangeId: base?.changeId,
         expectCommitId: base?.copy,
         baseCommitId: base?.overwrite ? undefined : base?.commitId,
-      })
+      }))
       const lock = deps.getMutationLock()
       const result = lock ? await lock(write) : await write()
-      if (result === undefined && lock) return
+      if (result === undefined) return
       // Guard: display target may have changed during the await (navigation)
       if (!stillOn(revId)) return landed(`Saved ${path}`)
       clearEditState(path)
@@ -704,8 +716,11 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
       const msg = e instanceof Error ? e.message : String(e)
       // Gone: the editor went with the panel, its text with it, so there is no
       // "save again" or "your text is still here" to say.
-      if (deps.isGone?.()) return report(`Save ${path} failed: ${msg}`)
+      if (deps.isGone?.()) return failed(what('Save', path), e)
       switch (apiErrorCode(e)) {
+        case ANSWER_CUT:
+          failed('Save', e, 'Your text is still here; save again to make sure.')
+          break
         case 'content_changed':
           if (base) base.overwrite = true
           report(`Not saved — ${msg}. Save again to overwrite it (the other version stays in jj evolog).`)
