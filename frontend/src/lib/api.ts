@@ -1,6 +1,7 @@
 import { ANSWER_CUT, ApiError, CONNECTION_LOST, StreamError, answerCut, apiErrorCode, operationAnswer } from './api-error'
 import { getActiveBase, setActiveBase, requestBase, requestRun, adoptRun as adoptTabRun, _resetRuns } from './tab-scope'
 import { revsetQuote } from './remote-visibility'
+import { REQUEST_HEADER, requestId } from './request-id'
 
 // API client for lightjj backend
 
@@ -688,12 +689,20 @@ interface RequestOpts {
   second?: boolean
 }
 
-/** Adds the run token (RUN_HEADER) to a request's headers. Reads tab-scope's
- *  requestRun, so call it synchronously, beside tabScoped. */
-function withRun(init: RequestInit | undefined): RequestInit | undefined {
+/** Adds the headers every request carries: the run token (RUN_HEADER), and on
+ *  anything but a read an id of its own (REQUEST_HEADER), under which the server
+ *  runs it once however often it arrives. Reads tab-scope's requestRun, so call it
+ *  synchronously, beside tabScoped, and once for a request that may be sent again:
+ *  each try carries the same id. */
+function stamped(init: RequestInit | undefined): RequestInit | undefined {
   const run = requestRun()
-  if (run === null) return init
-  return { ...init, headers: { ...(init?.headers as Record<string, string> | undefined), [RUN_HEADER]: run } }
+  const isRead = !init?.method || init.method === 'GET'
+  if (run === null && isRead) return init
+  return { ...init, headers: {
+    ...(init?.headers as Record<string, string> | undefined),
+    ...(run === null ? {} : { [RUN_HEADER]: run }),
+    ...(isRead ? {} : { [REQUEST_HEADER]: requestId() }),
+  } }
 }
 
 /** lightjj restarted since this page loaded its tab list: the request didn't run.
@@ -724,7 +733,7 @@ async function request<T>(url: string, init?: RequestInit, opts?: RequestOpts): 
   // Before the first await: both attempts go to the same tab, for the same action.
   const full = tabScoped(url)
   const action = userInputs
-  init = withRun(init)
+  init = stamped(init)
   if (!opts?.again) return send<T>(full, init, action, opts)
   try {
     return operationAnswer(await send<T>(full, init, action, opts))
@@ -842,7 +851,7 @@ async function streamPost(
   const lost = (why: string, status: number) => answerCut(`${what}: ${why}`, status, 'still be running or have completed')
   // Not counted in flight (userWriteSent): every stream is an action of one step,
   // and what the user does during a push that takes minutes is another action.
-  const res = await fetch(full, withRun({
+  const res = await fetch(full, stamped({
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),

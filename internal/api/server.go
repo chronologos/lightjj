@@ -58,10 +58,10 @@ type Server struct {
 	savedOps   []string
 	savedOpsMu sync.Mutex
 
-	// describeMu makes a describe wait for the one before it. The page sends one
-	// again when the connection is lost before the answer, while the first may
-	// still be running: two jj processes rewriting the same commit at once leave
-	// it divergent.
+	// describeMu makes a describe wait for the one before it. The page stops
+	// waiting for an answer after a minute, and the user may then save again while
+	// the first still runs: two jj processes rewriting the same commit at once
+	// leave it divergent. (One save that arrives twice is onceGate's, once.go.)
 	describeMu sync.Mutex
 	// fileWriteMu does the same for file saves: one that stalls (SSH) would
 	// otherwise land after a newer one, whose check it had passed before.

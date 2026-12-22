@@ -3,6 +3,7 @@ import { tick } from 'svelte'
 import type { RemoteVisibilityByRepo, RecentActionsState } from './api'
 import { recentActionsStore } from './recent-actions.svelte'
 import { fromSlots, hasChoices, keyOf, saveBody, toSlots, type Slots } from './config-slots'
+import { REQUEST_HEADER, requestId } from './request-id'
 //
 // Primary storage: $XDG_CONFIG_HOME/lightjj/config.json via the backend.
 // Survives port changes — spawned workspace instances on different ports
@@ -197,7 +198,7 @@ async function saveRemote(
   try {
     const res = await fetch('/api/config', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', [REQUEST_HEADER]: requestId() },
       body: JSON.stringify(c),
     })
     if (res.status === 422) {

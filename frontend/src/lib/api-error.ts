@@ -11,9 +11,10 @@ export class ApiError extends Error {
   }
 }
 
-/** ApiError code, never the server's: an operation was sent, and its answer was
- *  cut short or never came (connection lost, timed out). Whether it ran isn't
- *  known, so whoever handles it claims neither. */
+/** ApiError code: an operation was sent, and its answer was cut short or never
+ *  came (connection lost, timed out). Whether it ran isn't known, so whoever
+ *  handles it claims neither. The server sends it too, for a request it has run
+ *  before and whose answer it no longer has (internal/api/once.go). */
 export const ANSWER_CUT = 'answer_cut'
 
 /** What an ANSWER_CUT error says. `status`: 200 when an answer began, 408 when

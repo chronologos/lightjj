@@ -400,8 +400,8 @@ func (s *Server) lists(ctx context.Context, at jj.RevIdentity, commit string) (b
 // fileUnchanged reports whether path holds the same bytes at rev as at base.
 // Missing on both sides = a new file, which is not a change. Nor is a file that
 // already holds want (nil: none), the bytes about to be written there: writing
-// them loses nothing, and it is what a save finds that is sent again because its
-// first answer never reached the page.
+// them loses nothing, and it is what a save finds that the user presses again
+// because the first one's answer never reached the page.
 func (s *Server) fileUnchanged(ctx context.Context, rev, base, path string, want []byte) bool {
 	var cur, was []byte
 	var curErr, wasErr error
