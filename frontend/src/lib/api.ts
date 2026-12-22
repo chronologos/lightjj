@@ -1164,7 +1164,7 @@ export function commitsExpect(commitIds: readonly string[]): Expect {
  *  bare id as a symbol and resolves a symbol tag → bookmark → id, so a tag or
  *  bookmark named like the id (one fetched from a remote is enough) would
  *  stand in for it. For ids the frontend writes INTO a revset it composes
- *  (connected(…), ancestors(…), `x-`). A bare id sent as a revision argument
+ *  (multiRevset's range, ancestors(…), `x-`). A bare id sent as a revision argument
  *  needs nothing: the backend pins id-shaped arguments itself (jj.PinRevision,
  *  revision.go), and the API also takes `@`, bookmarks and revsets there.
  *  Anything not id-shaped (k–z change id, hex commit id) is returned as is. */
@@ -1215,7 +1215,7 @@ export function guardEffectiveIdCollisions(entries: LogEntry[]): LogEntry[] {
 
 /** What the diff panel is currently showing. Replaces the stringly-typed
  *  `activeRevisionId` (which was sometimes a commit_id and sometimes a
- *  `connected(X|Y)` revset — every consumer had to re-derive which case
+ *  multi-check revset — every consumer had to re-derive which case
  *  by checking `checkedRevisions.size`). */
 /** Standard mutation response. `warnings` is jj's stderr on exit-0
  *  (conflict notices, no-op messages). Present only when non-empty. */
@@ -1275,20 +1275,25 @@ export function imageBaseRevision(t: DiffTarget | undefined): { rev?: string; no
  *  checking the row already on screen doesn't refetch; the backend pins it when
  *  it is sent as is. Anything composing the result further (imageBaseRevision)
  *  must pass it through idRevset.
- *  connected() fills gaps so jj's "Cannot diff revsets with gaps" error
- *  can't fire. No-op for contiguous/branched selections.
+ *  `jj diff -r` diffs a set from its roots' parents to its heads, and refuses
+ *  ("Cannot diff revsets with gaps in") a set with a parent outside it that
+ *  isn't an ancestor of those: the gap in a linear range, and also the other
+ *  parent of a merge checked with only one of its parents. So the set is
+ *  everything the heads reach that the roots' parents don't: the checked
+ *  revisions, what lies between them, and what a merge among them brings in.
+ *  Where connected() was accepted, the two are the same set.
  *  Sorted for stable cache keys (docs/CACHING.md §4). */
 export function multiRevset(ids: string[]): string {
   if (ids.length === 0) return ''
   if (ids.length === 1) return ids[0]
-  return `connected(${ids.toSorted().map(idRevset).join('|')})`
+  const x = ids.toSorted().map(idRevset).join('|')
+  return `roots(${x})-..heads(${x})`
 }
 
-/** Computes the connected closure of a set of checked commit IDs over the
- *  visible log. Returns the set of commit_ids that connected() would include
- *  — i.e., ancestors(checked) ∩ descendants(checked) within the log.
- *  Used to visually mark gap-fill revisions. Keys on commit_id (unique)
- *  since parent_ids refer to commit IDs. */
+/** The commits of the visible log that multiRevset's set includes:
+ *  ancestors of the checked commits that aren't ancestors of the parents of
+ *  their roots. Used to visually mark the revisions a diff of the checked ones
+ *  takes in. Keys on commit_id (unique) since parent_ids refer to commit IDs. */
 export function computeConnectedCommitIds(
   checkedCommitIds: Set<string>,
   revisions: LogEntry[],
@@ -1305,11 +1310,12 @@ export function computeConnectedCommitIds(
       children.get(pid)!.push(cid)
     }
   }
+  const parents = (id: string) => byCommitId.get(id)?.commit.parent_ids ?? []
 
   // BFS helper — index-based queue to avoid O(n²) from Array.shift()
-  const bfs = (next: (id: string) => string[]): Set<string> => {
+  const bfs = (start: Iterable<string>, next: (id: string) => string[]): Set<string> => {
     const seen = new Set<string>()
-    const queue = [...checkedCommitIds]
+    const queue = [...start]
     for (let i = 0; i < queue.length; i++) {
       const id = queue[i]
       if (seen.has(id)) continue
@@ -1319,15 +1325,14 @@ export function computeConnectedCommitIds(
     return seen
   }
 
-  const anc = bfs(id => {
-    const e = byCommitId.get(id)
-    return e ? (e.commit.parent_ids ?? []).filter(p => byCommitId.has(p)) : []
-  })
-  const desc = bfs(id => children.get(id) ?? [])
-
-  // connected(X) = ancestors(X) ∩ descendants(X)
+  // Roots: checked commits that descend from no other checked commit.
+  const below = bfs([...checkedCommitIds].flatMap(id => children.get(id) ?? []), id => children.get(id) ?? [])
+  const roots = [...checkedCommitIds].filter(id => !below.has(id))
+  const base = bfs(roots.flatMap(parents), id => parents(id).filter(p => byCommitId.has(p)))
   const result = new Set<string>()
-  for (const id of anc) if (desc.has(id)) result.add(id)
+  for (const id of bfs(checkedCommitIds, id => parents(id).filter(p => byCommitId.has(p)))) {
+    if (!base.has(id) && byCommitId.has(id)) result.add(id)
+  }
   return result
 }
 

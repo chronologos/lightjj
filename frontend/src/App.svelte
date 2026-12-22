@@ -945,7 +945,7 @@
              .map(r => r.commit.commit_id)
   )
 
-  // Commits implicitly included in the diff via connected() gap-filling.
+  // Commits the multi-check diff takes in besides the checked ones (multiRevset).
   // Rendered with a hollow indicator so user sees what's in scope.
   let impliedCommitIds = $derived.by(() => {
     if (checkedCommitIds.length <= 1) return new Set<string>()

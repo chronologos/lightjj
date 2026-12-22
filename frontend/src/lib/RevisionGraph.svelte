@@ -408,7 +408,7 @@
           tabindex={line.isNode ? 0 : -1}
           aria-selected={selectedIndex === line.entryIndex}
         >
-          <span class="check-gutter" class:implied={isImplied} title={isImplied ? 'Included via gap-fill (connected)' : ''}>{#if line.isNode && isChecked}✓{:else if line.isNode && isImplied}◌{/if}</span>
+          <span class="check-gutter" class:implied={isImplied} title={isImplied ? 'In the diff of the checked revisions' : ''}>{#if line.isNode && isChecked}✓{:else if line.isNode && isImplied}◌{/if}</span>
           <GraphSvg
             gutter={line.gutter}
             isDivergent={line.isDivergent ?? false}

@@ -754,10 +754,11 @@ describe('imageBaseRevision', () => {
     expect(imageBaseRevision({ kind: 'multi', revset: multiRevset(['0123456789ab']), commitIds: ['0123456789ab'] }))
       .toEqual({ rev: 'roots(commit_id(0123456789ab))-' })
   })
-  it('several checked: roots of the connected range', () => {
+  it('several checked: roots of the diffed range', () => {
     const ids = ['0123456789ab', 'abcdef012345']
+    const x = 'commit_id(0123456789ab)|commit_id(abcdef012345)'
     expect(imageBaseRevision({ kind: 'multi', revset: multiRevset(ids), commitIds: ids }))
-      .toEqual({ rev: 'roots(connected(commit_id(0123456789ab)|commit_id(abcdef012345)))-' })
+      .toEqual({ rev: `roots(roots(${x})-..heads(${x}))-` })
   })
   it('single: the one parent (sent bare; the backend pins it), else the child-keyed revset, else a note', () => {
     expect(imageBaseRevision(single({ parentIds: ['fedcba987654'] }))).toEqual({ rev: 'fedcba987654' })
@@ -772,9 +773,13 @@ describe('multiRevset', () => {
   it('returns bare ID for single revision (the single target\'s cache key)', () => {
     expect(multiRevset(['0123456789ab'])).toBe('0123456789ab')
   })
-  it('wraps multiple in connected() — sorted for stable cache keys', () => {
-    expect(multiRevset(['abc', 'def', '012'])).toBe('connected(commit_id(012)|commit_id(abc)|commit_id(def))')
-    expect(multiRevset(['def', '012', 'abc'])).toBe('connected(commit_id(012)|commit_id(abc)|commit_id(def))')
+  it('several: from the roots\' parents to the heads — sorted for stable cache keys', () => {
+    // Not connected(): a merge checked with one of its parents leaves the
+    // other parent out of connected(), and jj refuses that diff ("Cannot
+    // diff revsets with gaps in").
+    const x = 'commit_id(012)|commit_id(abc)|commit_id(def)'
+    expect(multiRevset(['abc', 'def', '012'])).toBe(`roots(${x})-..heads(${x})`)
+    expect(multiRevset(['def', '012', 'abc'])).toBe(`roots(${x})-..heads(${x})`)
   })
   it('returns empty for empty input', () => {
     expect(multiRevset([])).toBe('')
@@ -822,6 +827,25 @@ describe('computeConnectedCommitIds', () => {
     const revs = [entry('m', ['a', 'b']), entry('a', ['c']), entry('b', ['c']), entry('c', [])]
     const result = computeConnectedCommitIds(new Set(['m', 'c']), revs)
     expect(result).toEqual(new Set(['m', 'a', 'b', 'c']))
+  })
+
+  it('takes in the other parent of a merge checked with one of its parents', () => {
+    // m merges a and b, both on c. jj diffs {m, a} from c, so b's change is in
+    // the diff (and jj refuses the set without b).
+    const revs = [entry('m', ['a', 'b']), entry('a', ['c']), entry('b', ['c']), entry('c', [])]
+    expect(computeConnectedCommitIds(new Set(['m', 'a']), revs)).toEqual(new Set(['m', 'a', 'b']))
+  })
+
+  it('takes in the whole branch a merge brings in, down to where it forks', () => {
+    // m merges a and b2; b2 → b1 → c, a → c.
+    const revs = [entry('m', ['a', 'b2']), entry('a', ['c']), entry('b2', ['b1']), entry('b1', ['c']), entry('c', [])]
+    expect(computeConnectedCommitIds(new Set(['m', 'a']), revs)).toEqual(new Set(['m', 'a', 'b2', 'b1']))
+  })
+
+  it('adds nothing for a merge whose other parent is below the roots', () => {
+    // m merges a and c, and a is on c: c is the base the diff starts from.
+    const revs = [entry('m', ['a', 'c']), entry('a', ['c']), entry('c', [])]
+    expect(computeConnectedCommitIds(new Set(['m', 'a']), revs)).toEqual(new Set(['m', 'a']))
   })
 
   it('ignores parents outside the visible log', () => {
