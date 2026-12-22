@@ -124,6 +124,26 @@ describe('an alias run', () => {
     await waitFor(() => calls.some(c => c.method === 'undo'))
   })
 
+  it('that goes on after a switch away and back: an operation started then has the status bar', async () => {
+    await mountWith({ wait: ['util', 'exec'] })
+    const run = heldRun()
+    await pick('wait')
+    await waitFor(() => cancelButton() !== null)
+    cleanup() // the switch
+    render(App)
+    await waitFor(() => cancelButton() !== null)
+    expect(status()).toBe('Running alias: wait…')
+    let end!: (r: object) => void
+    setApiHandler('undo', () => new Promise(res => { end = res as typeof end }))
+    await press('u')
+    await waitFor(() => status() === 'Working...')
+    expect(cancelButton()).toBeNull() // it would stop the alias, not the undo
+    end({ output: '' })
+    await waitFor(() => cancelButton() !== null)
+    run.end()
+    await waitFor(() => cancelButton() === null)
+  })
+
   it('can be cancelled from the palette', async () => {
     await mountWith({ wait: ['util', 'exec'] })
     expect((await palette('Cancel the running')).map(label)).not.toContain('Cancel the running alias')

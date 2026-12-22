@@ -1005,10 +1005,15 @@
   // cancel it. Kept outside App, so a switch to another tab and back finds it.
   const tabBase = getActiveBase()
   let aliasRun = $derived(aliasRunIn(tabBase))
+  // Whether this App holds its mutation lock for an alias. After a switch away
+  // and back it doesn't, and another operation can start beside the run: then
+  // the status bar shows that one, without a Cancel that would stop the alias.
+  let aliasHere = $state(false)
+  let aliasInStatus = $derived(aliasHere || !mutating ? aliasRun : undefined)
 
   let statusText = $derived.by(() => {
     if (inlineMode) return ''
-    if (aliasRun) return aliasRun.status
+    if (aliasInStatus) return aliasInStatus.status
     if (mutating) return mutationProgress || 'Working...'
     if (loading) return revisions.length > 0 ? 'Refreshing...' : 'Loading revisions...'
     if (diffLoading) return 'Loading diff...'
@@ -1458,9 +1463,12 @@
   function handleRunAlias(name: string) {
     // Streamed like handleGitOp: aliases can wrap slow network ops.
     runMutation(
-      () => trackAliasRun(tabBase, name, run => api.runAlias(name,
-        line => { run.status = progressText(line, run.status) },
-        id => { run.id = id })),
+      () => {
+        aliasHere = true
+        return trackAliasRun(tabBase, name, run => api.runAlias(name,
+          line => { run.status = progressText(line, run.status) },
+          id => { run.id = id })).finally(() => { aliasHere = false })
+      },
       `Ran alias: ${name}`,
       { failure: e => aliasFailure(name, e) },
     )
@@ -4693,8 +4701,8 @@
       {split}
       {splitFileCount}
       {megamerge}
-      onCancel={aliasRun?.id ? cancelAlias : undefined}
-      cancelling={aliasRun?.cancelling}
+      onCancel={aliasInStatus?.id ? cancelAlias : undefined}
+      cancelling={aliasInStatus?.cancelling}
     />
   </div>
 
