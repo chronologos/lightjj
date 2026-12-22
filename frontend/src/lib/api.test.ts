@@ -696,6 +696,9 @@ describe('a write without an answer', () => {
   const twice = [
     ['a file save, cut short', save, cut], ['a file save, lost', save, lost],
     ['a describe, cut short', describeIt, cut], ['a describe, lost', describeIt, lost],
+    ['an overwrite (no base)', () => api.fileWrite('a.txt', 'text', { expectChangeId: 'z1' }), lost],
+    ['a describe with no base', () => api.describe('z1', 'text'), lost],
+    ['a describe bound to a commit it rewrites', () => api.describe('c1', 'text', 'c1', { c1: 'c1' }), lost],
   ] as const
 
   it.each(twice)('%s: sent once more, and that answer counts', async (_name, send, first) => {
@@ -743,11 +746,7 @@ describe('a write without an answer', () => {
     expect(mockFetch).toHaveBeenCalledTimes(1)
   })
 
-  // Sent again, these could write over what came in between, or act twice.
   it.each<[string, () => Promise<unknown>]>([
-    ['an overwrite (no base)', () => api.fileWrite('a.txt', 'text', { expectChangeId: 'z1' })],
-    ['a describe with no base', () => api.describe('z1', 'text')],
-    ['a describe bound to a commit it rewrites', () => api.describe('c1', 'text', 'c1', { c1: 'c1' })],
     ['new', () => api.newRevision(['z1'])],
     ['undo', () => api.undo()],
   ])('%s is sent once', async (_name, send) => {

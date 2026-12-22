@@ -30,6 +30,7 @@ func TestIntegrationOnce_DroppedConnection(t *testing.T) {
 		body       func(id func(rev, template string) string) any
 		expect     string // revision whose commit goes into X-JJ-Expect
 		op         string // what its operation's description begins with
+		since      string // written to a.txt by something else, once the operation has landed
 	}
 	for _, s := range []shape{
 		{name: "new", path: "/api/new", op: "new empty commit",
@@ -54,6 +55,10 @@ func TestIntegrationOnce_DroppedConnection(t *testing.T) {
 			body: func(id func(string, string) string) any {
 				return fileWriteRequest{Path: "a.txt", Content: "saved\n", BaseCommitId: id("@", "commit_id")}
 			}},
+		// The page sends a save again itself (RequestOpts.again, api.ts), an
+		// overwrite too: that must not write over what came since.
+		{name: "file save over anything", path: "/api/file-write", op: "snapshot", since: "since\n",
+			body: func(func(string, string) string) any { return fileWriteRequest{Path: "a.txt", Content: "saved\n"} }},
 	} {
 		for _, landed := range []bool{true, false} {
 			name := s.name + ", still running"
@@ -100,6 +105,11 @@ func TestIntegrationOnce_DroppedConnection(t *testing.T) {
 				} else {
 					time.Sleep(5 * time.Millisecond)
 				}
+				want := "saved\n"
+				if s.since != "" && landed {
+					want = s.since
+					writeFile(t, r.RepoDir, "a.txt", want)
+				}
 				dropConn(t, first)
 				second := send()
 				require.NoError(t, second.SetReadDeadline(time.Now().Add(60*time.Second)))
@@ -111,13 +121,15 @@ func TestIntegrationOnce_DroppedConnection(t *testing.T) {
 				assert.Equal(t, http.StatusOK, res.StatusCode, string(answer))
 				after := ops()
 				ran := after[:len(after)-len(before)]
-				require.Len(t, ran, 1, "%v", ran)
-				assert.Contains(t, ran[0], s.op)
+				if want != s.since { // else lightjj's own snapshot may have come after it
+					require.Len(t, ran, 1, "%v", ran)
+				}
+				assert.Contains(t, ran[len(ran)-1], s.op)
 				assert.Empty(t, strings.TrimSpace(jjExec("log", "--no-graph", "--ignore-working-copy", "-r", "divergent()", "-T", "change_id")))
-				if s.name == "file save" {
+				if s.path == "/api/file-write" {
 					saved, err := os.ReadFile(filepath.Join(r.RepoDir, "a.txt"))
 					require.NoError(t, err)
-					assert.Equal(t, "saved\n", string(saved))
+					assert.Equal(t, want, string(saved))
 				}
 			})
 		}

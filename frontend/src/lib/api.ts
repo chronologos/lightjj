@@ -677,13 +677,11 @@ interface RequestOpts {
    *  refusal after a restart is no news to them. */
   background?: boolean
   onResponse?: (res: Response) => void
-  /** A write that may be sent twice: the server accepts it when what it writes is
-   *  already there, and still refuses it over anything else (file-write and
-   *  describe with a base_commit_id). An answer cut short, or a connection lost
-   *  before one, is then settled by sending it once more, instead of leaving the
-   *  user to find out whether it was saved. Only a success settles it: refused
-   *  the second time, the first may still have been saved, before whatever the
-   *  second was refused for. */
+  /** A save: an answer cut short, or a connection lost before one, is settled by
+   *  sending it once more, instead of leaving the user to find out whether it was
+   *  saved. Both tries carry one id (stamped), so the server runs it once and
+   *  answers the second from the first. Only a success settles it: a refusal may
+   *  come from a lightjj that restarted in between, after the first was saved. */
   again?: boolean
   /** This is that second time (request): its refusal isn't the action's. */
   second?: boolean
@@ -1476,14 +1474,12 @@ export const api = {
    *  divergent change, which its change_id can't name: every copy has it
    *  (409 wc_moved).
    *  baseCommitId: the file must still equal its content there (409
-   *  content_changed), or already hold `content`. Such a write is sent again
-   *  when its answer is lost (RequestOpts.again); one without it could replace
-   *  what came in between. Returns the resulting @ commit_id — the next write's
-   *  base. */
+   *  content_changed), or already hold `content`. Returns the resulting @
+   *  commit_id — the next write's base. */
   fileWrite: (path: string, content: string, guard?: FileWriteGuard) =>
     post<MutationResult & { commit_id?: string }>('/api/file-write', {
       path, content, expect_change_id: guard?.expectChangeId, expect_commit_id: guard?.expectCommitId, base_commit_id: guard?.baseCommitId,
-    }, undefined, { again: !!guard?.baseCommitId }),
+    }, undefined, { again: true }),
 
   /** Commit MergePanel's resolved content at any mutable revision via
    *  `jj resolve --tool` (cp). Local-only — 501 in SSH; caller should fall
@@ -1611,9 +1607,7 @@ export const api = {
    *  write is refused (409 content_changed) if the description changed
    *  since — outside, by the CLI or an agent. Omit it to overwrite. */
   describe: (revision: string, description: string, baseCommitId?: string, expect?: Expect) =>
-    // Not with an expect: the first try would have rewritten the commit it binds.
-    post<MutationResult>('/api/describe', { revision, description, base_commit_id: baseCommitId }, expect,
-      { again: !!baseCommitId && Object.keys(expect ?? {}).length === 0 }),
+    post<MutationResult>('/api/describe', { revision, description, base_commit_id: baseCommitId }, expect, { again: true }),
 
   // destination: a single revision (rebase/squash/slide) OR an array of
   // revisions that becomes the target's whole parent set in place (megamerge
