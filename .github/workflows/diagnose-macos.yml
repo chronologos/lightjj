@@ -5,6 +5,7 @@ on:
 permissions:
   contents: read
   statuses: write
+concurrency: { group: mac-tests, cancel-in-progress: true }
 jobs:
   part:
     name: part ${{ matrix.part }}
