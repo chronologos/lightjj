@@ -2752,6 +2752,59 @@ func TestIntegrationFilesFromSubdirectory(t *testing.T) {
 		"conflict.txt should appear exactly once (not duplicated from path mismatch)")
 }
 
+// lightjj started in a directory reached through a symlink, as a shell leaves
+// it (PWD holds the linked path, which os.Getwd returns): the workspace root it
+// resolves is the repo's real path, a tab opened by the linked path is the
+// same tab, and a save lands in the real file, where jj sees it. macOS covered
+// this only by accident (its temp dir is a link); this sets the link up, so it
+// runs on Linux too.
+func TestIntegrationSymlinkedWorkingDirectory(t *testing.T) {
+	_, jjExec := jjTestRepo(t)
+	realRoot := strings.TrimSpace(jjExec("workspace", "root"))
+	resolvedRoot, err := filepath.EvalSymlinks(realRoot)
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Join(realRoot, "sub"), 0o755))
+	writeFile(t, realRoot, "sub/a.txt", "old\n")
+	jjExec("commit", "-m", "base")
+
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(realRoot, link); err != nil {
+		t.Skip("symlinks unavailable:", err)
+	}
+	linkedSub := filepath.Join(link, "sub")
+
+	// main.go's default: the runner starts from os.Getwd. t.Chdir sets PWD to
+	// the linked path, as a shell does, so Getwd returns it unresolved.
+	t.Chdir(linkedSub)
+	wd, err := os.Getwd()
+	require.NoError(t, err)
+	require.Equal(t, linkedSub, wd, "the test must start from the linked path, or it tests nothing")
+
+	r := runner.NewLocalRunner(wd)
+	assert.Equal(t, resolvedRoot, r.RepoDir, "the workspace root is the real path")
+	tabRoot, err := runner.ResolveLocalTabPath(link)
+	require.NoError(t, err)
+	assert.Equal(t, r.RepoDir, tabRoot, "a tab opened by the linked path is the same tab")
+
+	srv := NewServer(r, r.RepoDir)
+	var wsResp workspacesResponse
+	require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/workspaces").Body.Bytes(), &wsResp))
+	require.Len(t, wsResp.Workspaces, 1)
+	assert.Equal(t, r.RepoDir, wsResp.Workspaces[0].Path, "the workspace menu opens the same tab")
+
+	// A save is anchored at the workspace root, not the cwd: the path is
+	// repo-relative.
+	saveAt(t, srv, jjExec, "sub/a.txt", "new\n")
+	got, err := os.ReadFile(filepath.Join(realRoot, "sub", "a.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "new\n", string(got))
+	assert.NoFileExists(t, filepath.Join(realRoot, "sub", "sub", "a.txt"))
+	var files []jj.FileChange
+	require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/files?revision=@").Body.Bytes(), &files))
+	require.Len(t, files, 1)
+	assert.Equal(t, jj.FileChange{Type: "M", Path: "sub/a.txt", Additions: 1, Deletions: 1}, files[0])
+}
+
 // ---------------------------------------------------------------------------
 // Split tests
 // ---------------------------------------------------------------------------

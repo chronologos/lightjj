@@ -1052,6 +1052,33 @@ describe('DiffFileView', () => {
       expect(container.querySelector('.binary-placeholder')).not.toBeInTheDocument()
     })
 
+    it('unchanged copy: real `jj diff --git` shape (copy from/to, no hunks) → image body, before side at the copy source', () => {
+      // jj 0.40 and 0.48: an SVG copied unchanged from one the same commit
+      // edits is `copy from/to` and nothing else, status C. The source stays,
+      // so it is copySource, not sourcePath.
+      const [file] = parseDiffContent(
+        'diff --git a/icons/a.svg b/icons/b.svg\ncopy from icons/a.svg\ncopy to icons/b.svg\n')
+      expect(file.isBinary).toBe(false)
+      expect(file.sourcePath).toBeUndefined()
+      expect(file.copySource).toBe('icons/a.svg')
+      expect(file.hunks).toEqual([])
+      const { container } = render(DiffFileView, {
+        props: defaultProps({
+          file,
+          fileStats: makeStats('icons/b.svg', { type: 'C', additions: 0, deletions: 0 }),
+          splitView: true,
+          onedit: vi.fn(),
+          onpreview: vi.fn(),
+          imageRevision: 'abc123',
+          imageBaseRevision: 'ppp999',
+        }),
+      })
+      expect(imgSrcs(container)).toEqual([rawUrl('ppp999', 'icons/a.svg'), rawUrl('abc123', 'icons/b.svg')])
+      const btns = Array.from(container.querySelectorAll('.diff-file-header .btn')).map(b => b.textContent)
+      expect(btns).not.toContain('Edit')
+      expect(btns).not.toContain('Preview')
+    })
+
     it('fileStats not yet loaded → no <img> requested and no placeholder flash', () => {
       // diff and file-list load independently; guessing both sides in the
       // undefined window would fire a doomed parent fetch for an Added image.
