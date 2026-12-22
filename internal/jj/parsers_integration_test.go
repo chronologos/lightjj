@@ -145,7 +145,8 @@ func TestParsers_HostileCommit(t *testing.T) {
 			want = append(want, jj.FileChange{Type: "A", Path: p, Additions: 1})
 		}
 		assert.Equal(t, want, jj.ParseFilesTemplate(run(jj.FilesTemplate(commitId)...)))
-		desc, files := jj.ParseRevisionMeta(run(jj.RevisionMeta(commitId)...))
+		desc, files, ok := jj.ParseRevisionMeta(run(jj.RevisionMeta(commitId)...))
+		assert.True(t, ok)
 		assert.Equal(t, hostileDesc, desc)
 		assert.Equal(t, want, files)
 	})

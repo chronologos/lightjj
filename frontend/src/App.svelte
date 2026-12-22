@@ -2413,9 +2413,28 @@
     return true
   }
 
+  /** `draft` was saved from `edit`. It closes, unless text was typed during the
+   *  save, or Commit chosen during a describe: then it stays open on the rewritten
+   *  commit. A committed change can only be described. An editor opened since is
+   *  another one: it may hold the old text, so its save must stay bound to that. */
+  async function descEditSaved(by: DescEdit['kind'], edit: DescEdit, draft: string) {
+    if (descEdit === edit) {
+      if (by === 'commit') edit.kind = 'describe'
+      if (edit.kind === 'describe' && edit.draft === draft) descEdit = null
+      else edit.prefill = draft
+    }
+    await logSync.refresh()
+    // Still open: the rewritten commit's description is the one just saved. Not in
+    // view: the old commit stays, and the next save is refused once, not unchecked.
+    if (descEdit === edit) {
+      edit.baseCommitId = revisions.find(r => effectiveId(r.commit) === edit.targetId)?.commit.commit_id ?? edit.baseCommitId
+    }
+  }
+
   async function handleDescribe() {
     if (!descEdit) return
-    const { targetId, draft, baseCommitId } = descEdit
+    const edit = descEdit
+    const { targetId, draft, baseCommitId } = edit
     const cid = selectedRevision?.commit.commit_id
     return withMutation(async () => {
       try {
@@ -2425,17 +2444,7 @@
         // the old revision's draft into the new selection's description loader.
         // Mutation already succeeded; the log refresh below reloads either way.
         if (cid) nav.setDescription(cid, draft)
-        if (descEdit?.kind === 'describe' && descEdit.targetId === targetId) {
-          // Keystrokes that landed during the save stay open as the new draft.
-          if (descEdit.draft === draft) descEdit = null
-          else descEdit.prefill = draft
-        }
-        await logSync.refresh()
-        // Still open (keystrokes landed during the save): its base is now the
-        // rewritten commit, whose description is the one just saved.
-        if (descEdit?.targetId === targetId) {
-          descEdit.baseCommitId = revisions.find(r => effectiveId(r.commit) === targetId)?.commit.commit_id
-        }
+        await descEditSaved('describe', edit, draft)
       } catch (e) {
         if (!descriptionChangedOutside(e, targetId, 'Not saved')) showChangedUnderneathError(e, { modeOpen: false })
       }
@@ -2447,30 +2456,40 @@
   // Don't read fullDescription here: context-menu Describe calls this
   // synchronously after selectByChangeId, before the loader's deferred rAF
   // fires, so fullDescription still holds the PREVIOUS revision's text.
+  // Rejects when the text can't be read; never falls back to row.description,
+  // which is only its first line: saving that would drop the rest.
   async function fetchPrefillDescription(row: LogEntry): Promise<string> {
+    const unread = `Couldn't read the description of ${row.commit.change_id.slice(0, 8)}, so the editor didn't open. Try again.`
+    if (message?.text.startsWith(unread)) setMessage(null) // this is the retry
     try {
       return (await api.description(row.commit.commit_id)).description
-    } catch {
-      return row.description
+    } catch (e) {
+      throw new Error(`${unread} (${e instanceof Error ? e.message : String(e)})`)
     }
   }
 
-  // Opens the editor for the SELECTED revision. Reopening the same target with a
-  // dirty draft keeps the draft.
+  // Opens the editor for the SELECTED revision. Describe and Commit edit the same
+  // message, so text typed for that revision stays when either is opened over it,
+  // with the commit it was read from: only the kind changes.
   async function openDescEditor(kind: DescEdit['kind']) {
     const row = selectedRevision
     if (!row) return
     const targetId = effectiveId(row.commit)
-    if (descEdit?.kind === kind && descEdit.targetId === targetId && descEditDirty()) {
+    const keepDraft = () => {
+      if (descEdit?.targetId !== targetId || !descEditDirty()) return false
+      descEdit.kind = kind
+      descEdit.focus = true // navigation cleared it, and the header may have yet to mount
       focusDescEditor()
-      return
+      return true
     }
+    if (keepDraft()) return
     const prefill = await fetchPrefillDescription(row)
     // j/k during fetch → bail. A tab switch too: the editor it would focus is the new App's.
     if (destroyed || !selectedRevision || effectiveId(selectedRevision.commit) !== targetId) return
     if (descEdit && descEdit.targetId !== targetId && descEditDirty()) {
       setMessage({ kind: 'warning', text: `Discarded unsaved description draft for ${descEdit.targetId.slice(0, 8)}`, details: descEdit.draft })
     }
+    if (keepDraft()) return // typed into the open editor during the fetch
     descEdit = { kind, targetId, prefill, draft: prefill, focus: true, baseCommitId: row.commit.commit_id }
     focusDescEditor()
   }
@@ -2495,26 +2514,28 @@
     if (activeView !== 'log') switchToLogView()
     const wcId = effectiveId(workingCopyEntry.commit)
     if (selectedId !== wcId && !selectByChangeId(wcId)) return
-    await openDescEditor('commit')
+    await openDescEditor('commit').catch(showError)
   }
 
   async function executeCommit() {
     if (!descEdit) return
-    const { targetId, draft, baseCommitId } = descEdit
+    const edit = descEdit
+    const { targetId, draft, baseCommitId } = edit
     // @ moved while the editor was open (CLI `jj edit`, agent): committing now
-    // would commit a different change with this message.
-    if (!workingCopyEntry || effectiveId(workingCopyEntry.commit) !== targetId) {
-      setMessage({ kind: 'warning', text: `Not committed — the working copy moved off ${targetId.slice(0, 8)}. Your draft is kept.` })
-      return
-    }
+    // would commit a different change with this message. The log may not show
+    // it yet, so the server checks again (409 wc_moved).
+    const moved = () => setMessage({ kind: 'warning', text: `Not committed — the working copy is no longer at ${targetId.slice(0, 8)}. Your text is still here: choose Describe to save it there.` })
+    if (!workingCopyEntry || effectiveId(workingCopyEntry.commit) !== targetId) return moved()
+    // A copy of a divergent change is named by its commit; targetId is that.
+    const at = workingCopyEntry.commit.divergent ? { expectCommitId: targetId } : { expectChangeId: targetId }
     return withMutation(async () => {
       try {
-        const result = await api.commit(draft, baseCommitId)
+        const result = await api.commit(draft, baseCommitId, at)
         setMessage(mutationMessage('Committed working copy', result))
-        if (descEdit?.targetId === targetId) descEdit = null
-        await logSync.refresh()
+        await descEditSaved('commit', edit, draft)
       } catch (e) {
-        if (!descriptionChangedOutside(e, targetId, 'Not committed')) showError(e)
+        if (apiErrorCode(e) === 'wc_moved') moved()
+        else if (!descriptionChangedOutside(e, targetId, 'Not committed')) showError(e)
       }
     })
   }
@@ -3440,7 +3461,7 @@
 
   async function startDescriptionEdit() {
     if (activeView !== 'log') switchToLogView() // the editor lives in the diff header
-    await openDescEditor('describe')
+    await openDescEditor('describe').catch(showError)
   }
 
   // User-intent refresh — dismisses any stale error/warning. Background

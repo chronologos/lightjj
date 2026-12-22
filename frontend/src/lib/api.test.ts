@@ -881,6 +881,16 @@ describe('request() empty-body handling', () => {
     await expect(api.annotations.remove('abc', 'a1')).resolves.toBeUndefined()
   })
 
+  it.each<[string, () => unknown]>([
+    ['cut short', () => ({ ...mockResponse(null), json: () => Promise.reject(new SyntaxError('Unterminated string in JSON')) })],
+    ['empty', () => emptyBodyResponse()],
+  ])('a read whose body is %s is an error, and the next call asks again', async (_, broken) => {
+    mockFetch.mockResolvedValueOnce(broken())
+    await expect(api.description('k1')).rejects.toThrow('cut short')
+    mockFetch.mockResolvedValueOnce(mockResponse({ description: 'first\n\nbody\n' }))
+    await expect(api.description('k1')).resolves.toEqual({ description: 'first\n\nbody\n' })
+  })
+
   it('GET with real JSON body still parses normally', async () => {
     // Regression guard: the empty-body handling must not break valid JSON responses.
     mockFetch.mockResolvedValue(mockResponse([{ id: 'a1' }]))

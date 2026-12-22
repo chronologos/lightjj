@@ -1004,11 +1004,247 @@ describe('App write targets', () => {
     await waitFor(() => qs('.message-text')?.textContent?.includes(notDone) === true)
     expect(qs('.message-text')!.textContent).toContain('save again to overwrite')
     expect(editor()!.value).toBe('DRAFT')
-    const bound = method === 'describe' ? [{}] : [] // cmid goes by change_id: nothing to bind
+    const bound = method === 'describe' ? [{}] : [{ expectChangeId: 'cwc' }] // cmid goes by change_id: nothing to bind
     expect(writes()).toMatchObject([{ method, args: [...args, base, ...bound] }])
     await save()
     await waitFor(() => writes().length === 2)
     expect(writes()[1]).toMatchObject({ method, args: [...args, undefined, ...bound] })
+  })
+
+  // The log row holds only the first line. Opened with that when the full text
+  // couldn't be read, the editor saved it over the whole message.
+  it.each([
+    ['e', 'cmid', 'kmid', 'Description for cmid'],
+    ['c', 'cwc', 'kwc', 'Commit cwc'],
+  ])("'%s' opens no editor when the description can't be read; pressing it again asks again", async (key, id, commit, title) => {
+    const whole = 'first line\n\nthe body\n'
+    setFixtures({ descriptions: { ...defaultFixtures().descriptions, [commit]: whole } })
+    let broken = true
+    setApiHandler('description', () => broken ? Promise.reject(new Error('jj said no')) : Promise.resolve({ description: whole }))
+    await mountApp()
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    const reads = () => calls.filter(c => c.method === 'description' && c.args[0] === commit).length
+    for (let i = 0; i < 2; i++) {
+      const before = reads()
+      await press(key)
+      await waitFor(() => reads() > before)
+      await waitFor(() => qs('.message-text')?.textContent?.includes(`Couldn't read the description of ${id}`) === true)
+      expect(qs('.message-text')!.textContent).toContain('jj said no')
+      await sleep(30)
+      expect(editor()).toBeNull()
+    }
+    broken = false
+    await press(key)
+    await waitFor(() => editor() !== null)
+    expect(label()).toBe(title)
+    expect(editor()!.value).toBe(whole)
+    expect(qs('.message-text')).toBeNull() // the failure's message went with it
+    expect(writes()).toEqual([])
+  })
+
+  // A draft typed for another revision is replaced only by an editor that opens.
+  it("a description that can't be read leaves a draft for another revision alone", async () => {
+    await draftOnCmid()
+    setApiHandler('description', () => Promise.reject(new Error('jj said no')))
+    await press('c')
+    await waitFor(() => qs('.message-text')?.textContent?.includes("Couldn't read the description of cwc") === true)
+    expect(editor()).toBeNull()
+    await fireEvent.click(row(1))
+    await waitFor(() => editor()?.value === 'DRAFT')
+  })
+
+  /** Choose a command from the palette, the one way to it while the editor has focus. */
+  async function palette(query: string) {
+    await fireEvent.keyDown(document.activeElement ?? document.body, { key: 'k', metaKey: true })
+    await waitFor(() => qs('.palette') !== null)
+    const input = qs('.palette-input') as HTMLInputElement
+    input.value = query
+    await fireEvent.input(input)
+    await waitFor(() => qs('.palette-item')?.textContent?.includes(query) === true)
+    await fireEvent.keyDown(input, { key: 'Enter' })
+    await waitFor(() => qs('.palette') === null)
+  }
+  const DESCRIBE = { key: 'e', command: 'Edit description', title: 'Description for cwc', method: 'describe', saved: ['cwc', 'TYPED', 'kwc', {}] }
+  const COMMIT = { key: 'c', command: 'Commit working copy', title: 'Commit cwc', method: 'commit', saved: ['TYPED', 'kwc', { expectChangeId: 'cwc' }] }
+  const SWITCHES = [['Describe to Commit', DESCRIBE, COMMIT], ['Commit to Describe', COMMIT, DESCRIBE]] as const
+
+  // Describe and Commit edit the same message. Choosing one over the other used
+  // to replace typed text with the saved message, without a word.
+  it.each(SWITCHES)('%s keeps the typed text, still bound to the commit it was read from', async (_, from, to) => {
+    await mountApp()
+    await press(from.key)
+    await waitFor(() => label() === from.title)
+    await type('TYPED')
+    // Rewritten meanwhile: a save bound to this commit would overwrite its text unasked.
+    const [wc, ...rest] = defaultFixtures().revisions
+    setFixtures({ revisions: [{ ...wc, commit: { ...wc.commit, commit_id: 'kwc2' } }, ...rest] })
+    triggerStale('op-rewritten')
+    await waitFor(() => calls.filter(c => c.method === 'log').length > 1)
+    await sleep(30)
+    await palette(to.command)
+    await waitFor(() => label() === to.title)
+    expect(editor()!.value).toBe('TYPED')
+    await waitFor(() => document.activeElement === editor())
+    await save()
+    await waitFor(() => writes().length === 1)
+    expect(writes()[0]).toMatchObject({ method: to.method, args: to.saved })
+    await waitFor(() => editor() === null)
+  })
+
+  it.each(SWITCHES)('%s keeps text typed while the message was being read', async (_, from, to) => {
+    await mountApp()
+    await press(from.key)
+    await waitFor(() => label() === from.title)
+    const [wc, ...rest] = defaultFixtures().revisions
+    setFixtures({ revisions: [{ ...wc, commit: { ...wc.commit, commit_id: 'kwc2' } }, ...rest] })
+    let land: (() => void) | undefined
+    setApiHandler('description', () => new Promise(r => { land = () => r({ description: 'old' }) }))
+    triggerStale('op-rewritten')
+    await waitFor(() => calls.filter(c => c.method === 'log').length > 1)
+    await sleep(30)
+    await palette(to.command)
+    await waitFor(() => land !== undefined)
+    await type('TYPED')
+    land!()
+    await waitFor(() => label() === to.title)
+    expect(editor()!.value).toBe('TYPED')
+  })
+
+  it('a draft left on @ comes back, focused, in the commit editor', async () => {
+    await mountApp()
+    await press('e')
+    await waitFor(() => editor() !== null)
+    await type('TYPED')
+    await fireEvent.click(row(1))
+    await waitFor(() => editor() === null)
+    // The header, and the editor in it, mounts only once @'s diff lands.
+    const [wc, ...rest] = defaultFixtures().revisions
+    setFixtures({ revisions: [{ ...wc, commit: { ...wc.commit, commit_id: 'kwc2' } }, ...rest] })
+    triggerStale('op-rewritten')
+    await waitFor(() => calls.filter(c => c.method === 'log').length > 1)
+    await sleep(30)
+    setApiDelay('diff', 100)
+    await press('c')
+    await waitFor(() => label() === 'Commit cwc')
+    expect(editor()!.value).toBe('TYPED')
+    await sleep(50)
+    expect(document.activeElement).toBe(editor())
+  })
+
+  it('Commit chosen while a describe is being saved stays open, with nothing left to lose', async () => {
+    await mountApp()
+    await press('e')
+    await waitFor(() => editor() !== null)
+    await type('TYPED')
+    let land: (() => void) | undefined
+    setApiHandler('describe', () => new Promise(r => { land = () => r({ output: '' }) }))
+    await save()
+    await waitFor(() => land !== undefined)
+    await palette('Commit working copy')
+    const [wc, ...rest] = defaultFixtures().revisions
+    setFixtures({ revisions: [{ ...wc, commit: { ...wc.commit, commit_id: 'kwc2' } }, ...rest] })
+    land!()
+    await sleep(50)
+    expect(label()).toBe('Commit cwc')
+    expect(editor()!.value).toBe('TYPED')
+    await save()
+    await waitFor(() => writes().length === 2)
+    expect(writes()[1]).toMatchObject({ method: 'commit', args: ['TYPED', 'kwc2', { expectChangeId: 'cwc' }] })
+  })
+
+  // `jj commit` takes whatever @ is, and the log can be behind it: `jj new` in
+  // a terminal, then Commit at once, gave the new change the old one's message.
+  it.each([
+    ['its change', {}, 'cwc', { expectChangeId: 'cwc' }],
+    ['its commit when divergent', { divergent: true }, 'kwc', { expectCommitId: 'kwc' }],
+  ])('a commit names @ by %s; refused because @ moved, it keeps the text', async (_, extra, id, at) => {
+    const [wc, ...rest] = defaultFixtures().revisions
+    setFixtures({ revisions: [{ ...wc, commit: { ...wc.commit, ...extra } }, ...rest] })
+    await mountApp()
+    await press('c')
+    await waitFor(() => editor() !== null)
+    await type('TYPED')
+    setMutationError('commit', new ApiError(`the working copy is no longer at ${id}`, 409, 'wc_moved'))
+    // Pressing again is refused the same way, not taken as "commit anyway".
+    for (let n = 1; n <= 2; n++) {
+      await save()
+      await waitFor(() => writes().length === n)
+      expect(writes()[n - 1]).toMatchObject({ method: 'commit', args: ['TYPED', 'kwc', at] })
+      await waitFor(() => qs('.message-text')?.textContent?.includes(`Not committed — the working copy is no longer at ${id}`) === true)
+      expect(editor()!.value).toBe('TYPED')
+    }
+    // What the message offers.
+    await fireEvent.click(qs('.describe-btn')!)
+    await waitFor(() => label() === 'Description for cwc')
+    await save()
+    await waitFor(() => writes().length === 3)
+    expect(writes()[2]).toMatchObject({ method: 'describe', args: [id, 'TYPED', 'kwc', 'divergent' in extra ? { kwc: 'kwc' } : {}] })
+  })
+
+  // The commit closed the editor whatever had been typed since.
+  it('text typed while a commit runs stays, as a new description of the committed change', async () => {
+    await mountApp()
+    await press('c')
+    await waitFor(() => editor() !== null)
+    await type('TYPED')
+    let land: (() => void) | undefined
+    setApiHandler('commit', () => new Promise(r => { land = () => r({ output: '' }) }))
+    await save()
+    await waitFor(() => land !== undefined)
+    await type('TYPED and more')
+    const [wc, ...rest] = defaultFixtures().revisions
+    setFixtures({ revisions: [mkRevision({ change_id: 'cnew', commit_id: 'knew', is_working_copy: true }),
+      { ...wc, commit: { ...wc.commit, commit_id: 'kwc2', is_working_copy: false } }, ...rest] })
+    land!()
+    await waitFor(() => label() === 'Description for cwc')
+    expect(editor()!.value).toBe('TYPED and more')
+    await save()
+    await waitFor(() => writes().length === 2)
+    expect(writes()[1]).toMatchObject({ method: 'describe', args: ['cwc', 'TYPED and more', 'kwc2', {}] })
+  })
+
+  // Reopened before the log shows the saved commit, the editor reads the old
+  // text. Bound to the new commit, its save replaced the text just saved.
+  it.each([['describe', 'e'], ['commit', 'c']])('an editor opened right after a %s stays bound to the text it read', async (_, key) => {
+    await mountApp()
+    await press(key)
+    await waitFor(() => editor() !== null)
+    await type('TYPED')
+    let land: (() => void) | undefined
+    const [wc, ...rest] = defaultFixtures().revisions
+    setLogHandler(() => new Promise(r => { land = () => r([{ ...wc, commit: { ...wc.commit, commit_id: 'kwc2' } }, ...rest]) }))
+    await save()
+    await waitFor(() => land !== undefined && editor() === null)
+    await press('e')
+    await waitFor(() => editor() !== null)
+    land!()
+    await sleep(50)
+    await type('AGAIN')
+    await save()
+    await waitFor(() => writes().length === 2)
+    expect(writes()[1]).toMatchObject({ method: 'describe', args: ['cwc', 'AGAIN', 'kwc', {}] })
+  })
+
+  it('text typed during a save stays bound when its revision is out of view after it', async () => {
+    await draftOnCmid()
+    let land: (() => void) | undefined
+    setApiHandler('describe', () => new Promise(r => { land = () => r({ output: '' }) }))
+    await save()
+    await waitFor(() => land !== undefined)
+    await type('DRAFT and more')
+    const f = defaultFixtures()
+    setFixtures({ revisions: [f.revisions[0], f.revisions[2]] })
+    land!()
+    await waitFor(() => editor() === null)
+    setFixtures(f)
+    triggerStale('op-back')
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 3)
+    await fireEvent.click(row(1))
+    await waitFor(() => editor()?.value === 'DRAFT and more')
+    await save()
+    await waitFor(() => writes().length === 2)
+    expect(writes()[1]).toMatchObject({ method: 'describe', args: ['cmid', 'DRAFT and more', 'kmid', {}] })
   })
 
   it("'c' off @ opens the commit editor on @, with @'s own description", async () => {

@@ -98,7 +98,7 @@ flowchart TD
 | POST | `/api/split` | Split revision by file selection; `description` goes to the commit that keeps the listed files (and the change id) |
 | POST | `/api/split-hunks` | Hunk-level split via `jj split --tool` re-entry (local-only) |
 | POST | `/api/undo` | Undo the last operation; 409 when it is another workspace's or a working-copy snapshot (undo.go) |
-| POST | `/api/commit` | Commit working copy with a message; optional `base_commit_id` as for describe |
+| POST | `/api/commit` | Commit working copy with a message; optional `base_commit_id` as for describe, and `expect_change_id` / `expect_commit_id` (which change `@` must still be) as for file-write → 409 `wc_moved` |
 | POST | `/api/snapshot` | On-demand working-copy snapshot (tab focus) |
 | POST | `/api/unlock-repo` | Remove the workspace's stale git `index.lock`; `removed` says whether there was one |
 

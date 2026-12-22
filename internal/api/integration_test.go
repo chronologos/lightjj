@@ -4423,6 +4423,114 @@ func TestIntegration_DescriptionBase(t *testing.T) {
 	}
 }
 
+// commit's expect_change_id / expect_commit_id against real jj: the message goes
+// only to the change it was written for, and a rewrite of that change isn't a move.
+func TestIntegration_CommitExpectsWorkingCopy(t *testing.T) {
+	at := func(t *testing.T, jjExec func(...string) string) jj.RevIdentity {
+		id, ok := jj.ParseIdentity(jjExec(jj.Identity("@")...))
+		require.True(t, ok)
+		return id
+	}
+	log := func(jjExec func(...string) string) string {
+		return jjExec("log", "--no-graph", "-r", "all()", "-T", `description.first_line() ++ "\n"`, "--ignore-working-copy")
+	}
+	refused := func(t *testing.T, w *httptest.ResponseRecorder, jjExec func(...string) string) {
+		assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+		assert.Contains(t, w.Body.String(), codeWCMoved)
+		assert.NotEmpty(t, w.Header().Get("X-JJ-Op-Id"), "tells the client to reload")
+		assert.NotContains(t, log(jjExec), "mine", "nothing was committed")
+	}
+
+	// @ without a description, as it usually is: the base check can't tell two
+	// such changes apart.
+	setup := func(t *testing.T) (*Server, func(...string) string, commitRequest) {
+		r, jjExec := jjTestRepo(t)
+		writeFile(t, r.RepoDir, "f.txt", "1\n")
+		jjExec("util", "snapshot")
+		opened := at(t, jjExec)
+		return NewServer(r, r.RepoDir), jjExec, commitRequest{Message: "mine", BaseCommitId: opened.CommitId, ExpectChangeId: opened.ChangeId}
+	}
+	for name, move := range map[string]func(*testing.T, *Server, func(...string) string){
+		"jj new": func(_ *testing.T, _ *Server, jjExec func(...string) string) { jjExec("new") },
+		"jj edit": func(_ *testing.T, _ *Server, jjExec func(...string) string) {
+			jjExec("new", "root()", "--no-edit", "-m", "other")
+			jjExec("edit", `description(exact:"other\n")`)
+		},
+		// jj learns of this one only at its next snapshot.
+		"git commit in a colocated repo": func(t *testing.T, srv *Server, _ func(...string) string) {
+			for _, args := range [][]string{{"add", "f.txt"}, {"-c", "user.name=T", "-c", "user.email=t@test", "commit", "-qm", "by git"}} {
+				cmd := exec.Command("git", args...)
+				cmd.Dir = srv.RepoDir
+				out, err := cmd.CombinedOutput()
+				require.NoError(t, err, string(out))
+			}
+		},
+	} {
+		t.Run("@ moved by "+name+": refused", func(t *testing.T) {
+			srv, jjExec, req := setup(t)
+			move(t, srv, jjExec)
+			refused(t, apiPost(t, srv, "/api/commit", req), jjExec)
+			refused(t, apiPost(t, srv, "/api/commit", req), jjExec) // and again
+		})
+	}
+	for name, rewrite := range map[string]func(*testing.T, *Server, func(...string) string){
+		"nothing happened": func(*testing.T, *Server, func(...string) string) {},
+		"files changed, not snapshotted yet": func(t *testing.T, srv *Server, _ func(...string) string) {
+			writeFile(t, srv.RepoDir, "f.txt", "2\n")
+		},
+		"rebased": func(_ *testing.T, _ *Server, jjExec func(...string) string) {
+			jjExec("new", "root()", "--no-edit", "-m", "base")
+			jjExec("rebase", "-r", "@", "-d", `description(exact:"base\n")`)
+		},
+		// @ is then an earlier version of the change than the one opened.
+		"its last snapshot undone": func(t *testing.T, srv *Server, jjExec func(...string) string) {
+			jjExec("undo")
+		},
+		"@ moved away and back": func(_ *testing.T, _ *Server, jjExec func(...string) string) {
+			was := at(t, jjExec).ChangeId
+			jjExec("new")
+			jjExec("edit", was)
+		},
+	} {
+		t.Run(name+": committed", func(t *testing.T) {
+			srv, jjExec, req := setup(t)
+			rewrite(t, srv, jjExec)
+			w := apiPost(t, srv, "/api/commit", req)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			parent, ok := jj.ParseIdentity(jjExec(jj.Identity("@-")...))
+			require.True(t, ok)
+			assert.Equal(t, req.ExpectChangeId, parent.ChangeId)
+			assert.Contains(t, log(jjExec), "mine")
+		})
+	}
+
+	// Two copies of one change: the change id names both.
+	divergent := func(t *testing.T) (*Server, func(...string) string, commitRequest, string) {
+		r, jjExec := jjTestRepo(t)
+		writeFile(t, r.RepoDir, "f.txt", "1\n")
+		op := strings.TrimSpace(jjExec("op", "log", "--no-graph", "--limit", "1", "-T", "id.short()"))
+		jjExec("metaedit", "--author-timestamp", "2001-01-01T00:00:00Z")
+		one := at(t, jjExec).CommitId
+		jjExec("metaedit", "--author-timestamp", "2002-02-02T00:00:00Z", "--at-op", op)
+		jjExec("log") // merges the two operations, and says so on stderr
+		two := strings.TrimSpace(jjExec("log", "--no-graph", "-r", "mutable() ~ "+one, "-T", "commit_id.short()"))
+		jjExec("edit", jj.PinRevision(two))
+		return NewServer(r, r.RepoDir), jjExec, commitRequest{Message: "mine", BaseCommitId: two, ExpectCommitId: two}, one
+	}
+	t.Run("divergent, @ moved to the other copy: refused", func(t *testing.T) {
+		srv, jjExec, req, one := divergent(t)
+		jjExec("edit", jj.PinRevision(one))
+		refused(t, apiPost(t, srv, "/api/commit", req), jjExec)
+	})
+	t.Run("divergent, files of the copy changed: committed", func(t *testing.T) {
+		srv, jjExec, req, _ := divergent(t)
+		writeFile(t, srv.RepoDir, "f.txt", "2\n")
+		w := apiPost(t, srv, "/api/commit", req)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.Contains(t, log(jjExec), "mine")
+	})
+}
+
 func TestIntegration_ExpectHeader(t *testing.T) {
 	post := func(srv *Server, expect string, files ...string) *httptest.ResponseRecorder {
 		body, _ := json.Marshal(splitRequest{Revision: "@", Files: files})
