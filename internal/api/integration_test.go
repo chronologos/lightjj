@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -4435,8 +4436,64 @@ func TestIntegration_DescriptionBase(t *testing.T) {
 	}
 }
 
+// lateWrite holds the first file write back until free is closed.
+type lateWrite struct {
+	*runner.LocalRunner
+	held          atomic.Bool
+	reached, free chan struct{}
+}
+
+func (r *lateWrite) WriteFile(ctx context.Context, path string, content []byte) error {
+	if !r.held.Swap(true) {
+		close(r.reached)
+		<-r.free
+	}
+	return r.LocalRunner.WriteFile(ctx, path, content)
+}
+
+// A save's write stalls (SSH) and its connection is lost. The page sends it
+// again, and the user then saves newer text: the stalled write must not land on
+// top of that.
+func TestIntegration_StalledFileWriteKeepsNewerSave(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	writeFile(t, r.RepoDir, "f.txt", "base\n")
+	id, ok := jj.ParseIdentity(jjExec(jj.SnapshotIdentity("@")...))
+	require.True(t, ok)
+	late := &lateWrite{LocalRunner: r, reached: make(chan struct{}), free: make(chan struct{})}
+	srv := NewServer(late, r.RepoDir)
+	save := func(content, base string) *httptest.ResponseRecorder {
+		return apiPost(t, srv, "/api/file-write", fileWriteRequest{Path: "f.txt", Content: content, ExpectChangeId: id.ChangeId, BaseCommitId: base})
+	}
+
+	var first, again, newer *httptest.ResponseRecorder
+	var wg sync.WaitGroup
+	wg.Go(func() { first = save("A\n", id.CommitId) })
+	<-late.reached
+	rest := make(chan struct{})
+	wg.Go(func() {
+		defer close(rest)
+		again = save("A\n", id.CommitId)
+		var saved map[string]string
+		_ = json.Unmarshal(again.Body.Bytes(), &saved)
+		newer = save("A\nB\n", saved["commit_id"])
+	})
+	select { // they wait for the first; without that, both are done before it lands
+	case <-rest:
+	case <-time.After(2 * time.Second):
+	}
+	close(late.free)
+	wg.Wait()
+
+	assert.Equal(t, []int{200, 200, 200}, []int{first.Code, again.Code, newer.Code})
+	got, err := os.ReadFile(filepath.Join(r.RepoDir, "f.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "A\nB\n", string(got))
+}
+
 // The page sends a describe again when its answer never came. The first may
-// still be running then: both succeed, and the change stays one.
+// still be running then: both succeed, and the change stays one. This can pass
+// by luck without the lock that makes one wait for the other (describeMu);
+// TestWritesSentAgain_OneAtATime is the test for that.
 func TestIntegration_DescribeSentTwice(t *testing.T) {
 	r, jjExec := jjTestRepo(t)
 	jjExec("describe", "-m", "opened with")

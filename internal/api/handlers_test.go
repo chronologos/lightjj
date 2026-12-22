@@ -2631,37 +2631,85 @@ func TestHandleDescribeCommit_BaseCommitId(t *testing.T) {
 	})
 }
 
-// slowDescribe keeps each jj describe running a moment, and notes whether two
-// ran at the same time.
-type slowDescribe struct {
+// slowWriter keeps each jj describe and each file write running a moment, and
+// notes how many ran and whether two ran at the same time. hold, when set, keeps
+// each one until it is closed.
+type slowWriter struct {
 	*testutil.MockRunner
-	running    atomic.Int32
-	overlapped atomic.Bool
+	running, ran atomic.Int32
+	overlapped   atomic.Bool
+	hold         chan struct{}
 }
 
-func (r *slowDescribe) RunForMutation(context.Context, []string, string) ([]byte, []byte, error) {
+func (r *slowWriter) write() {
+	r.ran.Add(1)
 	if r.running.Add(1) > 1 {
 		r.overlapped.Store(true)
 	}
+	if r.hold != nil {
+		<-r.hold
+	}
 	time.Sleep(20 * time.Millisecond)
 	r.running.Add(-1)
+}
+
+func (r *slowWriter) RunForMutation(context.Context, []string, string) ([]byte, []byte, error) {
+	r.write()
 	return nil, nil, nil
 }
 
-// The page sends a describe again when the connection is lost, with the first
-// maybe still running: two at once can leave the commit divergent.
-func TestHandleDescribe_OneAtATime(t *testing.T) {
-	r := &slowDescribe{MockRunner: testutil.NewMockRunner(t)}
-	r.Allow(jj.HiddenAmong([]string{"abc"}, true))
-	r.Allow(jj.CurrentOpId())
-	srv := NewServer(r, "")
-	body, _ := json.Marshal(describeRequest{Revision: "abc", Description: "mine"})
-	var wg sync.WaitGroup
-	for range 3 {
-		wg.Go(func() { srv.Mux.ServeHTTP(httptest.NewRecorder(), jsonPost("/api/describe", body)) })
+func (r *slowWriter) WriteFile(context.Context, string, []byte) error {
+	r.write()
+	return nil
+}
+
+// The page sends a describe or a file save again when the connection is lost,
+// with the first maybe still running: two describes at once can leave the commit
+// divergent, and a save that arrives late can replace a newer one.
+func TestWritesSentAgain_OneAtATime(t *testing.T) {
+	for path, body := range map[string]any{
+		"/api/describe":   describeRequest{Revision: "abc", Description: "mine"},
+		"/api/file-write": fileWriteRequest{Path: "f.txt", Content: "mine"},
+	} {
+		setup := func(t *testing.T) (*slowWriter, func(context.Context)) {
+			r := &slowWriter{MockRunner: testutil.NewMockRunner(t)}
+			r.Allow(jj.HiddenAmong([]string{"abc"}, true))
+			r.Allow(jj.CurrentOpId())
+			r.Allow(jj.SnapshotIdentity("@"))
+			srv := NewServer(r, "")
+			data, err := json.Marshal(body)
+			require.NoError(t, err)
+			return r, func(ctx context.Context) {
+				srv.Mux.ServeHTTP(httptest.NewRecorder(), jsonPost(path, data).WithContext(ctx))
+			}
+		}
+		t.Run(path, func(t *testing.T) {
+			r, post := setup(t)
+			var wg sync.WaitGroup
+			for range 3 {
+				wg.Go(func() { post(t.Context()) })
+			}
+			wg.Wait()
+			assert.EqualValues(t, 3, r.ran.Load())
+			assert.False(t, r.overlapped.Load())
+		})
+		// The first can hang for minutes: a second whose page gave up on it must
+		// not run after all that, over whatever came since.
+		t.Run(path+": not run once the client left while it waited", func(t *testing.T) {
+			r, post := setup(t)
+			r.hold = make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Go(func() { post(t.Context()) })
+			require.Eventually(t, func() bool { return r.ran.Load() == 1 }, 5*time.Second, time.Millisecond)
+			gone, leave := context.WithCancel(t.Context())
+			leave()
+			wg.Go(func() { post(gone) })
+			time.Sleep(50 * time.Millisecond) // it waits by now; without a lock it runs
+			close(r.hold)
+			wg.Wait()
+			assert.EqualValues(t, 1, r.ran.Load())
+		})
 	}
-	wg.Wait()
-	assert.False(t, r.overlapped.Load())
 }
 
 // expect_change_id / expect_commit_id: `jj commit` takes whatever @ is, so the

@@ -840,6 +840,21 @@ type describeRequest struct {
 	BaseCommitId string `json:"base_commit_id,omitempty"`
 }
 
+// takeTurn locks mu for a write that must wait for the one before it. False, with
+// mu free, when the client left while it waited: nobody is told what it did, and
+// it could replace what came since.
+func takeTurn(mu *sync.Mutex, r *http.Request) bool {
+	if mu.TryLock() {
+		return true
+	}
+	mu.Lock()
+	if r.Context().Err() != nil {
+		mu.Unlock()
+		return false
+	}
+	return true
+}
+
 // handleDescribe stays hand-rolled: the description goes via stdin
 // (runMutationWithInput), which the mutation() factory doesn't model, and
 // base_commit_id is checked against the repo first.
@@ -857,7 +872,9 @@ func (s *Server) handleDescribe(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "base_commit_id must be a commit id")
 		return
 	}
-	s.describeMu.Lock()
+	if !takeTurn(&s.describeMu, r) {
+		return
+	}
 	defer s.describeMu.Unlock()
 	if !s.checkDescriptionBase(r.Context(), w, req.Revision, req.BaseCommitId, req.Description) {
 		return
@@ -2079,6 +2096,10 @@ func (s *Server) handleFileWrite(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if !takeTurn(&s.fileWriteMu, r) {
+		return
+	}
+	defer s.fileWriteMu.Unlock()
 	// The tab's own snapshot loop waits, so the snapshots on either side of
 	// the write are this save's and the op-id read after it names the save's
 	// operation (rememberSave).

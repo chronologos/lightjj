@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { api, isCached, getCached, onStale, onStaleWC, onPollFail, onTabsChanged, wireAutoRefresh, multiRevset, prefetchRevision, setActiveTab, listTabs, MAX_CACHE_SIZE, _testInternals, effectiveId, idRevset, pinRevision, imageBaseRevision, prLabel, guardEffectiveIdCollisions, commitIdOperandsExpect, idOperandsExpect, commitsExpect, targetExpect, type LogEntry, type DiffTarget } from './api'
+import { api, isCached, getCached, onStale, onStaleWC, onPollFail, onTabsChanged, onRestartRefused, wireAutoRefresh, multiRevset, prefetchRevision, setActiveTab, listTabs, MAX_CACHE_SIZE, _testInternals, effectiveId, idRevset, pinRevision, imageBaseRevision, prLabel, guardEffectiveIdCollisions, commitIdOperandsExpect, idOperandsExpect, commitsExpect, targetExpect, type LogEntry, type DiffTarget } from './api'
 
 // Mock fetch globally
 const mockFetch = vi.fn()
@@ -711,6 +711,21 @@ describe('a write without an answer', () => {
     mockFetch.mockImplementation(first)
     await expect(send()).rejects.toMatchObject({ code: 'answer_cut' })
     expect(mockFetch).toHaveBeenCalledTimes(2)
+  })
+
+  // The first may have been saved before what the second is refused for: a file
+  // changed outside since, `@` moved, lightjj restarted.
+  it.each(twice.flatMap(([name, send, first]) => (['content_changed', 'wc_moved', 'server_restarted', undefined] as const)
+    .map(code => [name, code, send, first] as const)))('%s, then refused (%s): not known, and nothing says that it did not run', async (_name, code, send, first) => {
+    const refused = vi.fn()
+    const off = onRestartRefused(refused)
+    try {
+      mockFetch.mockImplementationOnce(first)
+      mockFetch.mockResolvedValueOnce(new Response(JSON.stringify({ error: 'refused', code }), { status: 409 }))
+      await expect(send()).rejects.toMatchObject({ code: 'answer_cut', message: expect.stringContaining('may have completed') })
+      expect(mockFetch).toHaveBeenCalledTimes(2)
+      expect(refused).not.toHaveBeenCalled()
+    } finally { off() }
   })
 
   it('goes to the same tab the second time, whatever tab is shown by then', async () => {

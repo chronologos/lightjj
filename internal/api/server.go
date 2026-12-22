@@ -63,6 +63,9 @@ type Server struct {
 	// still be running: two jj processes rewriting the same commit at once leave
 	// it divergent.
 	describeMu sync.Mutex
+	// fileWriteMu does the same for file saves: one that stalls (SSH) would
+	// otherwise land after a newer one, whose check it had passed before.
+	fileWriteMu sync.Mutex
 
 	// aliasRuns are the alias runs in progress, by id (*aliasRun; alias_run.go).
 	aliasRuns sync.Map

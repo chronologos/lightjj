@@ -20,6 +20,8 @@
 // testable and each caller keeps its own race protection (gen counter or
 // target-identity comparison) via the isStale hook.
 
+import { ANSWER_CUT, ApiError, apiErrorCode } from './api-error'
+
 /** api.fileWrite's guard (FileWriteGuard in api.ts), spelled out here. */
 export interface WriteGuard { expectChangeId?: string; expectCommitId?: string; baseCommitId?: string }
 
@@ -183,7 +185,13 @@ export async function resolveConflictFile(
       // target, then write. This is the ONLY path that moves the working
       // copy, and it reports doing so.
       if (deps.isStale?.()) return { ok: false, reason: 'stale' }
-      await deps.api.edit(target.revision, false, target.expect)
+      try {
+        await deps.api.edit(target.revision, false, target.expect)
+      } catch (e) {
+        if (apiErrorCode(e) !== ANSWER_CUT) throw e
+        // Only the move may have completed: the write wasn't sent.
+        throw new ApiError(`not saved, and the working copy may have moved to ${target.changeId.slice(0, 8)}: the answer to that step was lost (check the log)`, (e as ApiError).status, ANSWER_CUT)
+      }
       let res: { commit_id?: string } | undefined
       try {
         res = await deps.api.fileWrite(path, content, guard)

@@ -2550,7 +2550,9 @@
     // would commit a different change with this message. The log may not show
     // it yet, so the server checks again (409 wc_moved).
     // Gone (a tab switch): the editor and its text went with the App.
-    const moved = () => setMessage({ kind: 'warning', text: `Not committed — the working copy is no longer at ${targetId.slice(0, 8)}.${destroyed ? '' : ' Your text is still here: choose Describe to save it there.'}` })
+    // An earlier press whose answer was lost may have committed, and `@` moved on since.
+    const notDone = edit.unanswered === undefined ? 'Not committed' : 'It may have been committed already'
+    const moved = () => setMessage({ kind: 'warning', text: `${notDone} — the working copy is no longer at ${targetId.slice(0, 8)}.${destroyed ? '' : ' Your text is still here: choose Describe to save it there.'}` })
     if (!workingCopyEntry || effectiveId(workingCopyEntry.commit) !== targetId) {
       if (!await settleCommit(edit)) moved()
       return
@@ -2569,7 +2571,7 @@
         } else if (apiErrorCode(e) === 'wc_moved') {
           if (edit.unanswered !== undefined) await logSync.refresh()
           if (!await settleCommit(edit)) moved()
-        } else if (!descriptionChangedOutside(e, targetId, 'Not committed')) showError(e)
+        } else if (!descriptionChangedOutside(e, targetId, notDone)) showError(e)
       }
     })
   }

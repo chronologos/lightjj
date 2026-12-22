@@ -1196,7 +1196,7 @@ describe('App write targets', () => {
     // The list is still behind: the server refuses it.
     setMutationError('commit', new ApiError('the working copy is no longer at cwc', 409, 'wc_moved'))
     await save()
-    await waitFor(() => qs('.message-text')?.textContent?.includes('Not committed — the working copy is no longer at cwc') === true)
+    await waitFor(() => qs('.message-text')?.textContent?.includes('It may have been committed already — the working copy is no longer at cwc') === true)
     expect(writes().map(w => w.args)).toEqual(Array(2).fill(['TYPED', 'kwc', { expectChangeId: 'cwc' }]))
     // The list shows the new @: nothing is sent.
     const [wc, ...rest] = defaultFixtures().revisions
@@ -1206,6 +1206,7 @@ describe('App write targets', () => {
     await waitFor(() => qs('.graph-row.wc.node-row')?.textContent?.includes('cnew') === true)
     await save()
     await sleep(30)
+    expect(qs('.message-text')?.textContent).not.toContain('Not committed')
     expect(writes()).toHaveLength(2)
     expect(editor()!.value).toBe('TYPED')
   })

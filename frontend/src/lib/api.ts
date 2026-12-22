@@ -680,8 +680,12 @@ interface RequestOpts {
    *  already there, and still refuses it over anything else (file-write and
    *  describe with a base_commit_id). An answer cut short, or a connection lost
    *  before one, is then settled by sending it once more, instead of leaving the
-   *  user to find out whether it was saved. */
+   *  user to find out whether it was saved. Only a success settles it: refused
+   *  the second time, the first may still have been saved, before whatever the
+   *  second was refused for. */
   again?: boolean
+  /** This is that second time (request): its refusal isn't the action's. */
+  second?: boolean
 }
 
 /** Adds the run token (RUN_HEADER) to a request's headers. Reads tab-scope's
@@ -698,7 +702,7 @@ function withRun(init: RequestInit | undefined): RequestInit | undefined {
  *  something (action: userInputs when the request was sent). */
 function restartRefused(code: string | undefined, isRead: boolean, action: number, opts?: RequestOpts): void {
   if (code !== 'server_restarted') return
-  if (!isRead && !opts?.background) notifyRestartRefused(actionWrote === action)
+  if (!isRead && !opts?.background && !opts?.second) notifyRestartRefused(actionWrote === action)
   tabsMayHaveChanged()
 }
 
@@ -727,8 +731,8 @@ async function request<T>(url: string, init?: RequestInit, opts?: RequestOpts): 
   } catch (e) {
     // Not after a timeout: the server is stuck, and the user has waited enough.
     if (apiErrorCode(e) !== ANSWER_CUT || (e as ApiError).status === 408) throw e
+    return send<T>(full, init, action, { ...opts, second: true }).then(operationAnswer).catch(() => { throw e })
   }
-  return operationAnswer(await send<T>(full, init, action, opts))
 }
 
 async function send<T>(full: string, init: RequestInit | undefined, action: number, opts?: RequestOpts): Promise<T> {
@@ -760,7 +764,10 @@ async function send<T>(full: string, init: RequestInit | undefined, action: numb
       // should surface the HTTP status, not a JSON parse error.
       const data = await res.json().catch(() => null) as { error?: string; code?: string } | null
       if (res.status === 409) restartRefused(data?.code, isRead, action, opts)
-      throw new ApiError(data?.error || `HTTP ${res.status}: ${res.statusText}`, res.status, data?.code)
+      // The server's text says that "this" didn't run. Said of a reload, after a
+      // save whose answer was lost, it would read as the save.
+      const error = isRead && data?.code === 'server_restarted' ? "lightjj restarted, so the page couldn't reload: try again" : data?.error
+      throw new ApiError(error || `HTTP ${res.status}: ${res.statusText}`, res.status, data?.code)
     }
     wrote(isRead, action, opts)
     // DELETE handlers may return 200 with empty body (e.g., /api/annotations).

@@ -79,7 +79,7 @@ flowchart TD
 | GET | `/api/file-tree` | One directory's children in a revision's FULL tree (dirs first; per-commit cached `jj file list` index) |
 | GET | `/api/file-tree/search` | Ranked fuzzy path search over a revision's full tree (same cached index) |
 | POST | `/api/index-paths` | Build jj's changed-path index (streamed output) |
-| POST | `/api/file-write` | Write file to working copy (path-validated). Optional `expect_change_id` / `expect_commit_id` (one copy of a divergent change: `@` is that commit or a later version of it that no other copy also comes from) / `base_commit_id` preconditions → 409 `wc_moved` / `content_changed`; a file that already holds `content` is no conflict, so a save can be sent again; returns the resulting `commit_id` |
+| POST | `/api/file-write` | Write file to working copy (path-validated). Optional `expect_change_id` / `expect_commit_id` (one copy of a divergent change: `@` is that commit or a later version of it that no other copy also comes from) / `base_commit_id` preconditions → 409 `wc_moved` / `content_changed`; a file that already holds `content` is no conflict, so a save can be sent again; one runs at a time; returns the resulting `commit_id` |
 | POST | `/api/open-file` | Open file in the user's editor (`{file}`/`{urlpath}`/`{line}` substitution) |
 
 **Mutations**
