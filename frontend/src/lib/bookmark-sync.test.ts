@@ -522,6 +522,9 @@ describe('prHeadRepo', () => {
     const r = { ...remotes, remotes: ['origin', 'alt'], repo_urls: { alt: 'https://github.com/alt/widget', origin: fork } }
     expect(prHeadRepo(r, ['alt', 'origin'])).toBe(fork)
   })
+  it('a remote off the forge named like a member of every object → none', () => {
+    expect(prHeadRepo({ ...remotes, remotes: ['constructor', 'toString'] }, ['constructor', 'toString'])).toBe('')
+  })
   it('no recognized forge → none', () => {
     expect(prHeadRepo({ remotes: ['origin'], github_repo: '', forge: '', repo_url: '', repo_urls: {} }, ['origin'])).toBe('')
   })

@@ -238,7 +238,8 @@ export function syncLabel(s: SyncState, remote: string): string {
  *  the one PRs go to if the branch is there, else the fork it was pushed to
  *  (the default remote first). '' = on no remote of the forge. */
 export function prHeadRepo(r: RemotesResponse, on: string[]): string {
-  const urls = r.remotes.filter(name => on.includes(name) && r.repo_urls[name]).map(name => r.repo_urls[name])
+  // hasOwn: a remote may be called "constructor".
+  const urls = r.remotes.filter(name => on.includes(name) && Object.hasOwn(r.repo_urls, name)).map(name => r.repo_urls[name])
   return urls.includes(r.repo_url) ? r.repo_url : urls[0] ?? ''
 }
 
