@@ -719,7 +719,9 @@ export function keepSteps(plan: KeepPlan): KeepStep[] {
  *
  *  The plans stand for the work further up, which the panel doesn't show: an
  *  edit there (an agent working on top of one copy) changes no plan, while new
- *  work on an empty commit that a Keep would have dropped does. An open Keep
+ *  work on an empty commit that a Keep would have dropped does. They, and the
+ *  live marker, also stand for the entries' working-copy flags: `@` moving on
+ *  from a commit is no change by itself. An open Keep
  *  confirm shows more, so `confirming` compares its two answers instead, with
  *  the commits they carry off. */
 export function shownState(entries: DivergenceEntry[], changeId: string, confirming = false): string {
@@ -734,5 +736,6 @@ export function shownState(entries: DivergenceEntry[], changeId: string, confirm
   const choices: NonEmptyDescendantsChoice[] = confirming ? ['rebase', 'abandon'] : ['ask']
   const canKeep = g.alignable && g.versions[0].length > 1
   const plans = canKeep ? g.versions[0].map((_, i) => choices.map(c => outcome(i, c))) : []
-  return JSON.stringify([g.versions, g.descendants, plans])
+  const flags = new Set(['wc_reachable', 'any_working_copy', 'is_working_copy'])
+  return JSON.stringify([g.versions, g.descendants, g.liveVersion, plans], (key, value) => flags.has(key) ? undefined : value)
 }

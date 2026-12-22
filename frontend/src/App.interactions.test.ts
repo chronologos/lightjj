@@ -1198,6 +1198,18 @@ describe('App write targets', () => {
       expect(count('log')).toBe(logs)
     })
 
+    // Reload would only fail again, and no old number is left in the graph.
+    it('says nothing about a graph that is empty because its load failed', async () => {
+      await openPanel()
+      setLogHandler(async () => { throw new Error('bad revset') })
+      triggerStale('op-1')
+      await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 0)
+      triggerStale('op-2')
+      await waitFor(() => count('divergence') === 3)
+      await sleep(5300) // past the panel's patience with a graph that stays behind
+      expect(warning()).toBeNull()
+    }, 10_000)
+
     it('refreshes a graph that fell behind before the panel opened', async () => {
       serve([['kold', 1], ['kother', 0]])
       render(App)

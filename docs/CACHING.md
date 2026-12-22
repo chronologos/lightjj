@@ -264,10 +264,11 @@ part of the shared gate (`holdsGraph()`):
   no warning (most operations; one after each would teach people to ignore it);
 - something changed → the gate stays shut, and a warning offers Reload: a new
   mount plus `logSync.refresh()`;
-- it can't tell (the check or the graph's refresh failed, or they haven't landed
-  after 5 seconds) → the same warning, until a later check settles it.
+- it can't tell (the check failed, or it and the graph's refresh haven't both
+  landed after 5 seconds) → the same warning, until a later check settles it.
 
-The graph's side of that is `logSync.stale`: the same comparison, for display only.
+The graph's side of that is `logSync.stale`: the same comparison, for display only
+(a graph whose load failed is empty, so it shows nothing old).
 
 **Critical implementation rule: the effect reads its staleness inputs RAW**
 (`opId()`, `reflectsOpId`, the completion `epoch`) — never through a memoized

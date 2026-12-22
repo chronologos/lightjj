@@ -27,13 +27,11 @@
     // The graph beside the panel predates it. App refreshes it unless
     // holdsGraph() or another of its gates says to wait.
     graphStale: boolean
-    // ...and its last refresh failed.
-    graphFailed: boolean
     // Mounts this panel anew and refreshes the graph.
     onreload: () => void
   }
 
-  let { changeId, onkeep, onsplit, onsquash, onabandon, onclose, opId, graphStale, graphFailed, onreload }: Props = $props()
+  let { changeId, onkeep, onsplit, onsquash, onabandon, onclose, opId, graphStale, onreload }: Props = $props()
 
   // Escape-to-close while focused. divergence.active is in anyModalOpen so
   // keyboard-gate swallows other keys before escapeStack runs. Auto-focus
@@ -163,7 +161,7 @@
     return () => { clearTimeout(t); overdue = false }
   })
   // Not while an action runs: it ends by closing the panel or by a check.
-  let outOfDate = $derived(!busy && (changed || overdue || (shown !== null && latest.error !== '') || (graphStale && graphFailed)))
+  let outOfDate = $derived(!busy && (changed || overdue || (shown !== null && latest.error !== '')))
 
   function fail(message: string) {
     error = message || 'Failed to load divergence'

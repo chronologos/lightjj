@@ -39,7 +39,6 @@ function handlers() {
     onclose: vi.fn(),
     opId: null as string | null,
     graphStale: false,
-    graphFailed: false,
     onreload: vi.fn(),
   }
 }
@@ -286,12 +285,6 @@ describe('DivergencePanel — out of date', () => {
       await rerender({ graphStale: false })
       expect(warning(container)).toBeNull()
     })
-  })
-
-  it("warns at once when the graph's own refresh failed", async () => {
-    const { container, rerender } = await open()
-    await rerender({ graphStale: true, graphFailed: true })
-    expect(warning(container)).not.toBeNull()
   })
 
   it("stays quiet while a Keep runs: its own operations move the op-id", async () => {

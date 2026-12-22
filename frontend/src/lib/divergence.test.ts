@@ -401,6 +401,8 @@ describe('shownState — did an operation change what the panel shows?', () => {
     ['an edit further up', editedFurther],
     ['new work further up', [on('N', 'new', top), ...all]],
     ['a bookmark further up', swap(top, { bookmarks: ['b'] })],
+    ['@ moved from one copy to the other', swap(v0, { is_working_copy: true, any_working_copy: true, wc_reachable: true })],
+    ['@ moved onto work that a Keep moves either way', swap(work, { is_working_copy: true, any_working_copy: true, wc_reachable: true })],
   ])('same: %s', (_, entries) => {
     expect(shownState(entries, 'X')).toBe(shownState(all, 'X'))
   })
@@ -421,6 +423,11 @@ describe('shownState — did an operation change what the panel shows?', () => {
   it('counts new work on an empty commit that a Keep would have dropped', () => {
     const empty = all.slice(2).map(x => x === work ? { ...x, empty: true } : x)
     expect(shownState([further, ...empty], 'X')).not.toBe(shownState(empty, 'X'))
+  })
+
+  it('counts @ on an empty commit, which a Keep then moves instead of dropping it', () => {
+    const at = (any_working_copy: boolean) => [{ ...work, empty: true, any_working_copy }, v1, v0]
+    expect(shownState(at(true), 'X')).not.toBe(shownState(at(false), 'X'))
   })
 
   it('counts an edit further up while a confirm names that work', () => {

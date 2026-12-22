@@ -4590,8 +4590,7 @@
               onabandon={id => runDivergenceResolution(() => abandonMutable(id))}
               onclose={() => divergence.cancel()}
               opId={currentOpId}
-              graphStale={logSync.stale}
-              graphFailed={log.error !== ''}
+              graphStale={logSync.stale && !log.error /* a failed load leaves no rows */}
               onreload={() => { divergenceReloads++; void logSync.refresh() }}
             />
           {/key}
