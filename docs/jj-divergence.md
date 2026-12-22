@@ -60,6 +60,8 @@ Without the guard, the UI would recommend keeping whichever version the user mos
 | **Later `committer_ts` = intentional** | `--at-op` stamps `now()`, so it's ALWAYS the newer ts, and it's ALWAYS the rewrite from the oldest view. Structurally inverted, not clock skew. Plus clock skew across workspaces/machines is also possible. |
 | **commit_id sort matches jj's `/N`** | `/N` is index-insertion order (`GlobalCommitPosition`). commit_id is a content hash — unrelated. An early `DivergencePanel` revision sorted by commit_id and mislabeled; current code preserves jj's emission order. |
 | **Tree delta has files outside `fileUnion` → trunk noise → reclassify as pure rebase** | One-bit test poisons a multi-file delta. If trunk touched one unrelated file AND the stale version has a real edit, the real edit gets classified as "trunk noise" too. Correct: **subtract** outside-fileUnion files from the delta, then check if remainder is empty. |
+| **Limiting the diff to the paths in each copy's file list** | A renamed file is listed under its new name only. A copy that renamed `old` to `new` and one that kept `old` and added the same `new` came out identical, and on different parents with "Keep", high confidence. `comparedFiles` adds the old names (`renamed_from`), and sets no limit for copies on the same parent, where there is no trunk churn to leave out. |
+| **An empty diff over a merge's listed files = no difference** | jj leaves a deletion out of a merge's own file list when one of its parents renamed that file (0.40 through 0.48), and nothing in the list tells. For copies on different parents, a non-empty merge without a difference is "not compared". |
 | **"Will clear on its own" for immutable** | Never clears. Trunk ancestry is permanent. |
 
 ## Taxonomy
@@ -71,6 +73,7 @@ Without the guard, the UI would recommend keeping whichever version the user mos
 | Different | empty | **Pure rebase** | Weak yes — trees identical, question is which trunk point. "Fresher trunk" = parent closer to `trunk()`. |
 | Different | non-empty (after subtracting outside-`fileUnion` files) | **Rebase + edit** | No — WC-reachable is a hint (when not tautological), but warn on content delta. |
 | Different | empty after subtraction | **Pure rebase** (misfiled above) | See row 3. |
+| Different | empty, but the list of files compared may lack one (`ComparedFiles.incomplete`) | **Not compared** | No — nothing is recommended. |
 | Mixed (N>2 copies) | — | **Compound** | No — group by parent, recurse into 2-way subcases. |
 
 **No case is "High confidence, zero content at risk" for one-click auto-resolve.** The safest thing a UI can do is show the right information and make the right action one click — not pick the side.
@@ -137,7 +140,7 @@ Maps the taxonomy above into a ranked `Strategy[]` — what the panel recommends
 | `rebase-edit` | set | keep live (+ warn) | medium |
 | `rebase-edit` | null | squash (no target); for a stack: nothing | low |
 | `compound` / non-alignable / N>2 | — | *(empty — manual only)* | — |
-| `pending` / `unknown` (comparison not in, or failed) | — | *(empty)* | — |
+| `pending` / `unknown` (comparison not in, failed, or of files that may not be all) | — | *(empty)* | — |
 
 **Immutable-sibling** (1-copy group, the other filtered by `& mutable()`): two hardcoded buttons — NOT routed through `Strategy[]` (would overload `'keep'` with inverted semantics). Split-identity primary (preserves mutable work as a new change); abandon-mutable secondary ("accept trunk's version").
 
@@ -147,7 +150,7 @@ Maps the taxonomy above into a ranked `Strategy[]` — what the panel recommends
 
 - Template/parser: `internal/jj/divergence.go` — 11 fields, NO `committer.timestamp` (see §"Failed heuristics")
 - Endpoint: `GET /api/divergence` (`handlers.go`)
-- Classifier: `frontend/src/lib/divergence.ts` — `classify()` + `alignColumns()` + `refineRebaseKind()`
+- Classifier: `frontend/src/lib/divergence.ts` — `classify()` + `alignColumns()` + `comparedFiles()` + `refineRebaseKind()`
 - **Strategy engine (2026-03-10):** `frontend/src/lib/divergence-strategy.ts` — `recommend()` pure function; `POST /api/metaedit-change-id` for split-identity
 - Panel: `DivergencePanel.svelte` — unified column rendering + strategy card; `{#key}` in parent makes every load, Reload included, a fresh mount
 - 45 frontend tests, 11 backend

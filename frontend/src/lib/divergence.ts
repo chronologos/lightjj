@@ -9,7 +9,7 @@
 // (parents same/different, stack/single); "pure rebase" vs "rebase+edit"
 // requires the diffRange call.
 
-import type { DivergenceEntry } from './api'
+import type { DivergenceEntry, FileChange } from './api'
 
 // Structural kind — before tree-delta refinement. The panel combines this with
 // diffRange(v0,v1) to land on the final taxonomy row (see doc's table).
@@ -240,6 +240,33 @@ function detectLive(versions: DivergenceEntry[][]): number | null {
   return consistentLive.length === 1 ? consistentLive[0] : null
 }
 
+/** What the panel compares two copies on, from each version's own file list
+ *  (api.files), `lists` in the order of `group.versions.flat()`. */
+export interface ComparedFiles {
+  /** Every path a version changed, under a rename's old name too: without it, a
+   *  copy that still has the renamed file looks like one that doesn't. */
+  union: Set<string>
+  /** The paths to limit the diff to; undefined for all. Copies on one parent
+   *  differ only in what they changed, so there is nothing to leave out, and jj's
+   *  lists needn't be trusted. On different parents trunk's changes are left out. */
+  limit: string[] | undefined
+  /** `limit` may lack a file that a version changed, so finding no difference
+   *  proves nothing: a version that isn't empty has an empty list (cut short),
+   *  or is a merge, whose list jj leaves deletions out of (of a file that a
+   *  parent renamed; jj 0.40 through 0.48). An empty merge changed nothing. */
+  incomplete: boolean
+}
+
+export function comparedFiles(group: DivergenceGroup, lists: readonly FileChange[][]): ComparedFiles {
+  const union = new Set(lists.flat().flatMap(f => [f.path, ...f.renamed_from ?? []]))
+  if (group.kind === 'same-parent') return { union, limit: undefined, incomplete: false }
+  return {
+    union,
+    limit: [...union],
+    incomplete: group.versions.flat().some((v, i) => !v.empty && (v.parent_commit_ids.length > 1 || lists[i].length === 0)),
+  }
+}
+
 // After the panel fetches diffRange(v0, v1) and the per-version fileUnion,
 // refine diff-parent into pure-rebase vs rebase+edit. Exported separately
 // because it needs async data the initial classify() doesn't have.
@@ -249,7 +276,7 @@ function detectLive(versions: DivergenceEntry[][]): number | null {
 // identical modulo trunk → pure rebase. See doc §"Failed heuristics".
 export function refineRebaseKind(
   treeDeltaFiles: string[],    // from parseDiffContent(diffRange(v0,v1)).map(f => f.filePath)
-  fileUnion: Set<string>,      // union of files each version changed (from api.files per version)
+  fileUnion: Set<string>,      // union of files each version changed (comparedFiles)
 ): 'pure-rebase' | 'rebase-edit' {
   const afterSubtraction = treeDeltaFiles.filter(f => fileUnion.has(f))
   return afterSubtraction.length === 0 ? 'pure-rebase' : 'rebase-edit'
@@ -262,7 +289,7 @@ export function refineRebaseKind(
 
 /** Structural kind after the tree-delta fetch lands.
  *  'pending' = diff still loading (panel shows ..., recommend() suppresses).
- *  'unknown' = no diff to go by: it failed, or doesn't cover every copy.
+ *  'unknown' = no diff to go by: it failed, or doesn't cover every copy or file.
  *  See the decision table in docs/jj-divergence.md §"Taxonomy". */
 export type RefinedKind =
   | 'pending'
@@ -276,9 +303,9 @@ export type RefinedKind =
 /** Compute RefinedKind from structural classification + diff state.
  *
  *  `treeDelta` is the files that differ between the two copies compared, or
- *  why there is no such list. Only a list that arrived can say "nothing
- *  differs"; a missing one passed as [] would recommend dropping a copy that
- *  nobody compared.
+ *  why there is no such list. Only a list that arrived, for files known to be
+ *  all (ComparedFiles.incomplete), can say "nothing differs"; a missing one
+ *  passed as [] would recommend dropping a copy that nobody compared.
  *
  *  The fileUnion-subtraction step (refineRebaseKind above) is what prevents
  *  trunk churn from being miscounted as edit-drift: a diff-parent group with
