@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -35,8 +37,8 @@ const (
 	codeRevisionChanged = "revision_changed"
 	codeWCMoved         = "wc_moved"
 	codeContentChanged  = "content_changed"
-	// Restore-from with same_parents: the version was made on parents whose
-	// content differs from the target's parents now (checkSameParents).
+	// Restore-from with own_changes: the version's own changes can't be told
+	// from what the target's parents brought since (planOwnChanges).
 	codeParentsChanged = "parents_changed"
 	// A pinned id names no visible revision, or more than one (runMutation);
 	// or set-to-remote's remote bookmark is conflicted (checkRemoteTarget).
@@ -403,47 +405,216 @@ func (s *Server) checkDescriptionBase(ctx context.Context, w http.ResponseWriter
 	return true
 }
 
-// checkSameParents enforces restore-from's same_parents: `jj restore --from
-// from --to to` gives `to` from's whole tree, which is from's change only when
-// from's parents hold what to's parents hold now. A version from before a
-// rebase (onto a moved trunk, or below a parent edited since) would also undo
-// the parents' new content inside `to`, which the evolog, showing each
-// version's own changes, never showed. The same parent commits pass at once;
-// one parent on each side passes when the two parents' trees are the same (a
-// parent only reworded); anything else — other content, merges that differ —
-// is refused with 409 parents_changed. On failure it has written the response.
-func (s *Server) checkSameParents(ctx context.Context, w http.ResponseWriter, from, to string) bool {
-	var fromOut, toOut []byte
-	var fromErr, toErr error
-	var wg sync.WaitGroup
-	wg.Go(func() { fromOut, fromErr = s.Runner.Run(ctx, jj.Parents(from)) })
-	wg.Go(func() { toOut, toErr = s.Runner.Run(ctx, jj.Parents(to)) })
-	wg.Wait()
-	if err := errors.Join(fromErr, toErr); err != nil {
-		s.writeError(w, http.StatusInternalServerError, err.Error())
-		return false
+// planOwnChanges plans restore-from's own_changes: version `from`'s own
+// changes on the parents `to` has now, keeping what those parents brought.
+// `jj restore --from from --into to` copies from's whole tree, which is that
+// only where the two merged parent trees agree, so:
+//   - the same parent commits: the whole tree;
+//   - other ones, as many: only the paths either version changed against its
+//     parents, when the parent trees agree on each. A path neither changed
+//     has its parents' content in both, so left alone in `to` it keeps the new
+//     parents' (a trunk the change was rebased onto). Of those paths it names
+//     the ones whose content differs between the two (a path in neither tree
+//     would make jj warn, unmatchedPaths), and `none()` when there is none;
+//   - a changed path the parents changed too (or a file where they changed a
+//     directory, or the reverse): from's copy would undo the parents' change
+//     (or, one only `to` changed, keep a change the version didn't have), and
+//     only a merge gives its content, which a restore can't do. Refused, 409
+//     parents_changed, naming the paths and the way that merges (jj duplicate
+//     onto `to`'s parents), never the restore that would undo them. So is a
+//     change in the number of parents.
+//
+// Where the parent trees agree is read pairwise: parent i against parent i,
+// and for a merge, each parent's merge base (MergeBase) against its
+// counterpart, since jj merges parent i onto the ones before it from that
+// base. A base that is several commits (jj merges them in turn) is refused.
+// The reads skip the snapshot: they read what the restore will see, as
+// checkExpect has snapshotted, or, with no expect header, the snapshot made
+// here first. On failure it has written the response.
+func (s *Server) planOwnChanges(ctx context.Context, w http.ResponseWriter, from, to string, expected []jj.Expectation) ([]string, bool) {
+	if len(expected) == 0 {
+		if _, err := s.Runner.Run(ctx, jj.DebugSnapshot()); err != nil {
+			s.writeError(w, http.StatusInternalServerError, err.Error())
+			return nil, false
+		}
 	}
-	was, ok1 := jj.ParseParents(string(fromOut))
-	now, ok2 := jj.ParseParents(string(toOut))
+	outs, ok := s.readAll(ctx, w, jj.Parents(from), jj.Parents(to))
+	if !ok {
+		return nil, false
+	}
+	was, ok1 := jj.ParseParents(outs[0])
+	now, ok2 := jj.ParseParents(outs[1])
 	if !ok1 || !ok2 {
 		s.writeError(w, http.StatusInternalServerError, "could not read the parents of "+shortID(from)+" and "+shortID(to))
-		return false
+		return nil, false
 	}
+	// The restore acts on the commit these reads were of: rewritten since
+	// (a rebase outside after them), it names nothing and fails, 409
+	// not_one_revision, rather than undo what the rewrite brought.
+	into := jj.RevisionAt(to, now.CommitId)
 	if slices.Equal(was.Parents, now.Parents) {
+		return jj.RestoreFromTo(from, into), true
+	}
+	refuse := func(why string) ([]string, bool) {
+		s.refreshOpId() // a snapshot may have advanced it
+		s.writeConflict(w, codeParentsChanged, why+fmt.Sprintf(
+			". To merge it with jj: jj duplicate %s --onto %s- (a copy of the version on the current parents), then jj restore --from <the copy> --into %s, then jj abandon <the copy>", from, to, to))
+		return nil, false
+	}
+	if len(was.Parents) != len(now.Parents) {
+		return refuse(fmt.Sprintf("version %s has %d parents and %s has %d now, so which changes are the version's own can't be told from what its parents hold", shortID(from), len(was.Parents), shortID(to), len(now.Parents)))
+	}
+	// Pairs of commits whose trees must agree on a restored path: each pair
+	// of parents and, for a merge, of merge bases.
+	pairs := [][2]string{}
+	for i, p := range was.Parents {
+		pairs = append(pairs, [2]string{p, now.Parents[i]})
+	}
+	if n := len(was.Parents); n > 1 {
+		reads := make([]jj.CommandArgs, 0, 2*(n-1))
+		for i := 1; i < n; i++ {
+			reads = append(reads, jj.MergeBase(was.Parents[:i], was.Parents[i]), jj.MergeBase(now.Parents[:i], now.Parents[i]))
+		}
+		if outs, ok = s.readAll(ctx, w, reads...); !ok {
+			return nil, false
+		}
+		for i := 0; i < len(outs); i += 2 {
+			old, cur := jj.ParseMergeBase(outs[i]), jj.ParseMergeBase(outs[i+1])
+			if len(old) != 1 || len(cur) != 1 {
+				return refuse(fmt.Sprintf("the parents of version %s or of %s have several merge bases, so where they agree can't be told", shortID(from), shortID(to)))
+			}
+			pairs = append(pairs, [2]string{old[0], cur[0]})
+		}
+	}
+	// What each version changed, where the two differ, then where each pair
+	// that isn't one commit differs.
+	reads := []jj.CommandArgs{jj.ChangedPaths(from), jj.ChangedPaths(to), jj.DiffPaths(from, to)}
+	for _, pair := range pairs {
+		if pair[0] != pair[1] {
+			reads = append(reads, jj.DiffPaths(pair[0], pair[1]))
+		}
+	}
+	// A merge's ChangedPaths can leave out a path it deleted that a parent's
+	// copy record names as a source (ParseCopySources): each parent's own
+	// diff to the version names it. Only those sources count as changed:
+	// every path of those diffs would take in what the other parents brought.
+	nPaths := len(reads)
+	if len(was.Parents) > 1 {
+		for _, p := range was.Parents {
+			reads = append(reads, jj.DiffPaths(p, from))
+		}
+		for _, p := range now.Parents {
+			reads = append(reads, jj.DiffPaths(p, to))
+		}
+	}
+	if outs, ok = s.readAll(ctx, w, reads...); !ok {
+		return nil, false
+	}
+	sets := make([]map[string]bool, len(outs))
+	for i, out := range outs {
+		parse := jj.ParseDiffPaths
+		if i >= nPaths {
+			parse = jj.ParseCopySources
+		}
+		if sets[i], ok = parse(out); !ok {
+			s.writeError(w, http.StatusInternalServerError, "could not read the paths changed between "+shortID(from)+" and "+shortID(to))
+			return nil, false
+		}
+	}
+	parentsChanged := map[string]bool{}
+	for _, set := range sets[3:nPaths] {
+		maps.Copy(parentsChanged, set)
+	}
+	changed := sets[0]
+	maps.Copy(changed, sets[1])
+	for _, set := range sets[nPaths:] {
+		maps.Copy(changed, set)
+	}
+	var both, restore []string
+	for path := range changed {
+		if pathTouches(path, parentsChanged) {
+			both = append(both, path)
+		} else if sets[2][path] {
+			restore = append(restore, path)
+		}
+	}
+	if len(both) > 0 {
+		slices.Sort(both)
+		return refuse(fmt.Sprintf("%s changed in the parents %s has now (rebased since version %s), and in %s's own changes too (in that version or since), so bringing the version back on them needs a merge, which a restore can't do",
+			quotedList(both, 3), shortID(to), shortID(from), shortID(to)))
+	}
+	slices.Sort(restore)
+	return jj.RestorePathsFromTo(from, into, restore), true
+}
+
+// pathTouches reports whether restoring path would touch one of paths: the
+// path itself, a directory above it (a file the parents replaced a directory
+// with), or a path below it (a directory they added files to where the
+// version has a file).
+func pathTouches(path string, paths map[string]bool) bool {
+	if paths[path] {
 		return true
 	}
-	if len(was.Parents) == 1 && len(now.Parents) == 1 {
-		out, err := s.Runner.Run(ctx, jj.DiffNames(was.Parents[0], now.Parents[0]))
-		if err != nil {
-			s.writeError(w, http.StatusInternalServerError, err.Error())
-			return false
+	for dir := path; ; {
+		i := strings.LastIndexByte(dir, '/')
+		if i < 0 {
+			break
 		}
-		if len(bytes.TrimSpace(out)) == 0 {
+		if dir = dir[:i]; paths[dir] {
 			return true
 		}
 	}
-	s.writeConflict(w, codeParentsChanged, fmt.Sprintf(
-		"version %s was made on other parents than %s has now (it was rebased since), so restoring its whole tree would also undo what changed in them. To do that anyway: jj restore --from %s --to %s",
-		shortID(from), shortID(to), from, to))
+	for p := range paths {
+		if strings.HasPrefix(p, path+"/") {
+			return true
+		}
+	}
 	return false
+}
+
+// readAll runs the read commands at once and returns their outputs in order.
+// A revision that doesn't name exactly one commit (gone, or divergent since)
+// answers 409 not_one_revision, as the command would; another error, 500. On
+// failure it has written the response.
+func (s *Server) readAll(ctx context.Context, w http.ResponseWriter, cmds ...jj.CommandArgs) ([]string, bool) {
+	outs, err := s.runAll(ctx, cmds...)
+	if err == nil {
+		return outs, true
+	}
+	if jj.NotOneRevision(err.Error()) {
+		s.refreshOpId()
+		s.writeConflict(w, codeNotOneRevision, "a revision it names isn't exactly one commit: a change that is divergent or gone")
+		return nil, false
+	}
+	s.writeError(w, http.StatusInternalServerError, err.Error())
+	return nil, false
+}
+
+// runAll runs the read commands at once and returns their outputs in order;
+// the first error, if any.
+func (s *Server) runAll(ctx context.Context, cmds ...jj.CommandArgs) ([]string, error) {
+	outs := make([]string, len(cmds))
+	errs := make([]error, len(cmds))
+	var wg sync.WaitGroup
+	for i, args := range cmds {
+		wg.Go(func() {
+			out, err := s.Runner.Run(ctx, args)
+			outs[i], errs[i] = string(out), err
+		})
+	}
+	wg.Wait()
+	return outs, errors.Join(errs...)
+}
+
+// quotedList names paths quoted, the first n of them, and how many more.
+func quotedList(paths []string, n int) string {
+	quoted := make([]string, 0, n)
+	for _, p := range paths[:min(n, len(paths))] {
+		quoted = append(quoted, strconv.Quote(p))
+	}
+	list := strings.Join(quoted, ", ")
+	if len(paths) > n {
+		list += fmt.Sprintf(" and %d more", len(paths)-n)
+	}
+	return list
 }

@@ -1203,3 +1203,16 @@ describe('one-shot mutations carry their expectation', () => {
     expect(header()).toBeUndefined()
   })
 })
+
+describe('restoreFrom', () => {
+  beforeEach(() => mockFetch.mockResolvedValue(mockResponse({ output: '' })))
+  const body = () => JSON.parse(mockFetch.mock.calls[0][1].body)
+  it("the evolog's restore asks for the version's own changes", async () => {
+    await api.restoreFrom('k0', 'k1', undefined, true)
+    expect(body()).toEqual({ from: 'k0', to: 'k1', own_changes: true })
+  })
+  it('otherwise the whole tree', async () => {
+    await api.restoreFrom('k0', 'k1')
+    expect(body()).toEqual({ from: 'k0', to: 'k1' })
+  })
+})

@@ -1148,12 +1148,12 @@ func (s *Server) bookmarkRemoteTargetMutation(build func(name, remote string) jj
 type restoreFromRequest struct {
 	From string `json:"from"`
 	To   string `json:"to"`
-	// SameParents (the evolog's restore): refuse, 409 parents_changed, unless
-	// From was made on parents with the content To's parents have now
-	// (checkSameParents). `jj restore` copies From's whole tree, so a version
-	// from before a rebase would also undo, inside To, every change the new
-	// parents brought.
-	SameParents bool `json:"same_parents,omitempty"`
+	// OwnChanges (the evolog's restore): bring back From's own changes on the
+	// parents To has now (planOwnChanges), not From's whole tree, which for a
+	// version from before a rebase would also undo, inside To, every change the
+	// new parents brought. Refused, 409 parents_changed, where that takes a
+	// merge.
+	OwnChanges bool `json:"own_changes,omitempty"`
 }
 
 func (q restoreFromRequest) validate() error {
@@ -1181,11 +1181,17 @@ func (s *Server) handleRestoreFrom(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if req.SameParents && !s.checkSameParents(r.Context(), w, req.From, req.To) {
+	if !req.OwnChanges {
+		args, _ := req.build()
+		s.runMutationOn(w, r, args, req.operands())
 		return
 	}
-	args, _ := req.build()
-	s.runMutationOn(w, r, args, req.operands())
+	s.runMutationPlanned(w, r, "", func(ctx context.Context, w http.ResponseWriter, expected []jj.Expectation) ([]string, bool) {
+		if !s.checkHidden(ctx, w, req.operands(), expected) {
+			return nil, false
+		}
+		return s.planOwnChanges(ctx, w, req.From, req.To, expected)
+	}, nil)
 }
 
 // handleSnapshot asks jj to observe the working copy on demand. Called by the

@@ -2240,10 +2240,10 @@
    *  copy the refusal is a snapshot of edits the list didn't show yet, and it
    *  repeats while something keeps writing there (a dev server, an agent), so
    *  its message says that instead of "review it again".
-   *  The list shows each version's own changes, so a version made on parents
-   *  with other content (before a rebase) is refused too (parents_changed):
-   *  `jj restore` copies its whole tree, which would also undo, inside the
-   *  change, what the new parents brought. */
+   *  The list shows each version's own changes, and those are what come back:
+   *  for a version from before a rebase, on the parents the change has now,
+   *  keeping what they brought (own_changes). Where that needs a merge (a file
+   *  both changed) it is refused (parents_changed), with jj's way to merge. */
   function handleRestoreVersion(fromCommitId: string) {
     const { id: to, entries } = evolog.value
     if (!to || entries.length === 0) return

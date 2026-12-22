@@ -262,6 +262,17 @@ func RestoreFromTo(from, to string) CommandArgs {
 	return []string{"restore", "--from", PinRevision(from), "--to", PinRevision(to)}
 }
 
+// RestorePathsFromTo is RestoreFromTo for the named paths only. No paths
+// restores nothing (`none()`), never the whole tree, as a restore naming no
+// path would.
+func RestorePathsFromTo(from, to string, paths []string) CommandArgs {
+	args := RestoreFromTo(from, to)
+	if len(paths) == 0 {
+		return append(args, "none()")
+	}
+	return append(args, escapeFiles(paths)...)
+}
+
 // exactName is the string pattern matching exactly one bookmark name.
 //
 // jj's bookmark move/advance/delete/forget/track/untrack and git push -b treat
