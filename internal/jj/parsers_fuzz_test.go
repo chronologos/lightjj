@@ -65,8 +65,11 @@ func FuzzParsers(f *testing.F) {
 			}
 		}
 		checkFiles(t, ParseFilesTemplate(s))
-		_, files := ParseRevisionMeta(s)
+		desc, files, ok := ParseRevisionMeta(s)
 		checkFiles(t, files)
+		if !ok && (desc != "" || len(files) != 0) {
+			t.Fatalf("revision meta without a record: %q %+v", desc, files)
+		}
 		for _, e := range nonNilSlice(t, "divergence", ParseDivergence(s)) {
 			if e.ChangeId == "" || e.CommitId == "" || e.ParentCommitIds == nil || e.ParentChangeIds == nil || e.ParentDescriptions == nil || e.Bookmarks == nil {
 				t.Fatalf("divergence entry %+v", e)
@@ -166,7 +169,7 @@ func FuzzRecordRoundTrip(f *testing.F) {
 		if got := ParseFilesTemplate(jsonLines(rec)); !reflect.DeepEqual(got, wantFiles) {
 			t.Fatalf("files: %+v", got)
 		}
-		if desc, got := ParseRevisionMeta(jsonLines(rec)); desc != text || !reflect.DeepEqual(got, wantFiles) {
+		if desc, got, ok := ParseRevisionMeta(jsonLines(rec)); !ok || desc != text || !reflect.DeepEqual(got, wantFiles) {
 			t.Fatalf("revision meta: %q %+v", desc, got)
 		}
 
