@@ -701,6 +701,50 @@ func TestLocalRunner_WriteFile_ReportsAFileItCouldNotRemove(t *testing.T) {
 	assert.Contains(t, err.Error(), "file is held open")
 }
 
+func TestLocalRunner_WriteFile_ARefusedSaveLeavesOtherFilesAlone(t *testing.T) {
+	// A refused save removes the empty file it made, and nothing else: not a
+	// file or a link that another program has put there meanwhile.
+	rename := func(content string) func(t *testing.T, dir, target string) {
+		return func(t *testing.T, dir, target string) {
+			tmp := filepath.Join(dir, "tmp")
+			require.NoError(t, os.WriteFile(tmp, []byte(content), 0o644))
+			require.NoError(t, os.Rename(tmp, target))
+		}
+	}
+	for _, c := range []struct {
+		name string
+		put  func(t *testing.T, dir, target string)
+		want string
+	}{
+		{"a file", rename("theirs"), "theirs"},
+		{"an empty file", rename(""), ""},
+		{"a link", func(t *testing.T, dir, target string) {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "linked"), []byte("theirs"), 0o644))
+			require.NoError(t, os.Remove(target)) // the link may get the freed inode
+			require.NoError(t, os.Symlink(filepath.Join(dir, "linked"), target))
+		}, "theirs"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			mkdirs(t, dir, "plain")
+			target := filepath.Join(dir, "plain", ".git") // refused whatever it is
+			create := createEmpty
+			createEmpty = func(path string) (os.FileInfo, error) {
+				made, err := create(path)
+				c.put(t, dir, target)
+				return made, err
+			}
+			t.Cleanup(func() { createEmpty = create })
+
+			r := &LocalRunner{RepoDir: dir}
+			require.Error(t, r.WriteFile(context.Background(), filepath.Join("plain", ".git"), []byte("gitdir: /x\n")))
+			got, err := os.ReadFile(target)
+			require.NoError(t, err, "the other program's entry stays")
+			assert.Equal(t, c.want, string(got))
+		})
+	}
+}
+
 // beforeOpen runs change before each of the next opens WriteFile makes for the
 // content, after its checks; change gets the open's number, from 1.
 func beforeOpen(t *testing.T, change func(n int)) *int {

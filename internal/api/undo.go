@@ -71,8 +71,11 @@ func (s *Server) handleUndo(w http.ResponseWriter, r *http.Request) {
 	if ours == "" || err != nil {
 		// An SSH server that allows one session at a time refuses one of the two.
 		// Ask again one after the other: without a name undoRefusal skips the
-		// workspace check.
-		ours, again = s.resolveWsName(ctx), true
+		// workspace check. A name the first try found stands if this one finds none.
+		again = true
+		if name := s.resolveWsName(ctx); name != "" {
+			ours = name
+		}
 	}
 	if again {
 		target, err = s.undoTarget(ctx)

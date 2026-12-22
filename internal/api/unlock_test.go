@@ -102,6 +102,45 @@ func TestHandleUnlockRepo_WorkspaceLock(t *testing.T) {
 	}
 }
 
+// `..` after a link in the gitdir leaves the directory the link leads to, as git
+// reads it, not the one that holds the link.
+func TestHandleUnlockRepo_GitdirThroughALink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows drops `link/..` before it follows links")
+	}
+	for _, mode := range []string{"local", "ssh"} {
+		for _, form := range []string{"relative", "absolute"} {
+			t.Run(mode+"/"+form, func(t *testing.T) {
+				root := t.TempDir()
+				dir := filepath.Join(root, "ws")
+				for _, d := range []string{"ws", "far/sub", "far/repo", "repo"} {
+					require.NoError(t, os.MkdirAll(filepath.Join(root, d), 0o755))
+				}
+				require.NoError(t, os.Symlink(filepath.Join(root, "far", "sub"), filepath.Join(root, "link")))
+				own, other := filepath.Join(root, "far", "repo", "index.lock"), filepath.Join(root, "repo", "index.lock")
+				require.NoError(t, os.WriteFile(own, nil, 0o644))
+				require.NoError(t, os.WriteFile(other, nil, 0o644))
+				gitdir := "../link/../repo"
+				if form == "absolute" {
+					gitdir = root + "/link/../repo"
+				}
+				require.NoError(t, os.WriteFile(filepath.Join(dir, ".git"), []byte("gitdir: "+gitdir+"\n"), 0o644))
+
+				mock := testutil.NewMockRunner(t)
+				srv := NewServer(mock, dir)
+				if mode == "ssh" {
+					srv = NewServer(rawInDir{mock, dir}, "")
+				}
+				w := httptest.NewRecorder()
+				srv.Mux.ServeHTTP(w, jsonPost("/api/unlock-repo", []byte("{}")))
+				assert.JSONEq(t, `{"output":"","removed":true}`, w.Body.String())
+				assert.NoFileExists(t, own)
+				assert.FileExists(t, other, "another repository's lock")
+			})
+		}
+	}
+}
+
 // A .git file that names no git directory is an error, not "no lock".
 func TestHandleUnlockRepo_BadGitFile(t *testing.T) {
 	for _, mode := range []string{"local", "ssh"} {

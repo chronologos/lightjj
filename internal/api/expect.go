@@ -204,17 +204,19 @@ func (s *Server) checkSquashSplit(ctx context.Context, w http.ResponseWriter, re
 		names[i] = shortID(id.ChangeId)
 	}
 	list := strings.Join(names[:min(3, len(names))], ", ")
-	below, abandon := "it", names[0]
+	below := "it"
 	if len(names) > 1 {
-		below, abandon = "them", "the emptied ones"
+		below = "them"
 	}
 	if n := len(names) - 3; n > 0 {
 		list += fmt.Sprintf(" and %d more", n)
 	}
 	s.refreshOpId() // a snapshot, checkExpect's or its own, may have advanced it
+	// "every": keep_emptied also keeps those that aren't named, emptied where
+	// that does no harm.
 	s.writeConflict(w, codeSquashSplits, fmt.Sprintf(
-		"Nothing was squashed: this would empty %s but only part of a revision below %s, and jj can then leave everything above on the old copies. To do it, keep emptied revisions (e, or keep_emptied in the API), squash again, then abandon %s",
-		list, below, abandon))
+		"Nothing was squashed: this would empty %s but only part of a revision below %s, and jj can then leave everything above on the old copies. To do it, keep emptied revisions (e, or keep_emptied in the API), squash again, then abandon every squashed revision left empty",
+		list, below))
 	return false
 }
 

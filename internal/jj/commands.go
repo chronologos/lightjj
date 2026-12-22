@@ -487,8 +487,8 @@ func SquashLeavesOldCopies(from SelectedRevisions, destination string, files []s
 		sources[i] = "(" + PinRevision(rev.GetChangeId()) + ")"
 	}
 	args := []string{"log", "-r", "lightjj_stranding & ::(lightjj_stranding:: ~ lightjj_moved)",
-		"--no-graph", "--color", "never", "-T", identityTemplate,
-		"--config", "fileset-aliases.lightjj_files=(" + strings.Join(escapeFiles(files), "|") + ")"}
+		"--no-graph", "--color", "never", "-T", identityTemplate}
+	args = append(args, filesAlias("lightjj_files", files)...)
 	for _, alias := range [][2]string{
 		{"into", PinRevision(destination)},
 		{"from", "(" + strings.Join(sources, "|") + ") ~ lightjj_into"},
@@ -504,6 +504,41 @@ func SquashLeavesOldCopies(from SelectedRevisions, destination string, files []s
 	if !snapshot {
 		args = append(args, "--ignore-working-copy")
 	}
+	return args
+}
+
+// maxFilesAlias is where filesAlias begins another alias: Linux takes at most
+// 128 KiB in one argument, however long the command line may be.
+const maxFilesAlias = 64 << 10
+
+// filesAlias defines name as the union of files, as --config arguments; more
+// than fit in one go in parts (name_1, name_2, …) that name puts together.
+func filesAlias(name string, files []string) []string {
+	parts := []string{""}
+	for _, f := range escapeFiles(files) {
+		last := &parts[len(parts)-1]
+		switch {
+		case *last == "":
+			*last = f
+		case len(*last)+len(f) < maxFilesAlias:
+			*last += "|" + f
+		default:
+			parts = append(parts, f)
+		}
+	}
+	var args, names []string
+	define := func(name, value string) {
+		args = append(args, "--config", "fileset-aliases."+name+"=("+value+")")
+	}
+	if len(parts) == 1 {
+		define(name, parts[0])
+		return args
+	}
+	for i, part := range parts {
+		names = append(names, fmt.Sprintf("%s_%d", name, i+1))
+		define(names[i], part)
+	}
+	define(name, strings.Join(names, "|"))
 	return args
 }
 

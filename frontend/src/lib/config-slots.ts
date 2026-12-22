@@ -43,6 +43,9 @@ export function toSlots(config: object): Slots {
 
 const pathOf = (slot: string): string[] => slot.startsWith('[') ? JSON.parse(slot) as string[] : [slot]
 
+/** The config key a slot belongs to. */
+export const keyOf = (slot: string): string => pathOf(slot)[0]
+
 /** The config those slots make up. The keys made of choices are always in it. */
 export function fromSlots(slots: Slots): Record<string, unknown> {
   const choices = noChoices()

@@ -363,8 +363,8 @@ func trimmedOnWindows(relPath string) bool {
 //     compared by identity (os.SameFile), never by name, so every name the
 //     file system accepts for a store, and every symlink leading into one,
 //     counts. A file that doesn't exist yet is created empty first, so the
-//     check sees the entry the file system really made, and removed again if
-//     refused (an error if that fails).
+//     check sees the entry the file system really made, and that file is
+//     removed again if refused (an error if that fails).
 //   - the file may not be a link of any kind (`link.txt → /etc/shadow`, or a
 //     junction): looked at as itself (os.Lstat) and through it (os.Stat), it
 //     must be one entry.
@@ -431,22 +431,44 @@ func checkWriteTarget(root, target string) (os.FileInfo, error) {
 			return nil, err
 		}
 	}
-	// O_EXCL: never opens an existing entry, so it creates only what wasn't
-	// there, and the removal below can only undo that.
-	f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-	created := err == nil
-	if created {
-		f.Close()
-	} else if !errors.Is(err, fs.ErrExist) {
+	made, err := createEmpty(target)
+	if err != nil && !errors.Is(err, fs.ErrExist) {
 		return nil, err
 	}
 	checked, err := checkFile(target, parent, dir)
-	if err != nil && created {
-		if rmErr := removeFile(target); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+	if err != nil && made != nil {
+		if rmErr := removeCreated(target, made); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
 			return nil, fmt.Errorf("%w (and the empty file it created stays: %w)", err, rmErr)
 		}
 	}
 	return checked, err
+}
+
+// createEmpty creates an empty file at path, never opening an existing entry
+// (O_EXCL), and returns the file it made; a var so tests can change the path
+// right after.
+var createEmpty = func(path string) (os.FileInfo, error) {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return f.Stat()
+}
+
+// removeCreated removes made, the empty file checkWriteTarget created at
+// target. Another file there by now, one that a program saved by putting it in
+// place, stays. That one can have made's identity, if made was deleted first
+// (a file system uses a freed inode again), so one that isn't empty stays too.
+func removeCreated(target string, made os.FileInfo) error {
+	now, err := os.Lstat(target)
+	if err != nil {
+		return err
+	}
+	if same, err := sameIdentity(made, now); err != nil || !same || now.Size() != 0 {
+		return err
+	}
+	return removeFile(target)
 }
 
 // checkFile holds target, which exists now, to checkWriteTarget's rules for

@@ -2016,6 +2016,7 @@ func TestIntegrationSquash_PartOfRevisionAndChild(t *testing.T) {
 		{"several emptied in a row", "b m empty n", "a", "b2 m1 m2 n1 n2", "n empty m"},
 		{"a child that was empty already", "m empty", "b", "m1", "empty"},
 		{"a merge and one of its parents", "n merge", "empty", "n1 merge1 merge2", "merge"},
+		{"one further down emptied too", "a b m", "base", "a1 a2 b1 m1 m2", "m"}, // a is kept with m
 		{"into another branch, over another source", "a b m", "side", "a1 b1 m1 m2", "m"},
 		{"into a descendant, over another source", "a b m", "n", "a1 b1 m1 m2", "m"},
 
@@ -2079,9 +2080,20 @@ func TestIntegrationSquash_PartOfRevisionAndChild(t *testing.T) {
 			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 			kept := log()
 			sameFiles()
-			w = apiPost(t, srv, "/api/abandon", abandonRequest{Revisions: ids(tt.emptied)})
+			var empty []string
+			for _, name := range strings.Fields(tt.from) {
+				if kept[name].Empty {
+					empty = append(empty, kept[name].ChangeId)
+				}
+			}
+			assert.Subset(t, empty, ids(tt.emptied))
+			w = apiPost(t, srv, "/api/abandon", abandonRequest{Revisions: empty})
 			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-			assert.Len(t, log(), len(before)-len(short))
+			after := log()
+			assert.Len(t, after, len(before)-len(empty))
+			for _, name := range strings.Fields(tt.from) {
+				assert.False(t, after[name].Empty, "%s is left empty", name)
+			}
 			sameFiles()
 			for _, want := range []map[string]jj.Commit{kept, before} {
 				w = apiPost(t, srv, "/api/undo", nil)
@@ -2105,6 +2117,40 @@ func TestIntegrationSquash_PartOfRevisionAndChild(t *testing.T) {
 			}
 		})
 	}
+}
+
+// More files than one argument holds (128 KiB on Linux): the look at the squash
+// still tells the two shapes apart, and the squash runs.
+func TestIntegrationSquash_ManyFilesOfTwoRevisions(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	// base ─ a ─ b ─ top (@); all but one file of a, all of b.
+	var files []string
+	jjExec("describe", "-m", "base")
+	for _, rev := range []string{"a", "b"} {
+		jjExec("new", "-m", rev)
+		require.NoError(t, os.MkdirAll(filepath.Join(r.RepoDir, rev), 0o755))
+		for i := range 1300 {
+			f := fmt.Sprintf("%s/%060d", rev, i)
+			writeFile(t, r.RepoDir, f, f)
+			files = append(files, f)
+		}
+	}
+	jjExec("new", "-m", "top")
+	srv := NewServer(r, "")
+	ids := map[string]string{}
+	for _, row := range getLogRows(t, srv, "revset="+url.QueryEscape("all()")) {
+		ids[row.Description] = row.Commit.ChangeId
+	}
+	req := squashRequest{Revisions: []string{ids["a"], ids["b"]}, Destination: ids["base"], Files: files[1:]}
+	w := apiPost(t, srv, "/api/squash", req)
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "would empty "+ids["b"][:8]+" but")
+
+	req.Files = files[:len(files)-1] // b keeps one: nothing to refuse
+	w = apiPost(t, srv, "/api/squash", req)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 }
 
 // A description that opens with a "- " bullet must survive every path that

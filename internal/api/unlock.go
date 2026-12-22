@@ -19,7 +19,9 @@ import (
 //
 //   - a directory, in a colocated repo's primary workspace;
 //   - a file, "gitdir: <primary>/.git/worktrees/<name>", in a secondary
-//     workspace that jj made a git worktree (0.46 does, 0.45 doesn't; 0.48 still);
+//     workspace that jj made a git worktree (0.46 does, 0.45 doesn't; 0.48
+//     still), or in a git worktree that jj was set up in, where jj 0.40 takes no
+//     index.lock and a lock is git's own;
 //   - missing, in any other workspace, where jj takes no index.lock.
 //
 // Another workspace's lock never blocks this one (tried on jj 0.40 through 0.46
@@ -81,11 +83,13 @@ func removeIndexLock(workspace string) (bool, error) {
 			return false, fmt.Errorf("%s names no git directory", gitDir)
 		}
 		gitDir = filepath.FromSlash(target)
+		// Not filepath.Join, here and below: it drops `link/..` from the text,
+		// where git follows the link first and so may mean another directory.
 		if !filepath.IsAbs(gitDir) {
-			gitDir = filepath.Join(workspace, gitDir)
+			gitDir = workspace + string(filepath.Separator) + gitDir
 		}
 	}
-	err = os.Remove(filepath.Join(gitDir, "index.lock"))
+	err = os.Remove(gitDir + string(filepath.Separator) + "index.lock")
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}
