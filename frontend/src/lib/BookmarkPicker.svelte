@@ -95,7 +95,15 @@
 
   // A click picks the clicked row by name, not through the highlight: writing
   // `value` re-ranks `filtered`, so an arrow-highlighted index would then name
-  // whichever bookmark sits there in the new list.
+  // whichever bookmark sits there in the new list. The click also drops the
+  // highlight, for when the picker stays open (BookmarkInput's set refused
+  // while another operation runs): Enter then submits the typed name.
+  function pickRow(name: string) {
+    value = name
+    cursor.index = -1
+    pick(name)
+  }
+
   function pick(name: string) {
     if (!name) return
     if (closeOnPick) close()
@@ -134,7 +142,7 @@
             class:active={i === cursor.index}
             class:hovered={i === cursor.hovered && i !== cursor.index}
             data-idx={i}
-            onmousedown={(e: MouseEvent) => { e.preventDefault(); value = bm.name; pick(bm.name) }}
+            onmousedown={(e: MouseEvent) => { e.preventDefault(); pickRow(bm.name) }}
           >
             {@render row(bm)}
           </button>

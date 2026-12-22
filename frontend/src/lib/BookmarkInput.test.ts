@@ -271,6 +271,25 @@ describe('BookmarkInput', () => {
       expect(onsave).toHaveBeenCalledTimes(1)
       expect(onsave).toHaveBeenCalledWith('main')
     })
+    it('Enter after a click that left the picker open picks the clicked row again', async () => {
+      // The picker stays open until App's mutation closes it; a set refused
+      // while another operation runs leaves it open. The highlight used to stay
+      // on index 0, which after the click's re-rank is `domain`, so Enter set it.
+      const onsave = vi.fn()
+      mockBookmarks.mockResolvedValue([makeBookmark('domain'), makeBookmark('feat'), makeBookmark('main')])
+      const { container } = render(BookmarkInput, { props: defaultProps({ onsave }) })
+      const input = container.querySelector('.bm-set-input') as HTMLInputElement
+      await waitFor(() => expect(container.querySelectorAll('.bm-set-suggestion').length).toBe(3))
+      const rows = () => [...container.querySelectorAll('.bm-set-suggestion')] as HTMLElement[]
+      await fireEvent.keyDown(input, { key: 'ArrowDown' })
+      await fireEvent.mouseDown(rows()[0])
+      expect(onsave).toHaveBeenLastCalledWith('main')
+
+      await fireEvent.keyDown(input, { key: 'Enter' })
+      expect(onsave).toHaveBeenCalledTimes(2)
+      expect(onsave).toHaveBeenLastCalledWith('main')
+      expect(container.querySelector('.bm-set-suggestion.active')).toBeNull()
+    })
   })
 
   describe('empty-input defaults', () => {
