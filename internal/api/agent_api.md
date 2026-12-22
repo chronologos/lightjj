@@ -258,6 +258,8 @@ Success-response shapes by endpoint family:
   non-jj actions `navigate`, `file-write`, `open-file`, `unlock-repo` return
   one envelope: `{"output": "...", "warnings": "..."}` — `warnings` present
   only when jj warned, `output` empty for the non-jj actions.
+  `unlock-repo` adds `removed`: false means there was no git `index.lock` to
+  remove in this tab's workspace.
 - **Review-store POSTs return the stored record**, not the envelope:
   `POST /api/annotations` and `POST /api/doc-comments` echo the upserted
   object (with server-stamped fields like `createdAt`/`id`);

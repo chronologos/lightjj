@@ -129,11 +129,12 @@ The relevant config field being empty disables the feature — the menu item is 
 | Placeholder | Expands to | Example |
 |---|---|---|
 | `{file}` | Absolute path where the repo lives. Local mode: local filesystem path. `--remote` mode: remote filesystem path (POSIX). | `/home/user/repo/src/foo.go` |
+| `{urlpath}` | `{file}` as the path of a URL: percent-encoded, always starting with `/`. Use it in place of `{file}` inside a URL that the editor parses, or a space, `#`, `?` or `%` in a file name opens the wrong file. `{file}` itself is never encoded. | `/home/user/repo/notes%20%231.md` |
 | `{relpath}` | Repo-relative path (always `/`-separated) | `src/foo.go` |
 | `{host}` | The `user@host` spec from `--remote`. Empty in local mode. | `user@devbox` |
 | `{line}` | 1-based line number. `"1"` if unspecified. | `42` |
 
-If no template element contains `{file}` or `{relpath}`, `{file}` is appended as the final argument.
+If no template element contains `{file}`, `{urlpath}` or `{relpath}`, `{file}` is appended as the final argument.
 
 ### Examples
 
@@ -149,8 +150,10 @@ If no template element contains `{file}` or `{relpath}`, `{file}` is appended as
 
 **Zed (`--remote` mode — SSH URI opens the remote file in your local Zed):**
 ```json
-{ "editorArgsRemote": ["zed", "zed://ssh/{host}{file}"] }
+{ "editorArgsRemote": ["zed", "zed://ssh/{host}{urlpath}"] }
 ```
+If you copied this example when it still said `{file}`, change it to `{urlpath}`: unencoded, a `#` or `?` in a file name cuts the path off there, and a `%` can change it.
+
 Line navigation via `:line` suffix is not documented for Zed's SSH URI scheme; you'll land at the top of the file.
 
 **Neovim in a terminal (`--remote-silent` requires a running nvim server):**

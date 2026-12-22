@@ -3,9 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io/fs"
 	"mime"
 	"net/http"
 	"os"
@@ -1440,40 +1438,6 @@ func (s *Server) clearStale() {
 	if s.Watcher != nil {
 		s.Watcher.setStale(false)
 	}
-}
-
-// handleUnlockRepo removes a stale .git/index.lock from the colocated git repo.
-// This is the common cause of persistent poll/snapshot failures when jj runs
-// against a colocated backend and a git/jj process was killed mid-operation.
-//
-// Path is hardcoded (.git/index.lock under the repo root) — no user input, no
-// traversal surface. Local mode removes it directly (no `rm` on Windows) from the
-// PRIMARY workspace's root: that is where a colocated .git lives, whichever
-// workspace this tab shows. SSH mode runs `rm -f` in RepoPath. A missing file —
-// already gone, or a native backend with no .git — is success.
-func (s *Server) handleUnlockRepo(w http.ResponseWriter, r *http.Request) {
-	if err := decodeBody(w, r, &struct{}{}); err != nil {
-		s.writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	var err error
-	if s.hasLocalFS() {
-		err = os.Remove(filepath.Join(s.repoRoot(), ".git", "index.lock"))
-	} else {
-		_, err = s.Runner.RunRaw(r.Context(), []string{"rm", "-f", ".git/index.lock"})
-	}
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		s.writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	// Clear the failure state immediately so the UI unsticks. If the real
-	// problem wasn't this lockfile, the next poll will re-trigger setPollFail
-	// within one tick (same self-heal logic as clearStale).
-	if s.Watcher != nil {
-		s.Watcher.setPollFail("")
-	}
-	// Standard MutationResult envelope (empty output) — see handleNavigate.
-	s.writeJSON(w, r, http.StatusOK, map[string]string{"output": ""})
 }
 
 type commitRequest struct {
