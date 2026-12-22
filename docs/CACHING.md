@@ -67,7 +67,9 @@ individual endpoint returns. If `/api/files` adds a field but
 depending on which path populated the slot.
 
 **LRU mechanics.** `storeInCache` does delete-then-set so rewrites bump
-recency (`Map.set` on an existing key does not reorder).
+recency (`Map.set` on an existing key does not reorder). A body that
+can't be read (cut short on the way) is an error and is never stored: a retry
+asks the server again.
 
 **Cross-tab.** Module-global, shared across all tabs. commit_id is SHA-256 —
 collision across repos is cryptographically negligible. `setActiveTab` does

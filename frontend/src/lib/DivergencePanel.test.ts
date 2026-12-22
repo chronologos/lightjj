@@ -368,6 +368,170 @@ describe('DivergencePanel — fileUnion ordering', () => {
   })
 })
 
+// No answer is not the answer "identical", which recommends dropping a copy.
+describe('DivergencePanel — comparison without an answer', () => {
+  const same = twoColumn
+  // Rebased, /0 live: with an empty diff, "Keep /0", high confidence.
+  const rebased = [
+    e({ change_id: 'X', commit_id: 'x0', change_offset: 0, parent_commit_ids: ['p'], parent_change_ids: ['P'], wc_reachable: true }),
+    e({ change_id: 'X', commit_id: 'x1', change_offset: 1, parent_commit_ids: ['q'], parent_change_ids: ['Q'] }),
+  ]
+  const three = [0, 1, 2].map(i =>
+    e({ change_id: 'X', commit_id: `x${i}`, change_offset: i, parent_commit_ids: ['p'], parent_change_ids: ['P'] }))
+  const FILE = 'diff --git a/f.txt b/f.txt\nindex 0000000000..1111111111 100644\n--- a/f.txt\n+++ b/f.txt\n@@ -1,1 +1,1 @@\n-a\n+b\n'
+
+  async function open(entries = rebased) {
+    mockDivergence.mockResolvedValue(entries)
+    mockFiles.mockResolvedValue([{ path: 'f.txt' }])
+    const h = handlers()
+    const { container } = render(DivergencePanel, { props: { changeId: 'X', ...h } })
+    await settle()
+    const badge = () => container.querySelector('.kind-badge')!.textContent!.trim()
+    const failed = () => container.querySelector('.compare-failed')
+    const retry = () => fireEvent.click(failed()!.querySelector('button')!)
+    const pick = async (from: number, to: number) => {
+      const [f, t] = container.querySelectorAll<HTMLSelectElement>('.compare-select')
+      await fireEvent.change(f, { target: { value: String(from) } })
+      await fireEvent.change(t, { target: { value: String(to) } })
+    }
+    /** Nothing on the page says or suggests that the copies are alike. */
+    const claimsNothing = () => {
+      expect(container.textContent).not.toMatch(/identical|only metadata|No content drift/i)
+      expect(container.querySelector('.strategy-apply, .strategy-pill, .strategy-conf')).toBeNull()
+      expect(container.querySelector('.col-desc-key')).toBeNull()
+    }
+    return { container, h, badge, failed, retry, pick, claimsNothing }
+  }
+
+  it.each([['rebased', rebased], ['same parent', same]])('failed (%s): says so and recommends nothing', async (_, entries) => {
+    mockDiffRange.mockRejectedValue(new Error('jj timed out'))
+    const { container, badge, failed, claimsNothing } = await open(entries)
+    expect(failed()!.textContent).toContain("Couldn't compare")
+    expect(container.querySelector('.diff-error')!.textContent).toBe('jj timed out')
+    expect(badge()).toBe('not compared')
+    claimsNothing()
+  })
+
+  it('failed: a copy can still be kept by hand', async () => {
+    mockDiffRange.mockRejectedValue(new Error('jj timed out'))
+    const { container, h } = await open()
+    await fireEvent.click(container.querySelectorAll('.keep-btn')[1])
+    await settle()
+    expect(h.onkeep.mock.calls[0][0].abandonCommitIds).toEqual(['x0'])
+  })
+
+  it('failed: Try again compares once more, and its answer brings the recommendation', async () => {
+    mockDiffRange.mockRejectedValue(new Error('jj timed out'))
+    const { container, badge, failed, retry, claimsNothing } = await open()
+    failed()!.querySelector('button')!.focus()
+    let answer!: (r: { diff: string }) => void
+    mockDiffRange.mockReturnValue(new Promise(r => { answer = r }))
+    await retry()
+    await settle()
+    // The card stays while it runs, so nothing moves under the pointer.
+    expect(failed()!.querySelector('button')!.textContent).toBe('Trying again…')
+    claimsNothing()
+    answer({ diff: '' })
+    await settle()
+    expect(failed()).toBeNull()
+    expect(badge()).toBe('pure rebase')
+    expect(container.querySelector('.strategy-apply')).not.toBeNull()
+    expect(document.activeElement).toBe(container.querySelector('.divergence-panel'))
+    expect(mockDiffRange.mock.calls[1]).toEqual(mockDiffRange.mock.calls[0])
+  })
+
+  it('failed again: still says so', async () => {
+    mockDiffRange.mockRejectedValue(new Error('jj timed out'))
+    const { failed, retry, claimsNothing } = await open()
+    await retry()
+    await settle()
+    expect(mockDiffRange).toHaveBeenCalledTimes(2)
+    expect(failed()!.querySelector('button')!.textContent).toBe('Try again')
+    claimsNothing()
+  })
+
+  it('loading: no verdict at any moment before the answer', async () => {
+    mockDiffRange.mockReturnValue(new Promise(() => {}))
+    const seen: string[] = []
+    const watch = new MutationObserver(() => { seen.push(document.body.textContent!) })
+    watch.observe(document.body, { childList: true, subtree: true, characterData: true })
+    const { badge, claimsNothing } = await open()
+    watch.disconnect()
+    expect(badge()).toBe('…')
+    claimsNothing()
+    expect(seen.some(t => t.includes('Diff /0 → /1'))).toBe(true)
+    expect(seen.filter(t => /identical|No content drift|pure rebase/i.test(t))).toEqual([])
+  })
+
+  it('one pair of three fails: named, and gone with a pair that works', async () => {
+    mockDiffRange.mockImplementation(async (from: string, to: string) => {
+      if (from === 'x0' && to === 'x2') throw new Error('jj timed out')
+      return { diff: FILE }
+    })
+    const { container, badge, failed, pick } = await open(three)
+    expect(badge()).toBe('edit conflict')
+    await pick(0, 2)
+    await settle()
+    expect(failed()!.textContent).toContain("Couldn't compare /0 and /2")
+    expect(badge()).toBe('not compared')
+    expect(container.querySelector('.cross-diff')).toBeNull()
+    await pick(1, 2)
+    await settle()
+    expect(failed()).toBeNull()
+    expect(container.querySelector('.cross-diff')).not.toBeNull()
+  })
+
+  it('two of three copies are alike: no claim about the third', async () => {
+    const { container, badge } = await open(three)
+    expect(container.querySelector('.diff-empty')!.textContent).toContain('Trees identical')
+    expect(badge()).toBe('not compared')
+    expect(container.querySelector('.col-desc-key')).toBeNull()
+  })
+
+  it('copies on different parents: alike in their own files, not identical trees', async () => {
+    const mixed = three.map((v, i) => i === 1 ? { ...v, parent_commit_ids: ['q'], parent_change_ids: ['Q'] } : v)
+    const { container } = await open(mixed)
+    expect(container.querySelector('.diff-empty')!.textContent).toContain('trunk churn only')
+    expect(container.textContent).not.toMatch(/Trees identical/)
+  })
+
+  it("another pair is loading: not the earlier pair's diff or failure", async () => {
+    const { container, badge, failed, pick, claimsNothing } = await open(three)
+    mockDiffRange.mockReturnValue(new Promise(() => {}))
+    await pick(0, 2)
+    claimsNothing()
+    expect(badge()).toBe('…')
+    mockDiffRange.mockRejectedValue(new Error('jj timed out'))
+    await pick(1, 2)
+    await settle()
+    expect(failed()).not.toBeNull()
+    mockDiffRange.mockReturnValue(new Promise(() => {}))
+    await pick(1, 0)
+    expect(failed()).toBeNull()
+    expect(container.querySelector('.diff-error')).toBeNull()
+  })
+
+  it('a copy compared with itself: no verdict on the change', async () => {
+    const { badge, pick, claimsNothing } = await open(three)
+    await pick(1, 1)
+    await settle()
+    expect(badge()).toBe('not compared')
+    claimsNothing()
+  })
+
+  it('a column without the top change: nothing to compare, not identical', async () => {
+    // A has 3 copies, B on top of it 2.
+    const { container, pick } = await open([
+      ...[0, 1, 2].map(i => e({ change_id: 'X', commit_id: `x${i}`, change_offset: i, parent_commit_ids: [`t${i}`], parent_change_ids: ['T'] })),
+      ...[0, 1].map(i => e({ change_id: 'B', commit_id: `b${i}`, change_offset: i, parent_commit_ids: [`x${i}`], parent_change_ids: ['X'] })),
+    ])
+    await pick(0, 2)
+    await settle()
+    expect(container.querySelector('.diff-empty')!.textContent).toContain('Nothing to compare')
+    expect(container.textContent).not.toMatch(/identical|No content drift/i)
+  })
+})
+
 describe('DivergencePanel — confirm flow', () => {
   // Group with a non-empty descendant on the loser column. Keep should NOT
   // execute immediately — it should stash a pendingPlan and show confirm.

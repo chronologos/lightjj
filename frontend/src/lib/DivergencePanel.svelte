@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from 'svelte'
+  import { tick, untrack } from 'svelte'
   import { api, type DivergenceEntry } from './api'
   import { classify, copyLabel, shownState, buildKeepPlan, bookmarksOffAbandoned, carriedOff, computeRefinedKind, findCrossColumnMerge, type DivergenceGroup, type KeepPlan, type RefinedKind } from './divergence'
   import { createLoader } from './loader.svelte'
@@ -82,18 +82,33 @@
   // buttons (`{:else if error}` replaces the entire group view).
   let compareFrom = $state(0)
   let compareTo = $state(1)
-  const crossDiff = createLoader(
-    (from: string, to: string, files?: string[]) => api.diffRange(from, to, files).then(r => r.diff),
-    '',
+  // null = no answer (not in yet, failed, or nothing to compare). '' is an
+  // answer: no difference in the files compared. Never let the first stand for it.
+  const crossDiff = createLoader<string | null, [from: string, to: string, files?: string[]]>(
+    (from, to, files) => api.diffRange(from, to, files).then(r => r.diff),
+    null,
   )
   let fileUnion = $state<Set<string>>(new Set())
 
-  let parsedCrossDiff = $derived(parseDiffContent(crossDiff.value))
+  let parsedCrossDiff = $derived(parseDiffContent(crossDiff.value ?? ''))
+
+  // The commits compared: the two columns' tips. Null for a column compared
+  // with itself, and for one without a copy of the tip (an uneven stack).
+  let comparedPair = $derived.by(() => {
+    const tips = group?.versions[group.versions.length - 1]
+    const from = tips?.[compareFrom]?.commit_id, to = tips?.[compareTo]?.commit_id
+    return from && to && from !== to ? { from, to } : null
+  })
 
   // RefinedKind — full taxonomy after tree-delta lands. Feeds both the kind
   // badge AND recommend(). Decision logic lives in divergence.ts (computeRefinedKind).
   let refinedKind = $derived(
-    computeRefinedKind(group, crossDiff.loading, parsedCrossDiff.map(f => f.filePath), fileUnion)
+    computeRefinedKind(
+      group,
+      crossDiff.value !== null ? parsedCrossDiff.map(f => f.filePath)
+        : comparedPair && !crossDiff.error ? 'pending' : 'unknown',
+      fileUnion,
+    )
   )
 
   // Strategy recommendations — ranked list, [0] rendered as primary card.
@@ -242,17 +257,27 @@
   // load — a shared counter would kill the fileUnion continuation when this
   // effect fires on group becoming non-null (mid-way through version load's async).
   $effect(() => {
-    // Self-compare or pre-load: reset() bumps gen (invalidates prior in-flight)
-    // + clears value/error so template doesn't show stale "Diff /N → /N".
-    if (!group || nVersions < 2 || compareFrom === compareTo) return crossDiff.reset()
-    const tipLevel = group.versions[group.versions.length - 1]
-    const fromId = tipLevel[compareFrom]?.commit_id
-    const toId = tipLevel[compareTo]?.commit_id
-    if (!fromId || !toId) return
+    // reset() first: bumps gen (invalidates prior in-flight) and clears value
+    // and error, so no earlier pair's answer or failure shows under this one's
+    // label, whether or not there is a pair to load.
+    crossDiff.reset()
+    compare()
+  })
+
+  async function compare(): Promise<boolean> {
+    if (!comparedPair) return false
     // fileUnion filter reduces diff size; full-diff would include trunk churn
     // that refineRebaseKind subtracts anyway. Empty Set → don't filter (still loading).
-    crossDiff.load(fromId, toId, fileUnion.size > 0 ? [...fileUnion] : undefined)
-  })
+    return crossDiff.load(comparedPair.from, comparedPair.to, fileUnion.size > 0 ? [...fileUnion] : undefined)
+  }
+
+  // The error stays until the answer (load() clears it only on success), and
+  // its card with it. Then the button is gone: keep the focus in the panel.
+  async function retryCompare() {
+    if (!await compare()) return
+    await tick()
+    if (document.activeElement === document.body) panelEl?.focus()
+  }
 
   // Thin wrapper — logic lives in divergence.ts now (testable in isolation).
   function buildPlan(keeperIdx: number): KeepPlan {
@@ -363,6 +388,7 @@
   // RefinedKind → badge text. Shown in the header; updates as cross-diff lands.
   const kindLabel: Record<RefinedKind, { text: string; hint: string }> = {
     'pending':       { text: '…',               hint: 'Loading tree diff to refine classification…' },
+    'unknown':       { text: 'not compared',    hint: 'How the copies differ isn\'t known: comparing them failed, or not all of them have been compared.' },
     'metadata-only': { text: 'metadata only',   hint: 'Same tree, same parent — only description/author differ.' },
     'edit-conflict': { text: 'edit conflict',   hint: 'Both versions have unique edits from the same base.' },
     'pure-rebase':   { text: 'pure rebase',     hint: 'Trees identical (modulo trunk). Either version is safe.' },
@@ -537,6 +563,19 @@
         {/if}
       </div>
 
+      {#if crossDiff.error}
+        <!-- The button is in the top right corner, where the recommendation that
+             replaces this card has none: a second click must not land on Apply. -->
+        <div class="strategy-card compare-failed" role="alert">
+          <div class="strategy-head">
+            <span class="strategy-verb">Couldn't compare {colLabel(compareFrom)} and {colLabel(compareTo)}</span>
+            <button class="btn btn-sm" onclick={retryCompare}>{crossDiff.loading ? 'Trying again…' : 'Try again'}</button>
+          </div>
+          <div class="strategy-reason">
+            They may differ, so nothing is recommended.{#if group.alignable}{' '}You can still keep a copy by hand.{/if}
+          </div>
+        </div>
+      {/if}
       {@render strategyCard()}
 
       <!-- Columns: one per version, rows = stack levels. For single-change
@@ -620,16 +659,20 @@
             <div class="diff-loading">Loading diff…</div>
           {:else if crossDiff.error}
             <div class="diff-empty diff-error">{crossDiff.error}</div>
-          {:else if crossDiff.value === '' && compareFrom !== compareTo}
+          {:else if crossDiff.value === null}
+            {#if compareFrom !== compareTo && !comparedPair}
+              <div class="diff-empty">Nothing to compare: one of these columns has no copy of the top change</div>
+            {/if}
+          {:else if crossDiff.value === ''}
             <!-- Diff is filtered to fileUnion — empty means the files THIS
                  change owns are identical. For same-parent that's "only
-                 metadata"; for diff-parent the trees may still differ via
+                 metadata"; for differing parents the trees may still differ via
                  trunk churn (which was filtered out). -->
             <div class="diff-empty">
-              {#if group.kind === 'diff-parent'}
-                No content drift in change-owned files — differences are trunk churn only
-              {:else}
+              {#if group.kind === 'same-parent'}
                 Trees identical — only metadata differs
+              {:else}
+                No content drift in change-owned files — differences are trunk churn only
               {/if}
             </div>
           {:else}
@@ -951,6 +994,8 @@
   }
   .strategy-card.conf-high   { border-left-color: var(--green); }
   .strategy-card.conf-medium { border-left-color: var(--amber); }
+  .strategy-card.compare-failed { border-left-color: var(--red); }
+  .compare-failed .btn { margin-left: auto; }
 
   .strategy-head {
     display: flex; align-items: center; gap: 6px; margin-bottom: 3px;

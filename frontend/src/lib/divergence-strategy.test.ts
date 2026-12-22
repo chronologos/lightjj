@@ -85,6 +85,11 @@ describe('recommend — guards', () => {
     expect(recommend(g({}), 'pending')).toEqual([])
   })
 
+  it('empty for unknown (the copies were not compared), live hint or not', () => {
+    expect(recommend(g({}), 'unknown')).toEqual([])
+    expect(recommend(g({ kind: 'diff-parent', liveVersion: 0 }), 'unknown')).toEqual([])
+  })
+
   it('stack: no squash (tip-only resolution leaves intermediates divergent)', () => {
     // 2-level stack, edit-conflict at root. Squash would only resolve tip.
     const stack = g({

@@ -864,6 +864,9 @@ async function cachedRequest<T>(cacheId: string, url: string): Promise<T> {
   }
   return inFlight(url, async () => {
     const result = await request<T>(url)
+    // request() gives undefined for a body it can't read. Every cacheable read
+    // has one, so it was cut short: cached, it would fail every later try too.
+    if (result === undefined) throw new Error('The answer was cut short')
     storeInCache(cacheId, result)
     return result
   })

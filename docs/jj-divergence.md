@@ -42,7 +42,7 @@ Abandoning one copy immediately makes the survivor non-divergent (`index.rs:245-
 | Signal | Template | Meaning |
 |---|---|---|
 | **Parents match?** | `parents.map(\|p\| p.commit_id()).join(",")` — compare client-side | Same → both rewrote from same base (concurrent edit). Different → one was rebased. |
-| **Tree delta empty?** | `api.diffRange(v1, v2)` | Empty → only metadata differs. Non-empty → content at stake. |
+| **Tree delta empty?** | `api.diffRange(v1, v2)` | Empty → only metadata differs. Non-empty → content at stake. No answer (the request failed) is neither: the copies count as not compared, and nothing is recommended. |
 | **WC-reachable?** | `if(self.contained_in("::working_copies()"), "1", "")` | See "jj edit inversion" below — must be guarded. |
 
 ### `::working_copies()` guard — the `jj edit` inversion
@@ -137,6 +137,7 @@ Maps the taxonomy above into a ranked `Strategy[]` — what the panel recommends
 | `rebase-edit` | set | keep live (+ warn) | medium |
 | `rebase-edit` | null | squash (no target); for a stack: nothing | low |
 | `compound` / non-alignable / N>2 | — | *(empty — manual only)* | — |
+| `pending` / `unknown` (comparison not in, or failed) | — | *(empty)* | — |
 
 **Immutable-sibling** (1-copy group, the other filtered by `& mutable()`): two hardcoded buttons — NOT routed through `Strategy[]` (would overload `'keep'` with inverted semantics). Split-identity primary (preserves mutable work as a new change); abandon-mutable secondary ("accept trunk's version").
 
