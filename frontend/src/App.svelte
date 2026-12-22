@@ -110,7 +110,7 @@
   import { createCommentVisibility } from './lib/comment-visibility.svelte'
   import { config, FONT_SIZE_MIN, FONT_SIZE_MAX, FONT_SIZE_DEFAULT } from './lib/config.svelte'
   import { THEMES, isThemeDark, loadGhosttyThemes, applyGhosttyTheme, type GhosttyTheme } from './lib/themes'
-  import { APP_VERSION, CURRENT_RELEASE_URL, RELEASES_URL, parseSemver, semverMinorGt, checkForUpdate, type UpdateInfo } from './lib/version'
+  import { APP_VERSION, CURRENT_RELEASE_URL, RELEASES_URL, parseSemver, semverGt, semverMinorGt, checkForUpdate, type UpdateInfo } from './lib/version'
   import { FEATURES, type TutorialFeature } from './lib/tutorial-content'
   import WelcomeModal from './lib/WelcomeModal.svelte'
   import ConfigModal from './lib/ConfigModal.svelte'
@@ -863,14 +863,13 @@
   })
 
   // Saved config.theme might be a ghostty id — load eagerly so the first
-  // paint after hydration has the vars. On load failure, fall back to a
-  // builtin so the UI isn't unstyled (catch in loadGhosttyThemes returns []).
+  // paint after hydration has the vars. An id nobody knows (a typo, a newer
+  // lightjj's theme, a failed load) shows as the dark theme: theme.css's bare
+  // :root block, and isThemeDark's default. Never write a fallback to
+  // config.theme — the setter saves it over what the user has in config.json.
   $effect(() => {
     if (!THEMES.some(t => t.id === config.theme)) {
-      loadGhosttyThemes().then(ts => {
-        ghosttyThemes = ts
-        if (!ts.some(t => t.id === config.theme)) config.theme = 'dark'
-      })
+      loadGhosttyThemes().then(ts => { ghosttyThemes = ts })
     }
   })
 
@@ -4058,17 +4057,27 @@
         welcomeFeatures = newFeatures
         welcomeOpen = true
       } else {
-        config.tutorialVersion = APP_VERSION
+        markVersionSeen()
       }
-    } else if (storedVersion !== APP_VERSION) {
-      config.tutorialVersion = APP_VERSION
+    } else {
+      markVersionSeen()
     }
     })
   }
 
+  // Never lowers it: a newer lightjj sharing this config.json would show its
+  // What's New again. (About opens the same dialog, so a dismissal can come
+  // with a newer version stored too.)
+  function markVersionSeen() {
+    const stored = parseSemver(config.tutorialVersion)
+    const current = parseSemver(APP_VERSION)
+    if (stored && current && !semverGt(current, stored)) return
+    config.tutorialVersion = APP_VERSION
+  }
+
   function dismissWelcome() {
     welcomeOpen = false
-    config.tutorialVersion = APP_VERSION
+    markVersionSeen()
   }
 </script>
 

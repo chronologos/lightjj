@@ -101,15 +101,212 @@ describe('config dirty-key saves (cross-instance lost-update fix)', () => {
     expect(second).toEqual({ revisionPanelWidth: 500 }) // theme NOT re-sent
   })
 
-  it('applyPartial (ConfigModal live-apply / hydration path) does not POST', async () => {
+  it('applySavedFile (ConfigModal live-apply) does not POST', async () => {
     const config = await loadConfig()
 
-    config.applyPartial({ theme: 'gruvbox-dark', fontSize: 13 })
+    config.applySavedFile({ theme: 'gruvbox-dark', fontSize: 13 }, remoteConfig)
     flushSync()
     await vi.advanceTimersByTimeAsync(1000)
 
     expect(config.theme).toBe('gruvbox-dark')
     expect(posts()).toHaveLength(0) // values are already on disk — no echo
+  })
+})
+
+// The file is the authority once read. Keys it lacked used to keep the value
+// cached in localStorage for good: deleting one in Edit config did nothing, and
+// an instance on another port (no cache) disagreed.
+describe('a key config.json lacks is at its default', () => {
+  const cached = () => JSON.parse(localStorage.getItem('lightjj-config')!) as Record<string, unknown>
+  /** Answers every save with `status`; loads get remoteConfig. */
+  function stubSaves(status: number) {
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET'
+      fetchCalls.push({ url: String(url), method, body: init?.body as string | undefined })
+      return new Response(JSON.stringify(method === 'GET' ? remoteConfig : {}), { status: method === 'GET' ? 200 : status })
+    }))
+  }
+  /** A page load: a fresh module over the same localStorage. */
+  async function reload() {
+    vi.resetModules()
+    return loadConfig()
+  }
+  async function settle() {
+    flushSync()
+    await vi.advanceTimersByTimeAsync(1000)
+  }
+  beforeEach(() => localStorage.clear())
+  afterEach(() => localStorage.clear())
+
+  it('on load, over a cached value, without saving anything', async () => {
+    localStorage.setItem('lightjj-config', JSON.stringify({ theme: 'light', fontSize: 11, splitView: true }))
+    remoteConfig = { splitView: true }
+    const config = await loadConfig()
+    expect([config.theme, config.fontSize, config.splitView]).toEqual(['dark', 14, true])
+    await settle()
+    expect(cached()).toMatchObject({ theme: 'dark', fontSize: 14, splitView: true })
+    expect(posts()).toHaveLength(0)
+  })
+
+  it('after the user deletes it in Edit config, also when its own save was still pending', async () => {
+    const config = await loadConfig()
+    config.fontSize = 11
+    flushSync()
+    config.applySavedFile({ splitView: true }, remoteConfig) // opened with theme and fontSize
+    expect([config.theme, config.fontSize, config.splitView]).toEqual(['dark', 14, true])
+    await settle()
+    expect(posts()).toHaveLength(0) // posting fontSize would put the deleted key back
+  })
+
+  // The syntax-error notice sends the user to the editor just when their
+  // earlier changes were refused. Fixing the file there isn't deleting a key
+  // that its text never had.
+  it.each([422, 500, 409])('but a change refused with %i is saved after an Edit config save that never showed its key', async status => {
+    remoteConfig = { splitView: true, fontSize: 11 }
+    stubSaves(status)
+    let config = await loadConfig()
+    config.theme = 'light'
+    config.fontSize = 15
+    await settle()
+    expect(posts()).toHaveLength(1)
+
+    stubSaves(200)
+    config.applySavedFile({ splitView: true }, remoteConfig)
+    // fontSize was there and the user deleted it: default, refused change or not.
+    expect([config.theme, config.fontSize]).toEqual(['light', 14])
+    await settle()
+    expect(posts().slice(1).map(p => JSON.parse(p.body!))).toEqual([{ theme: 'light' }])
+
+    remoteConfig = { splitView: true } // saved, then deleted from the file by hand
+    config = await reload()
+    expect([config.theme, config.fontSize]).toEqual(['dark', 14])
+  })
+
+  it('but the cached copy stays when the file could not be read', async () => {
+    localStorage.setItem('lightjj-config', JSON.stringify({ theme: 'light' }))
+    vi.stubGlobal('fetch', async () => new Response('{"error":"cannot read config"}', { status: 500 }))
+    expect((await loadConfig()).theme).toBe('light')
+  })
+
+  it('but a change made before the load answered is kept, and saved', async () => {
+    const { config } = await import('./config.svelte')
+    config.theme = 'light'
+    config.revisionPanelWidth = 500
+    await config.ready
+    expect([config.theme, config.revisionPanelWidth]).toEqual(['light', 500])
+    await settle()
+    expect(JSON.parse(posts()[0].body!)).toEqual({ theme: 'light', revisionPanelWidth: 500 })
+  })
+
+  // A read-only config.json (home-manager) never gets the change, so the cache
+  // is all there is: a reload must not reset it, or What's New comes back on
+  // every page load.
+  it('but a change the file never accepted survives reloads until a save goes through', async () => {
+    remoteConfig = { theme: 'nord' }
+    stubSaves(409)
+    let config = await loadConfig()
+    config.tutorialVersion = '1.2.3'
+    config.theme = 'light'
+    await settle()
+    for (let i = 0; i < 2; i++) {
+      config = await reload()
+      expect(config.tutorialVersion).toBe('1.2.3')
+      expect(config.theme).toBe('nord') // the file's own value wins
+      await settle()
+    }
+
+    stubSaves(200)
+    config.tutorialVersion = '1.2.4'
+    await settle()
+    // Saved, then deleted from the file: back to the default.
+    expect((await reload()).tutorialVersion).toBe('')
+  })
+})
+
+// Two instances on one config.json each know only the choices it had when their
+// page loaded. Saving the whole map erased what the other had chosen since. The
+// server's half: TestHandleConfigSet_ChoicesMergeIntoTheFile.
+describe('remote eyes and hidden authors are saved one choice at a time', () => {
+  const on = { visible: true }, off = { visible: false }
+  let status: number
+  const bodies = () => posts().map(p => JSON.parse(p.body!) as unknown)
+  async function settle() {
+    flushSync()
+    await vi.advanceTimersByTimeAsync(1000)
+  }
+  async function reload() {
+    vi.resetModules()
+    return loadConfig()
+  }
+  beforeEach(() => {
+    localStorage.clear()
+    status = 200
+    remoteConfig = {
+      remoteVisibility: { '/a': { origin: on, gone: on }, '/b': { origin: on } },
+      hiddenCommentAuthors: ['bot'],
+    }
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET'
+      fetchCalls.push({ url: String(url), method, body: init?.body as string | undefined })
+      return new Response(JSON.stringify(method === 'GET' ? remoteConfig : {}), { status: method === 'GET' ? 200 : status })
+    })
+  })
+  afterEach(() => localStorage.clear())
+
+  it('posts the eye that moved, not the other repos and remotes', async () => {
+    const config = await loadConfig()
+    config.remoteVisibility = { ...config.remoteVisibility, '/a': { ...config.remoteVisibility['/a'], origin: off } }
+    await settle()
+    expect(bodies()).toEqual([{ remoteVisibility: { '/a': { origin: off } } }])
+    expect(config.remoteVisibility).toEqual({ '/a': { origin: off, gone: on }, '/b': { origin: on } })
+  })
+
+  it('posts the author hidden or shown again, and null for a choice that is gone', async () => {
+    const config = await loadConfig()
+    config.hiddenCommentAuthors = [...config.hiddenCommentAuthors, 'al']
+    await settle()
+    config.hiddenCommentAuthors = config.hiddenCommentAuthors.filter(a => a !== 'bot')
+    config.remoteVisibility = { '/b': { origin: on } }
+    await settle()
+    expect(bodies()).toEqual([
+      { hiddenCommentAuthors: { al: true } },
+      { hiddenCommentAuthors: { bot: null }, remoteVisibility: { '/a': { origin: null, gone: null } } },
+    ])
+    expect(config.hiddenCommentAuthors).toEqual(['al'])
+  })
+
+  it('a refused choice survives reloads beside the choices the file has, and is dropped once saved', async () => {
+    status = 409
+    let config = await loadConfig()
+    config.remoteVisibility = { ...config.remoteVisibility, '/c': { origin: on } }
+    await settle()
+    config = await reload()
+    expect(config.remoteVisibility).toEqual({ '/a': { origin: on, gone: on }, '/b': { origin: on }, '/c': { origin: on } })
+
+    status = 200
+    config.remoteVisibility = { ...config.remoteVisibility, '/c': { origin: off } }
+    await settle()
+    expect((await reload()).remoteVisibility).toEqual(remoteConfig.remoteVisibility) // deleted by hand since
+  })
+
+  it('Edit config decides the choices in its text; a refused one it never showed is posted again', async () => {
+    status = 422
+    const config = await loadConfig()
+    config.remoteVisibility = { '/a': { origin: off, gone: on }, '/b': { origin: on }, '/c': { origin: on } }
+    await settle()
+    status = 200
+    config.applySavedFile({ remoteVisibility: { '/b': { origin: on } } } as never, remoteConfig) // '/a' deleted
+    expect(config.remoteVisibility).toEqual({ '/b': { origin: on }, '/c': { origin: on } })
+    expect(config.hiddenCommentAuthors).toEqual([])
+    await settle()
+    expect(bodies().slice(1)).toEqual([{ remoteVisibility: { '/c': { origin: on } } }])
+  })
+
+  it('hand-edited values of the wrong shape read as no choices', async () => {
+    remoteConfig = { remoteVisibility: { '/a': null, '/b': { origin: null, up: on } }, hiddenCommentAuthors: null }
+    const config = await loadConfig()
+    expect(config.remoteVisibility).toEqual({ '/b': { up: on } })
+    expect(config.hiddenCommentAuthors).toEqual([])
   })
 })
 
