@@ -75,3 +75,13 @@ func RunAfter(ctx context.Context, r CommandRunner, first, args []string) (out [
 	out, err = r.Run(ctx, args)
 	return out, nil, err
 }
+
+// StreamSession is r.StreamCombined for a command that gets a session of its own
+// on this machine (OwnSession), so that it can be ended together with all it
+// starts, by process group. Over SSH the remote's sshd makes one for every command.
+func StreamSession(ctx context.Context, r CommandRunner, args []string) (io.ReadCloser, error) {
+	if local, ok := r.(*LocalRunner); ok {
+		return local.stream(ctx, args, OwnSession)
+	}
+	return r.StreamCombined(ctx, args)
+}

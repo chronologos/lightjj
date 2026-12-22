@@ -571,10 +571,11 @@ func notStore(info os.FileInfo, dir string) error {
 }
 
 func (r *LocalRunner) StreamCombined(ctx context.Context, args []string) (io.ReadCloser, error) {
-	return r.stream(ctx, args, true)
+	return r.stream(ctx, args, nil)
 }
 
-func (r *LocalRunner) stream(ctx context.Context, args []string, mergeStderr bool) (io.ReadCloser, error) {
+// stream is StreamCombined; prepare, when not nil, gets the command before it starts.
+func (r *LocalRunner) stream(ctx context.Context, args []string, prepare func(*exec.Cmd)) (io.ReadCloser, error) {
 	args = r.prependJJFlags(args)
 	cmd := exec.CommandContext(ctx, r.Binary, args...)
 	cmd.Dir = r.RepoDir
@@ -587,11 +588,12 @@ func (r *LocalRunner) stream(ctx context.Context, args []string, mergeStderr boo
 	if err != nil {
 		return nil, err
 	}
-	if mergeStderr {
-		// StdoutPipe() set cmd.Stdout to the pipe's write end — reuse it
-		// for stderr so both fds write to the same pipe. OS-level dup;
-		// both close on process exit.
-		cmd.Stderr = cmd.Stdout
+	// StdoutPipe() set cmd.Stdout to the pipe's write end — reuse it
+	// for stderr so both fds write to the same pipe. OS-level dup;
+	// both close on process exit.
+	cmd.Stderr = cmd.Stdout
+	if prepare != nil {
+		prepare(cmd)
 	}
 	if err := cmd.Start(); err != nil {
 		return nil, err
