@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, type Mock } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest'
 import { render, fireEvent } from '@testing-library/svelte'
 import { SvelteSet } from 'svelte/reactivity'
 
@@ -1231,6 +1231,50 @@ describe('DiffPanel', () => {
       await settle()
       expect(names(container)).toEqual(['e b/m/e', 'm/e'])
       expect(discardBtn(container)).toBeDefined()
+    })
+  })
+
+  describe('Doc and Open in editor, by a name the diff gives', () => {
+    const files = api.files as Mock
+    const several: DiffTarget = { kind: 'multi', revset: 'roots(co-A|co-B)-..heads(co-A|co-B)', commitIds: ['co-A', 'co-B'] }
+    const mount = async (over: Record<string, unknown>) => {
+      const onopendoc = vi.fn(), onopenfile = vi.fn(), oncontextmenu = vi.fn()
+      const { container } = render(DiffPanel, { props: props({ diffContent: tinyDiff('own.md') + tinyDiff('misread.md'), changedFiles: [mkFile('own.md'), mkFile('misread.md')], onopendoc, onopenfile, oncontextmenu, ...over }) })
+      await settle()
+      const file = (path: string) => container.querySelector(`.diff-file[data-file-path="${path}"]`)!
+      const docBtn = (path: string) => [...file(path).querySelectorAll('.diff-file-header .btn')].find(b => b.textContent?.trim() === 'Doc')
+      const menu = async (path: string, on: string) => {
+        await fireEvent.contextMenu(file(path).querySelector(on)!)
+        return oncontextmenu.mock.calls.at(-1)![0] as { label?: string; disabled?: boolean; action?: () => void }[]
+      }
+      return { container, onopendoc, onopenfile, docBtn, menu }
+    }
+    afterEach(() => files.mockImplementation(async () => { throw new Error('not mocked') }))
+
+    it.each([['one revision', target('co-A', 'ch-A')], ['several', several]] as const)('%s: every way in reaches the changed file and no other', async (_name, diffTarget) => {
+      files.mockResolvedValue([mkFile('own.md')])
+      ;(api.diff as Mock).mockResolvedValue({ diff: '' })
+      const { container, onopendoc, onopenfile, docBtn, menu } = await mount({ diffTarget })
+      for (const path of ['misread.md', 'own.md']) {
+        await fireEvent.click(docBtn(path)!)
+        ;(await menu(path, '.diff-file-header')).find(i => i.label === 'Open as document')!.action!()
+        ;(await menu(path, '.diff-file-header')).find(i => i.label === 'Open in editor')!.action!()
+        ;(await menu(path, '.diff-line')).find(i => i.label === 'Open in editor')!.action!()
+        await settle()
+        if (path === 'misread.md') expect(container.querySelector('.edit-error-banner')?.textContent).toContain('misread.md')
+      }
+      expect(onopendoc.mock.calls).toEqual([['own.md'], ['own.md']])
+      expect(onopenfile.mock.calls).toEqual([['own.md', undefined], ['own.md', 1]])
+      expect(container.querySelector('.edit-error-banner')).toBeNull()
+    })
+
+    it('neither is offered on a name that only the file list could tell', async () => {
+      const diffContent = 'diff --git a/x b/e.md b/m/e.md\nnew file mode 100644\nindex 0000000000..e69de29bb2\n' + tinyDiff('own.md')
+      const { container, menu } = await mount({ diffTarget: several, diffContent, changedFiles: [] })
+      expect([...container.querySelectorAll('.diff-file')].map(f => f.querySelector('.diff-file-header')!.textContent!.includes('Doc'))).toEqual([false, true])
+      const items = await menu(container.querySelector('.diff-file')!.getAttribute('data-file-path')!, '.diff-file-header')
+      expect(items.some(i => i.label === 'Open as document')).toBe(false)
+      expect(items.find(i => i.label === 'Open in editor')?.disabled).toBe(true)
     })
   })
 

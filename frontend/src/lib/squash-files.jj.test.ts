@@ -4,6 +4,8 @@
 // is a fresh repo behind a lightjj server, taken through the real api client as
 // App's enterSquashMode and executeSquash do. What a merge's file list calls a
 // rename, and where a deletion goes, is jj's; mocks can only repeat a belief.
+// Last, what Doc and Open in editor take for a changed file with several
+// revisions checked (file-actions' openOwnFile).
 //
 // Skipped unless LIGHTJJ_BIN names a lightjj binary, with `jj` on PATH the
 // version under test (see divergence-keep.jj.test.ts, which CI runs beside it).
@@ -16,8 +18,9 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 // @ts-ignore
 import { join } from 'node:path'
-import { api, effectiveId, idRevset, type LogEntry } from './api'
-import { bindTab } from './tab-scope'
+import { api, effectiveId, idRevset, multiRevset, type LogEntry } from './api'
+import { bindTab, getActiveBase, setActiveBase } from './tab-scope'
+import { createFileActions } from './file-actions.svelte'
 import { withRenameSources } from './diff-parser'
 import { planReturnCheck, afterSquash, returnedFiles, withoutMovedDeletions } from './squash-returned'
 
@@ -239,3 +242,47 @@ async function check(s: Shape, i: number) {
 describe.skipIf(!BIN)('squash of some files, on real jj', () => {
   test.concurrent.each(shapes.map((s, i) => [s.name, s, i] as const))('%s', async (_name, s, i) => { await check(s, i) }, 60_000)
 })
+
+// The list of several revisions is each one's own changes. Their one diff can hold
+// a file that is in none of them: here one revision renames `x.txt`, and the other
+// is above an edit of it, which isn't checked.
+test.skipIf(!BIN)('several checked: a file only their one diff has opens, an unchanged one does not', async () => {
+  const home = join(tmpRoot, 'own'), dir = join(home, 'repo')
+  mkdirSync(dir, { recursive: true })
+  const jj = (...args: string[]) => new Promise<void>((resolve, reject) => execFile('jj', args, { cwd: dir, env: JJ_ENV }, (err: Error | null) => err ? reject(err) : resolve()))
+  const put = async (files: Files) => {
+    for (const [p, c] of Object.entries(files)) c === null ? rmSync(join(dir, p)) : writeFileSync(join(dir, p), c)
+    await jj('status')
+  }
+  const on = (name: string) => `description(exact:${JSON.stringify(name + '\n')})`
+  await jj('git', 'init')
+  await jj('describe', '-m', 'base')
+  await put({ 'x.txt': text, 'same.txt': 's\n' })
+  await jj('new', '-m', 'renames')
+  await put({ 'x.txt': null, 'y.txt': text })
+  await jj('new', '-m', 'edits', on('base'))
+  await put({ 'x.txt': edited })
+  await jj('new', '-m', 'above')
+  await put({ 'z.txt': 'z\n' })
+
+  const server = await serve(dir, home), before = getActiveBase()
+  try {
+    setActiveBase(server.url + '/tab/0')
+    const c = bindTab(api)
+    const ids = (await c.log('all()')).filter(r => ['renames', 'above'].includes(r.description)).map(r => r.commit.commit_id)
+    const revset = multiRevset(ids)
+    expect((await c.files(revset)).map(f => f.path).sort(), 'the list').toEqual(['y.txt', 'z.txt'])
+    expect((await c.diff(revset)).diff, 'the diff').toContain(' b/x.txt')
+    const fa = createFileActions({
+      getDiffTarget: () => ({ kind: 'multi', revset, commitIds: ids }),
+      getMutationLock: () => undefined, getOnFileSaved: () => undefined, revealFile: () => {}, setScrollTop: () => {},
+    })
+    const opened: string[] = []
+    for (const p of ['x.txt', 'z.txt', 'same.txt']) await fa.openOwnFile(p, 'Doc', () => opened.push(p))
+    expect(opened).toEqual(['x.txt', 'z.txt'])
+    expect(fa.editError).toContain('same.txt')
+  } finally {
+    setActiveBase(before)
+    server.proc.kill()
+  }
+}, 60_000)

@@ -11,6 +11,7 @@ vi.mock('./api', async (orig) => {
     ...actual,
     api: {
       ...actual.api,
+      diff: vi.fn(),
       edit: vi.fn(),
       files: vi.fn(),
       fileShow: vi.fn(),
@@ -68,6 +69,7 @@ beforeEach(() => {
   onFileSaved = undefined
   revealFile.mockClear()
   setScrollTop.mockClear()
+  mockApi.diff.mockReset().mockResolvedValue({ diff: '' })
   mockApi.edit.mockReset().mockResolvedValue({ output: '' })
   mockApi.files.mockReset().mockResolvedValue(['a.go', 'b.go', 'other.go', 'a.ts', 'README.md'].map(changed))
   mockApi.fileShow.mockReset().mockResolvedValue({ content: 'body' })
@@ -105,6 +107,57 @@ describe('only the revision\'s own files are opened', () => {
     await fa.startEdit('a.go')
     expect(fa.editingFiles.has('a.go')).toBe(true)
     expect(fa.editError).toBe('')
+  })
+})
+
+describe('Doc and Open in editor open only a file the target changes', () => {
+  const multi = (revset: string) => ({ kind: 'multi' as const, revset, commitIds: ['co-A', 'co-B'] })
+  const several = multi('roots(a|b)-..heads(a|b)')
+  const press = async (path: string) => {
+    const open = vi.fn()
+    const fa = createFileActions(deps)
+    await fa.openOwnFile(path, 'Doc', open)
+    return { opened: open.mock.calls.length, error: fa.editError }
+  }
+
+  it.each([['one revision', target('co-A', 'ch-A'), 'co-A', "this revision doesn't"], ['several', several, several.revset, "these revisions don't"]] as const)(
+    '%s: a listed file opens, another is refused', async (_name, t, list, text) => {
+      liveTarget = t
+      expect(await press('README.md')).toEqual({ opened: 1, error: '' })
+      expect(mockApi.diff).not.toHaveBeenCalled() // nothing asked beyond the list
+      const { opened, error } = await press('unlisted.md')
+      expect(opened).toBe(0)
+      expect(error).toContain(`Doc failed: ${text} change a file named unlisted.md`)
+      expect(mockApi.files.mock.calls.every(([rev]) => rev === list)).toBe(true)
+    })
+
+  // The list of several is each one's own changes; jj's one diff can hold more.
+  it('several: a file that only their one diff has opens', async () => {
+    liveTarget = several
+    mockApi.diff.mockResolvedValue({ diff: 'diff --git a/old.md b/old.md\n' })
+    expect(await press('old.md')).toEqual({ opened: 1, error: '' })
+    expect(mockApi.diff).toHaveBeenCalledWith(several.revset, 'old.md')
+  })
+
+  it.each([['one revision', target('co-A', 'ch-A')], ['several', several]] as const)('%s: opens when the list cannot be read', async (_name, t) => {
+    liveTarget = t
+    mockApi.files.mockRejectedValue(new Error('down'))
+    expect(await press('README.md')).toEqual({ opened: 1, error: '' })
+  })
+
+  it.each([
+    ['one revision', target('co-A', 'ch-A'), target('co-B', 'ch-B'), 0],
+    ['several', several, multi('roots(a|c)-..heads(a|c)'), 0],
+    ['one revision, only snapshotted', target('co-A', 'ch-A'), target('co-A2', 'ch-A'), 1],
+  ] as const)('a late list, then another target: %s', async (_name, t, next, opened) => {
+    liveTarget = t
+    const d = deferred<FileChange[]>()
+    mockApi.files.mockReturnValue(d.p)
+    const pressed = press('README.md')
+    await flush()
+    liveTarget = next
+    d.resolve([changed('README.md')])
+    expect(await pressed).toEqual({ opened, error: '' })
   })
 })
 

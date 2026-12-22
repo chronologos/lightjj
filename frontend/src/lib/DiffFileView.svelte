@@ -522,14 +522,14 @@
     // Require fileStats known — the conflict-only DiffFileView mount path in
     // DiffPanel passes fileStats=cf (always present), but future callers might
     // not. undefined !== 'D' is true, which would enable open on deleted files.
-    const canOpen = !!(onopenfile && fileStats && fileStats.type !== 'D')
+    const canOpen = !!(onopenfile && fileStats && fileStats.type !== 'D' && !file.pathUnclear)
     const items: ContextMenuItem[] = [
       { label: 'Copy path', action: () => navigator.clipboard.writeText(filePath) },
       canOpen
         ? { label: 'Open in editor', action: () => onopenfile!(filePath) }
         : { label: onopenfile ? 'Open in editor' : 'Open in editor (not configured)', disabled: true },
       ...(onfilehistory ? [{ label: 'View history', action: () => onfilehistory(filePath) }] : []),
-      ...(onopendoc && isMarkdown ? [{ label: 'Open as document', action: () => onopendoc(filePath) }] : []),
+      ...(onopendoc && isMarkdown && !file.pathUnclear ? [{ label: 'Open as document', action: () => onopendoc(filePath) }] : []),
       ...(oncompare ? [{ label: 'Compare to…', action: () => oncompare(filePath) }] : []),
       ...(onreviewedtoggle ? [{ label: reviewed ? 'Unmark reviewed' : 'Mark as reviewed', action: () => onreviewedtoggle(filePath, !reviewed) }] : []),
       ...(onannotationclick ? [{ label: 'Add file comment…', action: () => onannotationclick(FILE_LEVEL, '', e) }] : []),
@@ -814,7 +814,7 @@
     {#if onpreview && (isMarkdown || isExcalidraw || isImage) && !editing && !file.isBinary && !imageOnly && fileStats?.type !== 'D'}
       <button class="btn btn-sm" onclick={(e: MouseEvent) => { e.stopPropagation(); onpreview(filePath) }} title={isExcalidraw ? 'Render diagram' : isImage ? 'Render image' : 'Render markdown (mermaid diagrams supported)'}>{previewContent !== undefined ? 'Source' : 'Preview'}</button>
     {/if}
-    {#if onopendoc && isMarkdown && !editing && fileStats?.type !== 'D'}
+    {#if onopendoc && isMarkdown && !file.pathUnclear && !editing && fileStats?.type !== 'D'}
       <button class="btn btn-sm" class:has-doc-comments={docCommentCount > 0} onclick={(e: MouseEvent) => { e.stopPropagation(); onopendoc(filePath) }} title="Open the working copy's version as a document (rich editor + comments){docCommentCount ? ` — ${docCommentCount} open` : ''}">
         Doc{#if docCommentCount > 0}&nbsp;<span class="doc-count-badge">{docCommentCount}</span>{/if}
       </button>

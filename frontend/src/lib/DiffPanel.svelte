@@ -282,6 +282,16 @@
     getOnRevisionChanged: () => onrevisionchanged,
   })
 
+  // Both open the working copy's file by a name from the diff, so each checks it.
+  let openInEditor = $derived.by(() => {
+    const open = onopenfile
+    return open && ((path: string, line?: number) => void fileActions.openOwnFile(path, 'Open in editor', () => open(path, line)))
+  })
+  let openDoc = $derived.by(() => {
+    const open = onopendoc
+    return open && ((path: string) => void fileActions.openOwnFile(path, 'Doc', () => open(path)))
+  })
+
   // --- Inline compare picker ---
   // Right-click file header → "Compare to…" → rail + diff mounted below that
   // file. Single path at a time; navigating revisions clears it (reset block).
@@ -352,8 +362,8 @@
 
     const items: ContextMenuItem[] = [
       { label: 'Copy file path', action: () => navigator.clipboard.writeText(info.filePath) },
-      onopenfile
-        ? { label: 'Open in editor', action: () => onopenfile(info.filePath, allOldSide ? undefined : (start ?? undefined)) }
+      openInEditor
+        ? { label: 'Open in editor', action: () => openInEditor(info.filePath, allOldSide ? undefined : (start ?? undefined)) }
         : { label: 'Open in editor (not configured)', disabled: true },
       ...(onfilehistory ? [{ label: 'View history', action: () => onfilehistory(info.filePath) }] : []),
       { separator: true },
@@ -2134,9 +2144,9 @@
             oncanceledit={fileActions.cancelEdit}
             onlinecontext={openDiffLineContextMenu}
             {oncontextmenu}
-            {onopenfile}
+            onopenfile={openInEditor}
             {onfilehistory}
-            {onopendoc}
+            onopendoc={openDoc}
             oncompare={diffTarget?.kind === 'single' ? toggleCompare : undefined}
             annotationsForLine={diffTarget?.kind === 'single' ? annotations.forLine : undefined}
             annotationsForFile={diffTarget?.kind === 'single' ? annotations.forFile : undefined}

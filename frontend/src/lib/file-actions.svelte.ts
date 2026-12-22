@@ -32,7 +32,7 @@
 import { tick, untrack } from 'svelte'
 import { SvelteSet } from 'svelte/reactivity'
 import { apiErrorCode } from './api-error'
-import { api as sharedApi, IMAGE_RE, targetExpect, type DiffTarget } from './api'
+import { api as sharedApi, diffTargetKey, IMAGE_RE, targetExpect, type DiffTarget } from './api'
 import { bindTab } from './tab-scope'
 import { notUtf8Message, withEol } from './eol'
 import { reconstructSides, type MergeSides } from './conflict-extract'
@@ -116,6 +116,9 @@ export interface FileActions {
   /** Open the inline FileEditor on a file. Editor-opening semantic: a non-@
    *  target is `jj edit`ed first (the editor's Save writes to @). */
   startEdit(path: string): Promise<void>
+  /** Run `open` (Doc, Open in editor: the working copy's file at `path`) if the
+   *  target, one revision or several, changes a file of that name. */
+  openOwnFile(path: string, errorPrefix: string, open: () => void): Promise<void>
   /** Toggle markdown/image preview for a file. */
   togglePreview(path: string): Promise<void>
   /** Close one preview. No gen bump (per-path close must not cancel OTHER
@@ -326,6 +329,37 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
     }
   }
 
+  /** Does the target change a file named `path`? The diff can hold a name the
+   *  parser misreads as another file's, and whatever opens by it would reach that
+   *  file. The file list says (cached: the panel shows it); no list is no reason
+   *  to refuse. For several revisions it is each one's own changes, which can lack
+   *  a file that their one diff has (the source of a rename that a revision
+   *  outside the set edited), so jj is asked for the diff of that file alone. */
+  async function isOwnFile(target: DiffTarget, path: string): Promise<boolean> {
+    const rev = diffTargetKey(target)
+    const files = await api.files(rev).catch(() => null)
+    if (!files || files.some(f => f.path === path)) return true
+    return target.kind === 'multi' && !!(await api.diff(rev, path).catch(() => null))?.diff
+  }
+
+  function refuseNotOwn(target: DiffTarget, path: string, errorPrefix: string): void {
+    const which = target.kind === 'multi' ? "these revisions don't" : "this revision doesn't"
+    report(`${errorPrefix} failed: ${which} change a file named ${path}. Either it was just changed back, or the diff's name for it was misread.`)
+  }
+
+  async function openOwnFile(path: string, errorPrefix: string, open: () => void) {
+    const target = deps.getDiffTarget()
+    if (!target) return
+    editError = ''
+    const own = await isOwnFile(target, path)
+    // Moved on while a late list was out: nothing opens over what is shown now.
+    const now = deps.getDiffTarget()
+    if (target.kind === 'single' ? !stillOn(target.changeId)
+      : deps.isGone?.() || !now || diffTargetKey(now) !== diffTargetKey(target)) return
+    if (own) open()
+    else refuseNotOwn(target, path, errorPrefix)
+  }
+
   /** Shared prologue for the edit/merge/resolve flows: guard, fetch file
    *  content, post-await identity guards (goesOn). Returns undefined on any bail
    *  (concurrent op, navigation during await, network error). The tricky
@@ -364,14 +398,10 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
       // content-addressed — the cache stays provably valid, and the editor opens
       // with exactly what the displayed diff (also commit_id-keyed) shows.
       // Mutations (api.edit below) and identity guards keep change_id.
-      //
-      // The list (cached: the panel shows it) says whether the revision changed a
-      // file of this name at all. The diff can hold a name the parser misreads as
-      // another file's, and a save would go there. No list is no reason to refuse.
-      const [resp, files] = await Promise.all([api.fileShow(commitId, path), api.files(commitId).catch(() => null)])
+      const [resp, own] = await Promise.all([api.fileShow(commitId, path), isOwnFile(target, path)])
       if (!goesOn(revId, !resolution)) return undefined
-      if (files && !files.some(f => f.path === path)) {
-        report(`${errorPrefix} failed: this revision doesn't change a file named ${path}. Either it was just changed back, or the diff's name for it was misread.`)
+      if (!own) {
+        refuseNotOwn(target, path, errorPrefix)
         return undefined
       }
       // Before moving @: a file we can't write back is no reason to touch it.
@@ -736,6 +766,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
     set editError(v: string) { editError = v },
 
     startEdit,
+    openOwnFile,
     togglePreview,
     closePreview,
     startMerge,
