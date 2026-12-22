@@ -742,9 +742,14 @@ async function request<T>(url: string, init?: RequestInit, opts?: RequestOpts): 
     // res.json() on a 0-byte body throws SyntaxError → every request<void>()
     // silently failed. Check Content-Length first (Go's WriteHeader sets it
     // to 0 for body-less responses); fall back to graceful catch if unset.
+    // Only a write's answer may be missing. Every read has one, so a read whose
+    // body can't be parsed was cut short: an error, never an `undefined` that a
+    // caller takes for the value and cachedRequest keeps for every later try.
     const len = res.headers.get('Content-Length')
-    if (len === '0') return undefined as T
-    return await res.json().catch(() => undefined) as T
+    if (len === '0' && !isRead) return undefined as T
+    return await res.json().catch(() => {
+      if (isRead) throw new Error('The answer was cut short')
+    }) as T
   } catch (e) {
     if (timeoutId !== undefined) clearTimeout(timeoutId)
     if (e instanceof DOMException && e.name === 'AbortError') {

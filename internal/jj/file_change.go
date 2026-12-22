@@ -72,11 +72,13 @@ type filesRecord struct {
 }
 
 // ParseRevisionMeta parses RevisionMeta output: the first record that decodes.
-func ParseRevisionMeta(output string) (desc string, files []FileChange) {
+// ok is false when there is none, which isn't a revision without a description:
+// the description editor would open empty, and saving would drop the message.
+func ParseRevisionMeta(output string) (desc string, files []FileChange, ok bool) {
 	for rec := range decodeLines[filesRecord](output) {
-		return rec.Description, fileChanges([]filesRecord{rec})
+		return rec.Description, fileChanges([]filesRecord{rec}), true
 	}
-	return "", []FileChange{}
+	return "", []FileChange{}, false
 }
 
 // ParseFilesTemplate parses FilesTemplate output into a []FileChange.

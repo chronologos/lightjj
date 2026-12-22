@@ -2323,11 +2323,15 @@
   // Don't read fullDescription here: context-menu Describe calls this
   // synchronously after selectByChangeId, before the loader's deferred rAF
   // fires, so fullDescription still holds the PREVIOUS revision's text.
+  // Rejects when the text can't be read; never falls back to row.description,
+  // which is only its first line: saving that would drop the rest.
   async function fetchPrefillDescription(row: LogEntry): Promise<string> {
+    const unread = `Couldn't read the description of ${row.commit.change_id.slice(0, 8)}, so the editor didn't open. Try again.`
+    if (message?.text.startsWith(unread)) setMessage(null) // this is the retry
     try {
       return (await api.description(row.commit.commit_id)).description
-    } catch {
-      return row.description
+    } catch (e) {
+      throw new Error(`${unread} (${e instanceof Error ? e.message : String(e)})`)
     }
   }
 
@@ -2371,7 +2375,7 @@
     if (activeView !== 'log') switchToLogView()
     const wcId = effectiveId(workingCopyEntry.commit)
     if (selectedId !== wcId && !selectByChangeId(wcId)) return
-    await openDescEditor('commit')
+    await openDescEditor('commit').catch(showError)
   }
 
   async function executeCommit() {
@@ -3256,7 +3260,7 @@
 
   async function startDescriptionEdit() {
     if (activeView !== 'log') switchToLogView() // the editor lives in the diff header
-    await openDescEditor('describe')
+    await openDescEditor('describe').catch(showError)
   }
 
   // User-intent refresh — dismisses any stale error/warning. Background

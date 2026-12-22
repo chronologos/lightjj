@@ -893,6 +893,49 @@ describe('App write targets', () => {
     expect(writes()[1]).toMatchObject({ method, args: [...args, undefined, ...bound] })
   })
 
+  // The log row holds only the first line. Opened with that when the full text
+  // couldn't be read, the editor saved it over the whole message.
+  it.each([
+    ['e', 'cmid', 'kmid', 'Description for cmid'],
+    ['c', 'cwc', 'kwc', 'Commit cwc'],
+  ])("'%s' opens no editor when the description can't be read; pressing it again asks again", async (key, id, commit, title) => {
+    const whole = 'first line\n\nthe body\n'
+    setFixtures({ descriptions: { ...defaultFixtures().descriptions, [commit]: whole } })
+    let broken = true
+    setApiHandler('description', () => broken ? Promise.reject(new Error('jj said no')) : Promise.resolve({ description: whole }))
+    await mountApp()
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    const reads = () => calls.filter(c => c.method === 'description' && c.args[0] === commit).length
+    for (let i = 0; i < 2; i++) {
+      const before = reads()
+      await press(key)
+      await waitFor(() => reads() > before)
+      await waitFor(() => qs('.message-text')?.textContent?.includes(`Couldn't read the description of ${id}`) === true)
+      expect(qs('.message-text')!.textContent).toContain('jj said no')
+      await sleep(30)
+      expect(editor()).toBeNull()
+    }
+    broken = false
+    await press(key)
+    await waitFor(() => editor() !== null)
+    expect(label()).toBe(title)
+    expect(editor()!.value).toBe(whole)
+    expect(qs('.message-text')).toBeNull() // the failure's message went with it
+    expect(writes()).toEqual([])
+  })
+
+  // A draft typed for another revision is replaced only by an editor that opens.
+  it("a description that can't be read leaves a draft for another revision alone", async () => {
+    await draftOnCmid()
+    setApiHandler('description', () => Promise.reject(new Error('jj said no')))
+    await press('c')
+    await waitFor(() => qs('.message-text')?.textContent?.includes("Couldn't read the description of cwc") === true)
+    expect(editor()).toBeNull()
+    await fireEvent.click(row(1))
+    await waitFor(() => editor()?.value === 'DRAFT')
+  })
+
   it("'c' off @ opens the commit editor on @, with @'s own description", async () => {
     await mountApp()
     await fireEvent.click(row(1))

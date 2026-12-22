@@ -1326,6 +1326,21 @@ func TestHandleRevisionMeta_Errors(t *testing.T) {
 	}
 }
 
+// An answer from jj without a whole record (nothing, or one cut short) isn't a
+// revision with no description and no files: the page would keep that for the
+// commit, and its description editor open empty.
+func TestHandleRevisionMeta_NoRecord(t *testing.T) {
+	for _, out := range []string{"", `{"description":"Fix the th`} {
+		runner := testutil.NewMockRunner(t)
+		runner.Expect(jj.RevisionMeta("abc")).SetOutput([]byte(out))
+		w := httptest.NewRecorder()
+		newTestServer(runner).Mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/revision-meta?revision=abc&immutable=1", nil))
+		assert.Equal(t, http.StatusInternalServerError, w.Code, "output %q", out)
+		assert.NotContains(t, w.Header().Get("Cache-Control"), "immutable", "an error must not be cached")
+		runner.Verify()
+	}
+}
+
 func TestHandleRevisionMeta(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
 	runner.Expect(jj.RevisionMeta("abc")).SetOutput([]byte(`{"description":"Fix the thing\n","files":[{"status":"M","path":"src/main.go","added":2,"removed":1}],"conflicts":[]}` + "\n"))

@@ -241,7 +241,11 @@ func (s *Server) handleRevisionMeta(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	desc, files := jj.ParseRevisionMeta(string(output))
+	desc, files, ok := jj.ParseRevisionMeta(string(output))
+	if !ok {
+		s.writeError(w, http.StatusInternalServerError, "unexpected output for "+revision)
+		return
+	}
 	maybeCacheForever(w, r)
 	s.writeJSON(w, r, http.StatusOK, revisionMetaResponse{Files: files, Description: desc})
 }
