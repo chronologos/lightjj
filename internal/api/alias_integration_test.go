@@ -317,9 +317,21 @@ func cancelWaiting(t *testing.T, dir string) (done map[string]any) {
 	return done
 }
 
+// A script that ends with 0 when asked to end was cancelled all the same, also
+// while another program's lock file is there: jj isn't woken up to pass the 0 on.
+func TestIntegration_Alias_CancelGitLockScript(t *testing.T) {
+	r, _ := aliasRepo(t, map[string]string{"wait": `["util", "exec", "--", "sh", "-c", "trap 'exit 0' TERM; echo $$; while :; do sleep 0.05; done"]`})
+	lock := filepath.Join(r.RepoDir, ".git/index.lock")
+	require.NoError(t, os.WriteFile(lock, nil, 0o644))
+	done := cancelWaiting(t, r.RepoDir)
+	assert.Equal(t, "alias_left_lock", done["code"])
+	assert.FileExists(t, lock)
+}
+
 // Cancelled while it holds a Git lock, jj is woken up until it has let go of it,
 // wherever Git's directory is. If it doesn't let go, it is asked to end; if the
 // file is there even then, the page is told.
+// The stand-ins wait without a sleep: jj has nothing running under it then.
 func TestIntegration_Alias_CancelGitLock(t *testing.T) {
 	r, jjExec := aliasRepo(t, map[string]string{"wait": waitAlias})
 	top := t.TempDir()
@@ -351,7 +363,7 @@ func TestIntegration_Alias_CancelGitLock(t *testing.T) {
 				t.Skip("this jj makes no worktree of a secondary workspace, so it has no index of its own")
 			}
 			require.NoError(t, os.MkdirAll(filepath.Dir(tt.lock), 0o755))
-			fakeJJ(t, "trap \"rm -f '"+tt.lock+"'\" CONT\n: > '"+tt.lock+"'\necho $$\nwhile :; do sleep 0.05; done")
+			fakeJJ(t, "trap \"rm -f '"+tt.lock+"'\" CONT\n: > '"+tt.lock+"'\necho $$\nwhile :; do :; done")
 			done := cancelWaiting(t, tt.dir)
 			assert.NoFileExists(t, tt.lock)
 			assert.Equal(t, "alias_cancelled", done["code"])
@@ -363,7 +375,7 @@ func TestIntegration_Alias_CancelGitLock(t *testing.T) {
 		require.NoError(t, os.MkdirAll(filepath.Dir(lock), 0o755))
 		require.NoError(t, os.WriteFile(lock, nil, 0o644))
 		defer os.Remove(lock)
-		fakeJJ(t, "echo $$\nwhile :; do sleep 0.05; done")
+		fakeJJ(t, "echo $$\nwhile :; do :; done")
 		assert.Equal(t, "alias_cancelled", cancelWaiting(t, main)["code"])
 		assert.FileExists(t, lock)
 	})
@@ -376,7 +388,7 @@ func TestIntegration_Alias_CancelGitLock(t *testing.T) {
 			if tt.code == "alias_cancelled" {
 				tt.trap = "rm '" + lock + "'; " + tt.trap
 			}
-			fakeJJ(t, "trap \""+tt.trap+"\" TERM\n: > '"+lock+"'\necho $$\nwhile :; do sleep 0.05; done")
+			fakeJJ(t, "trap \""+tt.trap+"\" TERM\n: > '"+lock+"'\necho $$\nwhile :; do :; done")
 			done := cancelWaiting(t, main)
 			assert.Equal(t, tt.code, done["code"])
 			if tt.code == "alias_cancelled" {
@@ -394,7 +406,7 @@ func TestIntegration_Alias_CancelGitLock(t *testing.T) {
 func TestIntegration_Alias_CancelGitLockShell(t *testing.T) {
 	r, _ := aliasRepo(t, map[string]string{"wait": waitAlias})
 	lock := filepath.Join(r.RepoDir, ".git/index.lock")
-	fakeJJ(t, "trap 'exit 0' CONT\nsh -c 'trap \"rm -f \\\"$0\\\"\" CONT; : > \"$0\"; echo $$; while :; do sleep 0.05; done' '"+lock+"' \"$@\" &\nwhile :; do sleep 0.05; done")
+	fakeJJ(t, "trap 'exit 0' CONT\nsh -c 'trap \"rm -f \\\"$0\\\"\" CONT; : > \"$0\"; echo $$; while :; do :; done' '"+lock+"' \"$@\" &\nwait")
 	assert.Equal(t, "alias_cancelled", cancelWaiting(t, r.RepoDir)["code"])
 	assert.NoFileExists(t, lock)
 }

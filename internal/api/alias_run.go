@@ -161,6 +161,10 @@ func (s *Server) stopAlias(id string) (locks string, err error) {
 //     nearly always. The file may also be another program's. One that is there
 //     at the end is printed, for the page to say so. What a killed jj leaves
 //     otherwise is temporary files.
+//   - A jj that has something running under it ($rest) isn't woken for a lock:
+//     it waits for the alias's command and holds none itself. That command may
+//     end with 0 when asked to, which a woken jj would pass on, so that the run
+//     would be reported as a success.
 //   - Only $jj is woken for that, not a login shell that waits for it, which
 //     holds the id too: fish takes a stopped jj for one that is done, and ends
 //     with 0, so that the run would be reported as a success.
@@ -261,7 +265,7 @@ while :; do
   kill -TERM $new 2>/dev/null
   kill -CONT $rest 2>/dev/null
   asked=$asked$new
-  if [ -z "$own" ] || [ -z "$(locks)" ]; then break; fi
+  if [ -z "$own" ] || [ -n "$rest" ] || [ -z "$(locks)" ]; then break; fi
   kill -CONT $jj 2>/dev/null
   if [ $i -ge 20 ] || late 7; then
     kill -TERM $jj 2>/dev/null
