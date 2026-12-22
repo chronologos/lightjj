@@ -1511,9 +1511,12 @@
 
   // Today's suppression gate. Each sync reads it only while its resource is
   // stale (dependency hygiene: when fresh, the only effect deps are op-ids).
-  // The divergence panel is in it (anyModalOpen): its columns are a choice the
-  // user is making, so it warns and offers Reload instead (DivergencePanel).
-  const opSyncGate = () => loading || mutating || anyModalOpen || !!inlineMode
+  // The divergence panel holds them back only until it has checked its own data,
+  // and for as long as that changed: then it warns and offers Reload, because its
+  // columns are a choice the user is making (DivergencePanel).
+  let divergencePanelRef: ReturnType<typeof DivergencePanel> | undefined = $state()
+  const opSyncGate = () => loading || mutating || otherModalOpen || !!inlineMode ||
+    (divergenceOpen && divergencePanelRef?.holdsGraph() !== false)
 
   const opSync = (opts: Omit<OpSyncOptions, 'opId' | 'gate'>) =>
     createOpSync({ opId: () => currentOpId, gate: opSyncGate, ...opts })
@@ -4579,6 +4582,7 @@
                a fresh mount too: it drops an open confirm with its plan. -->
           {#key `${divergence.changeId} ${divergenceReloads}`}
             <DivergencePanel
+              bind:this={divergencePanelRef}
               changeId={divergence.changeId}
               onkeep={plan => runDivergenceResolution(() => executeKeepPlan(plan))}
               onsplit={id => runDivergenceResolution(() => splitIdentity(id))}
@@ -4587,6 +4591,7 @@
               onclose={() => divergence.cancel()}
               opId={currentOpId}
               graphStale={logSync.stale}
+              graphFailed={log.error !== ''}
               onreload={() => { divergenceReloads++; void logSync.refresh() }}
             />
           {/key}

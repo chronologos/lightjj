@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import * as fc from 'fast-check'
-import { classify, refineRebaseKind, buildKeepPlan, bookmarksOffAbandoned, keepSteps, carriedOff, computeRefinedKind, findCrossColumnMerge, type DivergenceGroup, type RefinedKind } from './divergence'
+import { classify, shownState, refineRebaseKind, buildKeepPlan, bookmarksOffAbandoned, keepSteps, carriedOff, computeRefinedKind, findCrossColumnMerge, type DivergenceGroup, type RefinedKind } from './divergence'
 import type { DivergenceEntry } from './api'
 import { entry as e, group as g, groupEntries } from './divergence.fixtures'
 
@@ -376,6 +376,71 @@ describe('classify — liveVersion tautology guard', () => {
     const gY = groups.find(g => g.rootChangeId === 'Y')!
     expect(gX.liveVersion).toBe(0)   // unaffected
     expect(gY.liveVersion).toBeNull() // guard fires
+  })
+})
+
+describe('shownState — did an operation change what the panel shows?', () => {
+  // X/0 ← work ← further ← top, X/1, and another change's copies elsewhere.
+  const v0 = e({ change_id: 'X', commit_id: 'v0', change_offset: 0, parent_commit_ids: ['p'], parent_change_ids: ['P'] })
+  const v1 = e({ change_id: 'X', commit_id: 'v1', change_offset: 1, parent_commit_ids: ['p'], parent_change_ids: ['P'] })
+  const on = (change_id: string, commit_id: string, parent: DivergenceEntry, over: Partial<DivergenceEntry> = {}) =>
+    e({ change_id, commit_id, divergent: false, parent_commit_ids: [parent.commit_id], parent_change_ids: [parent.change_id], ...over })
+  const work = on('W', 'work', v0)
+  const further = on('F', 'further', work)
+  const top = on('T', 'top', further)
+  const other = e({ change_id: 'Z', commit_id: 'z0', change_offset: 0, parent_commit_ids: ['p'], parent_change_ids: ['P'] })
+  const all = [top, further, work, v1, v0, other]
+  const swap = (was: DivergenceEntry, over: Partial<DivergenceEntry>) => all.map(x => x === was ? { ...x, ...over } : x)
+  // `further` was edited: it and what sits on it have new commit ids.
+  const editedFurther = [on('T', 'top2', { ...further, commit_id: 'further2' }), { ...further, commit_id: 'further2' }, ...all.slice(2)]
+
+  it.each<[string, DivergenceEntry[]]>([
+    ['the same response', structuredClone(all)],
+    ["another change's copies rewritten", swap(other, { commit_id: 'z1', change_offset: 1 })],
+    ["another change's copies gone", all.filter(x => x !== other)],
+    ['an edit further up', editedFurther],
+    ['new work further up', [on('N', 'new', top), ...all]],
+    ['a bookmark further up', swap(top, { bookmarks: ['b'] })],
+  ])('same: %s', (_, entries) => {
+    expect(shownState(entries, 'X')).toBe(shownState(all, 'X'))
+  })
+
+  it.each<[string, DivergenceEntry[]]>([
+    ['a copy rewritten', swap(v1, { commit_id: 'v2' })],
+    ['a number moved', swap(v1, { change_offset: 2 })],
+    ['a copy gone', all.filter(x => x !== v1)],
+    ['the live marker moved', swap(v0, { wc_reachable: true })],
+    ['a bookmark on a copy', swap(v0, { bookmarks: ['b'] })],
+    ['work directly on a copy rewritten', swap(work, { commit_id: 'work2' })],
+    ['new work on the other copy', [on('N', 'new', v1), ...all]],
+    ['nothing left to resolve', []],
+  ])('differs: %s', (_, entries) => {
+    expect(shownState(entries, 'X')).not.toBe(shownState(all, 'X'))
+  })
+
+  it('counts new work on an empty commit that a Keep would have dropped', () => {
+    const empty = all.slice(2).map(x => x === work ? { ...x, empty: true } : x)
+    expect(shownState([further, ...empty], 'X')).not.toBe(shownState(empty, 'X'))
+  })
+
+  it('counts an edit further up while a confirm names that work', () => {
+    expect(shownState(editedFurther, 'X', true)).not.toBe(shownState(all, 'X', true))
+    expect(shownState(structuredClone(all), 'X', true)).toBe(shownState(all, 'X', true))
+  })
+
+  it('takes a group whose columns do not line up, and one that Keep refuses', () => {
+    const w = on('W', 'w0', v0, { divergent: true, change_offset: 0 })
+    const uneven = [{ ...w, commit_id: 'w1', change_offset: 1 }, w, v1, v0]
+    expect(classify(uneven).find(x => x.changeIds.includes('X'))!.alignable).toBe(false)
+    expect(shownState(uneven, 'X')).toBe(shownState(structuredClone(uneven), 'X'))
+    expect(shownState(uneven.slice(1), 'X')).not.toBe(shownState(uneven, 'X'))
+  })
+
+  it('follows a stack from any of its changes', () => {
+    const w1 = on('W', 'w1', v1, { divergent: true, change_offset: 1 })
+    const stack = [{ ...work, divergent: true, change_offset: 0 }, w1, v1, v0]
+    const edited = stack.map(x => x === w1 ? { ...x, commit_id: 'w2' } : x)
+    for (const id of ['X', 'W']) expect(shownState(edited, id)).not.toBe(shownState(stack, id))
   })
 })
 
