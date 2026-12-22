@@ -1,12 +1,16 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
@@ -181,6 +185,30 @@ func TestHandlePullRequests_HangKeepsLast(t *testing.T) {
 		require.Len(t, got, 1)
 		assert.Equal(t, hang, got[0].Stale)
 	}
+}
+
+// The log is the only place that says why there are no badges; it says so once.
+func TestHandlePullRequests_MissingCLILoggedOnce(t *testing.T) {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	var srv *Server
+	for range 2 {
+		runner := testutil.NewMockRunner(t)
+		next := prTestServer(t, runner, "git@github.com:org/repo.git")
+		if srv == nil {
+			srv = next
+		}
+		srv.Runner = runner
+		for _, own := range []bool{true, false} {
+			runner.Expect(prListArgs(ghTestRepo, own)).SetError(&exec.Error{Name: "gh", Err: exec.ErrNotFound})
+		}
+		w := httptest.NewRecorder()
+		srv.Mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/pull-requests", nil))
+		assert.JSONEq(t, "[]", w.Body.String())
+		runner.Verify()
+	}
+	assert.Equal(t, 1, strings.Count(logged.String(), "the github CLI isn't installed"), logged.String())
 }
 
 // One failed listing after one that worked: the badges stay, marked stale, and

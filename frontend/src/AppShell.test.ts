@@ -20,6 +20,7 @@ const shell = vi.hoisted(() => ({
   activeBase: [] as string[],
   keepUnsaved: false, // the user answers "keep my unsaved work" to every leave prompt
   opened: null as TabInfo | null, // POST /tabs's answer
+  closed: [] as string[], // DELETE /tabs's ids
   prefetched: [] as string[], // prefetchRevision's commit ids
 }))
 
@@ -63,6 +64,7 @@ vi.mock('./lib/api', async (orig) => {
     onRestartRefused: (cb: (partway: boolean) => void) => { shell.restartRefused = cb; return () => { shell.restartRefused = null } },
     setActiveTab: (id: string) => { shell.activeBase.push(id) },
     openTab: async () => shell.opened!,
+    closeTab: async (id: string) => { shell.closed.push(id) },
     workspacesForTab: async () => ws,
     workspaceUpdateStaleForTab: async () => ok,
     updateStaleWorkspaceForTab: async () => {
@@ -82,6 +84,7 @@ import { waitFor } from './testutil/wait-for'
 import { config } from './lib/config.svelte'
 import { APP_VERSION } from './lib/version'
 import { _testInternals } from './lib/api'
+import { trackAliasRun } from './lib/alias-runs.svelte'
 
 const qs = (sel: string) => document.querySelector(sel)
 
@@ -110,6 +113,7 @@ beforeEach(() => {
   shell.activeBase = []
   shell.keepUnsaved = false
   shell.opened = null
+  shell.closed = []
   shell.prefetched = []
   // Fake timers that still follow the wall clock, so waitFor's polling runs.
   vi.useFakeTimers({ shouldAdvanceTime: true })
@@ -120,8 +124,7 @@ afterEach(() => {
 })
 
 describe('AppShell message bar', () => {
-  // A shell success used to stay up until dismissed. It sits where App's bar
-  // does, so it covered every App error after it (found by the E2E fuzz).
+  // A shell success used to stay up until dismissed.
   it('a success clears itself like App\'s do', async () => {
     await runUpdateAll()
     expect(qs('.message-bar.kind-success')?.textContent).toContain('Ran update-stale on 2 workspaces')
@@ -424,6 +427,27 @@ describe('AppShell and an operation that outlives its tab', () => {
 
   const undo = () => fireEvent.keyDown(document.body, { key: 'u' })
 
+  it('asks before it closes a tab whose alias still runs, since nothing else can cancel it', async () => {
+    shell.tabs = [tab('0', '/a'), tab('1', '/b')]
+    render(AppShell)
+    await waitFor(() => qs('.tab[title="/b"]') !== null)
+    const ask = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    onTestFinished(() => ask.mockRestore())
+    const close = () => fireEvent.click(qs('.tab[title="/b"] .tab-close')!)
+    let end!: () => void
+    const run = trackAliasRun('/tab/1', 'wait', () => new Promise<void>(res => { end = res }))
+    await close()
+    expect(ask).toHaveBeenCalledWith("An alias is still running in /b. Once the tab is closed, you can't cancel it. Close it anyway?")
+    await settle()
+    expect(shell.closed).toEqual([])
+    end()
+    await run
+    await close()
+    await waitFor(() => shell.closed.length > 0)
+    expect(shell.closed).toEqual(['1'])
+    expect(ask).toHaveBeenCalledTimes(1)
+  })
+
   it("doesn't refresh the old App's log once the operation lands", async () => {
     const op = hold('undo')
     await startOnA('undo', undo)
@@ -442,6 +466,22 @@ describe('AppShell and an operation that outlives its tab', () => {
     op.fail(new Error('undo refused'))
     await waitFor(() => bar() !== null)
     expect(qs('.message-bar.kind-error')?.textContent).toContain('In /a: undo refused')
+  })
+
+  // Both bars were fixed at the same place, the shell's on top. jsdom has no
+  // layout: that they are in one stack, App's last, is what puts them apart.
+  it("doesn't cover the current tab's own message", async () => {
+    const op = hold('undo')
+    await startOnA('undo', undo)
+    await switchToB()
+    setApiHandler('undo', async () => { throw new Error('nothing to undo') })
+    await undo()
+    await waitFor(() => bar() !== null)
+    op.fail(new Error('undo refused'))
+    await waitFor(() => document.querySelectorAll('.message-bar').length === 2)
+    const stack = qs('.message-bars')!
+    expect([...stack.children].map(b => b.querySelector('.message-text')?.textContent))
+      .toEqual(['In /a: undo refused', 'nothing to undo'])
   })
 
   it('shows its success in the shell, which clears itself', async () => {

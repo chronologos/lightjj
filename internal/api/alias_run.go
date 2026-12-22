@@ -161,12 +161,19 @@ func (s *Server) stopAlias(id string) (locks string, err error) {
 //     nearly always. The file may also be another program's. One that is there
 //     at the end is printed, for the page to say so. What a killed jj leaves
 //     otherwise is temporary files.
+//   - A jj that has something running under it ($rest) isn't woken for a lock:
+//     it waits for the alias's command and holds none itself. That command may
+//     end with 0 when asked to, which a woken jj would pass on, so that the run
+//     would be reported as a success.
 //   - Only $jj is woken for that, not a login shell that waits for it, which
 //     holds the id too: fish takes a stopped jj for one that is done, and ends
 //     with 0, so that the run would be reported as a success.
 //   - locks looks where jj's repository says that Git's is, which also holds in
 //     a secondary workspace and where .git is a file: the locks jj takes there
-//     are on the index (of each worktree), HEAD, the config and the refs.
+//     are on the index and HEAD of this workspace's own git dir, and on the
+//     config, HEAD and refs that all workspaces share. Another workspace's
+//     index lock is not looked for: it never blocks this one, and a live command
+//     may hold it (handleUnlockRepo).
 //   - It looks for a second before it gives up: in SSH mode a run that has just
 //     started may not be there yet.
 const stopAliasScript = `id=$1
@@ -177,6 +184,9 @@ CDPATH=
 t0=$(date +%s)
 late() { [ $(($(date +%s) - t0)) -ge $1 ]; }
 locks() (
+  own=$(pwd)/.git
+  [ -f "$own" ] && own=$(sed -n 's/^gitdir: //p' "$own")
+  [ -d "$own" ] && own=$(cd "$own" && pwd)
   cd .jj || exit
   r=repo
   [ -f repo ] && r=$(cat repo)
@@ -185,7 +195,7 @@ locks() (
   cd "$g" || exit
   [ -f commondir ] && { cd "$(cat commondir)" || exit; }
   g=$(pwd)
-  find "$g/index.lock" "$g/HEAD.lock" "$g/config.lock" "$g/packed-refs.lock" "$g/refs" "$g/worktrees" -name '*.lock'
+  find "$own/index.lock" "$own/HEAD.lock" "$g/HEAD.lock" "$g/config.lock" "$g/packed-refs.lock" "$g/refs" -name '*.lock' | sort -u
 ) 2>/dev/null
 look() {
   moving=1
@@ -255,7 +265,7 @@ while :; do
   kill -TERM $new 2>/dev/null
   kill -CONT $rest 2>/dev/null
   asked=$asked$new
-  if [ -z "$own" ] || [ -z "$(locks)" ]; then break; fi
+  if [ -z "$own" ] || [ -n "$rest" ] || [ -z "$(locks)" ]; then break; fi
   kill -CONT $jj 2>/dev/null
   if [ $i -ge 20 ] || late 7; then
     kill -TERM $jj 2>/dev/null

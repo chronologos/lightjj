@@ -342,6 +342,10 @@ func (s *Server) listPRs(ctx context.Context, f forgeRepo) ([]PullRequest, error
 	}
 	switch {
 	case runner.CommandMissing(mineErr):
+		if !s.noForgeCLI { // once: the page asks again and again
+			s.noForgeCLI = true
+			log.Printf("pull-requests: no badges, the %s CLI isn't installed: %v", f.kind, mineErr)
+		}
 		s.lastPRs = nil
 		return []PullRequest{}, nil
 	case mineErr != nil:
@@ -377,6 +381,10 @@ func stalePRs(prs []PullRequest) []PullRequest {
 	return stale
 }
 
+// codeNoPRList: the listing failed and none is known for the repository that the
+// remotes name now, so what the page still shows may be another's.
+const codeNoPRList = "no_pr_list"
+
 func (s *Server) handlePullRequests(w http.ResponseWriter, r *http.Request) {
 	remoteList, err := s.remoteListOutput(r.Context())
 	if err != nil {
@@ -392,7 +400,7 @@ func (s *Server) handlePullRequests(w http.ResponseWriter, r *http.Request) {
 	}
 	prs, err := s.listPRs(r.Context(), f)
 	if err != nil {
-		s.writeError(w, http.StatusBadGateway, fmt.Sprintf("listing %s pull requests failed: %v", f.path, err))
+		writeJSONErrorCode(w, http.StatusBadGateway, codeNoPRList, fmt.Sprintf("listing %s pull requests failed: %v", f.path, err))
 		return
 	}
 	s.writeJSON(w, r, http.StatusOK, prs)

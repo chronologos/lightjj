@@ -4181,6 +4181,7 @@ func TestHandlePullRequests_ListingFails(t *testing.T) {
 			srv.Mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/pull-requests", nil))
 			assert.Equal(t, http.StatusBadGateway, w.Code)
 			assert.Contains(t, w.Body.String(), "org/repo")
+			assert.Contains(t, w.Body.String(), `"code":"no_pr_list"`)
 		})
 	}
 }

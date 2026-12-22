@@ -35,10 +35,12 @@
   import { SvelteSet } from 'svelte/reactivity'
 
   let {
-    tabBar, onOpenTab, initialState, initialWsName,
+    tabBar, shellBar, onOpenTab, initialState, initialWsName,
     tabs = [], onSwitchTab, onOpenWorkspaceMenu, onSshMode, onLeftBehind,
   }: {
     tabBar?: Snippet
+    /** AppShell's own message bar, stacked on this App's so neither hides the other. */
+    shellBar?: Snippet
     onOpenTab?: (path: string) => void
     initialState?: TabState
     /** The active tab's wsName from GET /tabs — seeds currentWorkspace so it's
@@ -762,7 +764,10 @@
   // '' when no remote is on a recognized forge: hides every "Create PR"
   // affordance.
   let forge = $derived(remotes.value.forge)
-  const prs = createLoader(() => api.pullRequests(), [] as PullRequest[], undefined, { keepValueOnError: true })
+  // no_pr_list: the server has no listing of the repository the remotes name now,
+  // so the badges on show may be of the one they named before.
+  const prs = createLoader(() => api.pullRequests(), [] as PullRequest[],
+    e => { if (apiErrorCode(e) === 'no_pr_list') prs.set([]) }, { keepValueOnError: true })
   let pullRequests = $derived(prs.value)
   // Badges + Create-PR eligibility key on EVERY open PR (yours and same-repo
   // colleagues'); the "PRs" chip/revset/palette aggregate only your own —
@@ -1005,10 +1010,15 @@
   // cancel it. Kept outside App, so a switch to another tab and back finds it.
   const tabBase = getActiveBase()
   let aliasRun = $derived(aliasRunIn(tabBase))
+  // Whether this App holds its mutation lock for an alias. After a switch away
+  // and back it doesn't, and another operation can start beside the run: then
+  // the status bar shows that one, without a Cancel that would stop the alias.
+  let aliasHere = $state(false)
+  let aliasInStatus = $derived(aliasHere || !mutating ? aliasRun : undefined)
 
   let statusText = $derived.by(() => {
     if (inlineMode) return ''
-    if (aliasRun) return aliasRun.status
+    if (aliasInStatus) return aliasInStatus.status
     if (mutating) return mutationProgress || 'Working...'
     if (loading) return revisions.length > 0 ? 'Refreshing...' : 'Loading revisions...'
     if (diffLoading) return 'Loading diff...'
@@ -1458,9 +1468,12 @@
   function handleRunAlias(name: string) {
     // Streamed like handleGitOp: aliases can wrap slow network ops.
     runMutation(
-      () => trackAliasRun(tabBase, name, run => api.runAlias(name,
-        line => { run.status = progressText(line, run.status) },
-        id => { run.id = id })),
+      () => {
+        aliasHere = true
+        return trackAliasRun(tabBase, name, run => api.runAlias(name,
+          line => { run.status = progressText(line, run.status) },
+          id => { run.id = id })).finally(() => { aliasHere = false })
+      },
       `Ran alias: ${name}`,
       { failure: e => aliasFailure(name, e) },
     )
@@ -1473,7 +1486,7 @@
       case 'alias_cancelled':
         return { kind: 'warning', text: `Cancelled alias: ${name}`, details }
       case 'alias_left_lock':
-        return { kind: 'warning', text: `Cancelled alias: ${name}. A Git lock file is there, and jj may fail until you delete it: ${details?.split('\n').at(-1)}`, details }
+        return { kind: 'warning', text: `Cancelled alias: ${name}. jj may fail until this Git lock file is gone; delete it once no Git or jj command is running: ${details?.split('\n').at(-1)}`, details }
       case 'alias_not_stopped':
         return { kind: 'error', text: `Stopped waiting for alias ${name}, but lightjj couldn't stop it: some of it may still be running`, details }
       case 'needs_editor':
@@ -4693,17 +4706,20 @@
       {split}
       {splitFileCount}
       {megamerge}
-      onCancel={aliasRun?.id ? cancelAlias : undefined}
-      cancelling={aliasRun?.cancelling}
+      onCancel={aliasInStatus?.id ? cancelAlias : undefined}
+      cancelling={aliasInStatus?.cancelling}
     />
   </div>
 
-  {#if displayMessage}
-    <MessageBar message={displayMessage} expanded={messageExpanded}
-      onDismiss={dismissMessage}
-      onExpandToggle={() => messageExpanded = !messageExpanded}
-    />
-  {/if}
+  <div class="message-bars">
+    {@render shellBar?.()}
+    {#if displayMessage}
+      <MessageBar message={displayMessage} expanded={messageExpanded}
+        onDismiss={dismissMessage}
+        onExpandToggle={() => messageExpanded = !messageExpanded}
+      />
+    {/if}
+  </div>
 
   <CommandPalette bind:open={paletteOpen} {commands} />
 
@@ -4792,6 +4808,15 @@
     flex-direction: column;
     height: 100vh;
     overflow: hidden;
+  }
+
+  /* Fixed overlay above StatusBar (24px): no layout shift when a bar comes or goes. */
+  .message-bars {
+    position: fixed;
+    bottom: 24px;
+    left: 0;
+    right: 0;
+    z-index: 50;
   }
 
   .main-content {

@@ -97,6 +97,7 @@ type Server struct {
 	// Its slice is replaced, never edited.
 	lastPRs     []PullRequest
 	lastPRsRepo forgeRepo
+	noForgeCLI  bool // logged that the forge's CLI isn't installed
 	lastPRsMu   sync.Mutex
 
 	// fileTrees caches per-commit full-tree indexes for GET /api/file-tree

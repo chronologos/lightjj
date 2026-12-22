@@ -414,6 +414,33 @@ describe('App.svelte interactions', () => {
     expect(chip?.title).toContain('may be out of date')
   })
 
+  // The remotes name another repository now, and gh can't list it: the badges
+  // are the old one's. Any other failure (a proxy's 502 among them) says nothing.
+  it('drops the PR badges only when the server knows no listing for the repository', async () => {
+    const f = defaultFixtures()
+    f.revisions[1].bookmarks = [{ name: 'me/a' }]
+    setFixtures({ revisions: f.revisions, pullRequests: [
+      { forge: 'github', bookmark: 'me/a', url: 'https://github.com/o/r/pull/1', number: 1, is_draft: false, mine: true },
+    ] })
+    await mountApp()
+    await waitFor(() => qs('.pr-badge') !== null)
+    const listings = () => calls.filter(c => c.method === 'pullRequests').length
+    // A push from the git modal asks for the listing again.
+    async function pushAndList(e: ApiError) {
+      setApiHandler('pullRequests', async () => { throw e })
+      const n = listings()
+      await press('g')
+      await waitFor(() => qs('.modal[aria-label="Git operations"]') !== null)
+      await fireEvent.keyDown(qs('.modal[aria-label="Git operations"]')!, { key: 'c' })
+      await waitFor(() => listings() > n)
+      await new Promise(r => setTimeout(r, 20))
+    }
+    await pushAndList(new ApiError('Bad Gateway', 502))
+    expect(qs('.pr-badge')).not.toBeNull()
+    await pushAndList(new ApiError('listing o/moved pull requests failed: exit code 1', 502, 'no_pr_list'))
+    expect(qs('.pr-badge')).toBeNull()
+  })
+
   it('agent navigate can apply a revset before selecting a change', async () => {
     await mountApp()
 
