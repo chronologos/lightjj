@@ -59,9 +59,9 @@ for l in open(sys.argv[1]):
         print('PACKAGE', d['Action'], d['Elapsed'], d['Package'])
 print(dict(c))
 E
-if [ $code != 0 ] && [ -n "$TRACE" ]; then
-  echo "NOTES"; cat "$TRACE"
-  echo "PLACES"; grep -oE '(alias_integration_test|integration_test)\.go:[0-9]+' "$out" | sort | uniq -c
-  grep -oE '"?code\\*"?:\\*"[a-z_]+' "$out" | sort | uniq -c
+if [ $code != 0 ]; then
+  echo "PLACES"; grep -oE '(alias|shutdown)[a-z_]*_test\.go:[0-9]+' "$out" | sort | uniq -c
+  grep -oE 'code\\*"?:\\*"[a-z_]+' "$out" | sort | uniq -c
+  if [ -n "$TRACE" ]; then echo "NOTES"; tail -90 "$TRACE"; fi
 fi
 exit $code
