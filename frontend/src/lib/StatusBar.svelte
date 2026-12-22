@@ -1,5 +1,4 @@
 <script lang="ts">
-  import type { ActiveView } from './keyboard-gate'
   import type { ModeBase, RebaseMode, SquashMode, SplitMode, MegamergeMode } from './modes.svelte'
 
   interface Props {
@@ -10,10 +9,9 @@
     split: SplitMode
     splitFileCount: { selected: number, total: number } | null
     megamerge: MegamergeMode
-    activeView: ActiveView
   }
 
-  let { statusText, rebase, squash, squashFileCount, split, splitFileCount, megamerge, activeView }: Props = $props()
+  let { statusText, rebase, squash, squashFileCount, split, splitFileCount, megamerge }: Props = $props()
 
   // At most one mode is active (App's enter* helpers cancel the others first).
   let activeMode: ModeBase | null = $derived(
@@ -122,40 +120,7 @@
     </div>
   {:else}
     <div class="statusbar-left">
-      {#if statusText}
-        <span class="status-item">{statusText}</span>
-      {:else if activeView === 'log'}
-        <span class="key-hints">
-          <kbd>j</kbd>/<kbd>k</kbd> navigate
-          <kbd>⇧J</kbd>/<kbd>⇧K</kbd> slide
-          <kbd>[</kbd>/<kbd>]</kbd> file
-          <kbd>Space</kbd> check
-          <kbd>e</kbd> describe
-          <kbd>R</kbd> rebase
-          <kbd>S</kbd> squash
-          <kbd>F</kbd> files
-          <kbd>/</kbd> filter
-          <kbd>⌘F</kbd> search
-        </span>
-      {:else if activeView === 'branches'}
-        <span class="key-hints">
-          <kbd>j</kbd>/<kbd>k</kbd> navigate
-          <kbd>⏎</kbd> jump
-          <kbd>d</kbd> delete
-          <kbd>f</kbd> forget
-          <kbd>t</kbd> track
-          <kbd>/</kbd> filter
-        </span>
-      {:else if activeView === 'merge'}
-        <span class="key-hints">
-          <kbd>j</kbd>/<kbd>k</kbd> file
-          <kbd>[</kbd>/<kbd>]</kbd> block
-          <kbd>b</kbd> both
-          <kbd>h</kbd> hide pane
-          <kbd>⌘S</kbd> save
-          <kbd>Esc</kbd> exit
-        </span>
-      {/if}
+      <span class="status-item">{statusText}</span>
     </div>
   {/if}
 </footer>
@@ -268,23 +233,5 @@
   .file-count-empty {
     color: var(--red);
     font-weight: 600;
-  }
-
-  .key-hints {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    color: var(--text-faint);
-    font-size: var(--fs-xs);
-  }
-
-  .key-hints kbd {
-    font-family: inherit;
-    font-size: var(--fs-xs);
-    color: var(--subtext0);
-    background: var(--surface0);
-    padding: 0 3px;
-    border-radius: 2px;
-    border: none;
   }
 </style>

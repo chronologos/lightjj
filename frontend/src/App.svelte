@@ -4526,7 +4526,6 @@
       {split}
       {splitFileCount}
       {megamerge}
-      {activeView}
     />
   </div>
 
