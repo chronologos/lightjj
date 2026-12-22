@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"maps"
 	"net/http"
@@ -868,8 +869,12 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, args []string, r
 			return
 		}
 	}
+	start := s.Runner.StreamCombined
 	var expired func()
 	if run != nil {
+		start = func(ctx context.Context, args []string) (io.ReadCloser, error) {
+			return runner.StreamSession(ctx, s.Runner, args)
+		}
 		expired = func() { _, _ = s.stopAlias(run.id) }
 	}
 	ctx, cancel := streamContext(r, expired)
@@ -879,7 +884,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, args []string, r
 		s.aliasRuns.Store(run.id, run)
 		defer s.aliasRuns.Delete(run.id)
 	}
-	rc, err := s.Runner.StreamCombined(ctx, args)
+	rc, err := start(ctx, args)
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -929,7 +934,11 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, args []string, r
 
 	done := map[string]any{"done": true, "op_id": opId}
 	out := output.String()
-	if err := errors.Join(closeErr, readErr); err != nil {
+	err = errors.Join(closeErr, readErr)
+	if err == nil && run != nil {
+		err = run.stopped()
+	}
+	if err != nil {
 		msg := out
 		if msg == "" {
 			msg = err.Error()
