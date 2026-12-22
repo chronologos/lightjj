@@ -1115,6 +1115,120 @@ describe('App write targets', () => {
     await waitFor(() => qs('.divergence-panel') === null)
   })
 
+  // While the panel is open the graph isn't refreshed under it, but any rewrite
+  // of a copy renumbers them in jj: the old numbers must not stand unannounced.
+  describe('an outside operation while the divergence panel is open', () => {
+    const copy = (commit_id: string, change_offset: number, parent = 'ktrunk') => ({
+      change_id: 'cmid', commit_id, change_offset, divergent: true, parent_commit_ids: [parent], parent_change_ids: ['ctrunk'],
+      wc_reachable: false, bookmarks: [], description: commit_id, empty: false, is_working_copy: false,
+    })
+    const child = { ...copy('kchild', 0, 'kold'), change_id: 'cchild', change_offset: null, divergent: false, parent_change_ids: ['cmid'] }
+    // The graph and the panel's data, as the server would answer from now on.
+    function serve(copies: [string, number][], extra: unknown[] = []) {
+      const f = defaultFixtures()
+      setFixtures({ revisions: [f.revisions[0],
+        ...copies.map(([commit_id, change_offset]) => copies.length > 1
+          ? mkRevision({ change_id: 'cmid', commit_id, change_offset, divergent: true })
+          : mkRevision({ change_id: 'cmid', commit_id })),
+        f.revisions[2]] })
+      setApiHandler('divergence', async () => copies.length > 1 ? [...copies.map(c => copy(...c)), ...extra] : [])
+    }
+    const texts = (sel: string) => [...document.querySelectorAll(sel)].map(el => el.textContent?.trim())
+    const warning = () => qs('.divergence-panel .out-of-date')
+    const count = (method: string) => calls.filter(c => c.method === method).length
+    async function openPanel(extra: unknown[] = []) {
+      serve([['kold', 1], ['kother', 0]], extra)
+      render(App)
+      await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 4)
+      await fireEvent.click(row(1).querySelector('.alert-badge-click')!)
+      await waitFor(() => document.querySelectorAll('.version-col').length === 2)
+      expect(warning()).toBeNull()
+    }
+
+    it('says that the numbers may be wrong, moves nothing, and Reload brings the new ones', async () => {
+      await openPanel()
+      const logs = count('log')
+      serve([['knew', 0], ['kother', 1]]) // a snapshot of an edited file
+      triggerStale('op-snap')
+      await waitFor(() => warning() !== null)
+      await sleep(50)
+      expect([count('log'), count('divergence')]).toEqual([logs, 1])
+      expect(texts('.col-idx')).toEqual(['/1', '/0'])
+
+      await fireEvent.click(warning()!.querySelector('button')!)
+      await waitFor(() => texts('.col-idx').join() === '/0,/1')
+      await waitFor(() => warning() === null)
+      expect(texts('.div-offset')).toEqual(['/0', '/1'])
+      expect(texts('.version-cell .cell-commit-id')).toEqual(['knew', 'kother'])
+
+      // The next one is announced again.
+      triggerStale('op-snap-2')
+      await waitFor(() => warning() !== null)
+    })
+
+    it('warns too when the graph fell behind before the panel opened', async () => {
+      serve([['kold', 1], ['kother', 0]])
+      render(App)
+      await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 4)
+      await fireEvent.contextMenu(row(1))
+      await waitFor(() => qs('.ctx-menu') !== null)
+      serve([['knew', 0], ['kother', 1]])
+      triggerStale('op-snap') // held back: the menu is open
+      await sleep(20)
+      const item = [...document.querySelectorAll<HTMLElement>('.ctx-item')].find(b => b.textContent?.includes('Resolve divergence'))!
+      await fireEvent.click(item)
+      await waitFor(() => document.querySelectorAll('.version-col').length === 2)
+      expect(texts('.col-idx')).toEqual(['/0', '/1']) // the panel is right, the graph isn't
+      expect(texts('.div-offset')).toEqual(['/1', '/0'])
+      expect(warning()).not.toBeNull()
+    })
+
+    it('with a Keep confirm open: the confirm stays as it was, and Reload drops it', async () => {
+      await openPanel([child])
+      await fireEvent.click(document.querySelectorAll('.keep-btn')[1])
+      await waitFor(() => qs('.confirm-overlay') !== null)
+      serve([['knew', 0], ['kother', 1]], [{ ...child, parent_commit_ids: ['knew'] }])
+      triggerStale('op-snap')
+      await waitFor(() => warning() !== null)
+      expect(texts('.confirm-id')).toEqual(['kchild'])
+      expect(texts('.version-cell .cell-commit-id').slice(0, 1)).toEqual(['kold'])
+      await fireEvent.click(warning()!.querySelector('button')!)
+      await waitFor(() => texts('.version-cell .cell-commit-id')[0] === 'knew')
+      expect(qs('.confirm-overlay')).toBeNull()
+      expect(writes()).toEqual([])
+    })
+
+    it('with a Keep running: refused by the server, the panel closes and the graph is refreshed', async () => {
+      await openPanel()
+      let refuse!: () => void
+      setApiHandler('abandon', () => new Promise((_, reject) => {
+        refuse = () => reject(new ApiError('a revision changed', 409, 'revision_changed'))
+      }))
+      await fireEvent.click(document.querySelectorAll('.keep-btn')[1])
+      await waitFor(() => refuse !== undefined)
+      serve([['knew', 0], ['kother', 1]])
+      triggerStale('op-snap')
+      await sleep(20)
+      expect(warning()).toBeNull()
+      refuse()
+      await waitFor(() => qs('.divergence-panel') === null)
+      await waitFor(() => texts('.div-offset').join() === '/0,/1')
+      expect(qs('.message-text')?.textContent).toContain('this divergence changed')
+    })
+
+    it('when one copy is left: Reload says that nothing is left to resolve', async () => {
+      await openPanel()
+      serve([['kother', 0]])
+      triggerStale('op-abandon')
+      await waitFor(() => warning() !== null)
+      await fireEvent.click(warning()!.querySelector('button')!)
+      await waitFor(() => qs('.divergence-panel .error-message')?.textContent?.includes('already resolved') === true)
+      await waitFor(() => warning() === null)
+      expect(texts('.div-offset')).toEqual([])
+      expect(document.querySelectorAll('.graph-row.node-row')).toHaveLength(3)
+    })
+  })
+
   it('with an inline mode beneath, Escape closes the divergence panel first, then the mode', async () => {
     await mountDivergent()
     await sleep(120)

@@ -12,7 +12,7 @@
 // Strategy 4 (accept) is the implicit null — no recommendation means we
 // can't help; panel falls back to column buttons with no primary highlight.
 
-import type { DivergenceGroup, RefinedKind } from './divergence'
+import { copyLabel, type DivergenceGroup, type RefinedKind } from './divergence'
 
 // Only strategies recommend() actually emits. split-identity is
 // immutable-sibling-only and doesn't go through the Strategy[] path.
@@ -51,7 +51,9 @@ export function recommend(
   if (n !== 2) return []
 
   const live = g.liveVersion  // 0, 1, or null (tautological/ambiguous)
-  const stale = live === null ? null : 1 - live
+  // Their names in the reasons below (jj's numbers, not the column indexes).
+  const liveName = live === null ? '' : copyLabel(g.versions[0][live])
+  const staleName = live === null ? '' : copyLabel(g.versions[0][1 - live])
   // squash only resolves the tip level of a stack — losing column's
   // intermediate changes stay divergent. Gate squash on single-change groups.
   // keep works fine for stacks (buildPlan abandons the whole losing column).
@@ -68,7 +70,7 @@ export function recommend(
       if (live !== null) {
         out.push({
           kind: 'keep', targetIdx: live, confidence: 'high',
-          reason: `Trees are identical. Your working copy descends from /${live}.`,
+          reason: `Trees are identical. Your working copy descends from ${liveName}.`,
         })
       } else {
         // No live hint. "Fresher trunk" heuristic needs ancestry distance
@@ -107,7 +109,7 @@ export function recommend(
       if (live !== null) {
         out.push({
           kind: 'keep', targetIdx: live, confidence: 'low',
-          reason: `Keep /${live} if /${stale}'s edits are subsumed (check the diff).`,
+          reason: `Keep ${liveName} if ${staleName}'s edits are subsumed (check the diff).`,
         })
       }
       // Split-identity rarely makes sense here — both versions have the same
@@ -121,11 +123,11 @@ export function recommend(
       if (live !== null) {
         out.push({
           kind: 'keep', targetIdx: live, confidence: 'medium',
-          reason: `Working copy descends from /${live}, but /${stale} has content differences. Check the diff first.`,
+          reason: `Working copy descends from ${liveName}, but ${staleName} has content differences. Check the diff first.`,
         })
         if (canSquash) out.push({
           kind: 'squash', targetIdx: live, confidence: 'low',
-          reason: `Fold /${stale}'s edits into /${live} if you want both.`,
+          reason: `Fold ${staleName}'s edits into ${liveName} if you want both.`,
         })
       } else if (canSquash) {
         out.push({

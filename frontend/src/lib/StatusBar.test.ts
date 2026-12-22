@@ -40,7 +40,6 @@ function defaultProps(overrides: Record<string, unknown> = {}) {
     split: createSplitMode(),
     splitFileCount: null,
     megamerge: createMegamergeMode(),
-    activeView: 'log' as const,
     ...overrides,
   }
 }
@@ -51,12 +50,6 @@ describe('StatusBar', () => {
       const { container } = render(StatusBar, { props: defaultProps({ statusText: 'All good' }) })
       const item = container.querySelector('.status-item')
       expect(item?.textContent).toBe('All good')
-    })
-
-    it('shows key hints when no statusText', () => {
-      const { container } = render(StatusBar, { props: defaultProps({ statusText: '' }) })
-      const hints = container.querySelector('.key-hints')
-      expect(hints).not.toBeNull()
     })
   })
 

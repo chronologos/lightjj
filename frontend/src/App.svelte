@@ -1482,6 +1482,8 @@
 
   // Today's suppression gate. Each sync reads it only while its resource is
   // stale (dependency hygiene: when fresh, the only effect deps are op-ids).
+  // The divergence panel is in it (anyModalOpen): its columns are a choice the
+  // user is making, so it warns and offers Reload instead (DivergencePanel).
   const opSyncGate = () => loading || mutating || anyModalOpen || !!inlineMode
 
   const opSync = (opts: Omit<OpSyncOptions, 'opId' | 'gate'>) =>
@@ -1493,6 +1495,7 @@
   let pendingResetSelection = false
 
   const logSync = opSync({ run: () => loadLog() })
+  let divergenceReloads = $state(0) // part of the panel's {#key}
   const workspacesSync = opSync({ run: () => workspaces.load() })
   const oplogSync = opSync({ run: () => oplog.load(), enabled: () => oplogOpen })
   const bookmarksSync = opSync({
@@ -4532,8 +4535,9 @@
           <!-- {#key} enforces what DivergencePanel assumes: changeId never
                changes in-place. createDivergenceMode.enter() doesn't guard
                against re-entry; the key does. Fresh mount = no stale-promise
-               races, no gen counter needed in the version-load path. -->
-          {#key divergence.changeId}
+               races, no gen counter needed in the version-load path. Reload is
+               a fresh mount too: it drops an open confirm with its plan. -->
+          {#key `${divergence.changeId} ${divergenceReloads}`}
             <DivergencePanel
               changeId={divergence.changeId}
               onkeep={plan => runDivergenceResolution(() => executeKeepPlan(plan))}
@@ -4541,6 +4545,9 @@
               onsquash={(from, into) => runDivergenceResolution(() => squashDivergent(from, into))}
               onabandon={id => runDivergenceResolution(() => abandonMutable(id))}
               onclose={() => divergence.cancel()}
+              opId={currentOpId}
+              graphStale={logSync.stale}
+              onreload={() => { divergenceReloads++; void logSync.refresh() }}
             />
           {/key}
         {:else}
@@ -4644,7 +4651,6 @@
       {split}
       {splitFileCount}
       {megamerge}
-      {activeView}
     />
   </div>
 

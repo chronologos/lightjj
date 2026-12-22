@@ -123,6 +123,7 @@ type logRecord struct {
 	ChangeId           string        `json:"change_id"`
 	CommitId           string        `json:"commit_id"`
 	Divergent          bool          `json:"divergent"`
+	ChangeOffset       *int          `json:"change_offset"`
 	Empty              bool          `json:"empty"`
 	Mine               bool          `json:"mine"`
 	AuthorEmail        string        `json:"author_email"`
@@ -161,14 +162,15 @@ func parseNodeLine(gutter, record string) (GraphRow, bool) {
 			// The `◌` glyph catches the ordinary abandoned commit; the
 			// self.hidden() field also catches revset-resurrected hidden
 			// commits, which jj draws with a normal `○`.
-			Hidden:      rec.Hidden || strings.ContainsRune(gutter, '◌'),
-			Immutable:   rec.Immutable,
-			Conflicted:  rec.Conflict,
-			Divergent:   rec.Divergent,
-			Empty:       rec.Empty,
-			Mine:        rec.Mine,
-			AuthorEmail: rec.AuthorEmail,
-			Timestamp:   rec.Timestamp,
+			Hidden:       rec.Hidden || strings.ContainsRune(gutter, '◌'),
+			Immutable:    rec.Immutable,
+			Conflicted:   rec.Conflict,
+			Divergent:    rec.Divergent,
+			ChangeOffset: rec.ChangeOffset,
+			Empty:        rec.Empty,
+			Mine:         rec.Mine,
+			AuthorEmail:  rec.AuthorEmail,
+			Timestamp:    rec.Timestamp,
 		},
 		Description: rec.Description,
 		GraphLines:  []GraphLine{{Gutter: gutter, IsNode: containsNodeRune(gutter)}},

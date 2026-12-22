@@ -21,6 +21,10 @@ export interface LogEntry {
     immutable: boolean
     conflicted: boolean
     divergent: boolean
+    /** jj's own number for this copy: `<change_id>/N` names this commit. Only on
+     *  a divergent or hidden row, where the bare change_id doesn't name it.
+     *  Never count rows for it: jj counts hidden and filtered-out copies too. */
+    change_offset?: number
     empty: boolean
     mine: boolean
     author_email?: string
@@ -107,6 +111,7 @@ export interface DivergenceEntry {
   change_id: string
   commit_id: string
   divergent: boolean
+  change_offset: number | null // jj's /N for this copy; null when not divergent
   parent_commit_ids: string[]
   parent_change_ids: string[]
   parent_descriptions: string[] // each parent's first line, aligned with parent_commit_ids

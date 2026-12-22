@@ -1,6 +1,7 @@
 <script lang="ts">
+  import { untrack } from 'svelte'
   import { api } from './api'
-  import { classify, buildKeepPlan, bookmarksOffAbandoned, carriedOff, computeRefinedKind, findCrossColumnMerge, type DivergenceGroup, type KeepPlan, type RefinedKind } from './divergence'
+  import { classify, copyLabel, buildKeepPlan, bookmarksOffAbandoned, carriedOff, computeRefinedKind, findCrossColumnMerge, type DivergenceGroup, type KeepPlan, type RefinedKind } from './divergence'
   import { createLoader } from './loader.svelte'
   import { recommend, immutableSiblingCopy, type Strategy } from './divergence-strategy'
   import { parseDiffContent } from './diff-parser'
@@ -20,9 +21,26 @@
     // revset), no bookmark repoint plan. Just `jj abandon <mutable>`.
     onabandon: (commitId: string) => Promise<void>
     onclose: () => void
+    // The latest op-id the server reported (App's currentOpId).
+    opId: string | null
+    // The graph beside the panel predates it: App holds the graph's refresh
+    // back while the panel is open.
+    graphStale: boolean
+    // Mounts this panel anew and refreshes the graph.
+    onreload: () => void
   }
 
-  let { changeId, onkeep, onsplit, onsquash, onabandon, onclose }: Props = $props()
+  let { changeId, onkeep, onsplit, onsquash, onabandon, onclose, opId, graphStale, onreload }: Props = $props()
+
+  // jj renumbers a change's copies on any rewrite of one, a snapshot of an
+  // edited file included, so after an outside operation every /N on the page
+  // may name another copy. Nothing reloads by itself: columns that swapped
+  // under the pointer, or under an open confirm, would turn a click meant for
+  // one copy into a Keep of the other. Say so, and let the user reload. The
+  // load starts with the mount and a reload is a new mount, so the op-id read
+  // here is the one the panel's data reflects.
+  const loadedOpId = untrack(() => opId)
+  let outOfDate = $derived(graphStale || opId !== loadedOpId)
 
   // Escape-to-close while focused. divergence.active is in anyModalOpen so
   // keyboard-gate swallows other keys before escapeStack runs. Auto-focus
@@ -61,6 +79,11 @@
   let nVersions = $derived(
     group ? Math.max(...group.versions.map(l => l.length)) : 0
   )
+
+  // A column goes by jj's number for its copy of the root change. Rows above
+  // the root carry their own, which can differ (alignColumns). An uneven stack
+  // can have a column without a copy of the root: "—", like its empty cell.
+  const colLabel = (i: number) => group?.versions[0][i] ? copyLabel(group.versions[0][i]) : '—'
 
   // --- Cross-diff (works for both stack tips and single-change versions) ---
   // Loader-scoped: crossDiff.error is rendered inline in the compare-section,
@@ -104,7 +127,8 @@
   let pendingPlan: KeepPlan | null = $state(null)
 
   // Version load runs exactly once per mount — {#if divergence.active} in
-  // App.svelte unmounts on cancel(), so changeId never changes in-place. No
+  // App.svelte unmounts on cancel(), and its {#key} remounts for another
+  // changeId and for Reload, so changeId never changes in-place. No
   // gen counter or reset block needed; there's no second run to race against.
   $effect(() => {
     const id = changeId
@@ -305,8 +329,8 @@
   // recommend() only emits keep/squash; split-identity is immutable-sibling
   // only (hardcoded buttons, doesn't go through strategyCard).
   const strategyLabel: Record<'keep' | 'squash', { verb: string; cmd: (s: Strategy) => string }> = {
-    'keep':   { verb: 'Keep',   cmd: s => s.targetIdx === null ? 'jj abandon <other>' : `Keep /${s.targetIdx} (abandons others)` },
-    'squash': { verb: 'Squash', cmd: s => `jj squash --from /${s.targetIdx === null ? '?' : 1 - s.targetIdx} --into /${s.targetIdx ?? '?'}` },
+    'keep':   { verb: 'Keep',   cmd: s => s.targetIdx === null ? 'jj abandon <other>' : `Keep ${colLabel(s.targetIdx)} (abandons others)` },
+    'squash': { verb: 'Squash', cmd: s => s.targetIdx === null ? 'jj squash --from /? --into /?' : `jj squash --from ${colLabel(1 - s.targetIdx)} --into ${colLabel(s.targetIdx)}` },
   }
 </script>
 
@@ -331,6 +355,17 @@
     </span>
     <button class="close-btn" onclick={onclose} aria-label="Close">×</button>
   </div>
+
+  <!-- Above .panel-content, so the confirm's overlay doesn't cover it. Not while
+       an action runs: its own operations move the op-id, and it ends by closing
+       the panel or by refreshing the graph. -->
+  {#if outOfDate && keepingIdx < 0 && !strategyBusy}
+    <div class="out-of-date" role="alert">
+      <span class="warn-icon" aria-hidden="true">⚠</span>
+      <span class="warn-text">The repository has changed since the copy numbers here and in the graph were loaded, so they may now be wrong.</span>
+      <button class="btn btn-sm" onclick={onreload}>Reload</button>
+    </div>
+  {/if}
 
   {#if loading}
     <div class="panel-content">
@@ -452,7 +487,7 @@
         — {nVersions} copies
         {#if group.liveVersion !== null}
           <span class="live-hint" title="@ descends from this column — likely your active work">
-            (copy {group.liveVersion} is live)
+            (copy {colLabel(group.liveVersion)} is live)
           </span>
         {/if}
       </div>
@@ -470,7 +505,7 @@
           {@const rootV = group.versions[0][colIdx]}
           <div class="version-col" class:col-live={group.liveVersion === colIdx} class:col-from={colIdx === compareFrom} class:col-to={colIdx === compareTo}>
             <div class="col-header">
-              <span class="col-idx">/{colIdx}</span>
+              <span class="col-idx">{colLabel(colIdx)}</span>
               {#if group.liveVersion === colIdx}<span class="live-dot" title="@ descends from here">●</span>{/if}
             </div>
             <!-- Description line — the metadata-only discriminator. first_line()
@@ -490,7 +525,7 @@
             {#each group.changeIds as cid, levelIdx}
               {@const v = group.versions[levelIdx][colIdx]}
               <div class="version-cell">
-                <span class="cell-change-id">{cid.slice(0, 8)}</span>
+                <span class="cell-change-id">{cid.slice(0, 8)}{v ? copyLabel(v) : ''}</span>
                 <span class="cell-commit-id">{v?.commit_id.slice(0, 8) ?? '—'}</span>
                 {#if v && v.bookmarks.length > 0}
                   <span class="cell-bookmarks">{v.bookmarks.join(', ')}</span>
@@ -521,14 +556,14 @@
       {#if nVersions >= 2}
         <div class="compare-section">
           <div class="compare-header">
-            <span class="compare-label">Diff /{compareFrom} → /{compareTo}</span>
+            <span class="compare-label">Diff {colLabel(compareFrom)} → {colLabel(compareTo)}</span>
             {#if nVersions > 2}
               <select class="compare-select" bind:value={compareFrom}>
-                {#each Array(nVersions) as _, i}<option value={i}>/{i}</option>{/each}
+                {#each Array(nVersions) as _, i}<option value={i}>{colLabel(i)}</option>{/each}
               </select>
               <span class="compare-arrow">→</span>
               <select class="compare-select" bind:value={compareTo}>
-                {#each Array(nVersions) as _, i}<option value={i}>/{i}</option>{/each}
+                {#each Array(nVersions) as _, i}<option value={i}>{colLabel(i)}</option>{/each}
               </select>
             {/if}
             {#if fileUnion.size > 0}
@@ -588,7 +623,7 @@
     <div class="strategy-card conf-{primary.confidence}">
       <div class="strategy-head">
         <span class="strategy-verb">{label.verb}
-          {#if primary.targetIdx !== null}<span class="strategy-target">/{primary.targetIdx}</span>{/if}
+          {#if primary.targetIdx !== null}<span class="strategy-target">{colLabel(primary.targetIdx)}</span>{/if}
         </span>
         <span class="strategy-conf">{primary.confidence}</span>
       </div>
@@ -608,9 +643,9 @@
             <button class="strategy-apply"
               onclick={() => applyStrategy({ ...primary, targetIdx: into })}
               disabled={strategyBusy || keepingIdx >= 0}
-              title="jj squash --from /{1 - into} --into /{into}"
+              title="jj squash --from {colLabel(1 - into)} --into {colLabel(into)}"
             >
-              {strategyBusy ? '…' : `Into /${into}`}
+              {strategyBusy ? '…' : `Into ${colLabel(into)}`}
             </button>
           {/each}
         {/if}
@@ -623,7 +658,7 @@
             disabled={strategyBusy || keepingIdx >= 0}
             title="{s.reason} — {sLabel.cmd(s)}"
           >
-            {sLabel.verb}{#if s.targetIdx !== null} /{s.targetIdx}{/if}
+            {sLabel.verb}{#if s.targetIdx !== null} {colLabel(s.targetIdx)}{/if}
           </button>
         {/each}
       </div>
@@ -655,6 +690,14 @@
     background: var(--surface0); border-left: 3px solid var(--amber);
     border-radius: 4px; font-size: var(--fs-sm);
   }
+  .out-of-date {
+    display: flex; gap: 8px; align-items: center; flex-shrink: 0;
+    padding: 8px 12px; font-size: var(--fs-sm);
+    background: color-mix(in srgb, var(--amber) 12%, var(--base));
+    border-bottom: 1px solid var(--amber);
+  }
+  .out-of-date .warn-text { flex: 1; color: var(--text); }
+  .out-of-date .btn { flex-shrink: 0; color: var(--amber); border-color: var(--amber); }
   .warn-icon { color: var(--amber); flex-shrink: 0; }
   .warn-text { color: var(--subtext0); }
   .warn-id { color: var(--text); font-family: var(--font-mono); }
