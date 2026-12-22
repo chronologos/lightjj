@@ -453,9 +453,9 @@
         {blocks.length - pendingCount}/{blocks.length}
       </span>
       <div class="merge-nav">
-        <button class="merge-nav-btn" onclick={() => navBlock(-1)} title="Previous block ([)">‹</button>
+        <button class="merge-nav-btn" onclick={() => navBlock(-1)} title="Previous block">‹</button>
         <span class="merge-nav-pos">{currentBlockIdx + 1} of {blocks.length}</span>
-        <button class="merge-nav-btn" onclick={() => navBlock(1)} title="Next block (])">›</button>
+        <button class="merge-nav-btn" onclick={() => navBlock(1)} title="Next block">›</button>
       </div>
     {/if}
     <span class="merge-spacer"></span>
@@ -463,7 +463,7 @@
       <button class="btn merge-btn-ours" onclick={() => takeAll('ours')} disabled={busy} title="Take ours for every block">→→ All ours</button>
       <button class="btn merge-btn-theirs" onclick={() => takeAll('theirs')} disabled={busy} title="Take theirs for every block">All theirs ←←</button>
     {/if}
-    <button class="btn" onclick={cycle} title="Toggle pane visibility (h)">
+    <button class="btn" onclick={cycle} title="Toggle pane visibility">
       {hiddenFlank === null ? '◫◫◫' : hiddenFlank === 'theirs' ? '◫◫▯' : '▯◫◫'}
     </button>
     <button class="btn btn-success" onclick={save} disabled={busy} title="Save (⌘S)">
@@ -553,7 +553,7 @@
               onmouseenter={() => hoveredBlockIdx = i}
               onmouseleave={() => hoveredBlockIdx = -1}
               onclick={() => takeBoth(i)}
-              title={slot.source === 'both' ? 'Already has both' : 'Take both (ours + theirs, b)'}
+              title={slot.source === 'both' ? 'Already has both' : 'Take both (ours + theirs)'}
               aria-label="Take both for hunk {i + 1}"
             >⇄</button>
           {/if}

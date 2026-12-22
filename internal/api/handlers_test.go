@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -920,7 +921,7 @@ func TestHandleWorkspaceUpdateStale(t *testing.T) {
 func TestHandleUnlockRepo(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
 	// RunRaw routes through the same expectation table as Run.
-	runner.Expect([]string{"rm", "-f", ".git/index.lock"}).SetOutput([]byte(""))
+	runner.Expect(unlockArgv).SetOutput([]byte("a login banner\n" + unlockRemoved + "\n"))
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -935,35 +936,15 @@ func TestHandleUnlockRepo(t *testing.T) {
 	srv.Mux.ServeHTTP(w, req)
 
 	assert.Equal(t, http.StatusOK, w.Code)
+	assert.JSONEq(t, `{"output":"","removed":true}`, w.Body.String())
 	assert.Empty(t, next(t, srv.Watcher, sub).PollError, "cleared, and subscribers told")
 }
 
-// Locally no `rm` is needed, and the lock is the primary workspace's even when the
-// tab shows a secondary one.
-func TestHandleUnlockRepo_LocalSecondaryWorkspace(t *testing.T) {
-	root := t.TempDir()
-	primary, secondary := filepath.Join(root, "main"), filepath.Join(root, "ws")
-	require.NoError(t, os.MkdirAll(filepath.Join(primary, ".jj", "repo"), 0o755))
-	require.NoError(t, os.MkdirAll(filepath.Join(primary, ".git"), 0o755))
-	require.NoError(t, os.MkdirAll(filepath.Join(secondary, ".jj"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(secondary, ".jj", "repo"), []byte("../../main/.jj/repo"), 0o644))
-	lock := filepath.Join(primary, ".git", "index.lock")
-	require.NoError(t, os.WriteFile(lock, nil, 0o644))
-
-	srv := NewServer(testutil.NewMockRunner(t), secondary) // fails on any command
-	for range 2 {                                          // second time: already gone
-		w := httptest.NewRecorder()
-		srv.Mux.ServeHTTP(w, jsonPost("/api/unlock-repo", []byte("{}")))
-		assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
-		assert.NoFileExists(t, lock)
-	}
-}
-
 func TestHandleUnlockRepo_RunnerError(t *testing.T) {
-	// If rm fails (e.g. permission denied on SSH remote), surface as 500 —
+	// If the script fails (e.g. permission denied on SSH remote), surface as 500 —
 	// don't falsely clear the poll-fail state.
 	runner := testutil.NewMockRunner(t)
-	runner.Expect([]string{"rm", "-f", ".git/index.lock"}).SetError(errors.New("rm: permission denied"))
+	runner.Expect(unlockArgv).SetError(errors.New("rm: permission denied"))
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -1306,6 +1287,18 @@ func TestHandleFileHistory_Full(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code)
 }
 
+func TestHandleFileHistory_At(t *testing.T) {
+	runner := testutil.NewMockRunner(t)
+	runner.Expect(jj.FileLogAt("src/main.go", "0123456789ab")).SetOutput([]byte(""))
+	defer runner.Verify()
+
+	srv := newTestServer(runner)
+	req := httptest.NewRequest("GET", "/api/file-history?at=0123456789ab&path="+url.QueryEscape("src/main.go"), nil)
+	w := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusOK, w.Code)
+}
+
 func TestHandleFileHistory_RequiresPath(t *testing.T) {
 	srv := newTestServer(testutil.NewMockRunner(t))
 	req := httptest.NewRequest("GET", "/api/file-history", nil)
@@ -1608,7 +1601,7 @@ func TestHandleRemotes(t *testing.T) {
 	srv.Mux.ServeHTTP(w, req)
 
 	assert.Equal(t, http.StatusOK, w.Code)
-	assert.JSONEq(t, `{"remotes":["origin"],"github_repo":"test/repo","forge":"github","repo_url":"https://github.com/test/repo"}`, w.Body.String())
+	assert.JSONEq(t, `{"remotes":["origin"],"github_repo":"test/repo","forge":"github","repo_url":"https://github.com/test/repo","repo_urls":{"origin":"https://github.com/test/repo"}}`, w.Body.String())
 }
 
 func TestHandleGitFetch_ValidFlags(t *testing.T) {
@@ -2408,7 +2401,7 @@ func TestStreamContext_OutlivesTheClient(t *testing.T) {
 	t.Cleanup(func() { streamGrace = old })
 
 	reqCtx, leave := context.WithCancel(context.Background())
-	ctx, cancel := streamContext(httptest.NewRequest("POST", "/api/git/push", nil).WithContext(reqCtx))
+	ctx, cancel := streamContext(httptest.NewRequest("POST", "/api/git/push", nil).WithContext(reqCtx), nil)
 	defer cancel()
 	leave()
 	assert.NoError(t, ctx.Err(), "the client leaving doesn't stop the command")
@@ -2420,7 +2413,7 @@ func TestStreamContext_OutlivesTheClient(t *testing.T) {
 
 	staying, stay := context.WithCancel(context.Background())
 	defer stay()
-	ctx, cancel = streamContext(httptest.NewRequest("POST", "/api/git/push", nil).WithContext(staying))
+	ctx, cancel = streamContext(httptest.NewRequest("POST", "/api/git/push", nil).WithContext(staying), nil)
 	time.Sleep(4 * streamGrace)
 	assert.NoError(t, ctx.Err(), "no bound while the client is there")
 	cancel()
@@ -2452,8 +2445,8 @@ type readerFunc func([]byte) (int, error)
 
 func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
-// A line longer than the scanner takes stops the scan, but the rest of jj's
-// output is still read: closing the pipe early would kill jj partway, as a
+// A line longer than lineMax is cut, and the rest of jj's output is still
+// read: closing the pipe early would kill jj partway, as a
 // client leaving used to.
 func TestStreamMutation_ReadsPastAnOverlongLine(t *testing.T) {
 	mock := testutil.NewMockRunner(t)
@@ -3680,13 +3673,29 @@ func TestHandleRevsetSymbols(t *testing.T) {
 	}))
 }
 
+// expectAlias expects a run of the alias name (jj.RunAlias), whatever id the
+// handler gives it.
+func expectAlias(t *testing.T, runner *testutil.MockRunner, name string) *testutil.ExpectedCommand {
+	t.Helper()
+	args := jj.RunAlias(name, "")
+	n := len(args) - 2 // the id, then the name
+	e := runner.ExpectPrefix(args[:n])
+	t.Cleanup(func() {
+		if got := e.GotArgs(); assert.Len(t, got, len(args), "alias %s didn't run", name) {
+			assert.Regexp(t, "^"+regexp.QuoteMeta(args[n])+"r[0-9a-f]{32}$", got[n])
+			assert.Equal(t, name, got[n+1])
+		}
+	})
+	return e
+}
+
 func TestHandleRunAlias(t *testing.T) {
 	// Aliases stream like git push/fetch (they can wrap slow network ops):
 	// NDJSON `{"line":...}` frames terminated by `{"done":true,...}`.
 	runner := testutil.NewMockRunner(t)
 	aliasOutput := `{"key":"aliases.sync","value":["git","fetch"]}` + "\n"
 	runner.Expect(jj.ConfigListAliases()).SetOutput([]byte(aliasOutput))
-	runner.Expect([]string{"sync"}).SetOutput([]byte("fetching from origin\nfetched from origin\n"))
+	expectAlias(t, runner, "sync").SetOutput([]byte("fetching from origin\nfetched from origin\n"))
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -3699,7 +3708,9 @@ func TestHandleRunAlias(t *testing.T) {
 	assert.Equal(t, "application/x-ndjson", w.Header().Get("Content-Type"))
 
 	lines := strings.Split(strings.TrimRight(w.Body.String(), "\n"), "\n")
-	require.Len(t, lines, 3)
+	require.Len(t, lines, 4)
+	assert.Regexp(t, `^{"run":"r[0-9a-f]{32}"}$`, lines[0], "what cancels it comes first")
+	lines = lines[1:]
 
 	var l0, l1 map[string]string
 	require.NoError(t, json.Unmarshal([]byte(lines[0]), &l0))
@@ -3721,7 +3732,7 @@ func TestHandleRunAlias_RunnerError(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
 	aliasOutput := `{"key":"aliases.sync","value":["git","fetch"]}` + "\n"
 	runner.Expect(jj.ConfigListAliases()).SetOutput([]byte(aliasOutput))
-	runner.Expect([]string{"sync"}).
+	expectAlias(t, runner, "sync").
 		SetOutput([]byte("Error: no remote configured\n")).
 		SetError(errors.New("exit status 1"))
 	defer runner.Verify()
@@ -3761,7 +3772,7 @@ func TestStreamMutation_DoneFrameBounded(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			runner := testutil.NewMockRunner(t)
 			runner.Expect(jj.ConfigListAliases()).SetOutput([]byte(`{"key":"aliases.noisy","value":["util","exec"]}` + "\n"))
-			runner.Expect([]string{"noisy"}).SetOutput([]byte(big.String() + tc.last + "\n")).SetError(tc.err)
+			expectAlias(t, runner, "noisy").SetOutput([]byte(big.String() + tc.last + "\n")).SetError(tc.err)
 			defer runner.Verify()
 			srv := newTestServer(runner)
 			body, _ := json.Marshal(runAliasRequest{Name: "noisy"})
@@ -3940,7 +3951,25 @@ func TestGithubRepoFromURL(t *testing.T) {
 		{"github.com/owner", ""}, // one component
 		{"github.com/a/b/c", ""}, // too deep
 		{"notgithub.com/owner/repo", ""},
-		{"https://github.com:443/owner/repo", ""}, // port — not an SSH path
+		{"https://notgithub.com/owner/repo", ""},
+		{"https://github.com.evil.example/owner/repo", ""},
+		{"/srv/github.com/owner/repo", ""},
+		{"git@github.com:owner/$(id)", ""},
+		// other spellings of the same repository
+		{"https://github.com:443/owner/repo.git", "owner/repo"},
+		{"https://GitHub.com/Owner/repo", "Owner/repo"},
+		{"https://www.github.com/owner/repo", "owner/repo"},
+		{"https://github.com/owner/repo.git/", "owner/repo"},
+		{"https://user:t0ken@github.com/owner/repo.git", "owner/repo"},
+		{"ssh://git@ssh.github.com:443/owner/repo.git", "owner/repo"},
+		{"ssh://git@github.com:22/owner/repo.git", "owner/repo"},
+		{"git://github.com/owner/repo.git", "owner/repo"},
+		{"ssh+git://git@github.com/owner/repo.git", "owner/repo"},
+		// download mirrors: the PRs are on GitHub
+		{"https://mirror.example/github.com/owner/repo.git", "owner/repo"},
+		{"https://mirror.example/https://github.com/owner/repo.git", "owner/repo"},
+		{"https://mirror.example/notgithub.com/owner/repo", ""},
+		{"github.com:owner/repo.git", "owner/repo"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.url, func(t *testing.T) {
@@ -3981,7 +4010,7 @@ func TestHandleRemotes_GitFallback(t *testing.T) {
 	colocated := []string{"git", "-C", "/repo", "remote", "-v"}
 	native := []string{"git", "--git-dir", "/repo/.jj/repo/store/git", "remote", "-v"}
 	out := []byte("origin\tgit@github.com:a/b.git (fetch)\norigin\tgit@github.com:a/b.git (push)\n")
-	want := `{"remotes":["origin"],"github_repo":"a/b","forge":"github","repo_url":"https://github.com/a/b"}` // git's fetch+push lines deduped
+	want := `{"remotes":["origin"],"github_repo":"a/b","forge":"github","repo_url":"https://github.com/a/b","repo_urls":{"origin":"https://github.com/a/b"}}` // git's fetch+push lines deduped
 
 	w := get(t, func(r *testutil.MockRunner) { r.Expect(colocated).SetOutput(out) }, "/repo")
 	assert.JSONEq(t, want, w.Body.String())
@@ -4132,56 +4161,27 @@ func TestHandlePullRequests_OthersLegFails(t *testing.T) {
 	assert.True(t, prs[0].Mine)
 }
 
-// The @me leg is authoritative: without it own PRs would come back
-// mine=false (chip/revset vanish), so it failing = whole fetch failing.
-func TestHandlePullRequests_MineLegFails(t *testing.T) {
-	runner := testutil.NewMockRunner(t)
-	runner.Expect(prListArgs(ghTestRepo, true)).SetError(fmt.Errorf("HTTP 502"))
-	runner.Expect(prListArgs(ghTestRepo, false)).SetOutput([]byte(`[{"headRefName":"alice/x","url":"https://github.com/org/repo/pull/1","number":1,"isDraft":false}]`))
-	defer runner.Verify()
-	srv := prTestServer(t, runner, "git@github.com:org/repo.git")
+// The user's own listing failing, before any has worked, is an error and not an
+// empty list, which would say that no pull request is open.
+func TestHandlePullRequests_ListingFails(t *testing.T) {
+	one := []byte(`[{"headRefName":"alice/x","url":"https://github.com/org/repo/pull/1","number":1,"isDraft":false}]`)
+	for name, fail := range map[string]func(*testutil.ExpectedCommand){
+		"gh error": func(e *testutil.ExpectedCommand) { e.SetError(fmt.Errorf("HTTP 502")) },
+		"not JSON": func(e *testutil.ExpectedCommand) { e.SetOutput([]byte("<html>proxy login</html>")) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			runner := testutil.NewMockRunner(t)
+			fail(runner.Expect(prListArgs(ghTestRepo, true)))
+			runner.Expect(prListArgs(ghTestRepo, false)).SetOutput(one)
+			defer runner.Verify()
+			srv := prTestServer(t, runner, "git@github.com:org/repo.git")
 
-	w := httptest.NewRecorder()
-	srv.Mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/pull-requests", nil))
-	assert.Equal(t, http.StatusOK, w.Code)
-	var prs []PullRequest
-	require.NoError(t, json.NewDecoder(w.Body).Decode(&prs))
-	assert.Empty(t, prs)
-}
-
-func TestHandlePullRequests_GhError(t *testing.T) {
-	// gh not installed / not authed / wrong repo → empty list, no 500.
-	runner := testutil.NewMockRunner(t)
-	runner.Expect(prListArgs(ghTestRepo, true)).SetError(fmt.Errorf("gh: not authenticated"))
-	runner.Expect(prListArgs(ghTestRepo, false)).SetError(fmt.Errorf("gh: not authenticated"))
-	defer runner.Verify()
-	srv := prTestServer(t, runner, "https://github.com/org/repo")
-
-	req := httptest.NewRequest("GET", "/api/pull-requests", nil)
-	w := httptest.NewRecorder()
-	srv.Mux.ServeHTTP(w, req)
-
-	assert.Equal(t, http.StatusOK, w.Code)
-	var prs []PullRequest
-	require.NoError(t, json.NewDecoder(w.Body).Decode(&prs))
-	assert.Empty(t, prs)
-}
-
-func TestHandlePullRequests_InvalidJSON(t *testing.T) {
-	runner := testutil.NewMockRunner(t)
-	runner.Expect(prListArgs(ghTestRepo, true)).SetOutput([]byte("not json"))
-	runner.Expect(prListArgs(ghTestRepo, false)).SetOutput([]byte("not json"))
-	defer runner.Verify()
-	srv := prTestServer(t, runner, "git@github.com:org/repo.git")
-
-	req := httptest.NewRequest("GET", "/api/pull-requests", nil)
-	w := httptest.NewRecorder()
-	srv.Mux.ServeHTTP(w, req)
-
-	assert.Equal(t, http.StatusOK, w.Code)
-	var prs []PullRequest
-	require.NoError(t, json.NewDecoder(w.Body).Decode(&prs))
-	assert.Empty(t, prs)
+			w := httptest.NewRecorder()
+			srv.Mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/pull-requests", nil))
+			assert.Equal(t, http.StatusBadGateway, w.Code)
+			assert.Contains(t, w.Body.String(), "org/repo")
+		})
+	}
 }
 
 func TestHandlePullRequests_UnknownForge(t *testing.T) {
@@ -4200,22 +4200,10 @@ func TestHandlePullRequests_UnknownForge(t *testing.T) {
 	assert.Empty(t, prs)
 }
 
+// Both `jj git remote list` AND the git fallback are unavailable (RepoPath=""
+// skips the fallback): an error, as for /api/remotes, so the page keeps its badges.
 func TestHandlePullRequests_RemoteListFails(t *testing.T) {
-	// Both `jj git remote list` AND the git fallback are unavailable
-	// (RepoPath="" skips the fallback) → silent empty.
-	runner := testutil.NewMockRunner(t)
-	runner.Expect(jj.GitRemoteList()).SetError(fmt.Errorf("not a jj repo"))
-	defer runner.Verify()
-	srv := newTestServer(runner)
-
-	req := httptest.NewRequest("GET", "/api/pull-requests", nil)
-	w := httptest.NewRecorder()
-	srv.Mux.ServeHTTP(w, req)
-
-	assert.Equal(t, http.StatusOK, w.Code)
-	var prs []PullRequest
-	require.NoError(t, json.NewDecoder(w.Body).Decode(&prs))
-	assert.Empty(t, prs)
+	runnerErrorTest(t, "GET", "/api/pull-requests", jj.GitRemoteList(), "not a jj repo", nil)
 }
 
 // --- Runner error tests for read handlers ---
@@ -4759,7 +4747,7 @@ func TestUnifiedSuccessEnvelope(t *testing.T) {
 
 	t.Run("unlock-repo", func(t *testing.T) {
 		runner := testutil.NewMockRunner(t)
-		runner.Expect([]string{"rm", "-f", ".git/index.lock"}).SetOutput([]byte(""))
+		runner.Expect(unlockArgv).SetOutput([]byte(""))
 		defer runner.Verify()
 		srv := newTestServer(runner)
 

@@ -106,11 +106,15 @@ func LogGraph(revset string, limit int) CommandArgs {
 // `ancestors(OLD, 20) | @`) renders with a NORMAL `○` glyph, so without it two
 // rows can share a change_id yet both report divergent=false && hidden=false →
 // identical effectiveId() → duplicate Svelte each-keys → crashed reactive flush.
+//
+// change_offset is the N of the `/N` that tells a change's copies apart (see
+// Commit.ChangeOffset). It is asked of jj, never counted from the rows.
 const logGraphTemplate = `'` + JJUIPrefix + `{"change_shortest":' ++ json(change_id.shortest().prefix()) ++ ` +
 	`',"commit_shortest":' ++ json(commit_id.shortest().prefix()) ++ ` +
 	`',"change_id":' ++ json(change_id.short()) ++ ` +
 	`',"commit_id":' ++ json(commit_id.short()) ++ ` +
 	`',"divergent":' ++ json(divergent) ++ ` +
+	`',"change_offset":' ++ if(divergent || self.hidden(), json(change_offset), "null") ++ ` +
 	`',"empty":' ++ json(empty) ++ ` +
 	`',"mine":' ++ json(mine) ++ ` +
 	`',"author_email":' ++ json(author.email()) ++ ` +
@@ -964,6 +968,14 @@ func FileLog(path string, limit int, full bool) CommandArgs {
 		revset = "mutable() & " + revset
 	}
 	return LogGraph(revset, limit)
+}
+
+// FileLogAt returns LogGraph args for the revision whose version of path a
+// revision shows: the newest one at or before it that touched the file. That is
+// the revision itself when it changed the file; a merge can name one on each
+// side. Same cost caveat as FileLog's full tier, so build the index first.
+func FileLogAt(path, revision string) CommandArgs {
+	return LogGraph("heads(::("+PinRevision(revision)+") & files("+EscapeFileName(path)+"))", 0)
 }
 
 // IndexChangedPaths builds jj's changed-path index (per-commit path Bloom

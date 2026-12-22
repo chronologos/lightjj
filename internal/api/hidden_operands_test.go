@@ -38,6 +38,7 @@ var routeTakesNoOperand = map[string]string{
 	"POST /api/workspace/update-stale":       "the current workspace",
 	"POST /api/workspace/update-stale-other": "a workspace name",
 	"POST /api/alias":                        "an alias name: its revisions are the user's own config",
+	"POST /api/alias/cancel":                 "the id of an alias run",
 	"POST /api/git/fetch":                    "remotes and branches",
 	"POST /api/index-paths":                  "no arguments",
 	"POST /api/unlock-repo":                  "no arguments",

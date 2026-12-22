@@ -27,10 +27,10 @@ vi.stubGlobal('fetch', async () => new Response(null, { status: 204 }))
 
 import App from './App.svelte'
 import {
-  resetMockApi, calls, triggerNavigate, triggerStale,
+  resetMockApi, calls, triggerNavigate, triggerStale, triggerPollFail,
   setFixtures, defaultFixtures, mkRevision, setLogHandler, setEvologHandler, setMutationError, setApiDelay, setApiHandler, mkInfo, mkFileChange,
 } from './testutil/mock-api'
-import { idRevset, multiRevset, type LogEntry } from './lib/api'
+import { multiRevset, idRevset, type LogEntry, type PullRequest } from './lib/api'
 import { waitFor, waitForFrame } from './testutil/wait-for'
 import { EditorView } from '@codemirror/view'
 import { ApiError } from './lib/api-error'
@@ -239,6 +239,30 @@ describe('App.svelte interactions', () => {
     await waitFor(() => qs('.ft-root') === null)
   })
 
+  // The tree's revision often didn't change the file. History used to pin the
+  // newest row then, without a word; and it never saw a later operation, since
+  // App's own refreshes hold while an overlay is open.
+  it("H in the file tree pins the version the tree showed, and the open history refreshes", async () => {
+    const [wc, mid, trunk] = defaultFixtures().revisions
+    let rows = [mid, trunk]
+    setApiHandler('fileHistory', async () => rows)
+    setApiHandler('fileHistoryAt', async () => [trunk])
+    await mountApp()
+    await waitFor(() => qs('.detail-change-id') !== null)
+    await press('F')
+    await waitFor(() => qs('.ft-row .ft-name')?.textContent === 'README.md')
+    await press('j')
+    await waitFor(() => qs('.ft-root')!.textContent!.includes('History'))
+    await press('H')
+    await waitFor(() => qs('.fh-pinned')?.getAttribute('data-idx') === '1')
+    expect(calls.filter(c => c.method === 'fileHistoryAt').map(c => c.args)).toEqual([['README.md', 'kwc']])
+
+    rows = [wc, mid, trunk]
+    triggerStale('op-outside')
+    await waitFor(() => document.querySelectorAll('.fh-row').length === 3)
+    await waitFor(() => qs('.fh-pinned')?.getAttribute('data-idx') === '2')
+  })
+
   it('RevisionHeader "Files" button opens the file-tree overlay', async () => {
     await mountApp()
     await waitFor(() => qs('.browse-files-btn') !== null)
@@ -375,6 +399,19 @@ describe('App.svelte interactions', () => {
     const badge = qs('.graph-row[data-entry="1"] .pr-badge') as HTMLAnchorElement
     expect(badge.getAttribute('href')).toBe('https://github.com/o/r/pull/2')
     expect(badge.title).toContain('PR #2 by bob')
+  })
+
+  it('a PR kept through a failed listing says so on its badge and on the PRs chip', async () => {
+    const f = defaultFixtures()
+    f.revisions[1].bookmarks = [{ name: 'me/a' }]
+    setFixtures({ revisions: f.revisions, pullRequests: [
+      { forge: 'github', bookmark: 'me/a', url: 'https://github.com/o/r/pull/1', number: 1, is_draft: false, mine: true, stale: true },
+    ] })
+    await mountApp()
+    await waitFor(() => qs('.pr-badge') !== null)
+    expect((qs('.pr-badge') as HTMLElement).title).toContain('PR #1 (may be out of date)')
+    const chip = [...document.querySelectorAll<HTMLElement>('.preset-chip')].find(c => c.textContent?.startsWith('PRs'))
+    expect(chip?.title).toContain('may be out of date')
   })
 
   it('agent navigate can apply a revset before selecting a change', async () => {
@@ -1077,6 +1114,120 @@ describe('App write targets', () => {
     ;(document.activeElement as HTMLElement | null)?.blur()
     await press('Escape')
     await waitFor(() => qs('.divergence-panel') === null)
+  })
+
+  // While the panel is open the graph isn't refreshed under it, but any rewrite
+  // of a copy renumbers them in jj: the old numbers must not stand unannounced.
+  describe('an outside operation while the divergence panel is open', () => {
+    const copy = (commit_id: string, change_offset: number, parent = 'ktrunk') => ({
+      change_id: 'cmid', commit_id, change_offset, divergent: true, parent_commit_ids: [parent], parent_change_ids: ['ctrunk'],
+      wc_reachable: false, bookmarks: [], description: commit_id, empty: false, is_working_copy: false,
+    })
+    const child = { ...copy('kchild', 0, 'kold'), change_id: 'cchild', change_offset: null, divergent: false, parent_change_ids: ['cmid'] }
+    // The graph and the panel's data, as the server would answer from now on.
+    function serve(copies: [string, number][], extra: unknown[] = []) {
+      const f = defaultFixtures()
+      setFixtures({ revisions: [f.revisions[0],
+        ...copies.map(([commit_id, change_offset]) => copies.length > 1
+          ? mkRevision({ change_id: 'cmid', commit_id, change_offset, divergent: true })
+          : mkRevision({ change_id: 'cmid', commit_id })),
+        f.revisions[2]] })
+      setApiHandler('divergence', async () => copies.length > 1 ? [...copies.map(c => copy(...c)), ...extra] : [])
+    }
+    const texts = (sel: string) => [...document.querySelectorAll(sel)].map(el => el.textContent?.trim())
+    const warning = () => qs('.divergence-panel .out-of-date')
+    const count = (method: string) => calls.filter(c => c.method === method).length
+    async function openPanel(extra: unknown[] = []) {
+      serve([['kold', 1], ['kother', 0]], extra)
+      render(App)
+      await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 4)
+      await fireEvent.click(row(1).querySelector('.alert-badge-click')!)
+      await waitFor(() => document.querySelectorAll('.version-col').length === 2)
+      expect(warning()).toBeNull()
+    }
+
+    it('says that the numbers may be wrong, moves nothing, and Reload brings the new ones', async () => {
+      await openPanel()
+      const logs = count('log')
+      serve([['knew', 0], ['kother', 1]]) // a snapshot of an edited file
+      triggerStale('op-snap')
+      await waitFor(() => warning() !== null)
+      await sleep(50)
+      expect([count('log'), count('divergence')]).toEqual([logs, 1])
+      expect(texts('.col-idx')).toEqual(['/1', '/0'])
+
+      await fireEvent.click(warning()!.querySelector('button')!)
+      await waitFor(() => texts('.col-idx').join() === '/0,/1')
+      await waitFor(() => warning() === null)
+      expect(texts('.div-offset')).toEqual(['/0', '/1'])
+      expect(texts('.version-cell .cell-commit-id')).toEqual(['knew', 'kother'])
+
+      // The next one is announced again.
+      triggerStale('op-snap-2')
+      await waitFor(() => warning() !== null)
+    })
+
+    it('warns too when the graph fell behind before the panel opened', async () => {
+      serve([['kold', 1], ['kother', 0]])
+      render(App)
+      await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 4)
+      await fireEvent.contextMenu(row(1))
+      await waitFor(() => qs('.ctx-menu') !== null)
+      serve([['knew', 0], ['kother', 1]])
+      triggerStale('op-snap') // held back: the menu is open
+      await sleep(20)
+      const item = [...document.querySelectorAll<HTMLElement>('.ctx-item')].find(b => b.textContent?.includes('Resolve divergence'))!
+      await fireEvent.click(item)
+      await waitFor(() => document.querySelectorAll('.version-col').length === 2)
+      expect(texts('.col-idx')).toEqual(['/0', '/1']) // the panel is right, the graph isn't
+      expect(texts('.div-offset')).toEqual(['/1', '/0'])
+      expect(warning()).not.toBeNull()
+    })
+
+    it('with a Keep confirm open: the confirm stays as it was, and Reload drops it', async () => {
+      await openPanel([child])
+      await fireEvent.click(document.querySelectorAll('.keep-btn')[1])
+      await waitFor(() => qs('.confirm-overlay') !== null)
+      serve([['knew', 0], ['kother', 1]], [{ ...child, parent_commit_ids: ['knew'] }])
+      triggerStale('op-snap')
+      await waitFor(() => warning() !== null)
+      expect(texts('.confirm-id')).toEqual(['kchild'])
+      expect(texts('.version-cell .cell-commit-id').slice(0, 1)).toEqual(['kold'])
+      await fireEvent.click(warning()!.querySelector('button')!)
+      await waitFor(() => texts('.version-cell .cell-commit-id')[0] === 'knew')
+      expect(qs('.confirm-overlay')).toBeNull()
+      expect(writes()).toEqual([])
+    })
+
+    it('with a Keep running: refused by the server, the panel closes and the graph is refreshed', async () => {
+      await openPanel()
+      let refuse!: () => void
+      setApiHandler('abandon', () => new Promise((_, reject) => {
+        refuse = () => reject(new ApiError('a revision changed', 409, 'revision_changed'))
+      }))
+      await fireEvent.click(document.querySelectorAll('.keep-btn')[1])
+      await waitFor(() => refuse !== undefined)
+      serve([['knew', 0], ['kother', 1]])
+      triggerStale('op-snap')
+      await sleep(20)
+      expect(warning()).toBeNull()
+      refuse()
+      await waitFor(() => qs('.divergence-panel') === null)
+      await waitFor(() => texts('.div-offset').join() === '/0,/1')
+      expect(qs('.message-text')?.textContent).toContain('this divergence changed')
+    })
+
+    it('when one copy is left: Reload says that nothing is left to resolve', async () => {
+      await openPanel()
+      serve([['kother', 0]])
+      triggerStale('op-abandon')
+      await waitFor(() => warning() !== null)
+      await fireEvent.click(warning()!.querySelector('button')!)
+      await waitFor(() => qs('.divergence-panel .error-message')?.textContent?.includes('already resolved') === true)
+      await waitFor(() => warning() === null)
+      expect(texts('.div-offset')).toEqual([])
+      expect(document.querySelectorAll('.graph-row.node-row')).toHaveLength(3)
+    })
   })
 
   it('with an inline mode beneath, Escape closes the divergence panel first, then the mode', async () => {
@@ -3226,6 +3377,54 @@ describe('App Create PR affordance', () => {
     const labels = [...document.querySelectorAll('.palette-label')].map(l => l.textContent)
     expect(labels.some(l => l?.includes('Create PR for feat'))).toBe(offered)
   })
+
+  // origin is the user's fork, upstream the repository PRs go to.
+  const fork = { githubRepo: 'acme/widget', remotes: ['origin', 'upstream'], remoteRepos: { origin: 'me/widget' } }
+  const bobs: PullRequest = { forge: 'github', bookmark: 'feat', url: 'https://github.com/acme/widget/pull/20', number: 20, is_draft: false, mine: false, author: 'bob' }
+  const mine: PullRequest = { ...bobs, url: 'https://github.com/acme/widget/pull/5', number: 5, mine: true, author: 'me' }
+  const featOn = (...on: string[]) => {
+    const [wc, ...rest] = defaultFixtures().revisions
+    return [{ ...wc, bookmarks: [{ name: 'feat' }], remote_bookmarks: on.map(remote => ({ name: 'feat', remote })) } as LogEntry, ...rest]
+  }
+  const menuItem = (text: string) =>
+    [...document.querySelectorAll('.ctx-item')].find(b => b.textContent?.includes(text)) as HTMLElement | undefined
+
+  it.each([
+    [['origin'], 'https://github.com/me/widget/pull/new/feat'],
+    [['origin', 'upstream'], 'https://github.com/acme/widget/compare/feat?expand=1'],
+  ])('a branch on %j opens %s', async (on, url) => {
+    setFixtures({ ...fork, revisions: featOn(...on) })
+    const open = vi.spyOn(window, 'open').mockReturnValue(null)
+    try {
+      await mountApp()
+      await waitFor(() => qs('.bookmark-badge') !== null)
+      await waitFor(() => calls.some(c => c.method === 'remotes'))
+      await new Promise(r => setTimeout(r, 30))
+      await fireEvent.contextMenu(qs('.bookmark-badge')!)
+      await waitFor(() => menuItem('Create PR') !== undefined)
+      await fireEvent.click(menuItem('Create PR')!)
+      expect(open).toHaveBeenCalledWith(url, '_blank', 'noopener')
+    } finally {
+      open.mockRestore()
+    }
+  })
+
+  it('a colleague\'s PR from a same-named branch never takes your PR\'s badge', async () => {
+    setFixtures({ ...fork, revisions: featOn('origin', 'upstream'), pullRequests: [mine, bobs] })
+    await mountApp()
+    await waitFor(() => qs('.pr-badge') !== null)
+    expect(qs('.pr-badge .pr-number')!.textContent).toBe('#5')
+  })
+
+  it('a colleague\'s PR from upstream leaves Create PR on the same-named branch in your fork', async () => {
+    setFixtures({ ...fork, revisions: featOn('origin'), pullRequests: [bobs] })
+    await mountApp()
+    await waitFor(() => qs('.pr-badge') !== null)
+    await new Promise(r => setTimeout(r, 30))
+    await fireEvent.contextMenu(qs('.pr-badge')!)
+    await waitFor(() => menuItem('Create PR') !== undefined)
+    expect(menuItem('Open PR #20 by bob')).toBeDefined()
+  })
 })
 
 // One Escape closes exactly the topmost layer, wherever focus is. A layer's
@@ -3724,6 +3923,39 @@ describe('merge view over SSH', () => {
     '',
   ].join('\n')
 
+  // The palette opens over the merge view, where the graph rebase works on is hidden.
+  it('Cmd+K Rebase, then keeping the unsaved merge result, starts no rebase', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    try {
+      setApiHandler('conflicts', async () => [
+        { commit_id: 'kmid', change_id: 'cmid', description: 'feature work', files: [{ path: 'a.go', sides: 2 }] },
+      ])
+      setApiHandler('fileShow', async () => ({ content: conflict }))
+      await mountApp()
+      const rebaseFromPalette = async () => {
+        await fireEvent.keyDown(document.body, { key: 'k', metaKey: true })
+        await waitFor(() => qs('.palette-input') !== null)
+        await fireEvent.input(qs('.palette-input')!, { target: { value: 'Rebase revision' } })
+        await fireEvent.keyDown(qs('.palette-input')!, { key: 'Enter' })
+        await waitFor(() => qs('.palette-input') === null)
+      }
+      await press('3')
+      await waitFor(() => qs('.cq-item') !== null)
+      await fireEvent.click(qs('.cq-item')!)
+      await waitFor(() => qs('.merge-btn-ours') !== null)
+      await fireEvent.click(qs('.merge-btn-ours')!)
+      await rebaseFromPalette()
+      expect(confirmSpy).toHaveBeenCalledTimes(1)
+      expect(qs('.merge-panel')).not.toBeNull()
+      expect(qs('.mode-badge')).toBeNull()
+      // Agreeing to discard goes to the graph and starts it there.
+      confirmSpy.mockReturnValue(true)
+      await rebaseFromPalette()
+      await waitFor(() => qs('.mode-badge') !== null)
+      expect(qs('.merge-panel')).toBeNull()
+    } finally { confirmSpy.mockRestore() }
+  })
+
   it('a resolve that moved @ keeps its notice, and the saved text is not held as unsaved', async () => {
     const f = defaultFixtures()
     const [, mid, trunk] = f.revisions
@@ -3787,6 +4019,20 @@ describe('App message bar: notice order', () => {
     await press('t')
     await waitFor(() => barText().startsWith(shows), { timeout: 3000 })
   }
+
+  // A lock gone since the poll that reported it, or one the server found none
+  // of, must not read as deleted.
+  it.each([
+    [true, 'Deleted the git lockfile'],
+    [false, 'No git lockfile found — it may already be gone'],
+  ])('Delete git lockfile with removed: %s says so', async (removed, text) => {
+    setApiHandler('unlockRepo', async () => ({ output: '', removed }))
+    await mountApp()
+    triggerPollFail("Could not acquire lock for index file: '/r/.git/worktrees/ws/index.lock'")
+    await waitFor(() => barText().startsWith('Auto-refresh failing'))
+    await fireEvent.click([...document.querySelectorAll('.message-bar button')].find(b => b.textContent === 'Delete git lockfile')!)
+    await waitFor(() => barText() === text)
+  })
 
   it('stale working copy > read-only config > stale immutable; a config syntax error above all three', async () => {
     setApiHandler('staleImmutable', async () => [{
@@ -3879,5 +4125,97 @@ describe('Git modal: push current change', () => {
     await fireEvent.keyDown(modal()!, { key: 'c' })
     await new Promise(r => setTimeout(r, 20))
     expect(pushes()).toEqual([])
+  })
+})
+
+// Update all workspaces sends one update-stale per workspace, one after another
+// (seconds each over SSH). A tab switch meanwhile moves the active tab: every
+// one of them still goes to the tab it was started in, not to the new one.
+describe('App Update all workspaces across a tab change', () => {
+  it('sends every update-stale to the tab it started in', async () => {
+    setFixtures({ workspaces: { current: 'default', workspaces: [
+      { name: 'default', change_id: 'cwc', commit_id: 'kwc', path: '/r' },
+      { name: 'ws2', change_id: 'c2', commit_id: 'k2', path: '/r-ws2' },
+    ] } })
+    let land!: () => void
+    setApiHandler('workspaceUpdateStale', () => new Promise(r => { land = () => r({ output: '' }) }))
+    await mountApp()
+    await fireEvent.keyDown(document.body, { key: 'k', metaKey: true })
+    await waitFor(() => qs('.palette-input') !== null)
+    const input = qs('.palette-input') as HTMLInputElement
+    input.value = 'Update all workspaces'
+    await fireEvent.input(input)
+    await waitFor(() => qs('.palette-item')?.textContent?.includes('Update all workspaces') === true)
+    await fireEvent.keyDown(input, { key: 'Enter' })
+    await waitFor(() => land !== undefined)
+    setActiveBase('/tab/1')
+    try {
+      land()
+      await waitFor(() => calls.some(c => c.method === 'updateStaleWorkspace'))
+    } finally {
+      setActiveBase('/tab/0')
+    }
+    expect(calls.find(c => c.method === 'updateStaleWorkspace')).toMatchObject({ args: ['ws2'], base: '/tab/0' })
+  })
+})
+
+// Hunk review with a partly accepted file reads the parent's version of it,
+// then splits: a tab switch during the read must not send the split to the tab
+// opened meanwhile.
+describe('App hunk review across a tab change', () => {
+  it('sends the split to the tab it started in', async () => {
+    const f = defaultFixtures()
+    setFixtures({
+      diffs: { ...f.diffs, kwc: 'diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n@@ -10,1 +10,1 @@\n-c\n+d\n' },
+      files: { ...f.files, kwc: [mkFileChange({ path: 'x.ts' })] },
+    })
+    let land!: () => void
+    const left = ['a', '2', '3', '4', '5', '6', '7', '8', '9', 'c', ''].join('\n')
+    setApiHandler('fileShow', () => new Promise(r => { land = () => r({ content: left }) }))
+    await mountApp()
+    await waitFor(() => qs('.diff-file') !== null)
+    await press('v')
+    await press(' ') // reject the first hunk: x.ts is now partly accepted
+    await press('Enter')
+    await waitFor(() => land !== undefined)
+    setActiveBase('/tab/1')
+    try {
+      land()
+      await waitFor(() => calls.some(c => c.method === 'splitHunks'))
+    } finally {
+      setActiveBase('/tab/0')
+    }
+    expect(calls.find(c => c.method === 'splitHunks')?.base).toBe('/tab/0')
+  })
+})
+
+// ◀ Ours / Theirs ▶ reads the file, then writes the side picked. Leaving the
+// diff panel during the read (Branches here; a tab switch in AppShell.test)
+// unmounts it: the resolution still lands, on the revision clicked, and says so.
+describe('App Ours/Theirs when the diff panel goes during the read', () => {
+  const conflict = ['<<<<<<<', '+++++++ s1', 'OURS', '------- base', 'BASE', '+++++++ s2', 'THEIRS', '>>>>>>>'].join('\n')
+
+  it('resolves the revision clicked and says so after a switch to Branches', async () => {
+    const f = defaultFixtures()
+    setFixtures({
+      diffs: { ...f.diffs, kmid: 'diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -1 +1 @@\n-a\n+b\n' },
+      files: { ...f.files, kmid: [mkFileChange({ path: 'x.ts', conflict: true, conflict_sides: 2 })] },
+    })
+    let land: (() => void) | undefined
+    setApiHandler('fileShow', () => new Promise(r => { land = () => r({ content: conflict }) }))
+    await mountApp()
+    await press('j')
+    await waitFor(() => selectedEntry() === '1')
+    const theirs = () => [...document.querySelectorAll('.resolve-quick')].find(b => b.textContent?.trim() === 'Theirs ▶') as HTMLElement | undefined
+    await waitFor(() => theirs() !== undefined)
+    await fireEvent.click(theirs()!)
+    await waitFor(() => land !== undefined)
+    await press('2')
+    await waitFor(() => qs('.diff-file') === null)
+    land!()
+    await waitFor(() => calls.some(c => c.method === 'mergeResolve'))
+    expect(calls.find(c => c.method === 'mergeResolve')?.args.slice(0, 3)).toEqual(['cmid', 'x.ts', 'THEIRS'])
+    await waitFor(() => qs('.message-bar.kind-success') !== null)
+    expect(qs('.message-bar.kind-success')?.textContent).toContain('Resolved x.ts')
   })
 })

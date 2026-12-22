@@ -57,7 +57,9 @@ const configTemplate = `{
 
   // Same as editorArgs but used when lightjj is in --remote mode. Your editor
   // must accept SSH URIs (Zed, Cursor) OR you need a remote CLI helper that
-  // IPCs back (VS Code Server's "code" binary).
+  // IPCs back (VS Code Server's "code" binary). In a URL write {urlpath}, the
+  // percent-encoded {file}:
+  //   Zed:     ["zed", "zed://ssh/{host}{urlpath}"]
   "editorArgsRemote": []
 }
 `

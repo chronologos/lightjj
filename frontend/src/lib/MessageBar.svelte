@@ -1,4 +1,6 @@
 <script module lang="ts">
+  import { StreamError } from './api-error'
+
   export interface Message {
     kind: 'error' | 'warning' | 'success'
     text: string
@@ -15,9 +17,13 @@
    *  position and hides its errors. */
   export const SUCCESS_CLEAR_MS = 3000
 
-  /** Unknown → error Message. Shared coercion for catch blocks. */
-  export const errorMessage = (e: unknown): Message =>
-    ({ kind: 'error', text: e instanceof Error ? e.message : String(e) })
+  /** Unknown → error Message. Shared coercion for catch blocks. A streamed
+   *  command's output goes in the details, unless it's the one line shown. */
+  export const errorMessage = (e: unknown): Message => ({
+    kind: 'error',
+    text: e instanceof Error ? e.message : String(e),
+    ...(e instanceof StreamError && !e.message.endsWith(e.output.replace(/^error:\s*/i, '')) ? { details: e.output } : {}),
+  })
 </script>
 
 <script lang="ts">
@@ -25,8 +31,7 @@
     message: Message
     expanded?: boolean
     onDismiss: () => void
-    /** Omit to hide the expand affordance entirely (e.g. shell errors never
-     *  have details, so AppShell passes only onDismiss). */
+    /** Omit to hide the expand affordance entirely. */
     onExpandToggle?: () => void
   }
   let { message, expanded = false, onDismiss, onExpandToggle }: Props = $props()

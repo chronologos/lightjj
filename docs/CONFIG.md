@@ -4,13 +4,15 @@ lightjj stores user config at `$XDG_CONFIG_HOME/lightjj/config.json` (or the pla
 
 Edit it via **Cmd+K → "Edit config (JSON)"** for an in-app CodeMirror editor with live-apply on save, or edit the file directly. If the file has a syntax error, a warning appears in the message bar and your in-memory settings stay as they are — the file is not silently overwritten.
 
+Every field is optional. Delete one to go back to its default: at once when you save in the app's editor, at the next page load when you edit the file directly. The exception is a change made in lightjj that the page never saw saved (a refused save, a tab closed at the same moment): that browser keeps it until the setting is changed or saved again.
+
 The config file lives in your local config directory regardless of mode — only jj commands are proxied over SSH, not config reads.
 
 ## Fields
 
 | Field | Type | Default | |
 |---|---|---|---|
-| `theme` | `string` | `"dark"` | Theme id — one of 7 builtins (`dark`, `light`, `nord`, `gruvbox-dark`, `dracula`, `tokyo-night`, `rose-pine`) or any Ghostty theme slug |
+| `theme` | `string` | `"dark"` | Theme id — one of 7 builtins (`dark`, `light`, `nord`, `gruvbox-dark`, `dracula`, `tokyo-night`, `rose-pine`) or any Ghostty theme slug. An id this version doesn't know shows as `dark`, and the file keeps it |
 | `splitView` | `boolean` | `false` | Diff viewer: unified vs side-by-side |
 | `fontSize` | `number` | `14` | Base font size in px (clamped 10–16). All UI text scales relative to this — see [Typography](#typography) |
 | `fontUI` | `string` | `""` | CSS `font-family` stack for UI text. Empty = built-in default |
@@ -94,11 +96,13 @@ For larger text than 16px, use browser zoom (⌘/Ctrl +) — it scales the fixed
 
 Fresh installs receive a commented starter template on their first save — panel drag, theme toggle, or any programmatic write triggers the seed. If you hand-authored a plain-JSON config before upgrading, lightjj auto-migrates it to the commented template on the first 1.20 startup: your values are preserved; the template's teaching comments are added.
 
-Comments attached to **existing** keys are preserved across writes. The backend cannot attach comments to keys it adds for the first time (e.g. `remoteVisibility` written on the first eye-toggle) — add them yourself if you want them.
+Comments attached to **existing** keys are preserved across writes. The backend cannot attach comments to keys it adds for the first time (e.g. `remoteVisibility` written on the first eye-toggle) — add them yourself if you want them. Comments *inside* `remoteVisibility` or `hiddenCommentAuthors` are lost when lightjj saves that key.
+
+Several running lightjj instances can share the file: each saves only what was changed in it, down to one remote of one repo or one hidden author. An instance older than this rule still writes its whole `remoteVisibility` and `hiddenCommentAuthors`, as they were when its page loaded, over the others' choices.
 
 ### Symlinked and read-only configs
 
-A `config.json` that is a symlink (stow, a dotfiles repo) is written through the link: the file it points to changes, and the link stays. A config lightjj can't write — home-manager links it into the read-only Nix store, or the file has no write permission — is read but never saved. lightjj leaves it alone at startup (no comment migration), and a setting changed in the app applies in that window but isn't saved to the file: after a reload, your declared values win again. The first such change shows a "Config file is read-only" notice naming the file. Change those settings in your home-manager (or other dotfiles) config instead.
+A `config.json` that is a symlink (stow, a dotfiles repo) is written through the link: the file it points to changes, and the link stays. A config lightjj can't write — home-manager links it into the read-only Nix store, or the file has no write permission — is read but never saved. lightjj leaves it alone at startup (no comment migration), and a setting changed in the app applies in that window but isn't saved to the file: after a reload, your declared values win again. (A setting the file doesn't declare is remembered by that browser only.) The first such change shows a "Config file is read-only" notice naming the file. Change those settings in your home-manager (or other dotfiles) config instead.
 
 Saves are synced to disk before they replace the file, so on filesystems that support syncing, a crash or power cut leaves either the old config or the new one, never an empty file.
 
@@ -129,11 +133,12 @@ The relevant config field being empty disables the feature — the menu item is 
 | Placeholder | Expands to | Example |
 |---|---|---|
 | `{file}` | Absolute path where the repo lives. Local mode: local filesystem path. `--remote` mode: remote filesystem path (POSIX). | `/home/user/repo/src/foo.go` |
+| `{urlpath}` | `{file}` as the path of a URL: percent-encoded, always starting with `/`. Use it in place of `{file}` inside a URL that the editor parses, or a space, `#`, `?` or `%` in a file name opens the wrong file. `{file}` itself is never encoded. | `/home/user/repo/notes%20%231.md` |
 | `{relpath}` | Repo-relative path (always `/`-separated) | `src/foo.go` |
 | `{host}` | The `user@host` spec from `--remote`. Empty in local mode. | `user@devbox` |
 | `{line}` | 1-based line number. `"1"` if unspecified. | `42` |
 
-If no template element contains `{file}` or `{relpath}`, `{file}` is appended as the final argument.
+If no template element contains `{file}`, `{urlpath}` or `{relpath}`, `{file}` is appended as the final argument.
 
 ### Examples
 
@@ -149,8 +154,10 @@ If no template element contains `{file}` or `{relpath}`, `{file}` is appended as
 
 **Zed (`--remote` mode — SSH URI opens the remote file in your local Zed):**
 ```json
-{ "editorArgsRemote": ["zed", "zed://ssh/{host}{file}"] }
+{ "editorArgsRemote": ["zed", "zed://ssh/{host}{urlpath}"] }
 ```
+If you copied this example when it still said `{file}`, change it to `{urlpath}`: unencoded, a `#` or `?` in a file name cuts the path off there, and a `%` can change it.
+
 Line navigation via `:line` suffix is not documented for Zed's SSH URI scheme; you'll land at the top of the file.
 
 **Neovim in a terminal (`--remote-silent` requires a running nvim server):**

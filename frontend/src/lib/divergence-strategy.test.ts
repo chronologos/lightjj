@@ -9,6 +9,13 @@ describe('recommend — pure-rebase', () => {
     expect(strategies[0].reason).toContain('/0')
   })
 
+  it("reasons use jj's numbers, not column indexes", () => {
+    const versions = [[entry({ commit_id: 'v0', change_offset: 2 }), entry({ commit_id: 'v1', change_offset: 5 })]]
+    const [keep, squash] = recommend(g({ versions, liveVersion: 1 }), 'rebase-edit')
+    expect(keep.reason).toContain('descends from /5, but /2 has')
+    expect(squash.reason).toBe("Fold /2's edits into /5 if you want both.")
+  })
+
   it('medium/no-target when liveVersion null (tautology guard fired)', () => {
     const strategies = recommend(g({ liveVersion: null }), 'pure-rebase')
     expect(strategies[0]).toMatchObject({ kind: 'keep', targetIdx: null, confidence: 'medium' })

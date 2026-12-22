@@ -69,6 +69,16 @@ func main() {
 	copyFile := flag.String("copy-file", "", "Internal: merge-tool re-entry. Args: <src> $output")
 	var allowedHosts hostList
 	flag.Var(&allowedHosts, "allowed-host", "Extra `hostname` to accept in Host/Origin, e.g. when behind a reverse proxy (repeatable or comma-separated; exact match, no wildcards). lightjj has no auth — anyone who can reach it via this host can run jj commands")
+	flag.Usage = func() {
+		fmt.Fprint(os.Stderr, `usage: lightjj [flags]                  open the UI for the current repo
+       lightjj api METHOD PATH [BODY]  call a running lightjj's HTTP API
+       lightjj sessions [--json]       list running instances
+       lightjj skill [install]         print or install the agent skill
+
+flags:
+`)
+		flag.PrintDefaults()
+	}
 	flag.Parse()
 
 	if *showVersion {
@@ -110,7 +120,7 @@ func main() {
 	// Stray positional args: today the server ignores them, so a typo'd verb
 	// (`lightjj API`) silently launches the server. Error instead.
 	if flag.NArg() > 0 {
-		fmt.Fprintf(os.Stderr, "lightjj: unexpected argument %q (did you mean a subcommand? try `lightjj api` or `lightjj sessions`)\n", flag.Arg(0))
+		fmt.Fprintf(os.Stderr, "lightjj: unexpected argument %q (did you mean a subcommand? try `lightjj api`, `lightjj sessions` or `lightjj skill`)\n", flag.Arg(0))
 		os.Exit(2)
 	}
 

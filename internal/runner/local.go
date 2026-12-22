@@ -173,7 +173,7 @@ func (r *LocalRunner) runSeparate(ctx context.Context, args []string, stdin stri
 			if msg == "" {
 				msg = strings.TrimSpace(string(output))
 			}
-			return nil, nil, &exitError{code: exitErr.ExitCode(), output: msg, cmd: r.Binary + " " + strings.Join(args, " ")}
+			return nil, nil, &exitError{code: exitErr.ExitCode(), output: msg, stdout: output, cmd: r.Binary + " " + strings.Join(args, " ")}
 		}
 		return nil, nil, err
 	}
@@ -188,6 +188,7 @@ func (r *LocalRunner) runSeparate(ctx context.Context, args []string, stdin stri
 type exitError struct {
 	code   int
 	output string // stderr, else stdout, trimmed
+	stdout []byte // as printed, which output leaves out when there is stderr
 	cmd    string // binary and args
 }
 
@@ -206,6 +207,14 @@ func (e *exitError) Error() string {
 		cmd = cmd[:n] + "…"
 	}
 	return fmt.Sprintf("%s: exit code %d (no output)", cmd, e.code)
+}
+
+// CommandMissing reports whether err, from RunRaw, means the program isn't
+// installed where the repo lives: not on this machine's PATH, or, over SSH, the
+// remote sh's "command not found" status.
+func CommandMissing(err error) bool {
+	var exit *exitError
+	return errors.Is(err, exec.ErrNotFound) || errors.As(err, &exit) && exit.code == 127
 }
 
 func (r *LocalRunner) run(ctx context.Context, args []string, stdin string) ([]byte, error) {
@@ -262,10 +271,28 @@ func (r *LocalRunner) WriteFile(_ context.Context, relPath string, content []byt
 		return err
 	}
 	target := filepath.Join(r.RepoDir, relPath)
-	if err := checkWriteTarget(r.RepoDir, target); err != nil {
+	f, err := openWriteTarget(r.RepoDir, target)
+	if errors.Is(err, errReplaced) || errors.Is(err, fs.ErrNotExist) {
+		// Check again, once, what is there now. An editor may have saved by
+		// putting a new file in place, or be about to. And an overlay file
+		// system (a container's) gives some files a new identity when they
+		// are first opened for writing.
+		f, err = openWriteTarget(r.RepoDir, target)
+	}
+	if err != nil {
 		return err
 	}
-	return os.WriteFile(target, content, 0o644)
+	return WriteAndClose(f, content)
+}
+
+// openWriteTarget opens target for a write, emptied, once checkWriteTarget
+// has accepted it, and only if the file it opened is the one checked.
+func openWriteTarget(root, target string) (*os.File, error) {
+	checked, err := checkWriteTarget(root, target)
+	if err != nil {
+		return nil, err
+	}
+	return RewriteChecked(target, checked)
 }
 
 // CheckLocalName refuses a repo-relative path, already through the API's
@@ -341,18 +368,20 @@ func trimmedOnWindows(relPath string) bool {
 //   - the file may not be a link of any kind (`link.txt → /etc/shadow`, or a
 //     junction): looked at as itself (os.Lstat) and through it (os.Stat), it
 //     must be one entry.
-func checkWriteTarget(root, target string) error {
+//
+// It returns the file it accepted, for the caller to hold the one it opens to.
+func checkWriteTarget(root, target string) (os.FileInfo, error) {
 	resolvedRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
-		return fmt.Errorf("cannot resolve repository path")
+		return nil, fmt.Errorf("cannot resolve repository path")
 	}
 	parent, err := filepath.EvalSymlinks(filepath.Dir(target))
 	if err != nil {
-		return fmt.Errorf("parent directory does not exist")
+		return nil, fmt.Errorf("parent directory does not exist")
 	}
 	rel, err := filepath.Rel(resolvedRoot, parent)
 	if err != nil || !filepath.IsLocal(rel) {
-		return fmt.Errorf("path escapes repository")
+		return nil, fmt.Errorf("path escapes repository")
 	}
 	dir := resolvedRoot
 	if rel != "." {
@@ -363,16 +392,16 @@ func checkWriteTarget(root, target string) error {
 			// keeps as the last name) was read differently from the path
 			// resolving followed, or leads where the walk can't check.
 			if l, err := os.Lstat(below); err != nil {
-				return err
+				return nil, err
 			} else if !l.IsDir() {
-				return fmt.Errorf("cannot write through a link")
+				return nil, fmt.Errorf("cannot write through a link")
 			}
 			info, err := os.Stat(below)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if err := notStore(info, dir); err != nil {
-				return err
+				return nil, err
 			}
 			dir = below
 		}
@@ -382,20 +411,24 @@ func checkWriteTarget(root, target string) error {
 	// differently from both. So the directory checked must be, by identity,
 	// the one the write opens; the file itself is held to the same once it
 	// exists, below.
-	if same, err := sameEntry(os.Stat, filepath.Dir(target), dir); err != nil {
-		return err
+	opens, err := os.Stat(filepath.Dir(target))
+	if err != nil {
+		return nil, err
+	}
+	if same, err := sameEntry(os.Stat, opens, dir); err != nil {
+		return nil, err
 	} else if !same {
-		return fmt.Errorf("path escapes repository")
+		return nil, fmt.Errorf("path escapes repository")
 	}
 
 	if self, err := os.Lstat(target); err == nil {
 		if self.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("cannot write to symlink")
+			return nil, fmt.Errorf("cannot write to symlink")
 		}
 		// Nor any other link (a junction): refused before the create below,
 		// which can fail on one for its own reasons.
 		if _, err := throughOneEntry(target, self); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	// O_EXCL: never opens an existing entry, so it creates only what wasn't
@@ -405,43 +438,43 @@ func checkWriteTarget(root, target string) error {
 	if created {
 		f.Close()
 	} else if !errors.Is(err, fs.ErrExist) {
-		return err
+		return nil, err
 	}
-	err = checkFile(target, parent, dir)
+	checked, err := checkFile(target, parent, dir)
 	if err != nil && created {
 		if rmErr := removeFile(target); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
-			return fmt.Errorf("%w (and the empty file it created stays: %w)", err, rmErr)
+			return nil, fmt.Errorf("%w (and the empty file it created stays: %w)", err, rmErr)
 		}
 	}
-	return err
+	return checked, err
 }
 
 // checkFile holds target, which exists now, to checkWriteTarget's rules for
 // the file itself: parent is its resolved directory, dir the one the walk
-// reached.
-func checkFile(target, parent, dir string) error {
+// reached. It returns the file it checked.
+func checkFile(target, parent, dir string) (os.FileInfo, error) {
 	// Once more now that it exists: a file that was new had no entry for
 	// the test before the create to look at.
 	self, err := os.Lstat(target)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	info, err := throughOneEntry(target, self)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := notStore(info, parent); err != nil {
-		return err
+		return nil, err
 	}
 	// A name can read differently as the last in a path than inside one,
 	// so the directory check can't speak for the file's own directory.
 	// Lstat: the entry itself, not where a link there leads.
-	if same, err := sameEntry(os.Lstat, target, filepath.Join(dir, filepath.Base(target))); err != nil {
-		return err
+	if same, err := sameEntry(os.Lstat, self, filepath.Join(dir, filepath.Base(target))); err != nil {
+		return nil, err
 	} else if !same {
-		return fmt.Errorf("the file the write opens is not the one checked (it may have been replaced meanwhile)")
+		return nil, fmt.Errorf("the file the write opens is not the one checked (it may have been replaced meanwhile)")
 	}
-	return nil
+	return info, nil
 }
 
 // throughOneEntry refuses target, whose own entry is self (os.Lstat), unless
@@ -463,24 +496,20 @@ func throughOneEntry(target string, self os.FileInfo) (os.FileInfo, error) {
 // removeFile is os.Remove; a var so tests can make the removal fail.
 var removeFile = os.Remove
 
-// sameEntry reports whether opens, the path a write opens, and checked, the
-// path the checks looked at, name one entry, each looked at with stat and
+// sameEntry reports whether opens, the entry a write opens, is the one at
+// checked, the path the checks looked at, itself looked at with stat; they are
 // compared by identity. A checked path that doesn't exist names another; one
 // whose identity the file system won't give is an error, so the check fails
 // closed.
-func sameEntry(stat func(string) (os.FileInfo, error), opens, checked string) (bool, error) {
-	a, err := stat(opens)
-	if err != nil {
-		return false, err
-	}
-	b, err := stat(checked)
+func sameEntry(stat func(string) (os.FileInfo, error), opens os.FileInfo, checked string) (bool, error) {
+	at, err := stat(checked)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	return sameIdentity(a, b)
+	return sameIdentity(opens, at)
 }
 
 // sameIdentity reports whether a and b are one file. One whose identity the

@@ -1,4 +1,4 @@
-import { ApiError } from './api-error'
+import { ApiError, StreamError } from './api-error'
 import { getActiveBase, setActiveBase, requestBase, requestRun, adoptRun as adoptTabRun, _resetRuns } from './tab-scope'
 import { revsetQuote } from './remote-visibility'
 
@@ -21,6 +21,10 @@ export interface LogEntry {
     immutable: boolean
     conflicted: boolean
     divergent: boolean
+    /** jj's own number for this copy: `<change_id>/N` names this commit. Only on
+     *  a divergent or hidden row, where the bare change_id doesn't name it.
+     *  Never count rows for it: jj counts hidden and filtered-out copies too. */
+    change_offset?: number
     empty: boolean
     mine: boolean
     author_email?: string
@@ -107,6 +111,7 @@ export interface DivergenceEntry {
   change_id: string
   commit_id: string
   divergent: boolean
+  change_offset: number | null // jj's /N for this copy; null when not divergent
   parent_commit_ids: string[]
   parent_change_ids: string[]
   parent_descriptions: string[] // each parent's first line, aligned with parent_commit_ids
@@ -783,11 +788,15 @@ function post<T>(url: string, body: unknown, expect?: Expect, opts?: RequestOpts
 /** Consumes an NDJSON stream from streamMutation: `{"line":...}` progress
  *  lines until `{"done":true, output|error}`. onLine fires per progress line
  *  as it arrives (live status-bar update). Resolves/rejects on the terminal
- *  message — same `{output}` shape as runMutation so callers stay unchanged. */
+ *  message — same `{output}` shape as runMutation so callers stay unchanged.
+ *  what names the command in the error (StreamError). onStart gets the id of
+ *  a command that can be cancelled (`{"run":id}`, before any line). */
 async function streamPost(
+  what: string,
   url: string,
   body: unknown,
   onLine: (line: string) => void,
+  onStart?: (run: string) => void,
 ): Promise<MutationResult> {
   const full = tabScoped(url)
   const action = userInputs
@@ -825,9 +834,10 @@ async function streamPost(
           // dedup parity with runMutation so the watcher's broadcast doesn't
           // fire a redundant loadLog().
           if (msg.op_id && fromActiveTab(full)) notifyOpId(msg.op_id)
-          if (msg.error) throw new Error(msg.error)
+          if (msg.error) throw new StreamError(what, msg.error, msg.code)
           return { output: msg.output ?? '', warnings: msg.warnings }
         }
+        if (msg.run !== undefined) onStart?.(msg.run)
         if (msg.line !== undefined) onLine(msg.line)
       }
     }
@@ -952,8 +962,11 @@ export interface RemotesResponse {
   github_repo: string
   /** Which forge hosts the repo; '' = none recognized (hides Create-PR). */
   forge: Forge | ''
-  /** The repository's web page on that forge, '' = none. */
+  /** Web page, on that forge, of the repository PRs go to; '' = none. */
   repo_url: string
+  /** Remote name → web page of its repository, for the remotes on that forge.
+   *  Differs from repo_url for a fork (prHeadRepo, bookmark-sync.ts). */
+  repo_urls: Record<string, string>
 }
 
 export type Forge = 'github' | 'gitlab'
@@ -1066,10 +1079,13 @@ export interface PullRequest {
   /** Authored by the gh/glab-authenticated user. Aggregates ("PRs" chip count +
    *  revset, palette entry) count only these; per-bookmark badges and
    *  Create-PR eligibility use every entry (a colleague's open PR on a branch
-   *  you have locally still badges, and still suppresses "Create PR…"). */
+   *  you have locally still badges, and still suppresses "Create PR…" unless the
+   *  branch is in your fork: canCreatePR). */
   mine: boolean
   /** Forge login of the author; surfaced on non-mine badges ("by bob"). */
   author?: string
+  /** Kept from an earlier listing: gh/glab failed the last time it was asked. */
+  stale?: boolean
 }
 
 /** What the forge calls it. */
@@ -1079,9 +1095,10 @@ export const prNoun = (forge: Forge | '') => forge === 'gitlab' ? 'MR' : 'PR'
 export const prRef = (pr: PullRequest) => `${pr.forge === 'gitlab' ? '!' : '#'}${pr.number}`
 
 /** Tooltip/label prefix for a PR: "Draft PR #7 by bob" / "MR !12". Non-mine
- *  PRs name their author so a colleague's badge is visibly not yours. */
+ *  PRs name their author so a colleague's badge is visibly not yours; stale
+ *  ones say so. */
 export function prLabel(pr: PullRequest): string {
-  return `${pr.is_draft ? 'Draft ' : ''}${prNoun(pr.forge)} ${prRef(pr)}${!pr.mine && pr.author ? ` by ${pr.author}` : ''}`
+  return `${pr.is_draft ? 'Draft ' : ''}${prNoun(pr.forge)} ${prRef(pr)}${!pr.mine && pr.author ? ` by ${pr.author}` : ''}${pr.stale ? ' (may be out of date)' : ''}`
 }
 
 export interface SymbolHit {
@@ -1488,6 +1505,12 @@ export const api = {
   fileHistory: (path: string, full = false) =>
     request<LogEntry[]>(`/api/file-history?path=${encodeURIComponent(path)}${full ? '&full=1' : ''}`).then(guardEffectiveIdCollisions),
 
+  // The revision whose version of the file `revision` shows: the newest one at or
+  // before it that touched the file (itself, if it did). Several when a merge
+  // took changes from more than one side, none when the file wasn't there yet.
+  fileHistoryAt: (path: string, revision: string) =>
+    request<LogEntry[]>(`/api/file-history?path=${encodeURIComponent(path)}&at=${encodeURIComponent(revision)}`),
+
   // Build jj's changed-path index (jj#7250). Streaming because first build on
   // a large repo can take minutes (the 30s read timeout would kill it).
   // Segment-based: subsequent calls only append new commits. jj's progress
@@ -1496,7 +1519,7 @@ export const api = {
   // buys timeout-freedom, not live feedback; callers should show their own
   // indeterminate indicator.
   indexPaths: (onLine: (line: string) => void) =>
-    streamPost('/api/index-paths', {}, onLine),
+    streamPost('Building the path index', '/api/index-paths', {}, onLine),
 
   staleImmutable: () => request<StaleImmutableGroup[]>('/api/stale-immutable'),
 
@@ -1615,7 +1638,8 @@ export const api = {
   // Safe/idempotent — a no-op on a fresh workspace.
   updateStaleWorkspace: (name: string) => post<MutationResult>('/api/workspace/update-stale-other', { name }),
 
-  unlockRepo: () => post<MutationResult>('/api/unlock-repo', {}),
+  // removed: whether there was a lock to remove (handleUnlockRepo, unlock.go).
+  unlockRepo: () => post<MutationResult & { removed: boolean }>('/api/unlock-repo', {}),
 
   /** baseCommitId: as for describe, for @'s description. */
   commit: (message: string = '', baseCommitId?: string) =>
@@ -1650,10 +1674,10 @@ export const api = {
     post<MutationResult>('/api/bookmark/untrack', { name, remote }),
 
   gitPush: (flags: string[] | undefined, onLine: (line: string) => void) =>
-    streamPost('/api/git/push', { flags }, onLine),
+    streamPost('git push', '/api/git/push', { flags }, onLine),
 
   gitFetch: (flags: string[] | undefined, onLine: (line: string) => void) =>
-    streamPost('/api/git/fetch', { flags }, onLine),
+    streamPost('git fetch', '/api/git/fetch', { flags }, onLine),
 
   revsetSymbols: () => request<RevsetSymbols>('/api/revset-symbols'),
 
@@ -1663,8 +1687,16 @@ export const api = {
 
   // Streaming (like gitPush/gitFetch): aliases are user-defined and can wrap
   // slow network ops that outlive the buffered path's write timeout.
-  runAlias: (name: string, onLine: (line: string) => void) =>
-    streamPost('/api/alias', { name }, onLine),
+  // onStart gets the run's id, for cancelAlias. A failure's code says when it
+  // was cancelled ('alias_cancelled', 'alias_left_lock' when a Git lock file is
+  // there, its path the output's last line, or 'alias_not_stopped' when some of
+  // it may still run) or wanted an editor ('needs_editor').
+  runAlias: (name: string, onLine: (line: string) => void, onStart: (run: string) => void) =>
+    streamPost(`Alias ${name}`, '/api/alias', { name }, onLine, onStart),
+
+  /** Stops an alias run and all it started; its runAlias then rejects. 404
+   *  'not_running' when it has ended by itself. */
+  cancelAlias: (run: string) => post<object>('/api/alias/cancel', { run }),
 
   // Annotation client — see annotationsClient above. Namespaced
   // (api.annotations.list/save/remove/clear), mirroring api.docComments.

@@ -60,6 +60,12 @@ export interface OpSync {
    * refetched the moment the mutation's own op-id advance lands.
    */
   markFresh(): void
+  /**
+   * Does the value predate the latest op-id? For DISPLAY, where a suppressed refresh
+   * leaves an old value on screen (the divergence panel's out-of-date warning).
+   * Never drive a refresh from it: that is this sync's own effect (header comment).
+   */
+  readonly stale: boolean
 }
 
 /** Create an OpSync. Must be called during component init (it creates an $effect). */
@@ -84,6 +90,13 @@ export function createOpSync(o: OpSyncOptions): OpSync {
   // Throttle timestamp. Plain: changes never need to re-fire the effect.
   let lastRun = 0
   let inFlight = false
+  // False once the owning component is destroyed (the effect has no deps, so its
+  // teardown runs only then). A destroyed component's late code can still call
+  // refresh() — an operation that finished after a tab switch — and by then api.*
+  // addresses the new tab: the run would fetch this component's resource from
+  // another repo.
+  let alive = true
+  $effect(() => () => { alive = false })
 
   if (o.startFresh) {
     // Creation counts as a completed fetch — without this, a gate/enabled flap
@@ -93,6 +106,7 @@ export function createOpSync(o: OpSyncOptions): OpSync {
   }
 
   async function attempt(): Promise<boolean> {
+    if (!alive) return false
     // untrack: refresh() may be called from inside an effect or template handler; the
     // op-id read must not become that caller's reactive dependency.
     const op = untrack(o.opId)
@@ -120,6 +134,9 @@ export function createOpSync(o: OpSyncOptions): OpSync {
     return applied
   }
 
+  const isStale = (op: string | null, reflects: string | null) =>
+    !hasApplied || (op !== null && op !== reflects)
+
   /**
    * The auto-refresh decision, shared by the effect body and the deferred re-check:
    * null = no attempt (fresh, or suppressed by something reactive, whose change
@@ -128,8 +145,7 @@ export function createOpSync(o: OpSyncOptions): OpSync {
    * must be waited for: dropping it left a resource stale until the next op-id.
    */
   function attemptDelay(op: string | null, reflects: string | null): number | null {
-    const stale = !hasApplied || (op !== null && op !== reflects)
-    if (!stale) return null
+    if (!isStale(op, reflects)) return null
     if (o.enabled && !o.enabled()) return null
     if (o.gate && o.gate()) return null
     if (inFlight) return null // completion bumps epoch → the effect re-enters
@@ -168,6 +184,10 @@ export function createOpSync(o: OpSyncOptions): OpSync {
       hasApplied = true
       attempted = reflectsOpId
       lastRun = Date.now()
+    },
+    get stale() {
+      void epoch // hasApplied is plain; every run that sets it bumps this
+      return isStale(o.opId(), reflectsOpId)
     },
   }
 }

@@ -2,7 +2,7 @@
 // real AppShell — and the App inside it — over mock-api, plus the tab-level
 // helpers the workspace menu calls.
 
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from 'vitest'
 import { render, fireEvent, cleanup } from '@testing-library/svelte'
 import type { TabInfo, WorkspacesResponse } from './lib/api'
 
@@ -20,6 +20,7 @@ const shell = vi.hoisted(() => ({
   activeBase: [] as string[],
   keepUnsaved: false, // the user answers "keep my unsaved work" to every leave prompt
   opened: null as TabInfo | null, // POST /tabs's answer
+  prefetched: [] as string[], // prefetchRevision's commit ids
 }))
 
 vi.mock('./lib/unsaved', async (orig) => {
@@ -52,6 +53,7 @@ vi.mock('./lib/api', async (orig) => {
       return { tabs: shell.tabs ?? tabs, run: shell.run }
     },
     servedRun: () => shell.served,
+    prefetchRevision: (id: string) => { shell.prefetched.push(id) },
     // The real one, recorded: AppShell acts on whether a list is from a new run.
     adoptRun: (run: string | null, whereById: ReadonlyMap<string, string>) => {
       shell.adopted.push(run)
@@ -75,7 +77,7 @@ vi.stubGlobal('fetch', async () => new Response(null, { status: 204 }))
 
 import AppShell from './AppShell.svelte'
 import { SUCCESS_CLEAR_MS } from './lib/MessageBar.svelte'
-import { resetMockApi } from './testutil/mock-api'
+import { resetMockApi, calls, setApiHandler, setFixtures, defaultFixtures, mkFileChange } from './testutil/mock-api'
 import { waitFor } from './testutil/wait-for'
 import { config } from './lib/config.svelte'
 import { APP_VERSION } from './lib/version'
@@ -108,6 +110,7 @@ beforeEach(() => {
   shell.activeBase = []
   shell.keepUnsaved = false
   shell.opened = null
+  shell.prefetched = []
   // Fake timers that still follow the wall clock, so waitFor's polling runs.
   vi.useFakeTimers({ shouldAdvanceTime: true })
 })
@@ -381,5 +384,259 @@ describe('AppShell and the run that served the page', () => {
     expect(revsetInput()).toBe(kept)
     expect(qs('.message-bar.kind-warning')?.textContent).toContain(
       "lightjj restarted, so what you just did stopped partway and your unsaved work here can't be saved")
+  })
+})
+
+// A tab switch destroys the App while an operation it started still runs. By the
+// time the operation lands, the App is gone and api.* addresses the new tab: the
+// old App's follow-up requests would run against the new tab's repo, and its
+// messages would be set in a bar nobody sees.
+describe('AppShell and an operation that outlives its tab', () => {
+  const tab = (id: string, path: string): TabInfo =>
+    ({ id, kind: 'local', name: path.slice(1), path, repoRoot: path, wsName: 'default' })
+  const count = (method: string) => calls.filter(c => c.method === method).length
+  const bar = () => qs('.message-bar')
+  const settle = () => vi.advanceTimersByTimeAsync(100)
+
+  /** A held response: `land(v)` resolves it, `fail(e)` rejects it. */
+  function hold(method: string) {
+    const h = { land: (_v?: unknown) => {}, fail: (_e: Error) => {} }
+    setApiHandler(method, () => new Promise((resolve, reject) => { h.land = resolve; h.fail = reject }))
+    return h
+  }
+
+  /** On /a with /b open; `start` begins the operation, which the test holds. */
+  async function startOnA(method: string, start: () => unknown) {
+    shell.tabs = [tab('0', '/a'), tab('1', '/b')]
+    render(AppShell)
+    await waitFor(() => qs('.tab[title="/b"]') !== null && count('log') > 0)
+    await start()
+    await waitFor(() => count(method) > 0)
+  }
+
+  /** Switch to /b, and wait for its App's first log. */
+  async function switchToB() {
+    const logs = count('log')
+    await fireEvent.click(qs('.tab[title="/b"]')!)
+    await waitFor(() => count('log') > logs)
+    await settle()
+  }
+
+  const undo = () => fireEvent.keyDown(document.body, { key: 'u' })
+
+  it("doesn't refresh the old App's log once the operation lands", async () => {
+    const op = hold('undo')
+    await startOnA('undo', undo)
+    await switchToB()
+    const logs = count('log')
+    op.land({ output: '' })
+    await settle()
+    expect(count('log')).toBe(logs)
+  })
+
+  it('shows its error in the shell, saying where it ran', async () => {
+    const op = hold('undo')
+    await startOnA('undo', undo)
+    await switchToB()
+    expect(bar()).toBeNull()
+    op.fail(new Error('undo refused'))
+    await waitFor(() => bar() !== null)
+    expect(qs('.message-bar.kind-error')?.textContent).toContain('In /a: undo refused')
+  })
+
+  it('shows its success in the shell, which clears itself', async () => {
+    const op = hold('undo')
+    await startOnA('undo', undo)
+    await switchToB()
+    op.land({ output: '' })
+    await waitFor(() => bar() !== null)
+    expect(qs('.message-bar.kind-success')?.textContent).toContain('In /a: Undo successful')
+    await vi.advanceTimersByTimeAsync(SUCCESS_CLEAR_MS)
+    expect(bar()).toBeNull()
+  })
+
+  // The launch tab's App mounts before the page's first tab list: that list,
+  // not one after a restart (which may give id 0 to another workspace), names
+  // where it ran.
+  it('names where it ran after a restart, for an App mounted before the first list', async () => {
+    const op = hold('undo')
+    await startOnA('undo', undo)
+    await switchToB()
+    const lists = shell.adopted.length
+    shell.run = 'run2'
+    shell.tabs = [tab('0', '/a'), tab('2001', '/b')]
+    shell.tabsChanged!()
+    await waitFor(() => shell.adopted.length > lists)
+    await settle()
+    op.fail(new Error('undo refused'))
+    await waitFor(() => qs('.message-bar.kind-error') !== null)
+    expect(qs('.message-bar.kind-error')?.textContent).toContain('In /a: undo refused')
+  })
+
+  // The shell's own warnings (an Update-all failure here; the restart warnings
+  // likewise) say something the user still has to act on.
+  async function updateAllFailsOnB() {
+    shell.updateStaleFails = true
+    await fireEvent.click(qs('.ws-tab-icon[data-ws-key="/b"]')!)
+    await waitFor(() => qs('.ctx-item') !== null)
+    await fireEvent.click([...document.querySelectorAll('.ctx-item')].find(el => el.textContent?.includes('Update all'))!)
+    await waitFor(() => qs('.message-bar.kind-warning') !== null)
+  }
+
+  it("waits behind a shell warning instead of replacing it", async () => {
+    const op = hold('undo')
+    await startOnA('undo', undo)
+    await switchToB()
+    await waitFor(() => qs('.ws-tab-icon[data-ws-key="/b"]') !== null)
+    await updateAllFailsOnB()
+    op.fail(new Error('undo refused'))
+    await settle()
+    expect(qs('.message-bar.kind-warning')?.textContent).toContain('failed: ws2')
+    await fireEvent.click(qs('.message-bar .dismiss')!)
+    expect(qs('.message-bar.kind-error')?.textContent).toContain('In /a: undo refused')
+  })
+
+  // The user hasn't read it yet: a shell action starting doesn't clear it, and
+  // the action's own message puts it back in line.
+  it("stays until dismissed: a shell action's message only puts it back in line", async () => {
+    const op = hold('undo')
+    await startOnA('undo', undo)
+    await switchToB()
+    await waitFor(() => qs('.ws-tab-icon[data-ws-key="/b"]') !== null)
+    op.fail(new Error('undo refused'))
+    await waitFor(() => qs('.message-bar.kind-error') !== null)
+    await updateAllFailsOnB()
+    expect(qs('.message-bar.kind-warning')?.textContent).toContain('failed: ws2')
+    await fireEvent.click(qs('.message-bar .dismiss')!)
+    expect(qs('.message-bar.kind-error')?.textContent).toContain('In /a: undo refused')
+    await fireEvent.click(qs('.message-bar .dismiss')!)
+    expect(bar()).toBeNull()
+  })
+
+  // Passes on main too, where a late success never reached the shell: it holds
+  // the rule that one never replaces a warning.
+  it("drops its success rather than replace a shell warning", async () => {
+    const op = hold('undo')
+    await startOnA('undo', undo)
+    await switchToB()
+    await waitFor(() => qs('.ws-tab-icon[data-ws-key="/b"]') !== null)
+    await updateAllFailsOnB()
+    op.land({ output: '' })
+    await settle()
+    expect(qs('.message-bar.kind-warning')?.textContent).toContain('failed: ws2')
+    await fireEvent.click(qs('.message-bar .dismiss')!)
+    expect(bar()).toBeNull()
+  })
+
+  // DiffPanel reports a file action in its own banner, which went with the App.
+  it("shows a diff panel action's failure in the shell", async () => {
+    const f = defaultFixtures()
+    setFixtures({
+      diffs: { ...f.diffs, kwc: 'diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -1 +1 @@\n-a\n+b\n' },
+      files: { ...f.files, kwc: [mkFileChange({ path: 'x.ts' })] },
+    })
+    const op = hold('restore')
+    await startOnA('restore', async () => {
+      await waitFor(() => [...document.querySelectorAll('.diff-file button')].some(b => b.textContent === 'Discard'))
+      await fireEvent.click([...document.querySelectorAll('.diff-file button')].find(b => b.textContent === 'Discard')!)
+    })
+    await switchToB()
+    op.fail(new Error('restore refused'))
+    await waitFor(() => bar() !== null)
+    expect(qs('.message-bar.kind-error')?.textContent).toContain('In /a: Discard x.ts failed: restore refused')
+  })
+
+  // ◀ Ours / Theirs ▶ reads the file before it writes: a switch during the
+  // read used to drop the resolution without a word.
+  it('resolves a conflict whose read lands after the switch, and says so', async () => {
+    const f = defaultFixtures()
+    setFixtures({
+      diffs: { ...f.diffs, kwc: 'diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -1 +1 @@\n-a\n+b\n' },
+      files: { ...f.files, kwc: [mkFileChange({ path: 'x.ts', conflict: true, conflict_sides: 2 })] },
+    })
+    const read = hold('fileShow')
+    const theirs = () => [...document.querySelectorAll('.resolve-quick')].find(b => b.textContent?.trim() === 'Theirs ▶') as HTMLElement | undefined
+    await startOnA('fileShow', async () => {
+      await waitFor(() => theirs() !== undefined)
+      await fireEvent.click(theirs()!)
+    })
+    const { land } = read // the click's read: /b's panel may read the file too
+    await switchToB()
+    land({ content: ['<<<<<<<', '+++++++ s1', 'OURS', '------- base', 'BASE', '+++++++ s2', 'THEIRS', '>>>>>>>'].join('\n') })
+    await waitFor(() => bar() !== null)
+    expect(calls.find(c => c.method === 'fileWrite')?.args.slice(0, 2)).toEqual(['x.ts', 'THEIRS'])
+    expect(qs('.message-bar.kind-success')?.textContent).toContain('In /a: Resolved x.ts')
+  })
+
+  // Adding a workspace opens it as a tab when it lands; by then the user has
+  // picked another tab, and the workspace list it would look it up in is gone.
+  it('says a workspace was added instead of opening it over the tab the user picked', async () => {
+    const prompt = vi.spyOn(window, 'prompt').mockReturnValue('feat')
+    onTestFinished(() => prompt.mockRestore())
+    const op = hold('workspaceAdd')
+    await startOnA('workspaceAdd', async () => {
+      await fireEvent.keyDown(document.body, { key: 'k', metaKey: true })
+      await waitFor(() => qs('.palette-input') !== null)
+      const input = qs('.palette-input') as HTMLInputElement
+      input.value = 'New workspace'
+      await fireEvent.input(input)
+      await waitFor(() => qs('.palette-item')?.textContent?.includes('New workspace') === true)
+      await fireEvent.keyDown(input, { key: 'Enter' })
+    })
+    await switchToB()
+    const workspaces = count('workspaces')
+    op.land({ output: '' })
+    await waitFor(() => bar() !== null)
+    expect(qs('.message-bar.kind-success')?.textContent).toContain("In /a: Added workspace 'feat'")
+    expect(count('workspaces')).toBe(workspaces)
+    expect(qs('.tab.active')?.getAttribute('title')).toBe('/b')
+  })
+
+  // A slide selects the moved revision once it lands; with the evolog open,
+  // the selection loads its evolog.
+  it("doesn't load the old App's evolog after a slide lands", async () => {
+    const op = hold('rebase')
+    await startOnA('rebase', async () => {
+      await fireEvent.keyDown(document.body, { key: '5' })
+      await waitFor(() => count('evolog') > 0)
+      await fireEvent.keyDown(document.body, { key: 'J', shiftKey: true })
+    })
+    await switchToB()
+    const evologs = count('evolog')
+    op.land({ output: '' })
+    await settle()
+    expect(count('evolog')).toBe(evologs)
+  })
+
+  // A read isn't an outcome: its failure is about a tab the user left (a
+  // closed tab's reads fail as it goes). Passes on main too, where nothing
+  // reached the shell; it holds the line between the two.
+  it("doesn't report a read that fails after the switch", async () => {
+    let failDiff = (_e: Error) => {}
+    setApiHandler('diff', (id) => id === 'kmid'
+      ? new Promise((_, reject) => { failDiff = reject })
+      : Promise.resolve({ diff: '' }))
+    await startOnA('diff', () => fireEvent.keyDown(document.body, { key: 'j' }))
+    await waitFor(() => calls.some(c => c.method === 'diff' && c.args[0] === 'kmid'))
+    await switchToB()
+    failDiff(new Error('tab not found'))
+    await settle()
+    expect(bar()).toBeNull()
+  })
+
+  // A revision's diff that lands prefetches the next one down.
+  it("doesn't prefetch for the old App when a diff lands late", async () => {
+    let landDiff = () => {}
+    setApiHandler('diff', (id) => id === 'kmid'
+      ? new Promise(r => { landDiff = () => r({ diff: '' }) })
+      : Promise.resolve({ diff: '' }))
+    await startOnA('diff', () => fireEvent.keyDown(document.body, { key: 'j' }))
+    await waitFor(() => calls.some(c => c.method === 'diff' && c.args[0] === 'kmid'))
+    await switchToB()
+    landDiff()
+    await settle()
+    // kmid's diff landing prefetches the next row down (/b's App prefetches
+    // around its own cursor, @, whenever it settles).
+    expect(shell.prefetched).not.toContain('ktrunk')
   })
 })

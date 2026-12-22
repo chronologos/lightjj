@@ -27,6 +27,7 @@
   import FileComparePicker from './FileComparePicker.svelte'
   import FileSelectionPanel from './FileSelectionPanel.svelte'
   import type { ContextMenuItem, ContextMenuHandler } from './ContextMenu.svelte'
+  import type { Message } from './MessageBar.svelte'
   import AnnotationBubble from './AnnotationBubble.svelte'
   import { createAnnotationStore, exportMarkdown, exportJSON, isReviewedMarker } from './annotations.svelte'
   import { FILE_LEVEL, type Annotation, type AnnotationSeverity } from './api'
@@ -94,6 +95,11 @@
      *  outside since it was shown (409 revision_changed): App reports it and
      *  reloads the log. Unset, the panel's error banner shows it. */
     onrevisionchanged?: (e: unknown) => void
+    /** Where a file action reports once this panel is destroyed while it was
+     *  out (a tab switch, a view change): its banner went with the panel. App's
+     *  setMessage, which hands on to the shell when App is gone too. Read once,
+     *  at mount. Unset: such an outcome isn't shown. */
+    onleftbehind?: (m: Message) => void
     /** Singleton context-menu dispatcher — items built here (component owns
      *  domain data), rendered by App's single <ContextMenu>. */
     oncontextmenu?: ContextMenuHandler
@@ -113,7 +119,7 @@
     diffContent, changedFiles, diffTarget, selectionFiles, pulledInCount = 0, pulledInFailed = false,
     diffLoading, diffPending = false, diffContentKey, splitView = $bindable(false), vis, header,
     fileSelectionMode, selectedFiles, ontogglefile, hunkReview = null,
-    onfilesaved, onjjmutation, onrevisionchanged, oncontextmenu, onopenfile, onfilehistory, onopendoc,
+    onfilesaved, onjjmutation, onrevisionchanged, onleftbehind, oncontextmenu, onopenfile, onfilehistory, onopendoc,
     covered = false,
   }: Props = $props()
 
@@ -261,7 +267,12 @@
   // refreshPreviews/reset). Deps are getter-closures so the factory's
   // post-await guards always read the LIVE props.
   const unsaved = useUnsaved()
+  let gone = false
+  onDestroy(() => { gone = true })
+  const leftBehind = untrack(() => onleftbehind)
   const fileActions = createFileActions({
+    isGone: () => gone,
+    leftBehind: m => leftBehind?.(m),
     confirmDiscard: () => unsaved?.confirmDiscard('selection') ?? true,
     getDiffTarget: () => diffTarget,
     getMutationLock: () => onjjmutation,
@@ -364,9 +375,11 @@
           action: async () => {
             try {
               const hits = await api.symbol(symName, symLang)
+              // Gone (a tab switch): the path is this repo's, and api.* the new tab's.
+              if (gone) return
               if (hits.length > 0) { await api.openFile(hits[0].file, hits[0].line); return }
             } catch { /* fall through — the peek card has its own error surface */ }
-            symbolHover.enter(symEl, symLang)
+            if (!gone) symbolHover.enter(symEl, symLang)
           },
         },
       )

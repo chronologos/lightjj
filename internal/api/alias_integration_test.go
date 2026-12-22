@@ -1,0 +1,423 @@
+//go:build integration && !windows
+
+package api
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/chronologos/lightjj/internal/jj"
+	"github.com/chronologos/lightjj/internal/runner"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// aliasRepo is a test repo, and a user config with aliases in it.
+func aliasRepo(t *testing.T, aliases map[string]string) (*runner.LocalRunner, func(...string) string) {
+	t.Helper()
+	r, jjExec := jjTestRepo(t)
+	config := "[aliases]\n"
+	for name, def := range aliases {
+		config += strconv.Quote(name) + " = " + def + "\n"
+	}
+	file := filepath.Join(t.TempDir(), "config.toml")
+	require.NoError(t, os.WriteFile(file, []byte(config), 0o644))
+	t.Setenv("JJ_CONFIG", file)
+	return r, jjExec
+}
+
+// Every kind of alias that opens an editor fails at once, saying why, whatever
+// editor the user has: here one that would sit there for a minute.
+func TestIntegration_Alias_NoEditor(t *testing.T) {
+	r, jjExec := aliasRepo(t, map[string]string{
+		"d":   `["describe"]`,
+		"c":   `["config", "edit", "--repo"]`,
+		"de":  `["diffedit"]`,
+		"sp":  `["split"]`,
+		"sq":  `["squash", "-i"]`,
+		"spe": `["sparse", "edit"]`,
+		"rs":  `["resolve"]`,
+	})
+	for _, k := range []string{"editor", "diff-editor", "merge-editor"} {
+		jjExec("config", "set", "--repo", "ui."+k, `["sleep", "60"]`)
+	}
+	// @ conflicts for resolve, and has a diff of its own for the diff editor.
+	writeFile(t, r.RepoDir, "f", "base\n")
+	jjExec("commit", "-m", "base")
+	writeFile(t, r.RepoDir, "f", "one\n")
+	jjExec("commit", "-m", "one")
+	jjExec("new", `subject(exact:"base")`, "-m", "two")
+	writeFile(t, r.RepoDir, "f", "two\n")
+	jjExec("rebase", "-r", "@", "-d", `subject(exact:"one")`)
+	writeFile(t, r.RepoDir, "g", "g\n")
+	before := jjExec("log", "--no-graph", "-r", "all()", "-T", `commit_id ++ "\n"`)
+
+	srv := NewServer(r, r.RepoDir)
+	for _, name := range []string{"d", "c", "de", "sp", "sq", "spe", "rs"} {
+		start := time.Now()
+		w := apiPost(t, srv, "/api/alias", map[string]string{"name": name})
+		assert.Less(t, time.Since(start), 20*time.Second, name)
+		out := strings.TrimSpace(w.Body.String())
+		var done map[string]any
+		require.NoError(t, json.Unmarshal([]byte(out[strings.LastIndexByte(out, '\n')+1:]), &done), name)
+		assert.Equal(t, "needs_editor", done["code"], "%s: %v", name, done)
+	}
+	assert.Equal(t, before, jjExec("log", "--no-graph", "-r", "all()", "-T", `commit_id ++ "\n"`), "nothing was rewritten")
+}
+
+func TestIntegration_Alias_PlainOutput(t *testing.T) {
+	r, jjExec := aliasRepo(t, map[string]string{
+		"l":  `["log", "--no-graph", "-r", "@", "-T", "label('error', 'here')"]`,
+		"-x": `["log"]`,
+	})
+	jjExec("config", "set", "--repo", "ui.color", "always")
+	srv := NewServer(r, r.RepoDir)
+	assert.Contains(t, apiPost(t, srv, "/api/alias", map[string]string{"name": "l"}).Body.String(), `{"line":"here"}`)
+
+	var list []jj.Alias
+	require.NoError(t, json.Unmarshal(apiGet(t, srv, "/api/aliases").Body.Bytes(), &list))
+	require.Len(t, list, 1)
+	assert.Equal(t, "l", list[0].Name)
+	assert.Equal(t, http.StatusBadRequest, apiPost(t, srv, "/api/alias", map[string]string{"name": "-x"}).Code)
+}
+
+// startWaitingAlias runs, over HTTP, an alias whose script starts a child that
+// ignores nothing and waits for a minute, prints that child's pid and waits
+// for it. It returns once the pid is known.
+func startWaitingAlias(t *testing.T, ctx context.Context, url string) (run string, child int, frames *bufio.Scanner) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, "POST", url+"/api/alias", strings.NewReader(`{"name":"wait"}`))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	t.Cleanup(func() { resp.Body.Close() })
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	frames = bufio.NewScanner(resp.Body)
+	require.True(t, frames.Scan(), "no output")
+	var line map[string]string
+	require.NoError(t, json.Unmarshal(frames.Bytes(), &line))
+	run = line["run"]
+	require.NotEmpty(t, run, frames.Text())
+	require.True(t, frames.Scan(), "no output")
+	require.NoError(t, json.Unmarshal(frames.Bytes(), &line))
+	child, err = strconv.Atoi(line["line"])
+	require.NoError(t, err, frames.Text())
+	t.Cleanup(func() { _ = syscall.Kill(child, syscall.SIGKILL) })
+	require.True(t, alive(child))
+	return run, child, frames
+}
+
+// alive reports whether pid runs. A process that ended but that nobody reaped
+// (no init in a container) is gone too.
+func alive(pid int) bool {
+	if syscall.Kill(pid, 0) != nil {
+		return false
+	}
+	stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return true // no /proc (macOS)
+	}
+	_, after, _ := strings.Cut(string(stat), ") ")
+	return !strings.HasPrefix(after, "Z")
+}
+
+const waitAlias = `["util", "exec", "--", "sh", "-c", "sleep 60 & echo $!; wait"]`
+
+// sshTo returns an SSHRunner for the repo whose ssh runs the command with the
+// login shell, as sshd does, and like a real client leaves it running when it
+// is killed itself.
+func sshTo(t *testing.T, repo string) *runner.SSHRunner {
+	t.Helper()
+	bin := t.TempDir()
+	script := "#!/bin/sh\nfor last; do :; done\nsh -c \"$last\" &\nwait $!\n"
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "ssh"), []byte(script), 0o755))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return runner.NewSSHRunner("host", repo)
+}
+
+func TestIntegration_Alias_Cancel(t *testing.T) {
+	for _, mode := range []string{"local", "ssh"} {
+		t.Run(mode, func(t *testing.T) {
+			r, _ := aliasRepo(t, map[string]string{"wait": waitAlias})
+			srv := NewServer(r, r.RepoDir)
+			if mode == "ssh" {
+				srv = NewServer(sshTo(t, r.RepoDir), "")
+			}
+			hs := httptest.NewServer(srv.Mux)
+			t.Cleanup(hs.Close)
+			run, child, frames := startWaitingAlias(t, t.Context(), hs.URL)
+			// Another run of the same alias, which must not be touched.
+			_, other, _ := startWaitingAlias(t, t.Context(), hs.URL)
+
+			start := time.Now()
+			w := apiPost(t, srv, "/api/alias/cancel", map[string]string{"run": run})
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			assert.False(t, alive(child), "what the alias started is gone")
+			assert.True(t, alive(other), "the other run goes on")
+
+			var done map[string]any
+			for frames.Scan() {
+				require.NoError(t, json.Unmarshal(frames.Bytes(), &done))
+			}
+			assert.Less(t, time.Since(start), 10*time.Second)
+			assert.Equal(t, true, done["done"])
+			assert.Equal(t, "alias_cancelled", done["code"])
+			assert.NotEmpty(t, done["error"])
+
+			w = apiPost(t, srv, "/api/alias/cancel", map[string]string{"run": run})
+			assert.Equal(t, http.StatusNotFound, w.Code, "it has ended")
+		})
+	}
+}
+
+// An alias that leaves a process behind, holding its output, has nothing left
+// for Cancel to find; the page is freed all the same, and told so. The client's
+// time running out frees the server the same way.
+func TestIntegration_Alias_CancelDetached(t *testing.T) {
+	old := streamGrace
+	streamGrace = 100 * time.Millisecond
+	t.Cleanup(func() { streamGrace = old })
+	r, _ := aliasRepo(t, map[string]string{"wait": `["util", "exec", "--", "sh", "-c", "sleep 60 & echo $!"]`})
+	srv := NewServer(r, r.RepoDir)
+	hs := httptest.NewServer(srv.Mux)
+	t.Cleanup(hs.Close)
+	run, _, frames := startWaitingAlias(t, t.Context(), hs.URL)
+	time.Sleep(300 * time.Millisecond) // jj exits
+	start := time.Now()
+	require.Equal(t, http.StatusOK, apiPost(t, srv, "/api/alias/cancel", map[string]string{"run": run}).Code)
+	var done map[string]any
+	for frames.Scan() {
+		require.NoError(t, json.Unmarshal(frames.Bytes(), &done))
+	}
+	assert.Less(t, time.Since(start), 10*time.Second)
+	assert.Equal(t, "alias_not_stopped", done["code"])
+
+	ctx, leave := context.WithCancel(t.Context())
+	run, _, _ = startWaitingAlias(t, ctx, hs.URL)
+	leave()
+	assert.Eventually(t, func() bool { _, on := srv.aliasRuns.Load(run); return !on }, 10*time.Second, 50*time.Millisecond)
+}
+
+// A process that ignores the request to end is killed.
+func TestIntegration_Alias_CancelStubborn(t *testing.T) {
+	r, _ := aliasRepo(t, map[string]string{"wait": `["util", "exec", "--", "sh", "-c", "trap '' TERM; sleep 60 & echo $!; wait"]`})
+	srv := NewServer(r, r.RepoDir)
+	hs := httptest.NewServer(srv.Mux)
+	t.Cleanup(hs.Close)
+	run, child, _ := startWaitingAlias(t, t.Context(), hs.URL)
+	require.Equal(t, http.StatusOK, apiPost(t, srv, "/api/alias/cancel", map[string]string{"run": run}).Code)
+	assert.Eventually(t, func() bool { return !alive(child) }, 5*time.Second, 20*time.Millisecond)
+}
+
+// shimPs puts a ps on the PATH that runs the real one, then the given lines of
+// sh, in a new directory that it returns.
+func shimPs(t *testing.T, after string) string {
+	t.Helper()
+	ps, err := exec.LookPath("ps")
+	require.NoError(t, err)
+	dir := t.TempDir()
+	script := "#!/bin/sh\n'" + ps + "' \"$@\" || exit\ncd '" + dir + "' || exit\n" + after + "\nexit 0\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "ps"), []byte(script), 0o755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return dir
+}
+
+// latePid is the pid that an alias's script wrote to file.
+func latePid(t *testing.T, file string) int {
+	t.Helper()
+	b, err := os.ReadFile(file)
+	require.NoError(t, err)
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	return pid
+}
+
+// What the alias starts while Cancel is at work is stopped too: a process
+// started right after the list of them was read, and one that a process started
+// instead of ending when asked to.
+func TestIntegration_Alias_CancelLateChild(t *testing.T) {
+	for _, tt := range []struct{ name, script string }{
+		// The first ps lets the script go on, and answers once the second sleep runs.
+		{"started after the look", "sleep 60 & echo $!; until [ -e go ]; do sleep 0.01; done; sleep 60 & echo $! > pid; mv pid late; wait"},
+		{"started when asked to end", "trap 'sleep 60 & echo $! > late' TERM; sleep 60 & echo $!; while :; do wait; done"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := shimPs(t, "[ -e go ] || { : > go; case $(cat script) in *mv*) until [ -e late ]; do sleep 0.01; done ;; esac; }")
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "script"), []byte(tt.script), 0o644))
+			r, _ := aliasRepo(t, map[string]string{"wait": `["util", "exec", "--", "sh", "-c", "cd '` + dir + `' && . ./script"]`})
+			srv := NewServer(r, r.RepoDir)
+			hs := httptest.NewServer(srv.Mux)
+			t.Cleanup(hs.Close)
+			run, child, _ := startWaitingAlias(t, t.Context(), hs.URL)
+			require.Equal(t, http.StatusOK, apiPost(t, srv, "/api/alias/cancel", map[string]string{"run": run}).Code)
+			assert.False(t, alive(child))
+			assert.False(t, alive(latePid(t, filepath.Join(dir, "late"))), "the late one is gone")
+		})
+	}
+}
+
+// A run that Cancel couldn't end isn't reported as cancelled. The process that
+// stays is only a line in what ps prints: another user's can't be had here.
+func TestIntegration_Alias_CancelUnkillable(t *testing.T) {
+	dir := shimPs(t, "cat extra 2>/dev/null")
+	r, _ := aliasRepo(t, map[string]string{"wait": waitAlias})
+	srv := NewServer(r, r.RepoDir)
+	hs := httptest.NewServer(srv.Mux)
+	t.Cleanup(hs.Close)
+	run, child, frames := startWaitingAlias(t, t.Context(), hs.URL)
+	// No system gives out a pid that high.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "extra"), []byte("99999999 1 S sudo "+jj.AliasRunKey+"="+run+"\n"), 0o644))
+	require.Equal(t, http.StatusOK, apiPost(t, srv, "/api/alias/cancel", map[string]string{"run": run}).Code)
+	assert.False(t, alive(child))
+	var done map[string]any
+	for frames.Scan() {
+		require.NoError(t, json.Unmarshal(frames.Bytes(), &done))
+	}
+	assert.Equal(t, "alias_not_stopped", done["code"])
+}
+
+// fakeJJ puts a jj on the PATH that is the real one, except that an alias runs
+// the given lines of sh in its place, in a new directory that it returns.
+func fakeJJ(t *testing.T, script string) string {
+	t.Helper()
+	jjBin, err := exec.LookPath("jj")
+	require.NoError(t, err)
+	dir := t.TempDir()
+	text := "#!/bin/sh\ncase \"$*\" in *" + jj.AliasRunKey + "=*) ;; *) exec '" + jjBin + "' \"$@\" ;; esac\ncd '" + dir + "' || exit\n" + script + "\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "jj"), []byte(text), 0o755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return dir
+}
+
+// cancelWaiting starts the alias "wait" in dir, cancels it and returns its done frame.
+func cancelWaiting(t *testing.T, dir string) (done map[string]any) {
+	t.Helper()
+	srv := NewServer(runner.NewLocalRunner(dir), dir)
+	hs := httptest.NewServer(srv.Mux)
+	defer hs.Close()
+	run, child, frames := startWaitingAlias(t, t.Context(), hs.URL)
+	require.Equal(t, http.StatusOK, apiPost(t, srv, "/api/alias/cancel", map[string]string{"run": run}).Code)
+	assert.False(t, alive(child))
+	for frames.Scan() {
+		require.NoError(t, json.Unmarshal(frames.Bytes(), &done))
+	}
+	return done
+}
+
+// Cancelled while it holds a Git lock, jj is woken up until it has let go of it,
+// wherever Git's directory is. If it doesn't let go, it is asked to end; if the
+// file is there even then, the page is told.
+func TestIntegration_Alias_CancelGitLock(t *testing.T) {
+	r, jjExec := aliasRepo(t, map[string]string{"wait": waitAlias})
+	top := t.TempDir()
+	run := func(name string, args ...string) {
+		t.Helper()
+		cmd := exec.Command(name, args...)
+		cmd.Dir = top
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s %v: %s", name, args, out)
+	}
+	at := func(parts ...string) string { return filepath.Join(append([]string{top}, parts...)...) }
+	main := r.RepoDir
+	jjExec("workspace", "add", at("second"))
+	run("jj", "git", "init", "--no-colocate", "plain")
+	run("git", "init", "-q", "--separate-git-dir="+at("elsewhere.git"), "apart")
+	run("jj", "git", "init", "--colocate", "apart")
+
+	tests := []struct{ name, dir, lock string }{
+		{"index", main, filepath.Join(main, ".git/index.lock")},
+		{"ref", main, filepath.Join(main, ".git/refs/heads/a/b.lock")},
+		{"secondary workspace", at("second"), filepath.Join(main, ".git/HEAD.lock")},
+		{"worktree index", at("second"), filepath.Join(main, ".git/worktrees/second/index.lock")}, // jj 0.48's colocated workspace
+		{"git file", at("apart"), at("elsewhere.git/index.lock")},
+		{"not colocated", at("plain"), at("plain/.jj/repo/store/git/refs/heads/a.lock")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.NoError(t, os.MkdirAll(filepath.Dir(tt.lock), 0o755))
+			fakeJJ(t, "trap \"rm -f '"+tt.lock+"'\" CONT\n: > '"+tt.lock+"'\necho $$\nwhile :; do sleep 0.05; done")
+			done := cancelWaiting(t, tt.dir)
+			assert.NoFileExists(t, tt.lock)
+			assert.Equal(t, "alias_cancelled", done["code"])
+		})
+	}
+	for _, tt := range []struct{ name, trap, code string }{
+		{"kept until asked to end", "exit 1", "alias_cancelled"},
+		{"left", ":", "alias_left_lock"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			lock := tests[0].lock
+			if tt.code == "alias_cancelled" {
+				tt.trap = "rm '" + lock + "'; " + tt.trap
+			}
+			fakeJJ(t, "trap \""+tt.trap+"\" TERM\n: > '"+lock+"'\necho $$\nwhile :; do sleep 0.05; done")
+			done := cancelWaiting(t, main)
+			assert.Equal(t, tt.code, done["code"])
+			if tt.code == "alias_cancelled" {
+				assert.NoFileExists(t, lock)
+			} else {
+				text, _ := done["error"].(string)
+				assert.Equal(t, "index.lock", filepath.Base(text[strings.LastIndexByte(text, '\n')+1:]), text)
+			}
+		})
+	}
+}
+
+// The login shell that waits for jj over ssh isn't woken up with it: fish would
+// end with 0 then, and the run be reported as a success.
+func TestIntegration_Alias_CancelGitLockShell(t *testing.T) {
+	r, _ := aliasRepo(t, map[string]string{"wait": waitAlias})
+	lock := filepath.Join(r.RepoDir, ".git/index.lock")
+	fakeJJ(t, "trap 'exit 0' CONT\nsh -c 'trap \"rm -f \\\"$0\\\"\" CONT; : > \"$0\"; echo $$; while :; do sleep 0.05; done' '"+lock+"' \"$@\" &\nwhile :; do sleep 0.05; done")
+	assert.Equal(t, "alias_cancelled", cancelWaiting(t, r.RepoDir)["code"])
+	assert.NoFileExists(t, lock)
+}
+
+// Without a lock jj isn't woken up to end: it could still start the alias's
+// command before it does.
+func TestIntegration_Alias_CancelKillsFrozenJJ(t *testing.T) {
+	r, _ := aliasRepo(t, map[string]string{"wait": waitAlias})
+	dir := fakeJJ(t, "trap ': > woken; exit 1' TERM\necho $$\nwhile :; do sleep 0.05; done")
+	assert.Equal(t, "alias_cancelled", cancelWaiting(t, r.RepoDir)["code"])
+	assert.NoFileExists(t, filepath.Join(dir, "woken"))
+}
+
+// A ps that fails doesn't read as "nothing left".
+func TestIntegration_Alias_CancelBlind(t *testing.T) {
+	r, _ := aliasRepo(t, map[string]string{"wait": waitAlias})
+	dir := shimPs(t, "")
+	ps, err := os.ReadFile(filepath.Join(dir, "ps"))
+	require.NoError(t, err)
+	// It works while the script freezes the run, which takes three looks.
+	count := "#!/bin/sh\necho >> '" + dir + "/n'\n[ $(wc -l < '" + dir + "/n') -le 3 ] || exit 1\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "ps"), []byte(count+strings.TrimPrefix(string(ps), "#!/bin/sh\n")), 0o755))
+	assert.Equal(t, "alias_not_stopped", cancelWaiting(t, r.RepoDir)["code"])
+}
+
+// Once the page has gone, the time an alias gets to finish ends what it
+// started too, not jj alone.
+func TestIntegration_Alias_ExpiredAfterClientLeft(t *testing.T) {
+	old := streamGrace
+	streamGrace = 300 * time.Millisecond
+	t.Cleanup(func() { streamGrace = old })
+	r, _ := aliasRepo(t, map[string]string{"wait": waitAlias})
+	hs := httptest.NewServer(NewServer(r, r.RepoDir).Mux)
+	t.Cleanup(hs.Close)
+	ctx, leave := context.WithCancel(t.Context())
+	_, child, _ := startWaitingAlias(t, ctx, hs.URL)
+	leave()
+	assert.Eventually(t, func() bool { return !alive(child) }, 15*time.Second, 50*time.Millisecond)
+}

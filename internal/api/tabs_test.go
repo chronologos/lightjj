@@ -56,6 +56,8 @@ func TestTabDispatch_UnknownID(t *testing.T) {
 	w := httptest.NewRecorder()
 	tm.Mux.ServeHTTP(w, req)
 	assert.Equal(t, http.StatusNotFound, w.Code)
+	// The page reports an action that outlived its tab with this, not "Not Found".
+	assert.JSONEq(t, `{"error":"this tab is no longer open, so this didn't run","code":"`+ErrCodeTabNotOpen+`"}`, w.Body.String())
 }
 
 func TestTabList(t *testing.T) {

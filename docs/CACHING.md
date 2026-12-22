@@ -215,6 +215,7 @@ policy lives in the syncs).
 | `prsSync` / `aliasesSync` / `remotesSync` | mirror loaders | throttled 60s (per-resource timestamps) |
 | `revsetSymbolsSync` | `revsetSymbols.load()` | throttled 60s; enabled while the revset filter is focused or its help is open. `bookmarksSync` is also enabled while it is focused |
 | `staleImmSync` | `staleImm` | throttled 60s + `startFresh` (the scan never runs at mount) |
+| `historySync` (FileHistoryRail) | a file's `history` | eager, with its own `onStale` subscription and no gate: App's holds while a modal is open, and the history overlay is one |
 
 Throttled means at most one auto refresh per window, never a dropped one: an
 op-id that lands inside the window is fetched when the window ends (for
@@ -250,6 +251,14 @@ while stale, so the effect re-fires the moment one clears. **Explicit
 `refresh()` bypasses gate/enabled/throttle** (post-mutation refreshes run while
 `mutating` is still true) and resolves only after the value is applied, so
 callers can read the mirror right after the await.
+
+**A held-back refresh whose old value can mislead must say so.** jj renumbers a
+divergent change's copies on any rewrite of one, so while the divergence panel
+is open an old `/N` in the graph or the panel can name the other copy. The panel
+reads `logSync.stale` (the same comparison, for display only) and compares the
+op-id it was mounted at with the current one. It then shows a warning with
+Reload: a new mount plus `logSync.refresh()`. It doesn't reload by itself,
+because its columns are a choice the user is making.
 
 **Critical implementation rule: the effect reads its staleness inputs RAW**
 (`opId()`, `reflectsOpId`, the completion `epoch`) — never through a memoized

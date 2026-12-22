@@ -56,6 +56,15 @@ minutes to finish. Read `GET <base>/api/oplog` to see whether it did, and
 don't send it again until then. Give a push or fetch a timeout long enough
 for the remote, so you see its outcome.
 
+Their lines come as plain text, without colour codes. An alias runs with no
+terminal, and jj opens no editor for it: one that needs an editor fails with
+`"code": "needs_editor"` in its last line (a script the alias runs, or an
+editor it names itself, can still wait for one). To stop one that hangs, POST
+`{"run": "<id>"}` to `<base>/api/alias/cancel`, with the id from its first
+line, `{"run":"<id>"}`; what it already changed stays. A last line with
+`"code": "alias_left_lock"` ends its output with the path of a Git lock file:
+jj may fail until that is deleted, once no Git or jj command is running.
+
 **Quote query strings.** A bare `&` backgrounds the shell command:
 
 ```sh
@@ -70,8 +79,8 @@ lightjj api GET '/tab/0/api/file-show?revision=@&path=docs/DESIGN.md'
 The only root-mounted routes are `GET|POST /tabs`, `DELETE /tabs/{id}`,
 `GET|POST /api/config` (and `/api/config/raw`), and
 `GET|POST /api/state/recent-actions`. Over raw HTTP (curl), an
-unprefixed `/api/...` path falls through to the SPA catch-all and returns
-**HTML, not a 404** — if you get HTML back, you forgot the `/tab/{N}/` prefix.
+unprefixed `/api/...` path returns a plain-text **404** (`404 page not
+found`) — if you get that, check that you didn't forget the `/tab/{N}/` prefix.
 (`lightjj api` adds the prefix for you.)
 
 lightjj only accepts requests with `Host: localhost` (DNS-rebinding
@@ -258,6 +267,8 @@ Success-response shapes by endpoint family:
   non-jj actions `navigate`, `file-write`, `open-file`, `unlock-repo` return
   one envelope: `{"output": "...", "warnings": "..."}` — `warnings` present
   only when jj warned, `output` empty for the non-jj actions.
+  `unlock-repo` adds `removed`: false means there was no git `index.lock` to
+  remove in this tab's workspace.
 - **Review-store POSTs return the stored record**, not the envelope:
   `POST /api/annotations` and `POST /api/doc-comments` echo the upserted
   object (with server-stamped fields like `createdAt`/`id`);
@@ -268,7 +279,7 @@ Success-response shapes by endpoint family:
 Errors are `{"error": "..."}` with a 4xx/5xx status everywhere.
 `GET <base>/api/capabilities` reports `api_version`, which bumps when an
 existing shape changes incompatibly. Currently 3: `/api/remotes` returns
-`{remotes, github_repo, forge, repo_url}` (was a list), `/api/info` has `jj_too_old` and
+`{remotes, github_repo, forge, repo_url, repo_urls}` (was a list), `/api/info` has `jj_too_old` and
 `min_jj_version` instead of `features`, and some batch routes are gone
 (`actions` lists what exists).
 

@@ -3,9 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io/fs"
 	"mime"
 	"net/http"
 	"os"
@@ -261,7 +259,8 @@ func (s *Server) handleConflicts(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, r, http.StatusOK, jj.ParseConflictList(string(output)))
 }
 
-// handleFileHistory is handleLog scoped to commits touching one file.
+// handleFileHistory is handleLog scoped to commits touching one file. With
+// `at`, only the one whose version of the file that revision shows (FileLogAt).
 // Separate endpoint so EscapeFileName's root-file: escaping stays server-side.
 // full=1 assumes the changed-path index is built (via /api/index-paths) —
 // without it files() is O(commits×tree-diff) and can exceed the read timeout.
@@ -271,8 +270,11 @@ func (s *Server) handleFileHistory(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "path query param required")
 		return
 	}
-	full := r.URL.Query().Get("full") == "1"
-	output, err := s.Runner.Run(r.Context(), jj.FileLog(path, 500, full))
+	args := jj.FileLog(path, 500, r.URL.Query().Get("full") == "1")
+	if at := r.URL.Query().Get("at"); at != "" {
+		args = jj.FileLogAt(path, at)
+	}
+	output, err := s.Runner.Run(r.Context(), args)
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -365,7 +367,11 @@ type remotesResponse struct {
 	Remotes    []string `json:"remotes"`
 	GitHubRepo string   `json:"github_repo"` // "owner/repo"; "" = no GitHub remote
 	Forge      string   `json:"forge"`       // "github" | "gitlab"; "" = no recognized forge
-	RepoURL    string   `json:"repo_url"`    // the repository's web page; "" = no recognized forge
+	RepoURL    string   `json:"repo_url"`    // web page of the repository PRs go to; "" = no recognized forge
+	// RepoURLs: remote name → its repository's web page, for the remotes on
+	// RepoURL's forge. A branch pushed only to a fork is in that remote's
+	// repository, not in RepoURL's.
+	RepoURLs map[string]string `json:"repo_urls"`
 }
 
 func (s *Server) handleRemotes(w http.ResponseWriter, r *http.Request) {
@@ -376,9 +382,10 @@ func (s *Server) handleRemotes(w http.ResponseWriter, r *http.Request) {
 	}
 	f := s.forgeRepo(output)
 	resp := remotesResponse{
-		Remotes: jj.ParseRemoteListOutput(string(output), s.DefaultRemote),
-		Forge:   f.kind,
-		RepoURL: f.url(),
+		Remotes:  jj.ParseRemoteListOutput(string(output), s.DefaultRemote),
+		Forge:    f.kind,
+		RepoURL:  f.url(),
+		RepoURLs: f.repoURLs(jj.ParseRemoteURLs(string(output))),
 	}
 	if f.kind == forgeGitHub {
 		resp.GitHubRepo = f.path
@@ -1460,40 +1467,6 @@ func (s *Server) clearStale() {
 	}
 }
 
-// handleUnlockRepo removes a stale .git/index.lock from the colocated git repo.
-// This is the common cause of persistent poll/snapshot failures when jj runs
-// against a colocated backend and a git/jj process was killed mid-operation.
-//
-// Path is hardcoded (.git/index.lock under the repo root) — no user input, no
-// traversal surface. Local mode removes it directly (no `rm` on Windows) from the
-// PRIMARY workspace's root: that is where a colocated .git lives, whichever
-// workspace this tab shows. SSH mode runs `rm -f` in RepoPath. A missing file —
-// already gone, or a native backend with no .git — is success.
-func (s *Server) handleUnlockRepo(w http.ResponseWriter, r *http.Request) {
-	if err := decodeBody(w, r, &struct{}{}); err != nil {
-		s.writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	var err error
-	if s.hasLocalFS() {
-		err = os.Remove(filepath.Join(s.repoRoot(), ".git", "index.lock"))
-	} else {
-		_, err = s.Runner.RunRaw(r.Context(), []string{"rm", "-f", ".git/index.lock"})
-	}
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		s.writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	// Clear the failure state immediately so the UI unsticks. If the real
-	// problem wasn't this lockfile, the next poll will re-trigger setPollFail
-	// within one tick (same self-heal logic as clearStale).
-	if s.Watcher != nil {
-		s.Watcher.setPollFail("")
-	}
-	// Standard MutationResult envelope (empty output) — see handleNavigate.
-	s.writeJSON(w, r, http.StatusOK, map[string]string{"output": ""})
-}
-
 type commitRequest struct {
 	Message string `json:"message"`
 	// BaseCommitId (optional): the commit @'s description was read from for
@@ -1976,7 +1949,8 @@ func (s *Server) handleRunAlias(w http.ResponseWriter, r *http.Request) {
 	// Stream rather than buffer: aliases are user-defined and can wrap slow
 	// network ops (fetch+rebase on a large repo) that outlive the 120s
 	// WriteTimeout a buffered runMutation response is bound to.
-	s.streamMutation(w, r, []string{req.Name})
+	run := newAliasRun()
+	s.stream(w, r, jj.RunAlias(req.Name, run.id), nil, run)
 }
 
 // --- File write handler ---

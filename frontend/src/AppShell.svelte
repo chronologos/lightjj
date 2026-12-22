@@ -17,16 +17,55 @@
 
   let tabs: TabInfo[] = $state([])
   let activeTabId: string = $state(LAUNCH_TAB_ID)
+  // What an operation said after a tab switch destroyed the App that ran it
+  // (App's onLeftBehind): its own bar went with it. Said here, with where it
+  // ran, since the page shows another tab now. A late warning or error is for
+  // the user to read, so only its dismissal clears it: it never replaces a
+  // warning or error up in this bar (a restart warning, an Update-all failure,
+  // an earlier late one) but waits in line, a shell action's opening clear
+  // leaves it up, and the shell's own message that replaces it puts it back at
+  // the head of the line. A late success, stale by then, is dropped rather than
+  // replace a warning or error.
+  const waiting: Message[] = []
+  let shellLate = false // shellMessage is a late warning or error
+  // Mounts whose tab the page had no list for yet (the launch tab's first
+  // page): the next list names its workspace, unless it is from a new server
+  // run, in which the id may name another one. Emptied by every list.
+  const unplaced: ((list: TabInfo[]) => void)[] = []
+  function leftBehindFrom(id: string): (m: Message) => void {
+    let where = tabs.find(t => t.id === id)?.path
+    if (where === undefined) unplaced.push(list => { where = list.find(t => t.id === id)?.path })
+    return m => {
+      const late = where === undefined ? m : { ...m, text: `In ${where}: ${m.text}` }
+      if (shellMessage && shellMessage.kind !== 'success') {
+        if (late.kind !== 'success') waiting.push(late)
+      } else showShellMessage(late, late.kind !== 'success')
+    }
+  }
   let shellMessage: Message | null = $state(null)
   // Same policy as App's setMessage: a success clears itself after
   // SUCCESS_CLEAR_MS. Both bars sit at the same fixed position, so a success
   // left up here covered App's bar and the errors in it.
   let shellMessageTimer: ReturnType<typeof setTimeout> | undefined
+  let shellExpanded = $state(false)
+  /** The shell's own message, or null to clear it (a late one stays: above). */
   function setShellMessage(m: Message | null) {
-    clearTimeout(shellMessageTimer)
-    shellMessage = m
-    if (m?.kind === 'success') shellMessageTimer = setTimeout(() => { shellMessage = null }, SUCCESS_CLEAR_MS)
+    if (shellLate) {
+      if (m === null) return
+      waiting.unshift(shellMessage!)
+    }
+    showShellMessage(m, false)
   }
+  /** Show `m`, or with null the next late one in line. */
+  function showShellMessage(m: Message | null, late: boolean) {
+    clearTimeout(shellMessageTimer)
+    const next = m ?? waiting.shift() ?? null
+    shellLate = m ? late : next !== null
+    shellMessage = next
+    shellExpanded = false
+    if (next?.kind === 'success') shellMessageTimer = setTimeout(() => { if (!shellExpanded) showShellMessage(null, false) }, SUCCESS_CLEAR_MS)
+  }
+
   let appRef: ReturnType<typeof App> | undefined = $state(undefined)
 
   // Per-tab UI state snapshots. Captured before {#key} destroys the old App
@@ -100,6 +139,7 @@
     // With the list, synchronously: from here on requests carry this run, and the
     // follow below moves the page before any of them can be sent.
     const restarted = adoptRun(run, new Map(next.map(t => [t.id, tabWhere(t)])))
+    for (const place of unplaced.splice(0)) if (!restarted) place(next)
     const refused = actionRefused
     actionRefused = null
     // The page's first list, from another run than the one that served the page
@@ -406,6 +446,8 @@
   />
 {/snippet}
 
+<!-- onLeftBehind: a fresh closure each time the prop is read; App reads it
+     once, at mount (untrack), so it keeps the one naming the tab it mounted on. -->
 {#key mountGen}
   <App
     bind:this={appRef}
@@ -417,6 +459,7 @@
     onSshMode={(v) => sshMode = v}
     initialState={tabState.get(activeTabId)}
     initialWsName={tabs.find(t => t.id === activeTabId)?.wsName}
+    onLeftBehind={leftBehindFrom(activeTabId)}
   />
 {/key}
 
@@ -430,5 +473,10 @@
 {/if}
 
 {#if shellMessage}
-  <MessageBar message={shellMessage} onDismiss={() => setShellMessage(null)} />
+  <MessageBar
+    message={shellMessage}
+    expanded={shellExpanded}
+    onDismiss={() => showShellMessage(null, false)}
+    onExpandToggle={() => shellExpanded = !shellExpanded}
+  />
 {/if}

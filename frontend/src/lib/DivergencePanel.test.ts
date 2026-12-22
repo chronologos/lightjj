@@ -37,6 +37,9 @@ function handlers() {
     onsquash: vi.fn().mockResolvedValue(undefined),
     onabandon: vi.fn().mockResolvedValue(undefined),
     onclose: vi.fn(),
+    opId: null as string | null,
+    graphStale: false,
+    onreload: vi.fn(),
   }
 }
 
@@ -111,6 +114,125 @@ describe('DivergencePanel — mount flow', () => {
     await settle()
     expect(container.querySelector('.error-message')?.textContent).toContain('files API down')
     expect(container.querySelectorAll('.version-col')).toHaveLength(0)  // group never set
+  })
+})
+
+// jj counts the hidden and immutable copies that the panel's data leaves out,
+// so a column's index isn't its number.
+describe("DivergencePanel — jj's numbers", () => {
+  it('names the copies by change_offset, everywhere it names one', async () => {
+    mockDivergence.mockResolvedValue([
+      e({ change_id: 'X', commit_id: 'x1', change_offset: 1, parent_commit_ids: ['p'], parent_change_ids: ['P'] }),
+      e({ change_id: 'X', commit_id: 'x3', change_offset: 3, parent_commit_ids: ['q'], parent_change_ids: ['Q'], wc_reachable: true }),
+    ])
+    const { container } = render(DivergencePanel, { props: { changeId: 'X', ...handlers() } })
+    await settle()
+    const text = (sel: string) => [...container.querySelectorAll(sel)].map(el => el.textContent?.trim())
+    expect(text('.col-idx')).toEqual(['/1', '/3'])
+    expect(text('.cell-change-id')).toEqual(['X/1', 'X/3'])
+    expect(text('.compare-label')).toEqual(['Diff /1 → /3'])
+    expect(text('.live-hint')).toEqual(['(copy /3 is live)'])
+    expect(text('.strategy-target')).toEqual(['/3'])
+    expect(container.querySelector('.strategy-apply')!.getAttribute('title')).toBe('Keep /3 (abandons others)')
+    expect(container.textContent).not.toMatch(/\/[02]\b/)
+  })
+
+  it('each level of a stack carries its own numbers', async () => {
+    mockDivergence.mockResolvedValue([
+      e({ change_id: 'A', commit_id: 'a0', change_offset: 0, parent_commit_ids: ['t0'], parent_change_ids: ['T'] }),
+      e({ change_id: 'A', commit_id: 'a1', change_offset: 1, parent_commit_ids: ['t1'], parent_change_ids: ['T'] }),
+      e({ change_id: 'B', commit_id: 'b0', change_offset: 0, parent_commit_ids: ['a1'], parent_change_ids: ['A'] }),
+      e({ change_id: 'B', commit_id: 'b1', change_offset: 1, parent_commit_ids: ['a0'], parent_change_ids: ['A'] }),
+    ])
+    const { container } = render(DivergencePanel, { props: { changeId: 'A', ...handlers() } })
+    await settle()
+    const cols = [...container.querySelectorAll('.version-col')].map(c =>
+      [...c.querySelectorAll('.cell-change-id, .cell-commit-id')].map(el => el.textContent))
+    expect(cols).toEqual([['A/0', 'a0', 'B/1', 'b1'], ['A/1', 'a1', 'B/0', 'b0']])
+  })
+
+  it("heads a column that has no copy of the root with a dash, not a number", async () => {
+    mockDivergence.mockResolvedValue([
+      e({ change_id: 'A', commit_id: 'a0', change_offset: 0, parent_commit_ids: ['t0'], parent_change_ids: ['T'] }),
+      e({ change_id: 'A', commit_id: 'a1', change_offset: 1, parent_commit_ids: ['t1'], parent_change_ids: ['T'] }),
+      e({ change_id: 'B', commit_id: 'b0', change_offset: 0, parent_commit_ids: ['a0'], parent_change_ids: ['A'] }),
+      e({ change_id: 'B', commit_id: 'b1', change_offset: 1, parent_commit_ids: ['a0'], parent_change_ids: ['A'] }),
+      e({ change_id: 'B', commit_id: 'b2', change_offset: 2, parent_commit_ids: ['a1'], parent_change_ids: ['A'] }),
+    ])
+    const { container } = render(DivergencePanel, { props: { changeId: 'A', ...handlers() } })
+    await settle()
+    expect([...container.querySelectorAll('.col-idx')].map(el => el.textContent)).toEqual(['/0', '/1', '—'])
+  })
+})
+
+// jj renumbers the copies on any rewrite of one, so once the repository moved
+// on, a /N typed from this page may be the other copy.
+describe('DivergencePanel — out of date', () => {
+  const warning = (c: HTMLElement) => c.querySelector('.out-of-date')
+
+  it('warns once the op-id moves on, and offers Reload', async () => {
+    mockDivergence.mockResolvedValue(twoColumn)
+    const h = { ...handlers(), opId: 'op1' }
+    const { container, rerender } = render(DivergencePanel, { props: { changeId: 'X', ...h } })
+    await settle()
+    expect(warning(container)).toBeNull()
+
+    await rerender({ opId: 'op2' })
+    await settle()
+    expect(warning(container)!.textContent).toContain('may now be wrong')
+    await fireEvent.click(warning(container)!.querySelector('button')!)
+    expect(h.onreload).toHaveBeenCalledOnce()
+  })
+
+  it('counts an operation that lands while the panel loads', async () => {
+    let answer!: (v: unknown) => void
+    mockDivergence.mockReturnValue(new Promise(r => { answer = r }))
+    const { container, rerender } = render(DivergencePanel, { props: { changeId: 'X', ...handlers() } })
+    await rerender({ opId: 'op1' })
+    answer(twoColumn)
+    await settle()
+    expect(container.querySelectorAll('.version-col')).toHaveLength(2)
+    expect(warning(container)).not.toBeNull()
+  })
+
+  it('warns when only the graph beside it is out of date', async () => {
+    mockDivergence.mockResolvedValue(twoColumn)
+    const { container } = render(DivergencePanel, { props: { changeId: 'X', ...handlers(), graphStale: true } })
+    await settle()
+    expect(warning(container)).not.toBeNull()
+  })
+
+  it("stays quiet while a Keep runs: its own operations move the op-id", async () => {
+    mockDivergence.mockResolvedValue(twoColumn)
+    let done!: () => void
+    const h = { ...handlers(), onkeep: vi.fn(() => new Promise<void>(r => { done = r })) }
+    const { container, rerender } = render(DivergencePanel, { props: { changeId: 'X', ...h } })
+    await settle()
+    await fireEvent.click(container.querySelectorAll('.keep-btn')[1])
+    await rerender({ opId: 'op1' })
+    expect(warning(container)).toBeNull()
+    done() // failed without closing the panel: now the page is behind
+    await settle()
+    expect(warning(container)).not.toBeNull()
+  })
+
+  it('leaves an open confirm and its plan as they were, with the warning above it', async () => {
+    mockDivergence.mockResolvedValue([
+      ...twoColumn,
+      e({ change_id: 'D', commit_id: 'desc', parent_commit_ids: ['x0'], parent_change_ids: ['X'], divergent: false, empty: false, description: 'user work' }),
+    ])
+    const h = handlers()
+    const { container, rerender } = render(DivergencePanel, { props: { changeId: 'X', ...h } })
+    await settle()
+    await fireEvent.click(container.querySelectorAll('.keep-btn')[1])
+    const before = container.querySelector('.confirm-box')!.textContent
+    await rerender({ opId: 'op1' })
+    await settle()
+    expect(container.querySelector('.confirm-box')!.textContent).toBe(before)
+    expect(warning(container)).not.toBeNull()
+    expect(container.querySelector('.panel-content')!.contains(warning(container))).toBe(false) // the overlay covers .panel-content
+    await fireEvent.click(container.querySelector('.dp-btn-abandon')!)
+    expect(h.onkeep.mock.calls[0][0].abandonCommitIds.toSorted()).toEqual(['desc', 'x0'])
   })
 })
 

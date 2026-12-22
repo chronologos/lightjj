@@ -36,7 +36,7 @@
 
   let {
     tabBar, onOpenTab, initialState, initialWsName,
-    tabs = [], onSwitchTab, onOpenWorkspaceMenu, onSshMode,
+    tabs = [], onSwitchTab, onOpenWorkspaceMenu, onSshMode, onLeftBehind,
   }: {
     tabBar?: Snippet
     onOpenTab?: (path: string) => void
@@ -54,6 +54,11 @@
     onOpenWorkspaceMenu?: () => void
     /** Report session SSH mode up to AppShell (gates its Add-workspace item). */
     onSshMode?: (ssh: boolean) => void
+    /** Where this App's messages go once it is destroyed: an operation it started
+     *  can land after a tab switch remounted App ({#key} in AppShell), and its
+     *  outcome would otherwise be set in a bar nobody sees. Read once, at mount:
+     *  AppShell's callback names the tab this App was mounted on. */
+    onLeftBehind?: (m: Message) => void
   } = $props()
 
   /** Whether an inline mode (rebase/squash/split/megamerge) is active. Read by
@@ -74,13 +79,14 @@
   import RevsetInput from './lib/RevsetInput.svelte'
   import { REVSET_FUNCTIONS, aliasDoc, type RevsetSources } from './lib/revset-complete'
   import { changeLink, findRevisionIndexByRef, isRevisionIdLike, locatorRevset } from './lib/url-intent'
-  import { canCreatePR, bookmarkCreatePREligibility, prCompareUrl, forgetOp, forgetRemotes } from './lib/bookmark-sync'
+  import { canCreatePR, bookmarkHeadRepo, bookmarkRemotes, matchPRs, prCompareUrl, prHeadRepo, forgetOp, forgetRemotes } from './lib/bookmark-sync'
   import MessageBar, { errorMessage, SUCCESS_CLEAR_MS, type Message } from './lib/MessageBar.svelte'
   import { clearDiffCaches, parseDiffCached } from './lib/diff-cache'
   import { withRenameSources } from './lib/diff-parser'
   import { planReturnCheck, revisionAbove, returnedFiles, type ReturnCheck } from './lib/squash-returned'
-  import { apiErrorCode } from './lib/api-error'
-  import { bindTab } from './lib/tab-scope'
+  import { apiErrorCode, StreamError } from './lib/api-error'
+  import { bindTab, getActiveBase } from './lib/tab-scope'
+  import { aliasRunIn, trackAliasRun } from './lib/alias-runs.svelte'
   import { notUtf8Message } from './lib/eol'
   import { createUnsaved, provideUnsaved, type UnsavedHandle } from './lib/unsaved'
   import { hunkKey, fileSelectionState, planHunkSpec, resolvePlan, normalizeFileType } from './lib/hunk-apply'
@@ -111,13 +117,14 @@
   import { createCommentVisibility } from './lib/comment-visibility.svelte'
   import { config, FONT_SIZE_MIN, FONT_SIZE_MAX, FONT_SIZE_DEFAULT } from './lib/config.svelte'
   import { THEMES, isThemeDark, loadGhosttyThemes, applyGhosttyTheme, type GhosttyTheme } from './lib/themes'
-  import { APP_VERSION, CURRENT_RELEASE_URL, RELEASES_URL, parseSemver, semverMinorGt, checkForUpdate, type UpdateInfo } from './lib/version'
+  import { APP_VERSION, CURRENT_RELEASE_URL, RELEASES_URL, parseSemver, semverGt, semverMinorGt, checkForUpdate, type UpdateInfo } from './lib/version'
   import { FEATURES, type TutorialFeature } from './lib/tutorial-content'
   import WelcomeModal from './lib/WelcomeModal.svelte'
   import ConfigModal from './lib/ConfigModal.svelte'
   import { bookmarkRevset, buildVisibilityRevset, syncVisibility } from './lib/remote-visibility'
   import ConflictQueue from './lib/ConflictQueue.svelte'
   import FileHistoryPanel from './lib/FileHistoryPanel.svelte'
+  import type { RevisionRef } from './lib/file-history'
   import FileTreePanel from './lib/FileTreePanel.svelte'
   import { createMergeController } from './lib/merge-controller.svelte'
   import type { DocSession } from './lib/doc-session.svelte'
@@ -195,10 +202,26 @@
   let welcomeFeatures: TutorialFeature[] = $state([])
   let welcomeTitle: string = $state('')
 
+  // Set in onDestroy. An App is destroyed by a tab switch (AppShell's {#key}
+  // remount) while operations it started may still be out; when one lands, its
+  // follow-up code runs on. From then on api.* addresses the new tab and every
+  // $derived here is dead, so that code ends at the gates that read this: its
+  // message goes to the shell (setMessage), and it starts no request or
+  // selection (op-sync's refresh, selectRevision, prefetchNeighbour, and the
+  // steps after an await that check it).
+  let destroyed = false
+  const leftBehind = untrack(() => onLeftBehind)
+
   // --- Message helpers (defined early — loaders need showError) ---
   // Single message at a time; next mutation clears via withMutation.
   // Success auto-clears after 3s unless expanded (user is reading details).
   function setMessage(m: Message | null) {
+    // Gone: this bar went with the App. The outcome goes to the shell's, minus an
+    // action button, whose handler is this dead App's. A clear has nothing to clear.
+    if (destroyed) {
+      if (m) leftBehind?.({ kind: m.kind, text: m.text, details: m.details })
+      return
+    }
     clearTimeout(messageClearTimer)
     message = m
     messageExpanded = false
@@ -218,10 +241,14 @@
   ]
   function showError(e: unknown) {
     const msg = errorMessage(e)
-    if (STALE_WC_PATTERNS.some(p => msg.text.includes(p))) workspaceStale = true
+    if (STALE_WC_PATTERNS.some(p => msg.text.includes(p) || msg.details?.includes(p))) workspaceStale = true
     setMessage(msg)
   }
   const dismissMessage = () => setMessage(null)
+  /** A read's failure (the loaders'): once this App is gone, nobody is looking
+   *  at what it read (a closed tab's reads fail as it goes), so it isn't news
+   *  for the shell. An operation's outcome goes through showError/setMessage. */
+  const showReadError = (e: unknown) => { if (!destroyed) showError(e) }
 
   // --- Data loaders ---
   // Each loader owns its value, loading flag, and race-condition-safe generation
@@ -232,13 +259,12 @@
   // render moved, not what moved while the request was out.
   const log = createLoader(async (revset: string | undefined, landed: { focus: Element | null }) => {
     try { return await api.log(revset) } finally { landed.focus = document.activeElement }
-  }, [] as LogEntry[], showError)
+  }, [] as LogEntry[], showReadError)
   // The displayed diff/files/description live in revision-navigator.svelte.ts.
-  const nav = createRevisionNavigator({ onError: showError, onSettled: prefetchNeighbour })
+  const nav = createRevisionNavigator({ onError: showReadError, onSettled: prefetchNeighbour })
   // True while loadLog left the diff on a revision that is no longer in the graph
   // because its editors hold unsaved text; released when the last one closes.
   let heldByEdits = false
-  let destroyed = false
   const unsaved = createUnsaved({ onRelease: () => {
     if (!heldByEdits || unsaved.any('selection')) return
     heldByEdits = false
@@ -264,7 +290,7 @@
   // against what's LOADED, never the cursor (which is ahead during the fetch).
   const evolog = createLoader(
     async (id: string) => ({ id, entries: await api.evolog(id) }),
-    { id: '', entries: [] as EvologEntry[] }, showError)
+    { id: '', entries: [] as EvologEntry[] }, showReadError)
   const bookmarksPanel = createLoader(() => api.bookmarks(), [] as Bookmark[])
 
   // config.remoteVisibility is keyed by repo_path so tab A's toggles don't
@@ -500,12 +526,12 @@
   // File history overlay — right-click file → "View history". Null = closed.
   // {#key fileHistoryPath} remounts per path (fresh cursors free).
   let fileHistoryPath: string | null = $state(null)
-  let fileHistoryPin: string | null = $state(null)
+  let fileHistoryPin: RevisionRef | null = $state.raw(null)
   let fileHistoryRef: FileHistoryPanel | undefined = $state()
 
-  function openFileHistory(path: string) {
+  function openFileHistory(path: string, from: { commitId: string; changeId: string } | null = loadedTarget?.kind === 'single' ? loadedTarget : null) {
     fileHistoryPath = path
-    fileHistoryPin = loadedTarget?.kind === 'single' ? loadedTarget.commitId : null
+    fileHistoryPin = from && { commit_id: from.commitId, change_id: from.changeId }
   }
 
   // Full-tree browser overlay (issue #39) — every file at the DISPLAYED
@@ -614,8 +640,11 @@
   }
 
   /** A save refused because @ is no longer the change the document was read
-   *  from: the text stays in the editor (FileEditor's wording). */
-  const docMovedMessage = (path: string, changeId: string, divergent: boolean) => divergent
+   *  from: the text stays in the editor (FileEditor's wording) — unless a tab
+   *  switch took the App, and the document with it, while the save was out. */
+  const docMovedMessage = (path: string, changeId: string, divergent: boolean) => destroyed
+    ? `Not saved — the working copy is no longer ${changeId}, the change ${path} was opened in.`
+    : divergent
     // jj refuses `jj edit <change id>` for a divergent change: name no command.
     // The server also refuses when another copy came from the version read
     // (expect.go inLineage), with @ still on this copy: reopening rebinds.
@@ -628,10 +657,13 @@
     const changeId = docSession.boundChangeId
     const divergent = docSession.boundDivergent
     const result = await withMutation(() => docSession!.commitBack()).catch(showError)
-    if (result === 'stale') docStale = true
+    // Refused because the file changed on disk: the banner that offers Reload
+    // and Overwrite went with the App if a tab switch took it meanwhile.
+    if (result === 'stale' && destroyed) setMessage({ kind: 'error', text: `Not saved — ${path} changed on disk since it was opened.` })
+    else if (result === 'stale') docStale = true
     else if (result === 'moved') setMessage({ kind: 'error', text: docMovedMessage(path, changeId, divergent) })
     else if (result === 'ok') {
-      setMessage({ kind: 'success', text: `Saved ${docFilePath}` })
+      setMessage({ kind: 'success', text: `Saved ${path}` })
       // Explicit reload (DiffPanel.onfilesaved precedent) — withMutation doesn't
       // call loadLog, and waiting for the SSE round-trip leaves the diff stale
       // for the moment the user Escapes back to log.
@@ -672,14 +704,15 @@
     // Lazy import keeps prosemirror (~31KB gzip) out of the main bundle —
     // doc-session pulls pm-schema → prosemirror-{model,state}.
     const { createDocSession } = await import('./lib/doc-session.svelte')
-    if (activeView !== 'doc' || docFilePath !== path) return
+    // destroyed: its session would bind the tab opened meanwhile.
+    if (destroyed || activeView !== 'doc' || docFilePath !== path) return
     docEditable = false
     docStale = false
     docAgentPopover = false
     docFocusedComment = null
     docCommentDraft = null
     docSession = createDocSession(path, () => workingCopyEntry?.commit)
-    void docSession.import_().catch(e => setMessage(errorMessage(e)))
+    void docSession.import_().catch(showReadError)
   }
 
   /** Every view change goes through here: asks, then tears down what it leaves. */
@@ -723,13 +756,22 @@
   const aliasesLoader = createLoader(() => api.aliases(), [] as Alias[], undefined, { keepValueOnError: true })
   let aliases = $derived(aliasesLoader.value)
   const revsetSymbols = createLoader(() => api.revsetSymbols(), { aliases: [], tags: [] } as RevsetSymbols, undefined, { keepValueOnError: true })
+  // Full remote list — session-memoized in api.ts. Used by BookmarksPanel/Modal
+  // for multi-remote track/untrack submenus.
+  const remotes = createLoader(() => api.remotes(), { remotes: [], github_repo: '', forge: '', repo_url: '', repo_urls: {} } as RemotesResponse, undefined, { keepValueOnError: true })
+  let allRemotes = $derived(remotes.value.remotes)
+  // '' when no remote is on a recognized forge: hides every "Create PR"
+  // affordance.
+  let forge = $derived(remotes.value.forge)
   const prs = createLoader(() => api.pullRequests(), [] as PullRequest[], undefined, { keepValueOnError: true })
   let pullRequests = $derived(prs.value)
   // Badges + Create-PR eligibility key on EVERY open PR (yours and same-repo
   // colleagues'); the "PRs" chip/revset/palette aggregate only your own —
   // otherwise a busy repo's recent-PRs window would swamp the count.
-  let prByBookmark = $derived(new Map(pullRequests.map(pr => [pr.bookmark, pr])))
+  let prByBookmark = $derived(matchPRs(pullRequests))
   let myPullRequests = $derived(pullRequests.filter(pr => pr.mine))
+  let prsChipDesc = $derived('My open pull requests and their stacks'
+    + (myPullRequests.some(pr => pr.stale) ? ' (may be out of date: the last check failed)' : ''))
 
   let contextMenu: { items: ContextMenuItem[]; x: number; y: number } | null = $state(null)
   const showContextMenu = (items: ContextMenuItem[], x: number, y: number) => {
@@ -782,7 +824,8 @@
    *  mode) asks this first, so a refused second submit leaves things as they were. */
   function refuseWhileMutating(): boolean {
     if (!mutating) return false
-    setMessage({ kind: 'warning', text: 'Operation in progress — wait for it to finish' })
+    // Gone: nothing ran, and the shell has nothing to say about it.
+    if (!destroyed) setMessage({ kind: 'warning', text: 'Operation in progress — wait for it to finish' })
     return true
   }
 
@@ -863,14 +906,13 @@
   })
 
   // Saved config.theme might be a ghostty id — load eagerly so the first
-  // paint after hydration has the vars. On load failure, fall back to a
-  // builtin so the UI isn't unstyled (catch in loadGhosttyThemes returns []).
+  // paint after hydration has the vars. An id nobody knows (a typo, a newer
+  // lightjj's theme, a failed load) shows as the dark theme: theme.css's bare
+  // :root block, and isThemeDark's default. Never write a fallback to
+  // config.theme — the setter saves it over what the user has in config.json.
   $effect(() => {
     if (!THEMES.some(t => t.id === config.theme)) {
-      loadGhosttyThemes().then(ts => {
-        ghosttyThemes = ts
-        if (!ts.some(t => t.id === config.theme)) config.theme = 'dark'
-      })
+      loadGhosttyThemes().then(ts => { ghosttyThemes = ts })
     }
   })
 
@@ -955,9 +997,19 @@
   // Live progress line from streamMutation (git push/fetch). Takes precedence
   // over the generic "Working..." while a stream is feeding it.
   let mutationProgress: string = $state('')
+  /** One progress line. Blank ones are skipped, so the status doesn't flash
+   *  empty; a script can print a whole file as one, so only its start is kept. */
+  const progressText = (line: string, before: string) => line.trim().slice(0, 300) || before
+  const showProgress = (line: string) => { mutationProgress = progressText(line, mutationProgress) }
+
+  // This tab's alias run, if any: the status bar and the palette offer to
+  // cancel it. Kept outside App, so a switch to another tab and back finds it.
+  const tabBase = getActiveBase()
+  let aliasRun = $derived(aliasRunIn(tabBase))
 
   let statusText = $derived.by(() => {
     if (inlineMode) return ''
+    if (aliasRun) return aliasRun.status
     if (mutating) return mutationProgress || 'Working...'
     if (loading) return revisions.length > 0 ? 'Refreshing...' : 'Loading revisions...'
     if (diffLoading) return 'Loading diff...'
@@ -1026,18 +1078,15 @@
   }
 
   // --- Alias duplicate filtering ---
+  // An alias for one of these alone does what lightjj has a key, button or view
+  // for. With arguments (`rebase -d main`, `log -r …`) it is the user's own.
   const BUILTIN_COMMANDS = new Set([
     'new', 'edit', 'abandon', 'rebase', 'squash', 'split', 'commit',
     'describe', 'bookmark', 'undo', 'restore', 'absorb', 'resolve',
     'git push', 'git fetch',
     'log', 'status', 'diff', 'file', 'op',
   ])
-
-  function isBuiltinAlias(a: Alias): boolean {
-    const cmd = a.command[0]
-    if (cmd === 'git' && a.command[1]) return BUILTIN_COMMANDS.has(`git ${a.command[1]}`)
-    return BUILTIN_COMMANDS.has(cmd)
-  }
+  const isBuiltinAlias = (a: Alias) => BUILTIN_COMMANDS.has(a.command.join(' '))
 
   // --- Command palette ---
   // Split into static (allocated once) + dynamic (rebuilt only when labels change).
@@ -1122,6 +1171,7 @@
 
     // Actions
     { label: 'Undo last operation', shortcut: 'u', category: 'Actions', action: handleUndo, when: () => !inlineMode },
+    { label: 'Cancel the running alias', category: 'Actions', action: cancelAlias, when: () => !!aliasRun?.id && !aliasRun.cancelling },
     { label: 'Clear checked revisions', shortcut: 'Esc', category: 'Actions', action: clearChecksAndReload, when: () => checkedRevisions.size > 0 },
     { label: 'Command palette', shortcut: '\u2318K', category: 'Actions', action: noop, infoOnly: true },
 
@@ -1191,29 +1241,28 @@
   )
 
   // Local bookmarks (visible in the current log) eligible for "Create PR":
-  // pushed to a remote, no open PR (issue #32). Empty when no known forge
-  // resolved. Eligibility comes from each commit's own local/remote refs —
-  // always fresh with the log, no dependency on the branches-view-gated
-  // bookmarksPanel loader. Single source of truth for the Cmd+K entries and the
+  // pushed to a remote on the forge, no open PR (issue #32); each with the
+  // repository it was pushed to. Eligibility comes from each commit's own
+  // local/remote refs — always fresh with the log, no dependency on the
+  // branches-view-gated bookmarksPanel loader. Single source of truth for the Cmd+K entries and the
   // revision-badge context menu.
-  let createPRBookmarks = $derived.by<Set<string>>(() => {
-    const out = new Set<string>()
-    if (!repoUrl) return out
+  let createPRBookmarks = $derived.by<Map<string, string>>(() => {
+    const out = new Map<string, string>()
     for (const entry of revisions) {
-      const onRemote = new Set((entry.remote_bookmarks ?? []).map(r => r.name))
-      for (const b of entry.bookmarks ?? []) {
-        if (canCreatePR({ hasLocalRef: true, onRemote: onRemote.has(b.name), hasOpenPR: prByBookmark.has(b.name) }))
-          out.add(b.name)
+      for (const [name, on] of bookmarkRemotes(entry)) {
+        const headRepo = prHeadRepo(remotes.value, on)
+        if (canCreatePR({ hasLocalRef: true, headRepo, pr: prByBookmark.get(name) }, remotes.value))
+          out.set(name, headRepo)
       }
     }
     return out
   })
 
   let createPRCommands = $derived<PaletteCommand[]>(
-    [...createPRBookmarks].map(name => ({
+    [...createPRBookmarks].map(([name, headRepo]) => ({
       label: `Create ${prNoun(forge)} for ${name}…`,
       category: 'Bookmarks',
-      action: () => createPR(name),
+      action: () => createPR(name, headRepo),
     })),
   )
 
@@ -1239,6 +1288,7 @@
   async function loadInfo() {
     try {
       const { hostname, repo_path, ssh_mode, default_remote, log_revset, jj_version, jj_too_old, min_jj_version, watchman_snapshot_trigger } = await api.info()
+      if (destroyed) return // its notices are about the tab the user left; the new App reads its own
       pageTitle = formatTitle(hostname, repo_path)
       sshMode = ssh_mode
       onSshMode?.(ssh_mode) // session-wide; AppShell gates its Add-workspace item
@@ -1268,24 +1318,12 @@
   // User's revsets.log config — empty filter bar applies this. Shown in the
   // placeholder so "why is X missing" is visible without opening jj config.
   let configuredLogRevset: string = $state('')
-  // Full remote list — session-memoized in api.ts. Used by BookmarksPanel/Modal
-  // for multi-remote track/untrack submenus.
-  const remotes = createLoader(() => api.remotes(), { remotes: [], github_repo: '', forge: '', repo_url: '' } as RemotesResponse, undefined, { keepValueOnError: true })
-  let allRemotes = $derived(remotes.value.remotes)
-  // '' when no remote is on a recognized forge: hides every "Create PR"
-  // affordance.
-  let forge = $derived(remotes.value.forge)
-  let repoUrl = $derived(remotes.value.repo_url)
 
-  // Open the forge's compare page for a pushed bookmark in a new tab. Client-side
+  // Open the forge's new-PR page for a pushed bookmark in a new tab. Client-side
   // window.open (NOT a `gh`/xdg-open shell-out) so it opens on the user's
   // machine, not the SSH remote where jj runs (cf. open.go editor spawning).
-  function createPR(bookmark: string) {
-    if (!repoUrl) {
-      setMessage({ kind: 'warning', text: 'No GitHub or GitLab remote configured' })
-      return
-    }
-    window.open(prCompareUrl(forge, repoUrl, bookmark), '_blank', 'noopener')
+  function createPR(bookmark: string, headRepo: string) {
+    window.open(prCompareUrl(remotes.value, headRepo, bookmark), '_blank', 'noopener')
   }
 
   // Visually distinct, platform-stable glyphs. No flags/people/hands (vary
@@ -1324,6 +1362,9 @@
       // refresh() resolves only after the new list is applied — openWorkspaceTab
       // reads workspaceList right after this await.
       await workspacesSync.refresh()
+      // A tab switch took this App away meanwhile: the user picked another tab,
+      // so say it was added rather than open it over theirs (the list is dead too).
+      if (destroyed) return setMessage({ kind: 'success', text: `Added workspace '${name}'` })
       openWorkspaceTab(name)
     } catch (e) {
       showChangedUnderneathError(e, { modeOpen: false })
@@ -1416,16 +1457,42 @@
   }
 
   function handleRunAlias(name: string) {
-    // Streamed like handleGitOp: aliases can wrap slow network ops. Progress
-    // lines feed mutationProgress; .finally() clears it on resolve and reject.
-    const onLine = (line: string) => { if (line.trim()) mutationProgress = line.trim() }
+    // Streamed like handleGitOp: aliases can wrap slow network ops.
     runMutation(
-      // Seed INSIDE the wrapped fn: if the mutation gate rejects (another op in
-      // flight), nothing runs and nothing needs clearing — seeding outside would
-      // leave a stale "Running alias…" line that .finally() never removes.
-      () => { mutationProgress = `Running alias: ${name}…`; return api.runAlias(name, onLine).finally(() => { mutationProgress = '' }) },
+      () => trackAliasRun(tabBase, name, run => api.runAlias(name,
+        line => { run.status = progressText(line, run.status) },
+        id => { run.id = id })),
       `Ran alias: ${name}`,
+      { failure: e => aliasFailure(name, e) },
     )
+  }
+
+  /** The ways an alias ends that aren't a failure of its command. */
+  function aliasFailure(name: string, e: unknown): Message | undefined {
+    const details = e instanceof StreamError ? e.output : undefined
+    switch (apiErrorCode(e)) {
+      case 'alias_cancelled':
+        return { kind: 'warning', text: `Cancelled alias: ${name}`, details }
+      case 'alias_left_lock':
+        return { kind: 'warning', text: `Cancelled alias: ${name}. A Git lock file is there, and jj may fail until you delete it: ${details?.split('\n').at(-1)}`, details }
+      case 'alias_not_stopped':
+        return { kind: 'error', text: `Stopped waiting for alias ${name}, but lightjj couldn't stop it: some of it may still be running`, details }
+      case 'needs_editor':
+        return { kind: 'error', text: `Alias ${name} opens an editor, which lightjj can't do. Run it in a terminal: jj ${name}`, details }
+    }
+  }
+
+  async function cancelAlias() {
+    const run = aliasRun
+    if (!run?.id || run.cancelling) return
+    run.cancelling = true
+    try {
+      await api.cancelAlias(run.id)
+    } catch (e) {
+      if (apiErrorCode(e) === 'not_running') return // it ended by itself, and says so
+      run.cancelling = false
+      showError(e)
+    }
   }
 
 
@@ -1445,6 +1512,8 @@
 
   // Today's suppression gate. Each sync reads it only while its resource is
   // stale (dependency hygiene: when fresh, the only effect deps are op-ids).
+  // The divergence panel is in it (anyModalOpen): its columns are a choice the
+  // user is making, so it warns and offers Reload instead (DivergencePanel).
   const opSyncGate = () => loading || mutating || anyModalOpen || !!inlineMode
 
   const opSync = (opts: Omit<OpSyncOptions, 'opId' | 'gate'>) =>
@@ -1456,6 +1525,7 @@
   let pendingResetSelection = false
 
   const logSync = opSync({ run: () => loadLog() })
+  let divergenceReloads = $state(0) // part of the panel's {#key}
   const workspacesSync = opSync({ run: () => workspaces.load() })
   const oplogSync = opSync({ run: () => oplog.load(), enabled: () => oplogOpen })
   const bookmarksSync = opSync({
@@ -1654,6 +1724,9 @@
 
   /** False = not selected (no such row, or the user kept their unsaved edits). */
   function selectRevision(index: number): boolean {
+    // An operation that lands after a tab switch still selects (a slide selects
+    // what it moved): nothing here is shown, and its loads would go to the new tab.
+    if (destroyed) return false
     const entry = revisions[index]
     // Callers bounds-check (navKey, '@', jumpToBookmark, RevisionGraph rows),
     // so a missing entry only means an empty list — leave selection unchanged.
@@ -1712,12 +1785,15 @@
   // rapid uncached j/k, prefetches for skipped-past revisions waste bandwidth and
   // contend with the main load.
   function prefetchNeighbour(commitId: string): void {
+    // A diff that lands after a tab switch still settles here.
+    if (destroyed) return
     if (hasChecked() || revisions[selectedIndex]?.commit.commit_id !== commitId) return
     const next = revisions[selectedIndex + navDirection]
     if (next) prefetchRevision(next.commit.commit_id)
   }
 
   function selectByChangeId(changeId: string): boolean {
+    if (destroyed) return false // as selectRevision, before reading the dead list
     const idx = revisions.findIndex(r => effectiveId(r.commit) === changeId)
     return idx >= 0 && selectRevision(idx)
   }
@@ -1727,6 +1803,7 @@
    *  ids the UI itself produced. Returns the matched row (callers stamp its
    *  effectiveId, not the ref) or null. */
   function selectByRef(ref: string): LogEntry | null {
+    if (destroyed) return null // as selectRevision, before reading the dead list
     const idx = findRevisionIndexByRef(revisions, ref)
     if (idx < 0) return null
     selectRevision(idx)
@@ -1846,9 +1923,10 @@
   function openRevisionBookmarkContextMenu(name: string, x: number, y: number) {
     const items: ContextMenuItem[] = []
     const openPR = openPRItem(name)
+    const headRepo = createPRBookmarks.get(name)
     if (openPR) items.push(openPR)
-    else if (createPRBookmarks.has(name)) {
-      items.push({ label: `Create ${prNoun(forge)}…`, action: () => createPR(name) })
+    if (headRepo) {
+      items.push({ label: `Create ${prNoun(forge)}…`, action: () => createPR(name, headRepo) })
     }
     items.push({ label: `Copy name (${name})`, action: () => navigator.clipboard.writeText(name) })
     contextMenu = { items, x, y }
@@ -1867,20 +1945,17 @@
         action: () => jumpToBookmark(bm, jumpTarget) },
       { separator: true },
     ]
-    // "Create PR…" — only when a forge resolved AND the branch is pushed
-    // with no open PR. Hidden (not shown-disabled) otherwise: a local-only or
-    // already-PR'd branch has no sensible compare URL, and the menu already
-    // carries many items. Placed near the top — it's a common next-step after
-    // pushing a new branch.
+    // "Create PR…" — only when the branch is pushed to a remote on a known
+    // forge, with no open PR. Hidden (not shown-disabled) otherwise: a
+    // local-only or already-PR'd branch has no sensible compare URL, and the
+    // menu already carries many items. Placed near the top — it's a common
+    // next-step after pushing a new branch.
     const openPR = openPRItem(bm.name)
-    if (openPR) {
-      items.push(openPR, { separator: true })
-    } else if (repoUrl && canCreatePR(bookmarkCreatePREligibility(bm, prByBookmark))) {
-      items.push(
-        { label: `Create ${prNoun(forge)}…`, action: () => createPR(bm.name) },
-        { separator: true },
-      )
-    }
+    const headRepo = bookmarkHeadRepo(bm, remotes.value)
+    const create = canCreatePR({ hasLocalRef: !!bm.local, headRepo, pr: prByBookmark.get(bm.name) }, remotes.value)
+    if (openPR) items.push(openPR)
+    if (create) items.push({ label: `Create ${prNoun(forge)}…`, action: () => createPR(bm.name, headRepo) })
+    if (openPR || create) items.push({ separator: true })
     // A remote-only bookmark's forget reaches the name on every remote: say which.
     const forgetReach = forgetRemotes(bm).map(r => '@' + r).join(', ')
     items.push(
@@ -2065,7 +2140,7 @@
   async function runMutation<R extends MutationResult>(
     fn: () => Promise<R>,
     successMsg: string | ((result: R) => string),
-    opts?: { before?: () => void, after?: () => void, changedText?: string },
+    opts?: { before?: () => void, after?: () => void, changedText?: string, failure?: (e: unknown) => Message | undefined },
   ) {
     return withMutation(async () => {
       try {
@@ -2074,7 +2149,11 @@
         setMessage(mutationMessage(typeof successMsg === 'string' ? successMsg : successMsg(result), result))
         opts?.after?.()
         await logSync.refresh()
-      } catch (e) { showChangedUnderneathError(e, { modeOpen: false, text: opts?.changedText }) }
+      } catch (e) {
+        const failure = opts?.failure?.(e)
+        if (failure) setMessage(failure)
+        else showChangedUnderneathError(e, { modeOpen: false, text: opts?.changedText })
+      }
     })
   }
 
@@ -2126,14 +2205,18 @@
   // signal (no passive staleness detection). Workspaces predating jj's
   // workspace_store index (no path) are skipped and named.
   function updateAllStaleWorkspaces() {
-    const { targets, skipped } = planRecoverAll(workspaceList, currentWorkspace)
+    const current = currentWorkspace
+    const { targets, skipped } = planRecoverAll(workspaceList, current)
     if (targets.length === 0) return
+    // One request per workspace, each seconds long over SSH: all of them go to
+    // this tab, whichever the user switches to meanwhile.
+    const tabApi = bindTab(api)
     return withMutation(async () => {
       let ran = 0
       const failed: string[] = []
       for (const ws of targets) {
         try {
-          await (ws.name === currentWorkspace ? api.workspaceUpdateStale() : api.updateStaleWorkspace(ws.name))
+          await (ws.name === current ? tabApi.workspaceUpdateStale() : tabApi.updateStaleWorkspace(ws.name))
           ran++
         } catch { failed.push(ws.name) }
       }
@@ -2214,7 +2297,9 @@
   const handleUnlockRepo = () =>
     runMutation(
       () => api.unlockRepo(),
-      'Deleted .git/index.lock',
+      // The lock may have gone since the poll that reported it; say so rather
+      // than claim a deletion.
+      r => r.removed ? 'Deleted the git lockfile' : 'No git lockfile found — it may already be gone',
       { after: () => { pollFailError = null } },
     )
   const handleRetrySnapshot = () =>
@@ -2226,7 +2311,7 @@
   const pollFailMessage: Message | null = $derived(pollFailError ? (
     pollFailError.includes('index.lock') ? {
       kind: 'warning' as const,
-      text: 'Auto-refresh failing — stale .git/index.lock detected',
+      text: 'Auto-refresh failing — stale git index.lock detected',
       details: pollFailError,
       action: { label: 'Delete git lockfile', onClick: handleUnlockRepo },
     } : {
@@ -2306,7 +2391,9 @@
     if (apiErrorCode(e) !== 'content_changed' || descEdit?.targetId !== targetId) return false
     descEdit.baseCommitId = undefined
     const msg = e instanceof Error ? e.message : String(e)
-    setMessage({ kind: 'warning', text: `${notDone} — ${msg}. Your text is still here; save again to overwrite it (the other version stays in jj evolog).` })
+    // Gone (a tab switch): the editor and its text went with the App.
+    setMessage({ kind: 'warning', text: destroyed ? `${notDone} — ${msg}.`
+      : `${notDone} — ${msg}. Your text is still here; save again to overwrite it (the other version stays in jj evolog).` })
     return true
   }
 
@@ -2363,8 +2450,8 @@
       return
     }
     const prefill = await fetchPrefillDescription(row)
-    // j/k during fetch → bail.
-    if (!selectedRevision || effectiveId(selectedRevision.commit) !== targetId) return
+    // j/k during fetch → bail. A tab switch too: the editor it would focus is the new App's.
+    if (destroyed || !selectedRevision || effectiveId(selectedRevision.commit) !== targetId) return
     if (descEdit && descEdit.targetId !== targetId && descEditDirty()) {
       setMessage({ kind: 'warning', text: `Discarded unsaved description draft for ${descEdit.targetId.slice(0, 8)}`, details: descEdit.draft })
     }
@@ -2418,15 +2505,14 @@
 
   const handleGitOp = (type: 'push' | 'fetch', flags: string[]) => {
     // Stream progress to status bar. mutationProgress wins over "Working..."
-    // in statusText; blank lines skipped so it doesn't flash empty. .finally()
+    // in statusText. .finally()
     // clears it on both resolve and reject — runMutation's `after` only runs
     // on success, which would leak a stale line into the next (non-streaming)
     // mutation's status.
-    const onLine = (line: string) => { if (line.trim()) mutationProgress = line.trim() }
     return runMutation(
       // Seeded inside the wrapped fn so a gate-rejected call leaves no stale line.
       () => { mutationProgress = `git ${type}…`
-              return (type === 'push' ? api.gitPush : api.gitFetch)(flags, onLine)
+              return (type === 'push' ? api.gitPush : api.gitFetch)(flags, showProgress)
               .finally(() => { mutationProgress = '' }) },
       `Git ${type} complete`,
       // We caused the change — refresh both immediately, bypassing the throttle.
@@ -2598,7 +2684,7 @@
     const revs = effectiveRevisions
     if (revs.length === 0) return
     cancelInlineModes()
-    switchToLogView()
+    if (!goLog()) return // unsaved work kept the other view, where the graph is hidden
     rebaseExpect = operandsExpect(revs)
     rebase.enter(revs)
   }
@@ -3177,12 +3263,15 @@
     }
     if (!mayLeaveFrozenMode()) return
 
+    // Reads, then the split: a tab switch during the reads must not send the
+    // split to the tab opened meanwhile.
+    const tabApi = bindTab(api)
     return withMutation(async () => {
       try {
         const lefts = new Map<string, string>()
         await Promise.all(plan.partials
           .filter(p => !p.leftIsEmpty)
-          .map(p => api.fileShow(parentId, p.leftPath)
+          .map(p => tabApi.fileShow(parentId, p.leftPath)
             .then(r => {
               if (r.lossy) throw new Error(notUtf8Message(p.leftPath))
               lefts.set(p.leftPath, r.content)
@@ -3196,7 +3285,7 @@
         // description; the second keeps the original. `-m ""` would wipe the
         // accepted commit's description → user loses their message on the
         // half that matters. Pass what we already have loaded.
-        const result = await api.splitHunks(revision, spec, sourceDesc, splitExpect)
+        const result = await tabApi.splitHunks(revision, spec, sourceDesc, splitExpect)
         cancelInlineModes()
         setMessage(mutationMessage(`Reviewed ${revision.slice(0, 8)} (${accepted}/${total} hunks)`, result))
         clearChecks()
@@ -3844,7 +3933,8 @@
   // Function, not inline expression: the post-await re-gates below would
   // otherwise inherit TS's pre-await narrowing of `activeView` and fail to
   // type-check ("no overlap"). A call reads the live value with its full type.
-  const navigateBlocked = () => inlineMode || mutating || anyModalOpen || !!descEditVisible || unsaved.any('view') || activeView === 'merge' || activeView === 'doc'
+  // destroyed: the re-gates after an await stop a navigate a tab switch overtook.
+  const navigateBlocked = () => destroyed || inlineMode || mutating || anyModalOpen || !!descEditVisible || unsaved.any('view') || activeView === 'merge' || activeView === 'doc'
   $effect(() => onNavigate(async (p: NavigatePayload) => {
     if (navigateBlocked()) {
       setMessage({ kind: 'warning', text: 'Agent navigate ignored — finish or Esc what you have open' })
@@ -4081,17 +4171,27 @@
         welcomeFeatures = newFeatures
         welcomeOpen = true
       } else {
-        config.tutorialVersion = APP_VERSION
+        markVersionSeen()
       }
-    } else if (storedVersion !== APP_VERSION) {
-      config.tutorialVersion = APP_VERSION
+    } else {
+      markVersionSeen()
     }
     })
   }
 
+  // Never lowers it: a newer lightjj sharing this config.json would show its
+  // What's New again. (About opens the same dialog, so a dismissal can come
+  // with a newer version stored too.)
+  function markVersionSeen() {
+    const stored = parseSemver(config.tutorialVersion)
+    const current = parseSemver(APP_VERSION)
+    if (stored && current && !semverGt(current, stored)) return
+    config.tutorialVersion = APP_VERSION
+  }
+
   function dismissWelcome() {
     welcomeOpen = false
-    config.tutorialVersion = APP_VERSION
+    markVersionSeen()
   }
 </script>
 
@@ -4265,7 +4365,7 @@
               {@render chip(p.revset, p.label, p.desc)}
             {/each}
             {#if myPullRequests.length > 0}
-              {@render chip(prsRevset, 'PRs', 'My open pull requests and their stacks', myPullRequests.length)}
+              {@render chip(prsRevset, 'PRs', prsChipDesc, myPullRequests.length)}
             {/if}
           </div>
           <RevisionGraph
@@ -4497,8 +4597,9 @@
           <!-- {#key} enforces what DivergencePanel assumes: changeId never
                changes in-place. createDivergenceMode.enter() doesn't guard
                against re-entry; the key does. Fresh mount = no stale-promise
-               races, no gen counter needed in the version-load path. -->
-          {#key divergence.changeId}
+               races, no gen counter needed in the version-load path. Reload is
+               a fresh mount too: it drops an open confirm with its plan. -->
+          {#key `${divergence.changeId} ${divergenceReloads}`}
             <DivergencePanel
               changeId={divergence.changeId}
               onkeep={plan => runDivergenceResolution(() => executeKeepPlan(plan))}
@@ -4506,6 +4607,9 @@
               onsquash={(from, into) => runDivergenceResolution(() => squashDivergent(from, into))}
               onabandon={id => runDivergenceResolution(() => abandonMutable(id))}
               onclose={() => divergence.cancel()}
+              opId={currentOpId}
+              graphStale={logSync.stale}
+              onreload={() => { divergenceReloads++; void logSync.refresh() }}
             />
           {/key}
         {:else}
@@ -4529,9 +4633,10 @@
             onfilesaved={async () => { await logSync.refresh() }}
             onjjmutation={withMutation}
             onrevisionchanged={(e) => showChangedUnderneathError(e, { modeOpen: false })}
+            onleftbehind={setMessage}
             oncontextmenu={showContextMenu}
             onopenfile={editorConfigured ? handleOpenFile : undefined}
-            onfilehistory={openFileHistory}
+            onfilehistory={(p) => openFileHistory(p)}
             onopendoc={switchToDocView}
             covered={anyModalOpen}
           >
@@ -4611,7 +4716,8 @@
       {split}
       {splitFileCount}
       {megamerge}
-      {activeView}
+      onCancel={aliasRun?.id ? cancelAlias : undefined}
+      cancelling={aliasRun?.cancelling}
     />
   </div>
 
@@ -4694,7 +4800,7 @@
           changeId={fileTree.changeId}
           isWorkingCopy={fileTree.isWorkingCopy}
           onclose={() => { fileTree = null }}
-          onfilehistory={(p) => { fileTree = null; openFileHistory(p) }}
+          onfilehistory={(p) => { const from = fileTree; fileTree = null; openFileHistory(p, from) }}
           onopenfile={editorConfigured ? handleOpenFile : undefined}
         />
       {/key}

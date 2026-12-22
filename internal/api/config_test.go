@@ -76,6 +76,52 @@ func TestHandleConfigGet_Missing(t *testing.T) {
 	assert.Equal(t, "{}", w.Body.String())
 }
 
+// A zero-byte file (`> config.json`, a crash) is fresh, not a syntax error: a
+// 422 here put "Config has a syntax error" on every launch.
+func TestHandleConfigGet_ZeroByteFile(t *testing.T) {
+	path := withConfigDir(t)
+	seedConfig(t, path, "")
+	srv := NewServer(testutil.NewMockRunner(t), t.TempDir())
+
+	w := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/config", nil))
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, "{}", w.Body.String())
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Empty(t, data, "a read leaves the file alone")
+}
+
+// Valid JSON but no object: a 200 would reset every setting on screen.
+func TestHandleConfigGet_NonObjectReturns422(t *testing.T) {
+	path := withConfigDir(t)
+	srv := NewServer(testutil.NewMockRunner(t), t.TempDir())
+	for body, want := range map[string]int{
+		"// mine\n[]":                   http.StatusUnprocessableEntity,
+		"null":                          http.StatusUnprocessableEntity,
+		"// mine\n{\"theme\":\"nord\"}": http.StatusOK,
+	} {
+		seedConfig(t, path, body)
+		w := httptest.NewRecorder()
+		srv.Mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/config", nil))
+		assert.Equal(t, want, w.Code, body)
+	}
+}
+
+// The frontend resets every key the answer lacks to its default, so a file that
+// can't be read must be an error, not {}. A directory in its place fails the
+// read even for root, whom chmod doesn't stop.
+func TestHandleConfigGet_UnreadableFileReturns500(t *testing.T) {
+	path := withConfigDir(t)
+	require.NoError(t, os.MkdirAll(path, 0o755))
+	srv := NewServer(testutil.NewMockRunner(t), t.TempDir())
+
+	w := httptest.NewRecorder()
+	srv.Mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/config", nil))
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
+}
+
 func TestHandleConfigSet_RoundTrip(t *testing.T) {
 	path := withConfigDir(t)
 	runner := testutil.NewMockRunner(t)
@@ -548,6 +594,69 @@ func TestHandleConfigSet_DuplicateKeySticks(t *testing.T) {
 	assert.Equal(t, "light", got["theme"])
 	data, _ := os.ReadFile(path)
 	assert.Contains(t, string(data), "// mine")
+}
+
+// Two lightjj instances on one config.json each know only the choices it had
+// when their page loaded. A save names just the choices it changes, and the
+// others stay — the whole map or list used to be written, erasing them.
+func TestHandleConfigSet_ChoicesMergeIntoTheFile(t *testing.T) {
+	const others = `"/a": {"origin": {"visible": true, "hidden": ["x"], "future": 1}, "gone": {"visible": true}}`
+	tests := []struct{ name, file, save, vis, authors string }{
+		{"another repo", `{"remoteVisibility": {` + others + `}}`,
+			`{"remoteVisibility": {"/b": {"origin": {"visible": true}}}}`,
+			`{` + others + `, "/b": {"origin": {"visible": true}}}`, ``},
+		{"another remote of the same repo", `{"remoteVisibility": {` + others + `}}`,
+			`{"remoteVisibility": {"/a": {"fork": {"visible": true}}}}`,
+			`{"/a": {"origin": {"visible": true, "hidden": ["x"], "future": 1}, "gone": {"visible": true}, "fork": {"visible": true}}}`, ``},
+		// An entry's lists belong to its own mode: nothing of the old one stays.
+		{"an entry is replaced whole", `{"remoteVisibility": {"/a": {"origin": {"visible": true, "hidden": ["x"]}}}}`,
+			`{"remoteVisibility": {"/a": {"origin": {"visible": false}}}}`,
+			`{"/a": {"origin": {"visible": false}}}`, ``},
+		{"null removes an entry", `{"remoteVisibility": {` + others + `}}`,
+			`{"remoteVisibility": {"/a": {"origin": null}, "/b": {"origin": null}}}`,
+			`{"/a": {"gone": {"visible": true}}, "/b": {}}`, ``},
+		{"no choices yet", `{}`,
+			`{"remoteVisibility": {"/b&c": {"origin": {"visible": true}}}, "hiddenCommentAuthors": {"bot": true}}`,
+			`{"/b&c": {"origin": {"visible": true}}}`, `["bot"]`},
+		{"wrong shapes in the file", `{"remoteVisibility": null, "hiddenCommentAuthors": "bot"}`,
+			`{"remoteVisibility": {"/b": {"origin": {"visible": true}}}, "hiddenCommentAuthors": {"bot": true}}`,
+			`{"/b": {"origin": {"visible": true}}}`, `["bot"]`},
+		// The last of a repeated key is the one every reader sees.
+		{"a repeated key", `{"remoteVisibility": {}, "remoteVisibility": {` + others + `}}`,
+			`{"remoteVisibility": {"/b": {"origin": {"visible": true}}}}`,
+			`{` + others + `, "/b": {"origin": {"visible": true}}}`, ``},
+		{"authors", `{"hiddenCommentAuthors": ["zoe", "bot", "al"]}`,
+			`{"hiddenCommentAuthors": {"new": true, "bot": null, "never": null}}`, ``, `["zoe", "al", "new"]`},
+		{"an author hidden twice", `{"hiddenCommentAuthors": ["bot"]}`,
+			`{"hiddenCommentAuthors": {"bot": true}}`, ``, `["bot"]`},
+		// A page loaded from an older lightjj sends the list.
+		{"a whole list of authors", `{"hiddenCommentAuthors": ["bot"]}`,
+			`{"hiddenCommentAuthors": ["al"]}`, ``, `["al"]`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := withConfigDir(t)
+			seedConfig(t, path, "// mine\n"+tt.file)
+			srv := NewServer(testutil.NewMockRunner(t), t.TempDir())
+
+			w := httptest.NewRecorder()
+			srv.Mux.ServeHTTP(w, jsonPost("/api/config", []byte(tt.save)))
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+			assert.Contains(t, string(data), "// mine")
+			assert.NotContains(t, string(data), `\u0026`)
+			var got map[string]json.RawMessage
+			require.NoError(t, unmarshalJSONC(data, &got))
+			if tt.vis != "" {
+				assert.JSONEq(t, tt.vis, string(got["remoteVisibility"]))
+			}
+			if tt.authors != "" {
+				assert.JSONEq(t, tt.authors, string(got["hiddenCommentAuthors"]))
+			}
+		})
+	}
 }
 
 // seedReadOnlyLink links config.json to a file in the Nix store, the way
