@@ -325,7 +325,11 @@
     }
     if (changeId) ref += ` @ ${changeId}`
 
-    const content = info.lines.map(l => l.content).join('\n')
+    // A CRLF file's lines end in "\r" (jj passes it through), which the browser
+    // makes "\n" in rendered HTML: either would double the copy's newlines.
+    // Only the copy drops it — Annotate stores the line as it is, which is
+    // what reanchor compares against a later diff.
+    const content = info.lines.map(l => l.content.replace(/[\r\n]+$/, '')).join('\n')
     const fullRef = `${ref}\n${content}`
 
     const items: ContextMenuItem[] = [

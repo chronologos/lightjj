@@ -1073,6 +1073,58 @@ describe('DiffPanel', () => {
     })
   })
 
+  describe('CRLF lines: Copy reference and Annotate', () => {
+    // jj 0.40/0.48 `diff --git` of a CRLF file: every line ends in "\r".
+    const crlfDiff = 'diff --git a/crlf.txt b/crlf.txt\nindex 1..2 100644\n--- a/crlf.txt\n+++ b/crlf.txt\n@@ -1,3 +1,3 @@\n one\r\n-two\r\n+TWO\r\n three\r\n'
+    const crlfProps = (o = {}) => props({ diffContent: crlfDiff, changedFiles: [mkFile('crlf.txt')], ...o })
+    const row = (c: HTMLElement, text: string) => [...c.querySelectorAll('.diff-line')].find(l => l.textContent?.includes(text))!
+    const menuOn = async (c: HTMLElement, el: Element, oncontextmenu: Mock) => {
+      await fireEvent.contextMenu(el)
+      return oncontextmenu.mock.calls.at(-1)![0] as { label?: string; action?: () => void }[]
+    }
+    const saveComment = async (text: string) => {
+      const ta = document.querySelector('.annotation-bubble textarea') as HTMLTextAreaElement
+      await fireEvent.input(ta, { target: { value: text } })
+      await fireEvent.keyDown(ta, { key: 'Enter', ctrlKey: true })
+      await settle()
+    }
+
+    it('Copy reference copies each line once, without its line ending', async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined)
+      Object.assign(navigator, { clipboard: { writeText } })
+      const oncontextmenu = vi.fn()
+      const { container } = render(DiffPanel, { props: crlfProps({ oncontextmenu }) })
+      await settle()
+      const rows = container.querySelectorAll('[data-file-path="crlf.txt"] .diff-line')
+      const range = document.createRange()
+      range.setStart(rows[0], 0)
+      range.setEnd(rows[3], rows[3].childNodes.length)
+      window.getSelection()!.removeAllRanges()
+      window.getSelection()!.addRange(range)
+      const items = await menuOn(container, rows[0], oncontextmenu)
+      window.getSelection()!.removeAllRanges()
+      items.find(i => i.label === 'Copy reference')!.action!()
+      expect(writeText).toHaveBeenCalledWith('crlf.txt:1-3 @ ch-A\none\ntwo\nTWO\nthree')
+    })
+
+    it('Annotate from the menu stores the line as Alt+click does, ending included (reanchor compares it)', async () => {
+      const save = api.annotations.save as Mock
+      save.mockImplementation(async (a: unknown) => a)
+      const oncontextmenu = vi.fn()
+      const { container } = render(DiffPanel, { props: crlfProps({ oncontextmenu }) })
+      await settle()
+      const items = await menuOn(container, row(container, 'TWO'), oncontextmenu)
+      items.find(i => i.label === '💬 Annotate')!.action!()
+      await settle()
+      await saveComment('from the menu')
+      await fireEvent.click(row(container, 'three'), { altKey: true })
+      await settle()
+      await saveComment('from alt-click')
+      const stored = save.mock.calls.map(c => (c[0] as { lineContent: string }).lineContent)
+      expect(stored).toEqual(['TWO\r', 'three\r'])
+    })
+  })
+
   describe('reviewed checkbox — collapse on check, no expand on uncheck', () => {
     it('checking collapses the file; unchecking leaves it collapsed', async () => {
       const { container } = render(DiffPanel, { props: props() })

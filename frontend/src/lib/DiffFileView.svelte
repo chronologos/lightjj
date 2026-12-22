@@ -428,6 +428,9 @@
   // lines yield null (they don't exist in the current file, so copy-ref
   // and open-in-editor correctly skip them). Split has one span; the LEFT
   // column's span is the OLD-side number (caller passes `isOldSide`).
+  const MODE_NAMES: Record<string, string> = { '100644': 'file', '100755': 'executable file', '120000': 'symlink', '160000': 'submodule' }
+  const modeText = (mode: string) => `${MODE_NAMES[mode] ?? 'mode'} ${mode}`
+
   function extractLineFromDom(el: Element, isOldSide: boolean): { lineNum: number | null, content: string, side: DiffSide } {
     const spans = el.querySelectorAll('.line-num')
     // Unified [old, new] → spans[1] (new); split-left [old] → spans[0] (old);
@@ -819,7 +822,7 @@
     {#if onfilehistory && !editing}
       <button class="btn btn-sm" onclick={(e: MouseEvent) => { e.stopPropagation(); onfilehistory(filePath) }} title="View file history (Kaleidoscope-style two-cursor compare)">History</button>
     {/if}
-    {#if onedit && !editing && !file.isBinary && !imageOnly && fileStats?.type !== 'D'}
+    {#if onedit && !editing && !file.isBinary && !file.symlink && !imageOnly && fileStats?.type !== 'D'}
       <button class="btn btn-sm" disabled={editBusy} onclick={(e: MouseEvent) => { e.stopPropagation(); onedit(filePath) }} title="Edit this file (switches to split view)">{editBusy ? 'Loading…' : 'Edit'}</button>
     {/if}
     {#if ondiscard && !editing}
@@ -872,6 +875,9 @@
   {@render inlineReviews(fileNotes)}
   {#if composer && draftLine?.lineNum === FILE_LEVEL}
     <div class="inline-review-row">{@render composer()}</div>
+  {/if}
+  {#if file.modeChange && !isCollapsed}
+    <div class="mode-change placeholder-text">{modeText(file.modeChange.from)} → {modeText(file.modeChange.to)}</div>
   {/if}
   {#if imageDiffState === 'pending' && !isCollapsed}
     <!-- Image context known but fileStats not yet loaded: render nothing
@@ -1120,9 +1126,10 @@
     contain: strict;
   }
 
-  /* One-line stand-in for binary files (no hunks). 18px line-height matches
-     the diff row height; left padding aligns with the gutter column. */
-  .binary-placeholder {
+  /* One-line stand-in for binary files (no hunks), and a mode change's note.
+     18px line-height matches the diff row height; left padding aligns with
+     the gutter column. */
+  .binary-placeholder, .mode-change {
     font-family: var(--font-mono);
     font-size: var(--fs-sm);
     line-height: 18px;
