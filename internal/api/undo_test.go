@@ -157,6 +157,7 @@ type refusingRunner struct {
 	*testutil.MockRunner
 	refuse  []string
 	times   int
+	second  []string // the second call of this one fails as well
 	mu      sync.Mutex
 	running int
 	refused bool
@@ -173,6 +174,13 @@ func (r *refusingRunner) Run(ctx context.Context, args []string) ([]byte, error)
 	if refuse {
 		r.times--
 	}
+	nth := 0
+	for _, c := range r.calls {
+		if slices.Equal(c, args) {
+			nth++
+		}
+	}
+	refuse = refuse || nth == 2 && slices.Equal(args, r.second)
 	r.mu.Unlock()
 	defer func() {
 		r.mu.Lock()
@@ -190,7 +198,7 @@ func (r *refusingRunner) Run(ctx context.Context, args []string) ([]byte, error)
 // them for that. Such a refusal decides nothing: undo answers what it would had
 // it asked one after the other.
 func TestHandleUndo_ALookUpIsRefused(t *testing.T) {
-	post := func(t *testing.T, refuse []string, times int, opWorkspace string, undone bool) (*refusingRunner, *httptest.ResponseRecorder, map[string]string) {
+	postSecond := func(t *testing.T, refuse []string, times int, second []string, opWorkspace string, undone bool) (*refusingRunner, *httptest.ResponseRecorder, map[string]string) {
 		mock := testutil.NewMockRunner(t)
 		mock.Allow(jj.CurrentOpId()).SetOutput([]byte("abc123"))
 		mock.Allow(jj.DebugSnapshot()).SetOutput(nil)
@@ -200,10 +208,13 @@ func TestHandleUndo_ALookUpIsRefused(t *testing.T) {
 			mock.Expect(jj.Undo()).SetOutput(nil)
 		}
 		defer mock.Verify()
-		r := &refusingRunner{MockRunner: mock, refuse: refuse, times: times}
+		r := &refusingRunner{MockRunner: mock, refuse: refuse, times: times, second: second}
 		w, resp := postUndo(t, NewServer(r, ""))
 		assert.False(t, r.overlap, "asks again one at a time")
 		return r, w, resp
+	}
+	post := func(t *testing.T, refuse []string, times int, opWorkspace string, undone bool) (*refusingRunner, *httptest.ResponseRecorder, map[string]string) {
+		return postSecond(t, refuse, times, nil, opWorkspace, undone)
 	}
 	for name, refuse := range map[string][]string{
 		"the workspace name": jj.WorkspaceList(),
@@ -230,6 +241,14 @@ func TestHandleUndo_ALookUpIsRefused(t *testing.T) {
 		_, w, resp := post(t, jj.WorkspaceList(), 2, "two@", true)
 		assert.Equal(t, http.StatusOK, w.Code, resp)
 	})
+	// Known from the first try, the name isn't lost when only the second fails.
+	for name, refuse := range map[string][]string{"the snapshot": jj.DebugSnapshot(), "the operation": jj.OpAt("")} {
+		t.Run(name+", then the workspace name", func(t *testing.T) {
+			_, w, resp := postSecond(t, refuse, 1, jj.WorkspaceList(), "two@", false)
+			assert.Equal(t, http.StatusConflict, w.Code, resp)
+			assert.Equal(t, codeUndoOtherWorkspace, resp["code"])
+		})
+	}
 	t.Run("the snapshot, twice", func(t *testing.T) {
 		_, w, resp := post(t, jj.DebugSnapshot(), 2, "default@", false)
 		assert.Equal(t, http.StatusInternalServerError, w.Code)
