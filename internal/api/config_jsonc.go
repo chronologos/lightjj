@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/tailscale/hujson"
 )
@@ -119,6 +121,108 @@ func patchConfigKeys(existing []byte, keys map[string][]byte) ([]byte, error) {
 		obj.Members[i].Value.Value = nv.Value
 	}
 	return v.Pack(), nil
+}
+
+// mergeChoices replaces, in keys, a save's changes to the two config values that
+// hold many separate choices with the whole value to write: what the file has,
+// with those changes made. Instances sharing one config.json each know only the
+// choices the file had when their page loaded, so a save of the whole value
+// erased whatever the others had chosen since.
+//
+//	remoteVisibility:     {repo: {remote: entry}} — an entry replaces the file's
+//	                      entry whole (its lists belong to its `visible`), null
+//	                      removes it
+//	hiddenCommentAuthors: {author: true} hides, {author: null} shows again; the
+//	                      file has a list
+//
+// A list of authors is the whole value, as pages loaded from an older lightjj
+// send it. The frontend's half is config-slots.ts.
+func mergeChoices(existing []byte, keys map[string][]byte) error {
+	vis, hasVis := keys["remoteVisibility"]
+	authors, hasAuthors := keys["hiddenCommentAuthors"]
+	if !hasVis && !hasAuthors {
+		return nil
+	}
+	var file map[string]json.RawMessage
+	if err := unmarshalJSONC(existing, &file); err != nil {
+		return fmt.Errorf("parse existing config: %w", err)
+	}
+	if hasVis {
+		merged, err := mergeMembers(file["remoteVisibility"], vis, 2)
+		if err != nil {
+			return err
+		}
+		keys["remoteVisibility"] = merged
+	}
+	var changed map[string]*bool
+	if hasAuthors && json.Unmarshal(authors, &changed) == nil && changed != nil {
+		merged, err := mergeSet(file["hiddenCommentAuthors"], changed)
+		if err != nil {
+			return err
+		}
+		keys["hiddenCommentAuthors"] = merged
+	}
+	return nil
+}
+
+// mergeMembers applies the members of change to the object old, down to depth
+// levels: a null member is removed, any other replaces old's. An old value that
+// isn't an object has no members to keep.
+func mergeMembers(old, change json.RawMessage, depth int) (json.RawMessage, error) {
+	var members map[string]json.RawMessage
+	if depth == 0 || json.Unmarshal(change, &members) != nil || members == nil {
+		return change, nil
+	}
+	var out map[string]json.RawMessage
+	if json.Unmarshal(old, &out) != nil || out == nil {
+		out = map[string]json.RawMessage{}
+	}
+	for name, v := range members {
+		if string(v) == "null" {
+			delete(out, name)
+			continue
+		}
+		merged, err := mergeMembers(out[name], v, depth-1)
+		if err != nil {
+			return nil, err
+		}
+		out[name] = merged
+	}
+	return marshalPlain(out)
+}
+
+// mergeSet adds to the list old the names that changed maps to true and drops
+// the others it names. The rest of the list keeps its order.
+func mergeSet(old json.RawMessage, changed map[string]*bool) (json.RawMessage, error) {
+	var list []any
+	_ = json.Unmarshal(old, &list) // absent or not a list: nothing to keep
+	out := make([]any, 0, len(list)+len(changed))
+	for _, e := range list {
+		if name, ok := e.(string); ok {
+			if _, named := changed[name]; named {
+				continue
+			}
+		}
+		out = append(out, e)
+	}
+	for _, name := range slices.Sorted(maps.Keys(changed)) {
+		if in := changed[name]; in != nil && *in {
+			out = append(out, name)
+		}
+	}
+	return marshalPlain(out)
+}
+
+// marshalPlain is json.Marshal without its HTML escaping: a repo path with "&"
+// stays readable in a file people edit.
+func marshalPlain(v any) (json.RawMessage, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSpace(buf.Bytes()), nil
 }
 
 // removeConfigKeys applies an RFC 6902 "remove" patch for each key, returning

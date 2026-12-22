@@ -223,6 +223,93 @@ describe('a key config.json lacks is at its default', () => {
   })
 })
 
+// Two instances on one config.json each know only the choices it had when their
+// page loaded. Saving the whole map erased what the other had chosen since. The
+// server's half: TestHandleConfigSet_ChoicesMergeIntoTheFile.
+describe('remote eyes and hidden authors are saved one choice at a time', () => {
+  const on = { visible: true }, off = { visible: false }
+  let status: number
+  const bodies = () => posts().map(p => JSON.parse(p.body!) as unknown)
+  async function settle() {
+    flushSync()
+    await vi.advanceTimersByTimeAsync(1000)
+  }
+  async function reload() {
+    vi.resetModules()
+    return loadConfig()
+  }
+  beforeEach(() => {
+    localStorage.clear()
+    status = 200
+    remoteConfig = {
+      remoteVisibility: { '/a': { origin: on, gone: on }, '/b': { origin: on } },
+      hiddenCommentAuthors: ['bot'],
+    }
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET'
+      fetchCalls.push({ url: String(url), method, body: init?.body as string | undefined })
+      return new Response(JSON.stringify(method === 'GET' ? remoteConfig : {}), { status: method === 'GET' ? 200 : status })
+    })
+  })
+  afterEach(() => localStorage.clear())
+
+  it('posts the eye that moved, not the other repos and remotes', async () => {
+    const config = await loadConfig()
+    config.remoteVisibility = { ...config.remoteVisibility, '/a': { ...config.remoteVisibility['/a'], origin: off } }
+    await settle()
+    expect(bodies()).toEqual([{ remoteVisibility: { '/a': { origin: off } } }])
+    expect(config.remoteVisibility).toEqual({ '/a': { origin: off, gone: on }, '/b': { origin: on } })
+  })
+
+  it('posts the author hidden or shown again, and null for a choice that is gone', async () => {
+    const config = await loadConfig()
+    config.hiddenCommentAuthors = [...config.hiddenCommentAuthors, 'al']
+    await settle()
+    config.hiddenCommentAuthors = config.hiddenCommentAuthors.filter(a => a !== 'bot')
+    config.remoteVisibility = { '/b': { origin: on } }
+    await settle()
+    expect(bodies()).toEqual([
+      { hiddenCommentAuthors: { al: true } },
+      { hiddenCommentAuthors: { bot: null }, remoteVisibility: { '/a': { origin: null, gone: null } } },
+    ])
+    expect(config.hiddenCommentAuthors).toEqual(['al'])
+  })
+
+  it('a refused choice survives reloads beside the choices the file has, and is dropped once saved', async () => {
+    status = 409
+    let config = await loadConfig()
+    config.remoteVisibility = { ...config.remoteVisibility, '/c': { origin: on } }
+    await settle()
+    config = await reload()
+    expect(config.remoteVisibility).toEqual({ '/a': { origin: on, gone: on }, '/b': { origin: on }, '/c': { origin: on } })
+
+    status = 200
+    config.remoteVisibility = { ...config.remoteVisibility, '/c': { origin: off } }
+    await settle()
+    expect((await reload()).remoteVisibility).toEqual(remoteConfig.remoteVisibility) // deleted by hand since
+  })
+
+  it('Edit config decides the choices in its text; a refused one it never showed is posted again', async () => {
+    status = 422
+    const config = await loadConfig()
+    config.remoteVisibility = { '/a': { origin: off, gone: on }, '/b': { origin: on }, '/c': { origin: on } }
+    await settle()
+    status = 200
+    config.applySavedFile({ remoteVisibility: { '/b': { origin: on } } } as never, remoteConfig) // '/a' deleted
+    expect(config.remoteVisibility).toEqual({ '/b': { origin: on }, '/c': { origin: on } })
+    expect(config.hiddenCommentAuthors).toEqual([])
+    await settle()
+    expect(bodies().slice(1)).toEqual([{ remoteVisibility: { '/c': { origin: on } } }])
+  })
+
+  it('hand-edited values of the wrong shape read as no choices', async () => {
+    remoteConfig = { remoteVisibility: { '/a': null, '/b': { origin: null, up: on } }, hiddenCommentAuthors: null }
+    const config = await loadConfig()
+    expect(config.remoteVisibility).toEqual({ '/b': { up: on } })
+    expect(config.hiddenCommentAuthors).toEqual([])
+  })
+})
+
 describe('config read-only notice (409 config_read_only)', () => {
   // POSTs answer with `post`; GETs keep the default remote config.
   function stubPosts(post: () => { status: number; body: unknown }) {

@@ -1,6 +1,8 @@
 // Persistent user preferences, reactive via Svelte 5 runes.
+import { tick } from 'svelte'
 import type { RemoteVisibilityByRepo, RecentActionsState } from './api'
 import { recentActionsStore } from './recent-actions.svelte'
+import { fromSlots, hasChoices, saveBody, toSlots, type Slots } from './config-slots'
 //
 // Primary storage: $XDG_CONFIG_HOME/lightjj/config.json via the backend.
 // Survives port changes — spawned workspace instances on different ports
@@ -19,10 +21,11 @@ import { recentActionsStore } from './recent-actions.svelte'
 // also edit by hand in config.json.
 
 const STORAGE_KEY = 'lightjj-config'
-// Names of the cached keys whose last change config.json hasn't accepted: a
-// read-only file (home-manager), a page closed mid-save. The cache is the only
-// place that has them, so a load that finds no such key in the file keeps the
-// cached value — it isn't one the user deleted from the file.
+// Names of the cached slots (a key, or one choice in it: config-slots.ts) whose
+// last change config.json hasn't accepted: a read-only file (home-manager), a
+// page closed mid-save. The cache is the only place that has them, so a load that
+// finds no such slot in the file keeps the cached value — it isn't one the user
+// deleted from the file.
 const UNSAVED_KEY = 'lightjj-config-unsaved'
 
 // 18px graph-row height is the hard ceiling — see theme.css and CLAUDE.md.
@@ -122,9 +125,9 @@ function loadUnsaved(): Set<string> {
 }
 
 // Read-modify-write, not a copy held in memory: tabs of one origin share it.
-function markUnsaved(keys: Iterable<string>, unsaved: boolean) {
+function markUnsaved(slots: Iterable<string>, unsaved: boolean) {
   const set = loadUnsaved()
-  for (const k of keys) unsaved ? set.add(k) : set.delete(k)
+  for (const s of slots) unsaved ? set.add(s) : set.delete(s)
   try {
     localStorage.setItem(UNSAVED_KEY, JSON.stringify([...set]))
   } catch { /* private mode, quota */ }
@@ -180,15 +183,15 @@ async function loadRemote(): Promise<LoadResult> {
 // saveRemote captures 422 → lastError and a read-only file → onReadOnly via
 // the callbacks. Other failures are silent (network blip != syntax error;
 // localStorage is the durable cache).
-// Takes a PARTIAL config — only the keys dirtied locally since the last
-// flush. The backend merges per-key (mergeAndWriteConfig), so a partial POST
-// is safe and is what prevents the cross-instance lost update (see dirtyKeys).
+// Takes a PARTIAL config (saveBody) — only the slots dirtied locally since the
+// last flush. The backend merges it (mergeAndWriteConfig), so a partial POST
+// is safe and is what prevents the cross-instance lost update (see dirtySlots).
 // Returns true only when the server accepted the write. Callers use the
-// false/indeterminate result to keep the affected keys dirty for retry —
+// false/indeterminate result to keep the affected slots dirty for retry —
 // otherwise a transient failure would silently drop those values from the
 // server config until the user changes them again.
 async function saveRemote(
-  c: Partial<Config>,
+  c: Record<string, unknown>,
   { onError, onReadOnly }: SaveErrors,
 ): Promise<boolean> {
   try {
@@ -247,54 +250,66 @@ function createConfig() {
   // binds the type per key.
   const applyKey = <K extends keyof Config>(k: K, v: Config[K]) => { state[k] = v }
 
-  // Keys changed by LOCAL setters since the last flush. The debounced save
-  // POSTs only these keys (the backend merges per-key), never the full
-  // snapshot. Two lightjj instances (different ports, same config.json) each
-  // hydrate at startup; if instance A then changes fontSize while instance B
-  // changes theme, full-snapshot flushes would have each instance silently
-  // reverting the other's key to its own stale hydrated value (lost update).
-  // Dirty-key flushes make the instances converge instead.
+  // Slots changed by LOCAL setters since the last flush: a key, or one choice of
+  // the two keys that hold many (config-slots.ts). The debounced save POSTs only
+  // these (the backend merges them), never the full snapshot. Two lightjj
+  // instances (different ports, same config.json) each hydrate at startup; if
+  // instance A then changes fontSize while instance B changes theme,
+  // full-snapshot flushes would have each instance silently reverting the
+  // other's key to its own stale hydrated value (lost update). Dirty-slot
+  // flushes make the instances converge instead.
   //
   // applyKey (applyFile, cross-tab storage sync)
   // deliberately does NOT mark dirty: those values came FROM disk or are
   // already ON disk — re-posting them is exactly the stale-overwrite this
   // mechanism exists to prevent.
-  const dirtyKeys = new Set<keyof Config>()
+  const dirtySlots = new Set<string>()
   const setKey = <K extends keyof Config>(k: K, v: Config[K]) => {
+    if (hasChoices(k)) {
+      const before = toSlots({ [k]: state[k] }), after = toSlots({ [k]: v })
+      for (const slot of new Set([...before.keys(), ...after.keys()])) {
+        if (JSON.stringify(before.get(slot)) !== JSON.stringify(after.get(slot))) dirtySlots.add(slot)
+      }
+    } else {
+      dirtySlots.add(k)
+    }
     state[k] = v
-    dirtyKeys.add(k)
   }
 
   // Takes over what config.json holds, from a load or a raw save. The file is
   // the whole truth: a known key it lacks goes back to its default (skipping it
-  // kept the cached value of a deleted key for good). Unknown keys are ignored;
-  // the backend preserves them. Two kinds of key are kept as they are: one
-  // changed here since (dirty), and one the file never accepted (UNSAVED_KEY).
+  // kept the cached value of a deleted key for good), and so does a choice.
+  // Unknown keys are ignored; the backend preserves them. Two kinds of slot are
+  // kept as they are: one changed here since (dirty), and one the file never
+  // accepted (UNSAVED_KEY).
   // Clears lastError: the file just parsed.
   // The state writes trigger the debounced save-effect, whose flush refreshes
   // localStorage (cross-tab sync) but doesn't POST: applyKey marks nothing dirty.
-  const configKeys = Object.keys(defaults) as (keyof Config)[]
   function applyFile(file: Partial<Config>) {
-    const unsaved = loadUnsaved()
-    for (const k of configKeys) {
-      if (dirtyKeys.has(k)) continue
-      if (file[k] !== undefined) applyKey(k, file[k] as Config[typeof k])
-      else if (!unsaved.has(k)) applyKey(k, defaults[k])
+    const inFile = toSlots(file)
+    const here = toSlots($state.snapshot(state))
+    const next: Slots = new Map([...toSlots(defaults), ...inFile])
+    const kept = [...loadUnsaved()].filter(slot => !inFile.has(slot))
+    for (const slot of [...kept, ...dirtySlots]) {
+      if (here.has(slot)) next.set(slot, here.get(slot))
+      else next.delete(slot) // a choice taken back
     }
+    const config = fromSlots(next) as unknown as Config
+    for (const k of Object.keys(defaults) as (keyof Config)[]) applyKey(k, config[k])
     // The file has a value for these after all, and it won.
-    markUnsaved(configKeys.filter(k => file[k] !== undefined), false)
+    markUnsaved(inFile.keys(), false)
     lastError = null
   }
 
   // The user saved the whole file by hand, so it also wins over a change that
-  // hadn't reached it, for each key they had in front of them: one in the saved
+  // hadn't reached it, for each slot they had in front of them: one in the saved
   // text, or in the text the editor opened with (posting that change now would
-  // put back a key they deleted). A change to a key in neither text stays, and
+  // put back a key they deleted). A change to a slot in neither text stays, and
   // is posted by the flush these state writes trigger: "open the editor to fix"
   // a syntax error is just when earlier saves have been refused.
   function applySavedFile(file: Partial<Config>, opened: Partial<Config>) {
-    const decided = configKeys.filter(k => file[k] !== undefined || opened[k] !== undefined)
-    for (const k of decided) dirtyKeys.delete(k)
+    const decided = [...toSlots(file).keys(), ...toSlots(opened).keys()]
+    for (const slot of decided) dirtySlots.delete(slot)
     markUnsaved(decided, false)
     applyFile(file)
   }
@@ -313,28 +328,28 @@ function createConfig() {
   let saveTimer: ReturnType<typeof setTimeout> | undefined
   let pendingSnap: Config | undefined
   let saveGen = 0
+  // Resolves once every save sent so far has its answer.
+  let sent: Promise<unknown> = Promise.resolve()
   const flush = () => {
+    clearTimeout(saveTimer)
     if (!pendingSnap) return
     // localStorage gets the FULL snapshot (it's this browser's cache of the
-    // whole config); the network write gets only the dirty keys.
+    // whole config); the network write gets only the dirty slots.
     saveLocal(pendingSnap)
-    const partial: Partial<Config> = {}
-    for (const k of dirtyKeys) {
-      (partial as Record<string, unknown>)[k] = pendingSnap[k]
-    }
-    const flushedKeys = [...dirtyKeys]
-    dirtyKeys.clear()
+    const flushed = [...dirtySlots]
+    const partial = saveBody(flushed, toSlots(pendingSnap))
+    dirtySlots.clear()
     pendingSnap = undefined
     // Nothing locally changed (hydration / raw save / storage-sync write)
     // → no POST. This also kills the old "one post-hydration save" echo.
-    if (flushedKeys.length === 0) return
+    if (flushed.length === 0) return
     // Before the POST: a closing page never sees its answer.
-    markUnsaved(flushedKeys, true)
+    markUnsaved(flushed, true)
     // Gen-guard: overlapping flushes (panel-drag burst) resolving out-of-order
     // would let a stale 422 stomp a fresh ok's null-clear, leaving the warning
     // up after the user fixed their file.
     const gen = ++saveGen
-    void saveRemote(partial, {
+    const post = saveRemote(partial, {
       onError: msg => {
         if (gen !== saveGen) return
         lastError = msg
@@ -347,15 +362,25 @@ function createConfig() {
       },
     })
       .then(accepted => {
-        // A failed/indeterminate write keeps its keys dirty so they ride along
+        // A failed/indeterminate write keeps its slots dirty so they ride along
         // with the NEXT flush that has a snapshot (i.e. the next config
         // change; the unload flush bails early when nothing new changed).
-        // Without this, clearing dirtyKeys above would make a transient
+        // Without this, clearing dirtySlots above would make a transient
         // network failure silently drop these values from the server config
         // forever. localStorage still has them either way.
-        if (!accepted) for (const k of flushedKeys) dirtyKeys.add(k)
-        markUnsaved(flushedKeys, !accepted)
+        if (!accepted) for (const slot of flushed) dirtySlots.add(slot)
+        markUnsaved(flushed, !accepted)
       })
+    sent = Promise.all([sent, post])
+  }
+  // Sends a change still waiting for its debounce, and resolves once every save
+  // has its answer. ConfigModal waits for it before it reads the file: text read
+  // before the change landed doesn't have it, and saving that text took it back.
+  async function settled() {
+    await ready
+    await tick() // a change made just now has its snapshot
+    flush()
+    await sent
   }
   // Flush on unload so a mid-drag close doesn't lose the last 500ms of writes.
   // saveLocal (sync localStorage) is the one that matters here — saveRemote
@@ -389,11 +414,11 @@ function createConfig() {
         // Drop any pending write too — it holds a PRE-sync snapshot. Letting
         // it flush would regress the other tab's change and trigger the echo
         // we're here to prevent. Easy to hit during panel-resize drags
-        // (60 writes/s into a 500ms window). Dirty keys go with it: the other
-        // tab's write already persisted the merged view of those keys.
+        // (60 writes/s into a 500ms window). Dirty slots go with it: the other
+        // tab's write already persisted the merged view of those.
         clearTimeout(saveTimer)
         pendingSnap = undefined
-        dirtyKeys.clear()
+        dirtySlots.clear()
         return
       }
       // Debounce BOTH saves. Panel-resize drags set revisionPanelWidth on
@@ -482,6 +507,8 @@ function createConfig() {
      *  longer has go back to their defaults. `opened` is the parsed text the
      *  editor started from: it tells a deleted key from one that was never there. */
     applySavedFile,
+
+    settled,
 
     /** Non-null when the on-disk config has a JSONC syntax error (422 from
      *  /api/config). App wires this into MessageBar so the user gets a warning

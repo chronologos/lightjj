@@ -18,16 +18,20 @@
   // Raw fetch — same rationale as config.svelte.ts (non-jj endpoint, no op-id).
   // /api/config/raw returns the on-disk bytes verbatim (or the template on
   // missing file), so the user sees comments they wrote and the commented
-  // defaults on first open. No re-stringify.
+  // defaults on first open. No re-stringify. A setting changed just before is
+  // let into the file first (settled), so the text has it.
   $effect(() => {
     if (!open) return
+    let current = true // false once closed: a reopened editor's text is its own
     loading = true
     parseError = ''
-    fetch('/api/config/raw')
+    config.settled()
+      .then(() => fetch('/api/config/raw'))
       .then(r => r.ok ? r.text() : Promise.reject(new Error(`HTTP ${r.status}`)))
-      .then(text => { content = text })
-      .catch(e => onerror(e))
-      .finally(() => { loading = false })
+      .then(text => { if (current) content = text })
+      .catch(e => { if (current) onerror(e) })
+      .finally(() => { if (current) loading = false })
+    return () => { current = false }
   })
 
   /** Close, asking first when the text was changed. False = stayed open. */

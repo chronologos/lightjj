@@ -596,6 +596,69 @@ func TestHandleConfigSet_DuplicateKeySticks(t *testing.T) {
 	assert.Contains(t, string(data), "// mine")
 }
 
+// Two lightjj instances on one config.json each know only the choices it had
+// when their page loaded. A save names just the choices it changes, and the
+// others stay — the whole map or list used to be written, erasing them.
+func TestHandleConfigSet_ChoicesMergeIntoTheFile(t *testing.T) {
+	const others = `"/a": {"origin": {"visible": true, "hidden": ["x"], "future": 1}, "gone": {"visible": true}}`
+	tests := []struct{ name, file, save, vis, authors string }{
+		{"another repo", `{"remoteVisibility": {` + others + `}}`,
+			`{"remoteVisibility": {"/b": {"origin": {"visible": true}}}}`,
+			`{` + others + `, "/b": {"origin": {"visible": true}}}`, ``},
+		{"another remote of the same repo", `{"remoteVisibility": {` + others + `}}`,
+			`{"remoteVisibility": {"/a": {"fork": {"visible": true}}}}`,
+			`{"/a": {"origin": {"visible": true, "hidden": ["x"], "future": 1}, "gone": {"visible": true}, "fork": {"visible": true}}}`, ``},
+		// An entry's lists belong to its own mode: nothing of the old one stays.
+		{"an entry is replaced whole", `{"remoteVisibility": {"/a": {"origin": {"visible": true, "hidden": ["x"]}}}}`,
+			`{"remoteVisibility": {"/a": {"origin": {"visible": false}}}}`,
+			`{"/a": {"origin": {"visible": false}}}`, ``},
+		{"null removes an entry", `{"remoteVisibility": {` + others + `}}`,
+			`{"remoteVisibility": {"/a": {"origin": null}, "/b": {"origin": null}}}`,
+			`{"/a": {"gone": {"visible": true}}, "/b": {}}`, ``},
+		{"no choices yet", `{}`,
+			`{"remoteVisibility": {"/b&c": {"origin": {"visible": true}}}, "hiddenCommentAuthors": {"bot": true}}`,
+			`{"/b&c": {"origin": {"visible": true}}}`, `["bot"]`},
+		{"wrong shapes in the file", `{"remoteVisibility": null, "hiddenCommentAuthors": "bot"}`,
+			`{"remoteVisibility": {"/b": {"origin": {"visible": true}}}, "hiddenCommentAuthors": {"bot": true}}`,
+			`{"/b": {"origin": {"visible": true}}}`, `["bot"]`},
+		// The last of a repeated key is the one every reader sees.
+		{"a repeated key", `{"remoteVisibility": {}, "remoteVisibility": {` + others + `}}`,
+			`{"remoteVisibility": {"/b": {"origin": {"visible": true}}}}`,
+			`{` + others + `, "/b": {"origin": {"visible": true}}}`, ``},
+		{"authors", `{"hiddenCommentAuthors": ["zoe", "bot", "al"]}`,
+			`{"hiddenCommentAuthors": {"new": true, "bot": null, "never": null}}`, ``, `["zoe", "al", "new"]`},
+		{"an author hidden twice", `{"hiddenCommentAuthors": ["bot"]}`,
+			`{"hiddenCommentAuthors": {"bot": true}}`, ``, `["bot"]`},
+		// A page loaded from an older lightjj sends the list.
+		{"a whole list of authors", `{"hiddenCommentAuthors": ["bot"]}`,
+			`{"hiddenCommentAuthors": ["al"]}`, ``, `["al"]`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := withConfigDir(t)
+			seedConfig(t, path, "// mine\n"+tt.file)
+			srv := NewServer(testutil.NewMockRunner(t), t.TempDir())
+
+			w := httptest.NewRecorder()
+			srv.Mux.ServeHTTP(w, jsonPost("/api/config", []byte(tt.save)))
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+			assert.Contains(t, string(data), "// mine")
+			assert.NotContains(t, string(data), `\u0026`)
+			var got map[string]json.RawMessage
+			require.NoError(t, unmarshalJSONC(data, &got))
+			if tt.vis != "" {
+				assert.JSONEq(t, tt.vis, string(got["remoteVisibility"]))
+			}
+			if tt.authors != "" {
+				assert.JSONEq(t, tt.authors, string(got["hiddenCommentAuthors"]))
+			}
+		})
+	}
+}
+
 // seedReadOnlyLink links config.json to a file in the Nix store, the way
 // home-manager does: the file is 0444, and in a multi-user install its directory
 // can't be written either (readOnlyDir). Returns the target, symlinks resolved

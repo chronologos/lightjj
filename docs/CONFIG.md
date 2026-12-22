@@ -96,7 +96,9 @@ For larger text than 16px, use browser zoom (⌘/Ctrl +) — it scales the fixed
 
 Fresh installs receive a commented starter template on their first save — panel drag, theme toggle, or any programmatic write triggers the seed. If you hand-authored a plain-JSON config before upgrading, lightjj auto-migrates it to the commented template on the first 1.20 startup: your values are preserved; the template's teaching comments are added.
 
-Comments attached to **existing** keys are preserved across writes. The backend cannot attach comments to keys it adds for the first time (e.g. `remoteVisibility` written on the first eye-toggle) — add them yourself if you want them.
+Comments attached to **existing** keys are preserved across writes. The backend cannot attach comments to keys it adds for the first time (e.g. `remoteVisibility` written on the first eye-toggle) — add them yourself if you want them. Comments *inside* `remoteVisibility` or `hiddenCommentAuthors` are lost when lightjj saves that key.
+
+Several running lightjj instances can share the file: each saves only what was changed in it, down to one remote of one repo or one hidden author. An instance older than this rule still writes its whole `remoteVisibility` and `hiddenCommentAuthors`, as they were when its page loaded, over the others' choices.
 
 ### Symlinked and read-only configs
 

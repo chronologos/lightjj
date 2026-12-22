@@ -94,6 +94,42 @@ describe('saving', () => {
   })
 })
 
+// The editor read the file while the change still waited for its debounce, so
+// its text didn't have it and saving that text took the change back.
+describe('a setting changed just before the editor opens', () => {
+  afterEach(() => { cleanup(); vi.unstubAllGlobals() })
+
+  it('reaches the file before the editor reads it, and survives the save', async () => {
+    config.theme = 'dark'
+    await config.settled()
+    const calls: string[] = []
+    let file: Record<string, unknown> = { splitView: true }
+    let answer = () => {}
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      calls.push(`${init?.method ?? 'GET'} ${url}`)
+      if (init?.method !== 'POST') return new Response(JSON.stringify(file))
+      if (url === '/api/config/raw') { file = JSON.parse(init.body as string); return new Response(null) }
+      await new Promise<void>(r => { answer = r }) // a save that takes its time
+      file = { ...file, ...JSON.parse(init.body as string) }
+      return new Response(null)
+    })
+
+    config.theme = 'light'
+    const onclose = vi.fn()
+    const r = render(ConfigModal, { props: { open: true, onclose, onerror: vi.fn() } })
+    await waitFor(() => calls.length > 0)
+    expect(calls).toEqual(['POST /api/config'])
+    answer()
+    await waitFor(() => r.container.querySelector('.cm-editor') !== null)
+    expect(calls).toEqual(['POST /api/config', 'GET /api/config/raw'])
+
+    await fireEvent.click([...r.container.querySelectorAll('button')].find(b => b.textContent === 'Save')!)
+    await waitFor(() => onclose.mock.calls.length === 1)
+    expect(file).toEqual({ splitView: true, theme: 'light' })
+    expect(config.theme).toBe('light')
+  })
+})
+
 describe('closing with changed text', () => {
   let confirmSpy: ReturnType<typeof vi.spyOn>
   beforeEach(() => {

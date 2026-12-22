@@ -265,6 +265,8 @@ func handleConfigSet(w http.ResponseWriter, r *http.Request) {
 // the whole cycle.
 // Comments attached to EXISTING members survive; added-by-patch members get
 // no comments (acceptable — nobody hand-comments programmatic values).
+// Two keys hold many separate choices, and a save names only the ones it
+// changes (mergeChoices): their other choices stay as the file has them.
 //
 // If the file doesn't exist, configTemplate seeds it (fresh install gets
 // teaching comments on first save). If it's unparseable, the error propagates
@@ -298,6 +300,9 @@ func mergeAndWriteConfig(path string, incoming map[string]json.RawMessage) error
 	keys := make(map[string][]byte, len(incoming))
 	for k, v := range incoming {
 		keys[k] = []byte(v)
+	}
+	if err := mergeChoices(existing, keys); err != nil {
+		return err
 	}
 	out, err := patchConfigKeys(existing, keys)
 	if err != nil {
