@@ -571,6 +571,44 @@ describe('DiffPanel', () => {
       expect(container.querySelector('[data-file-path="conflict.go"] [data-search-match-current]')).not.toBeNull()
     })
 
+    it('a conflicted file in the diff takes its marker width from the whole file', async () => {
+      // jj 0.48: a descendant of a conflicted commit replaces line 38 with a
+      // 9-wide lookalike. Its markers, 16 wide for the 12-wide lookalike on
+      // line 20, are unchanged and outside the one hunk, whose only `<` run is
+      // the new lookalike: read from the hunk alone, that is a conflict.
+      const m = (ch: string) => ch.repeat(16)
+      const n = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => `line ${from + i}`)
+      const whole = [
+        'line 1',
+        `${m('<')} conflict 1 of 1`,
+        `${m('%')} diff from: srotsmvx 4d7ce075 "base" (parents of rebased revision)`,
+        `${m('\\')}        to: lnskwszn ece124e9 "left" (rebase destination)`,
+        '-line 2', '+left 2',
+        `${m('+')} vyymkmkl 41df57b2 "right" (rebased revision)`,
+        'right 2',
+        `${m('>')} conflict 1 of 1 ends`,
+        ...n(3, 19), '<<<<<<<<<<<<', ...n(21, 37), '<<<<<<<<< sample text', ...n(39, 40), '',
+      ].join('\n')
+      const diffContent = [
+        'diff --git a/f.txt b/f.txt', '--- a/f.txt', '+++ b/f.txt', '@@ -42,6 +42,6 @@ line 35',
+        ' line 35', ' line 36', ' line 37', '-line 38', '+<<<<<<<<< sample text', ' line 39', ' line 40', '',
+      ].join('\n')
+      mockFileShow.mockResolvedValue({ content: whole })
+      const { container } = render(DiffPanel, { props: props({
+        diffTarget: target('co-A', 'ch-X'),
+        diffContent,
+        changedFiles: [mkFile('f.txt', { conflict: true, conflict_sides: 2 })],
+      }) })
+      await settle()
+      expect(mockFileShow).toHaveBeenCalledWith('co-A', 'f.txt')
+      const el = container.querySelector('[data-file-path="f.txt"]')!
+      expect(el.querySelector('.conflict-indicator')?.textContent).toContain('conflicted')
+      expect(el.querySelector('.conflict-indicator')?.textContent).not.toContain('1 conflict')
+      expect(el.querySelectorAll('.conflict-region-start')).toHaveLength(0)
+      const shown = [...el.querySelectorAll('.diff-line')].map(e => e.textContent ?? '')
+      expect(shown.some(t => t.includes('<<<<<<<<< sample text'))).toBe(true)
+    })
+
     it('partial failure — allSettled keeps successful entries', async () => {
       mockFileShow
         .mockResolvedValueOnce({ content: 'good file' })
@@ -1220,6 +1258,8 @@ describe('DiffPanel', () => {
     // Conflicted files are shown unified whatever the setting.
     it.each([false, true])('opens on a conflict line (split=%s)', async (splitView) => {
       const diffContent = 'diff --git a/c.go b/c.go\n--- a/c.go\n+++ b/c.go\n@@ -0,0 +1,6 @@\n+<<<<<<< conflict 1 of 1\n+%%%%%%% diff from: base\n++mine\n++++++++ side 2\n+theirs\n+>>>>>>> conflict 1 of 1 ends\n'
+      // The file as `jj file show` reads it: DiffPanel takes the marker width from it.
+      mockFileShow.mockResolvedValue({ content: diffContent.split('\n').slice(4).map(l => l.slice(1)).join('\n') })
       const { container } = render(DiffPanel, { props: props({ splitView, diffContent, changedFiles: [mkFile('c.go', { conflict: true, conflict_sides: 2 })] }) })
       await settle()
       await open(container.querySelector('.conflict-line.conflict-snap-line .diff-line')!)

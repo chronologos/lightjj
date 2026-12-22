@@ -19,6 +19,11 @@
   interface Props {
     file: DiffFile
     fileStats: FileChange | undefined
+    /** jj's conflict-marker width, taken over the whole file at this revision
+     *  (conflict-markers.ts fileMarkerLen). undefined = not known: the width
+     *  comes from the lines in view, which may hold only a lookalike when the
+     *  real markers lie outside every hunk (findFileConflicts). */
+    conflictMarkerLen?: number
     isCollapsed: boolean
     /** True = body not yet mounted: render an estimated-height placeholder
      *  instead of the line DOM (header, file-level notes, and the composer
@@ -140,7 +145,7 @@
     lines: { lineNum: number | null, content: string, side?: DiffSide }[]
   }
 
-  let { file, fileStats, isCollapsed, bodyDeferred = false, isExpanded, gapMap, splitView, highlightedLines, wordDiffs, ontoggle, onexpand, onmerge, onresolveconflict, searchMatches = [], currentMatchIdx = 0, editing = false, editContent, editBusy = false, onedit, onpreview, previewContent, previewRevision, imageRevision, imageBaseRevision, imageBaseNote, ondiscard, onsavefile, oncanceledit, onlinecontext, oncontextmenu, onopenfile, onfilehistory, onopendoc, oncompare, annotationsForLine, annotationsForFile, annotationCount = 0, docCommentCount = 0, vis, onreviewresolve, onreviewdelete, composer, draftLine, onannotationclick, onreviewedtoggle, hunkReview = null, symbolHover }: Props = $props()
+  let { file, fileStats, conflictMarkerLen, isCollapsed, bodyDeferred = false, isExpanded, gapMap, splitView, highlightedLines, wordDiffs, ontoggle, onexpand, onmerge, onresolveconflict, searchMatches = [], currentMatchIdx = 0, editing = false, editContent, editBusy = false, onedit, onpreview, previewContent, previewRevision, imageRevision, imageBaseRevision, imageBaseNote, ondiscard, onsavefile, oncanceledit, onlinecontext, oncontextmenu, onopenfile, onfilehistory, onopendoc, oncompare, annotationsForLine, annotationsForFile, annotationCount = 0, docCommentCount = 0, vis, onreviewresolve, onreviewdelete, composer, draftLine, onannotationclick, onreviewedtoggle, hunkReview = null, symbolHover }: Props = $props()
 
   const lang = $derived(detectLanguage(file.filePath))
   function handleSymbolMove(e: PointerEvent) {
@@ -565,7 +570,7 @@
     if (!isConflict) return null
     const lineMeta = new Map<number, Map<number, ConflictLineMeta>>()
     let totalConflicts = 0
-    const hunkRegions = findFileConflicts(file.hunks)
+    const hunkRegions = findFileConflicts(file.hunks, conflictMarkerLen)
     for (let hunkIdx = 0; hunkIdx < file.hunks.length; hunkIdx++) {
       const regions = hunkRegions[hunkIdx]
       if (regions.length === 0) continue

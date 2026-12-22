@@ -19,9 +19,11 @@
 // own if the start marker discovered the width line by line. Consumers pass
 // `markerLen` (fileMarkerLen) taken over the WHOLE file — every real marker is
 // exactly as long as the longest `<<<<<<<` run, since jj makes its markers
-// longer than every lookalike in the file. A diff shows the file in hunks, so
-// its width comes from all of them (conflict-parser.ts findFileConflicts): one
-// hunk's own longest run is a lookalike's when that hunk holds no conflict.
+// longer than every lookalike in the file. A diff shows the file in hunks, and
+// its real markers may lie outside all of them, so DiffPanel reads each
+// conflicted file whole for the width (conflict-parser.ts findFileConflicts
+// falls back to the runs across every hunk when it hasn't one): the longest
+// run in view is a lookalike's when no real start marker is in view.
 
 /** Marker classification for one scanned line. */
 export type MarkerEvent =
