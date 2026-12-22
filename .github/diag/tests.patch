@@ -1,0 +1,100 @@
+diff --git a/internal/api/alias_integration_test.go b/internal/api/alias_integration_test.go
+index c69015c..e530dc5 100644
+--- a/internal/api/alias_integration_test.go
++++ b/internal/api/alias_integration_test.go
+@@ -111,11 +111,18 @@ func startWaitingAlias(t *testing.T, ctx context.Context, url string) (run strin
+ 	require.NoError(t, json.Unmarshal(frames.Bytes(), &line))
+ 	run = line["run"]
+ 	require.NotEmpty(t, run, frames.Text())
+-	require.True(t, frames.Scan(), "no output")
+-	require.NoError(t, json.Unmarshal(frames.Bytes(), &line))
+-	child, err = strconv.Atoi(line["line"])
+-	require.NoError(t, err, frames.Text())
++	// The pid is the first line. Were it not, the test fails, but only once it
++	// knows what to kill: closing the server would wait for the child's minute.
++	var before []string
++	for child == 0 {
++		require.True(t, frames.Scan(), "no pid, only %q", before)
++		require.NoError(t, json.Unmarshal(frames.Bytes(), &line))
++		if child, err = strconv.Atoi(line["line"]); err != nil {
++			before = append(before, line["line"])
++		}
++	}
+ 	t.Cleanup(func() { _ = syscall.Kill(child, syscall.SIGKILL) })
++	require.Empty(t, before, "printed before the pid")
+ 	require.True(t, alive(child))
+ 	return run, child, frames
+ }
+@@ -134,16 +141,20 @@ func alive(pid int) bool {
+ 	return !strings.HasPrefix(after, "Z")
+ }
+ 
++// ownGroup is a command that prints its pid and waits for a minute, in a process
++// group of its own (see sshTo for why no shell makes that).
++const ownGroup = `perl -e '$| = 1; setpgrp; print $$, $/; exec qw(sleep 60)'`
++
+ const waitAlias = `["util", "exec", "--", "sh", "-c", "sleep 60 & echo $!; wait"]`
+ 
+ // sshTo returns an SSHRunner for the repo whose ssh runs the command with the
+-// login shell in a process group of its own, as sshd does (set -m, which dash has
+-// only at a terminal), and like a real client leaves it running when it is
+-// killed itself.
++// login shell in a session of its own, as sshd does, and like a real client leaves
++// it running when it is killed itself. Not by a shell's set -m, for which bash now and
++// then prints "child setpgid (…): Operation not permitted" on macOS.
+ func sshTo(t *testing.T, repo string) *runner.SSHRunner {
+ 	t.Helper()
+ 	bin := t.TempDir()
+-	script := "#!/usr/bin/env bash\nfor last; do :; done\nset -m\nsh -c \"$last\" &\nwait $!\n"
++	script := "#!/bin/sh\nfor last; do :; done\nperl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' sh -c \"$last\" &\nwait $!\n"
+ 	require.NoError(t, os.WriteFile(filepath.Join(bin, "ssh"), []byte(script), 0o755))
+ 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+ 	return runner.NewSSHRunner("host", repo)
+@@ -258,7 +269,7 @@ func TestIntegration_Alias_CancelLateChild(t *testing.T) {
+ 	for _, tt := range []struct{ name, look, script string }{
+ 		// That ps lets the script go on, and answers once the second sleep runs.
+ 		{"started after the last look", "2", "sleep 60 & echo $!; until [ -e go ]; do :; done; sleep 60 & echo $! > pid; mv pid late; wait"},
+-		{"started after the first look, in another group", "1", "sleep 60 & echo $!; until [ -e go ]; do :; done; bash -c 'set -m; sleep 60 & echo $! > pid; mv pid late; wait'"},
++		{"started after the first look, in another group", "1", "sleep 60 & echo $!; until [ -e go ]; do :; done; " + ownGroup + " > pid & until [ -s pid ]; do :; done; mv pid late; wait"},
+ 		{"started when asked to end", "", "trap 'sleep 60 & echo $! > late' TERM; sleep 60 & echo $!; while :; do wait; done"},
+ 	} {
+ 		t.Run(tt.name, func(t *testing.T) {
+@@ -474,11 +485,26 @@ func TestIntegration_Alias_CancelFinished(t *testing.T) {
+ 	}
+ }
+ 
++// A jj on its way out, which ps lists without its arguments, isn't taken for a
++// process that runs under jj: it still counts as finished.
++func TestIntegration_Alias_CancelFinishing(t *testing.T) {
++	r, _ := aliasRepo(t, map[string]string{"wait": waitAlias})
++	lock := filepath.Join(r.RepoDir, ".git/index.lock")
++	dir := fakeJJ(t, ": > '"+lock+"'\necho $$ > pid\necho $$\nwhile [ ! -e go ]; do :; done")
++	// Once it has gone, one more look finds it like that.
++	shimPs(t, "cd '"+dir+"' && [ -e go ] && [ ! -e listed ] && ! kill -0 $(cat pid) && : > listed && echo \"$(cat pid) 1 $(cat pid) E (jj)\"")
++	onceHeld(t, lock, func() { assert.NoError(t, os.WriteFile(filepath.Join(dir, "go"), nil, 0o644)) })
++	done := cancelWaiting(t, r.RepoDir)
++	assert.FileExists(t, filepath.Join(dir, "listed"))
++	assert.NotContains(t, done, "error")
++	assert.NotContains(t, done, "code")
++}
++
+ // Neither a process whose parent has gone nor one in another process group is missed.
+ func TestIntegration_Alias_CancelStrays(t *testing.T) {
+ 	for _, tt := range []struct{ name, script string }{
+ 		{"parent gone", "sh -c 'sleep 60 & echo $!'; sleep 60"},
+-		{"another group", "bash -c 'set -m; sleep 60 & echo $!; wait'"},
++		{"another group", ownGroup + " & wait"},
+ 	} {
+ 		t.Run(tt.name, func(t *testing.T) {
+ 			r, _ := aliasRepo(t, map[string]string{"wait": `["util", "exec", "--", "sh", "-c", "` + tt.script + `"]`})
+@@ -490,9 +516,7 @@ func TestIntegration_Alias_CancelStrays(t *testing.T) {
+ // One in another process group that ignores the request to end is killed, also
+ // when the parent that led to it has ended.
+ func TestIntegration_Alias_CancelStubbornStray(t *testing.T) {
+-	file := filepath.Join(t.TempDir(), "script")
+-	require.NoError(t, os.WriteFile(file, []byte("set -m\n(trap '' TERM; echo $BASHPID; exec sleep 60) &\nwait\n"), 0o644))
+-	r, _ := aliasRepo(t, map[string]string{"wait": `["util", "exec", "--", "bash", "` + file + `"]`})
++	r, _ := aliasRepo(t, map[string]string{"wait": `["util", "exec", "--", "sh", "-c", "(trap '' TERM; exec ` + ownGroup + `) & wait"]`})
+ 	assert.Equal(t, "alias_cancelled", cancelWaiting(t, r.RepoDir)["code"])
+ }
+ 
