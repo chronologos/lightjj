@@ -324,7 +324,7 @@ const merged: { name: string; from: string; to: string; deleted?: true; after?: 
   { name: 'a newline in both names', from: 'o\nld', to: 'n\new' },
   { name: 'a first line that also fits one file', from: 'q b/q b/q', to: 'q' },
   { name: 'a binary file the other parent deleted', from: 'x b/old', to: 'x b/new', deleted: true, after: '\0\x01' + base },
-  // jj pairs an empty file with its old name only when its whole directory moved.
+  // jj pairs an empty file with one that is gone only in a directory its parent doesn't have.
   { name: 'an empty file, the other parent deleted one', from: 'x b/old', to: 'x b/new', deleted: true, after: '', unpaired: true },
   { name: 'an empty file, its whole directory moved', from: 'dir/e', to: 'moved/e', deleted: true, after: '' },
 ]

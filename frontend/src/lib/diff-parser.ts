@@ -224,11 +224,14 @@ export function parseDiffContent(raw: string): DiffFile[] {
 // doesn't write today. A path line that itself begins like a line the parser
 // acts on (`diff --git `, `@@`, a jj-style `Modified ` header) still splits the
 // file: no line-based reading can tell it apart.
-// Left open: a new file under two names with no content to show ends at `index`,
-// so only the first line has D. jj writes that for an empty file whose whole
-// directory moved, and for a conflict between making the file executable and
-// deleting it. Ordinary names are read right there; with " b/" in S or a newline
-// in either, the name is a guess. Only the revision's file list could settle it.
+// Left open: two headers that hold D in the first line alone. One is a new file
+// under two names with no content to show, which ends at `index`. jj writes it for
+// an empty file in a directory its parent doesn't have, paired with any empty file
+// that is gone (not only when the directory moved), and for a conflict between
+// making the file executable and deleting it. The other is a deleted file under two
+// names, seen with sibling revisions selected together. Ordinary names are read
+// right there; with " b/" in S or a newline in either, the name is a guess, which
+// the file list could settle.
 const GIT_MODES = String.raw`old mode [0-7]+\nnew mode [0-7]+`
 const GIT_INDEX = String.raw`index [0-9a-f]+\.\.[0-9a-f]+(?: [0-7]+)?`
 const gitContent = (a: string, b: string) => String.raw`(?:--- ${a}\n\+\+\+ ${b}|Binary files ${a} and ${b} differ)`

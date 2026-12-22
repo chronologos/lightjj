@@ -731,17 +731,17 @@ rename to dir with space/rënamed "fïle".txt
       expect(f.isBinary).toBe(true)
     })
 
-    // An empty file is a plain new one when it moved on its own.
+    // An empty file is a plain new one when its directory was there before.
     it('an empty file, under one name', () => {
       const [f] = parseDiffContent('diff --git a/x b/n\new b/x b/n\new\nnew file mode 100644\nindex 0000000000..e69de29bb2\n')
       expect(f.filePath).toBe('x b/n\new')
     })
 
-    // jj pairs an empty file with its old name when its whole directory moved,
-    // and one in conflict because one side made it executable and the other
-    // deleted it. Nothing follows `index`, so the new name is in the first line
-    // alone: read right for ordinary names, a guess with " b/" in the old one or
-    // a line break in either.
+    // jj pairs an empty file in a directory its parent doesn't have with any empty
+    // file that is gone, and a file in conflict because one side made it executable
+    // and the other deleted it with its old name. Nothing follows `index`, so the
+    // new name is in the first line alone: read right for ordinary names, a guess
+    // with " b/" in the old one or a line break in either.
     it.each([
       ['ordinary names', 'dir/empty.txt', 'moved/empty.txt', 'moved/empty.txt'],
       ['" b/" in the new name', 'dir/e', 'x b/e', 'x b/e'],
