@@ -5,7 +5,11 @@ on:
 permissions:
   contents: read
   statuses: write
-concurrency: { group: mac-tests-0ce6464, cancel-in-progress: true }
+  actions: read
+concurrency: { group: mac-tests-0ce6464-2, cancel-in-progress: true }
+env:
+  # how many clean first steps this run still has to bring
+  NEED: 3
 jobs:
   part:
     name: part ${{ matrix.part }}
@@ -14,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [r1, r2, r3, r4]
+        part: [s1, s2, s3]
     env:
       GH_TOKEN: ${{ github.token }}
       SHELL_TESTS: '^TestSSHRunner_(LoginShells|RemoteSh|LegacyLocales|WriteFile_.*)$'
@@ -38,16 +42,466 @@ jobs:
         working-directory: src
         run: for p in api jj runner parser; do go test -tags integration -c -o /dev/null ./internal/$p; done
       - name: First step
-        continue-on-error: true
         timeout-minutes: 7
         working-directory: src
         run: bash ../.github/diag/full.sh ${{ matrix.part }}-1 -count=1 -timeout 6m -skip "$SHELL_TESTS" ./internal/...
       - name: Programs that are ending
-        continue-on-error: true
+        if: always()
         timeout-minutes: 3
         run: perl .github/diag/probe.pl 60
-      - name: Some tests many times
-        continue-on-error: true
-        timeout-minutes: 12
+  # A job that gets no Mac is cancelled after 15 minutes. Then others are queued,
+  # unless there are enough results or one of them isn't clean.
+  missing2:
+    needs: part
+    if: always()
+    runs-on: ubuntu-latest
+    outputs: { more: '${{ steps.count.outputs.more }}' }
+    env: { GH_TOKEN: '${{ github.token }}' }
+    steps:
+      - id: count
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" > jobs.json
+          n=$(jq '[.jobs[].steps[]? | select(.name == "First step" and .conclusion == "success")] | length' jobs.json)
+          bad=$(jq '[.jobs[].steps[]? | select(.name == "First step" and .conclusion != null and .conclusion != "success" and .conclusion != "skipped")] | length' jobs.json)
+          echo "clean $n, not clean $bad, needed $NEED"
+          if [ "$n" -lt "$NEED" ] && [ "$bad" = 0 ]; then more=true; else more=false; fi
+          echo "more=$more" >> "$GITHUB_OUTPUT"
+  part2:
+    name: part ${{ matrix.part }}
+    needs: missing2
+    if: ${{ always() && needs.missing2.outputs.more == 'true' }}
+    runs-on: macos-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [s4, s5, s6]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHELL_TESTS: '^TestSSHRunner_(LoginShells|RemoteSh|LegacyLocales|WriteFile_.*)$'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          ref: 0ce6464f845c94a903702228399c94e71b432906
+          path: src
+      - uses: actions/setup-go@v7
+        with: { go-version-file: src/go.mod, cache-dependency-path: src/go.sum }
+      - name: Install jj
+        run: |
+          sw_vers; sysctl hw.ncpu hw.memsize kern.maxprocperuid; ulimit -u; bash --version | head -1
+          f=jj-v0.40.0-aarch64-apple-darwin.tar.gz
+          curl -fsSLO "https://github.com/jj-vcs/jj/releases/download/v0.40.0/$f"
+          echo "8a1d713103bb968c771617c9b2c48b0b5982193090ee74dec935bff710af2082  $f" | shasum -a 256 -c -
+          sudo tar xzf "$f" -C /usr/local/bin ./jj
+          jj --version
+      - name: Build the tests first
         working-directory: src
-        run: bash ../.github/diag/again.sh 480
+        run: for p in api jj runner parser; do go test -tags integration -c -o /dev/null ./internal/$p; done
+      - name: First step
+        timeout-minutes: 7
+        working-directory: src
+        run: bash ../.github/diag/full.sh ${{ matrix.part }}-1 -count=1 -timeout 6m -skip "$SHELL_TESTS" ./internal/...
+      - name: Programs that are ending
+        if: always()
+        timeout-minutes: 3
+        run: perl .github/diag/probe.pl 60
+  # A job that gets no Mac is cancelled after 15 minutes. Then others are queued,
+  # unless there are enough results or one of them isn't clean.
+  missing3:
+    needs: part2
+    if: always()
+    runs-on: ubuntu-latest
+    outputs: { more: '${{ steps.count.outputs.more }}' }
+    env: { GH_TOKEN: '${{ github.token }}' }
+    steps:
+      - id: count
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" > jobs.json
+          n=$(jq '[.jobs[].steps[]? | select(.name == "First step" and .conclusion == "success")] | length' jobs.json)
+          bad=$(jq '[.jobs[].steps[]? | select(.name == "First step" and .conclusion != null and .conclusion != "success" and .conclusion != "skipped")] | length' jobs.json)
+          echo "clean $n, not clean $bad, needed $NEED"
+          if [ "$n" -lt "$NEED" ] && [ "$bad" = 0 ]; then more=true; else more=false; fi
+          echo "more=$more" >> "$GITHUB_OUTPUT"
+  part3:
+    name: part ${{ matrix.part }}
+    needs: missing3
+    if: ${{ always() && needs.missing3.outputs.more == 'true' }}
+    runs-on: macos-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [s7, s8, s9]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHELL_TESTS: '^TestSSHRunner_(LoginShells|RemoteSh|LegacyLocales|WriteFile_.*)$'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          ref: 0ce6464f845c94a903702228399c94e71b432906
+          path: src
+      - uses: actions/setup-go@v7
+        with: { go-version-file: src/go.mod, cache-dependency-path: src/go.sum }
+      - name: Install jj
+        run: |
+          sw_vers; sysctl hw.ncpu hw.memsize kern.maxprocperuid; ulimit -u; bash --version | head -1
+          f=jj-v0.40.0-aarch64-apple-darwin.tar.gz
+          curl -fsSLO "https://github.com/jj-vcs/jj/releases/download/v0.40.0/$f"
+          echo "8a1d713103bb968c771617c9b2c48b0b5982193090ee74dec935bff710af2082  $f" | shasum -a 256 -c -
+          sudo tar xzf "$f" -C /usr/local/bin ./jj
+          jj --version
+      - name: Build the tests first
+        working-directory: src
+        run: for p in api jj runner parser; do go test -tags integration -c -o /dev/null ./internal/$p; done
+      - name: First step
+        timeout-minutes: 7
+        working-directory: src
+        run: bash ../.github/diag/full.sh ${{ matrix.part }}-1 -count=1 -timeout 6m -skip "$SHELL_TESTS" ./internal/...
+      - name: Programs that are ending
+        if: always()
+        timeout-minutes: 3
+        run: perl .github/diag/probe.pl 60
+  # A job that gets no Mac is cancelled after 15 minutes. Then others are queued,
+  # unless there are enough results or one of them isn't clean.
+  missing4:
+    needs: part3
+    if: always()
+    runs-on: ubuntu-latest
+    outputs: { more: '${{ steps.count.outputs.more }}' }
+    env: { GH_TOKEN: '${{ github.token }}' }
+    steps:
+      - id: count
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" > jobs.json
+          n=$(jq '[.jobs[].steps[]? | select(.name == "First step" and .conclusion == "success")] | length' jobs.json)
+          bad=$(jq '[.jobs[].steps[]? | select(.name == "First step" and .conclusion != null and .conclusion != "success" and .conclusion != "skipped")] | length' jobs.json)
+          echo "clean $n, not clean $bad, needed $NEED"
+          if [ "$n" -lt "$NEED" ] && [ "$bad" = 0 ]; then more=true; else more=false; fi
+          echo "more=$more" >> "$GITHUB_OUTPUT"
+  part4:
+    name: part ${{ matrix.part }}
+    needs: missing4
+    if: ${{ always() && needs.missing4.outputs.more == 'true' }}
+    runs-on: macos-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [s10, s11, s12]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHELL_TESTS: '^TestSSHRunner_(LoginShells|RemoteSh|LegacyLocales|WriteFile_.*)$'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          ref: 0ce6464f845c94a903702228399c94e71b432906
+          path: src
+      - uses: actions/setup-go@v7
+        with: { go-version-file: src/go.mod, cache-dependency-path: src/go.sum }
+      - name: Install jj
+        run: |
+          sw_vers; sysctl hw.ncpu hw.memsize kern.maxprocperuid; ulimit -u; bash --version | head -1
+          f=jj-v0.40.0-aarch64-apple-darwin.tar.gz
+          curl -fsSLO "https://github.com/jj-vcs/jj/releases/download/v0.40.0/$f"
+          echo "8a1d713103bb968c771617c9b2c48b0b5982193090ee74dec935bff710af2082  $f" | shasum -a 256 -c -
+          sudo tar xzf "$f" -C /usr/local/bin ./jj
+          jj --version
+      - name: Build the tests first
+        working-directory: src
+        run: for p in api jj runner parser; do go test -tags integration -c -o /dev/null ./internal/$p; done
+      - name: First step
+        timeout-minutes: 7
+        working-directory: src
+        run: bash ../.github/diag/full.sh ${{ matrix.part }}-1 -count=1 -timeout 6m -skip "$SHELL_TESTS" ./internal/...
+      - name: Programs that are ending
+        if: always()
+        timeout-minutes: 3
+        run: perl .github/diag/probe.pl 60
+  # A job that gets no Mac is cancelled after 15 minutes. Then others are queued,
+  # unless there are enough results or one of them isn't clean.
+  missing5:
+    needs: part4
+    if: always()
+    runs-on: ubuntu-latest
+    outputs: { more: '${{ steps.count.outputs.more }}' }
+    env: { GH_TOKEN: '${{ github.token }}' }
+    steps:
+      - id: count
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" > jobs.json
+          n=$(jq '[.jobs[].steps[]? | select(.name == "First step" and .conclusion == "success")] | length' jobs.json)
+          bad=$(jq '[.jobs[].steps[]? | select(.name == "First step" and .conclusion != null and .conclusion != "success" and .conclusion != "skipped")] | length' jobs.json)
+          echo "clean $n, not clean $bad, needed $NEED"
+          if [ "$n" -lt "$NEED" ] && [ "$bad" = 0 ]; then more=true; else more=false; fi
+          echo "more=$more" >> "$GITHUB_OUTPUT"
+  part5:
+    name: part ${{ matrix.part }}
+    needs: missing5
+    if: ${{ always() && needs.missing5.outputs.more == 'true' }}
+    runs-on: macos-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [s13, s14, s15]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHELL_TESTS: '^TestSSHRunner_(LoginShells|RemoteSh|LegacyLocales|WriteFile_.*)$'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          ref: 0ce6464f845c94a903702228399c94e71b432906
+          path: src
+      - uses: actions/setup-go@v7
+        with: { go-version-file: src/go.mod, cache-dependency-path: src/go.sum }
+      - name: Install jj
+        run: |
+          sw_vers; sysctl hw.ncpu hw.memsize kern.maxprocperuid; ulimit -u; bash --version | head -1
+          f=jj-v0.40.0-aarch64-apple-darwin.tar.gz
+          curl -fsSLO "https://github.com/jj-vcs/jj/releases/download/v0.40.0/$f"
+          echo "8a1d713103bb968c771617c9b2c48b0b5982193090ee74dec935bff710af2082  $f" | shasum -a 256 -c -
+          sudo tar xzf "$f" -C /usr/local/bin ./jj
+          jj --version
+      - name: Build the tests first
+        working-directory: src
+        run: for p in api jj runner parser; do go test -tags integration -c -o /dev/null ./internal/$p; done
+      - name: First step
+        timeout-minutes: 7
+        working-directory: src
+        run: bash ../.github/diag/full.sh ${{ matrix.part }}-1 -count=1 -timeout 6m -skip "$SHELL_TESTS" ./internal/...
+      - name: Programs that are ending
+        if: always()
+        timeout-minutes: 3
+        run: perl .github/diag/probe.pl 60
+  # A job that gets no Mac is cancelled after 15 minutes. Then others are queued,
+  # unless there are enough results or one of them isn't clean.
+  missing6:
+    needs: part5
+    if: always()
+    runs-on: ubuntu-latest
+    outputs: { more: '${{ steps.count.outputs.more }}' }
+    env: { GH_TOKEN: '${{ github.token }}' }
+    steps:
+      - id: count
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" > jobs.json
+          n=$(jq '[.jobs[].steps[]? | select(.name == "First step" and .conclusion == "success")] | length' jobs.json)
+          bad=$(jq '[.jobs[].steps[]? | select(.name == "First step" and .conclusion != null and .conclusion != "success" and .conclusion != "skipped")] | length' jobs.json)
+          echo "clean $n, not clean $bad, needed $NEED"
+          if [ "$n" -lt "$NEED" ] && [ "$bad" = 0 ]; then more=true; else more=false; fi
+          echo "more=$more" >> "$GITHUB_OUTPUT"
+  part6:
+    name: part ${{ matrix.part }}
+    needs: missing6
+    if: ${{ always() && needs.missing6.outputs.more == 'true' }}
+    runs-on: macos-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [s16, s17, s18]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHELL_TESTS: '^TestSSHRunner_(LoginShells|RemoteSh|LegacyLocales|WriteFile_.*)$'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          ref: 0ce6464f845c94a903702228399c94e71b432906
+          path: src
+      - uses: actions/setup-go@v7
+        with: { go-version-file: src/go.mod, cache-dependency-path: src/go.sum }
+      - name: Install jj
+        run: |
+          sw_vers; sysctl hw.ncpu hw.memsize kern.maxprocperuid; ulimit -u; bash --version | head -1
+          f=jj-v0.40.0-aarch64-apple-darwin.tar.gz
+          curl -fsSLO "https://github.com/jj-vcs/jj/releases/download/v0.40.0/$f"
+          echo "8a1d713103bb968c771617c9b2c48b0b5982193090ee74dec935bff710af2082  $f" | shasum -a 256 -c -
+          sudo tar xzf "$f" -C /usr/local/bin ./jj
+          jj --version
+      - name: Build the tests first
+        working-directory: src
+        run: for p in api jj runner parser; do go test -tags integration -c -o /dev/null ./internal/$p; done
+      - name: First step
+        timeout-minutes: 7
+        working-directory: src
+        run: bash ../.github/diag/full.sh ${{ matrix.part }}-1 -count=1 -timeout 6m -skip "$SHELL_TESTS" ./internal/...
+      - name: Programs that are ending
+        if: always()
+        timeout-minutes: 3
+        run: perl .github/diag/probe.pl 60
+  # A job that gets no Mac is cancelled after 15 minutes. Then others are queued,
+  # unless there are enough results or one of them isn't clean.
+  missing7:
+    needs: part6
+    if: always()
+    runs-on: ubuntu-latest
+    outputs: { more: '${{ steps.count.outputs.more }}' }
+    env: { GH_TOKEN: '${{ github.token }}' }
+    steps:
+      - id: count
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" > jobs.json
+          n=$(jq '[.jobs[].steps[]? | select(.name == "First step" and .conclusion == "success")] | length' jobs.json)
+          bad=$(jq '[.jobs[].steps[]? | select(.name == "First step" and .conclusion != null and .conclusion != "success" and .conclusion != "skipped")] | length' jobs.json)
+          echo "clean $n, not clean $bad, needed $NEED"
+          if [ "$n" -lt "$NEED" ] && [ "$bad" = 0 ]; then more=true; else more=false; fi
+          echo "more=$more" >> "$GITHUB_OUTPUT"
+  part7:
+    name: part ${{ matrix.part }}
+    needs: missing7
+    if: ${{ always() && needs.missing7.outputs.more == 'true' }}
+    runs-on: macos-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [s19, s20, s21]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHELL_TESTS: '^TestSSHRunner_(LoginShells|RemoteSh|LegacyLocales|WriteFile_.*)$'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          ref: 0ce6464f845c94a903702228399c94e71b432906
+          path: src
+      - uses: actions/setup-go@v7
+        with: { go-version-file: src/go.mod, cache-dependency-path: src/go.sum }
+      - name: Install jj
+        run: |
+          sw_vers; sysctl hw.ncpu hw.memsize kern.maxprocperuid; ulimit -u; bash --version | head -1
+          f=jj-v0.40.0-aarch64-apple-darwin.tar.gz
+          curl -fsSLO "https://github.com/jj-vcs/jj/releases/download/v0.40.0/$f"
+          echo "8a1d713103bb968c771617c9b2c48b0b5982193090ee74dec935bff710af2082  $f" | shasum -a 256 -c -
+          sudo tar xzf "$f" -C /usr/local/bin ./jj
+          jj --version
+      - name: Build the tests first
+        working-directory: src
+        run: for p in api jj runner parser; do go test -tags integration -c -o /dev/null ./internal/$p; done
+      - name: First step
+        timeout-minutes: 7
+        working-directory: src
+        run: bash ../.github/diag/full.sh ${{ matrix.part }}-1 -count=1 -timeout 6m -skip "$SHELL_TESTS" ./internal/...
+      - name: Programs that are ending
+        if: always()
+        timeout-minutes: 3
+        run: perl .github/diag/probe.pl 60
+  # A job that gets no Mac is cancelled after 15 minutes. Then others are queued,
+  # unless there are enough results or one of them isn't clean.
+  missing8:
+    needs: part7
+    if: always()
+    runs-on: ubuntu-latest
+    outputs: { more: '${{ steps.count.outputs.more }}' }
+    env: { GH_TOKEN: '${{ github.token }}' }
+    steps:
+      - id: count
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" > jobs.json
+          n=$(jq '[.jobs[].steps[]? | select(.name == "First step" and .conclusion == "success")] | length' jobs.json)
+          bad=$(jq '[.jobs[].steps[]? | select(.name == "First step" and .conclusion != null and .conclusion != "success" and .conclusion != "skipped")] | length' jobs.json)
+          echo "clean $n, not clean $bad, needed $NEED"
+          if [ "$n" -lt "$NEED" ] && [ "$bad" = 0 ]; then more=true; else more=false; fi
+          echo "more=$more" >> "$GITHUB_OUTPUT"
+  part8:
+    name: part ${{ matrix.part }}
+    needs: missing8
+    if: ${{ always() && needs.missing8.outputs.more == 'true' }}
+    runs-on: macos-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [s22, s23, s24]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHELL_TESTS: '^TestSSHRunner_(LoginShells|RemoteSh|LegacyLocales|WriteFile_.*)$'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          ref: 0ce6464f845c94a903702228399c94e71b432906
+          path: src
+      - uses: actions/setup-go@v7
+        with: { go-version-file: src/go.mod, cache-dependency-path: src/go.sum }
+      - name: Install jj
+        run: |
+          sw_vers; sysctl hw.ncpu hw.memsize kern.maxprocperuid; ulimit -u; bash --version | head -1
+          f=jj-v0.40.0-aarch64-apple-darwin.tar.gz
+          curl -fsSLO "https://github.com/jj-vcs/jj/releases/download/v0.40.0/$f"
+          echo "8a1d713103bb968c771617c9b2c48b0b5982193090ee74dec935bff710af2082  $f" | shasum -a 256 -c -
+          sudo tar xzf "$f" -C /usr/local/bin ./jj
+          jj --version
+      - name: Build the tests first
+        working-directory: src
+        run: for p in api jj runner parser; do go test -tags integration -c -o /dev/null ./internal/$p; done
+      - name: First step
+        timeout-minutes: 7
+        working-directory: src
+        run: bash ../.github/diag/full.sh ${{ matrix.part }}-1 -count=1 -timeout 6m -skip "$SHELL_TESTS" ./internal/...
+      - name: Programs that are ending
+        if: always()
+        timeout-minutes: 3
+        run: perl .github/diag/probe.pl 60
+  # A job that gets no Mac is cancelled after 15 minutes. Then others are queued,
+  # unless there are enough results or one of them isn't clean.
+  missing9:
+    needs: part8
+    if: always()
+    runs-on: ubuntu-latest
+    outputs: { more: '${{ steps.count.outputs.more }}' }
+    env: { GH_TOKEN: '${{ github.token }}' }
+    steps:
+      - id: count
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" > jobs.json
+          n=$(jq '[.jobs[].steps[]? | select(.name == "First step" and .conclusion == "success")] | length' jobs.json)
+          bad=$(jq '[.jobs[].steps[]? | select(.name == "First step" and .conclusion != null and .conclusion != "success" and .conclusion != "skipped")] | length' jobs.json)
+          echo "clean $n, not clean $bad, needed $NEED"
+          if [ "$n" -lt "$NEED" ] && [ "$bad" = 0 ]; then more=true; else more=false; fi
+          echo "more=$more" >> "$GITHUB_OUTPUT"
+  part9:
+    name: part ${{ matrix.part }}
+    needs: missing9
+    if: ${{ always() && needs.missing9.outputs.more == 'true' }}
+    runs-on: macos-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [s25, s26, s27]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHELL_TESTS: '^TestSSHRunner_(LoginShells|RemoteSh|LegacyLocales|WriteFile_.*)$'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          ref: 0ce6464f845c94a903702228399c94e71b432906
+          path: src
+      - uses: actions/setup-go@v7
+        with: { go-version-file: src/go.mod, cache-dependency-path: src/go.sum }
+      - name: Install jj
+        run: |
+          sw_vers; sysctl hw.ncpu hw.memsize kern.maxprocperuid; ulimit -u; bash --version | head -1
+          f=jj-v0.40.0-aarch64-apple-darwin.tar.gz
+          curl -fsSLO "https://github.com/jj-vcs/jj/releases/download/v0.40.0/$f"
+          echo "8a1d713103bb968c771617c9b2c48b0b5982193090ee74dec935bff710af2082  $f" | shasum -a 256 -c -
+          sudo tar xzf "$f" -C /usr/local/bin ./jj
+          jj --version
+      - name: Build the tests first
+        working-directory: src
+        run: for p in api jj runner parser; do go test -tags integration -c -o /dev/null ./internal/$p; done
+      - name: First step
+        timeout-minutes: 7
+        working-directory: src
+        run: bash ../.github/diag/full.sh ${{ matrix.part }}-1 -count=1 -timeout 6m -skip "$SHELL_TESTS" ./internal/...
+      - name: Programs that are ending
+        if: always()
+        timeout-minutes: 3
+        run: perl .github/diag/probe.pl 60
