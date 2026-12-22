@@ -2,10 +2,12 @@ import { describe, expect, it, vi, beforeEach, afterEach, type Mock } from 'vite
 import { fireEvent, render } from '@testing-library/svelte'
 import { tick } from 'svelte'
 
+const staleCbs = vi.hoisted(() => new Set<(opId: string) => void>())
 vi.mock('./api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./api')>()
   return {
     ...actual,
+    onStale: (cb: (opId: string) => void) => { staleCbs.add(cb); return () => { staleCbs.delete(cb) } },
     api: { ...actual.api, fileHistory: vi.fn(), diffRange: vi.fn(), indexPaths: vi.fn() },
   }
 })
@@ -69,6 +71,27 @@ describe('FileComparePicker', () => {
     await waitFor(() => mockHistory.mock.calls.some(([, full]) => full === true))
     await waitFor(() => button() === null)
     expect(container.querySelector('.fcp-root')!.contains(document.activeElement)).toBe(true)
+  })
+
+  it('a refresh that drops the clicked row keeps the keyboard in the picker', async () => {
+    const { container } = await mount()
+    const row = container.querySelectorAll<HTMLElement>('.fh-row')[1]
+    row.focus()
+    await fireEvent.click(row)
+    mockHistory.mockResolvedValue([REVS[0]])
+    for (const cb of staleCbs) cb('op-2')
+    await waitFor(() => container.querySelectorAll('.fh-row').length === 1)
+    await tick()
+    expect(container.querySelector('.fcp-root')!.contains(document.activeElement)).toBe(true)
+  })
+
+  it('diffs against the viewed revision again once that is rewritten', async () => {
+    const { container, rerender } = await mount()
+    await fireEvent.keyDown(container.querySelector('.fcp-root')!, { key: 'j' })
+    await waitFor(() => mockDiffRange.mock.calls.length === 1)
+    await rerender({ against: 'c_abcdefgh2' })
+    await waitFor(() => mockDiffRange.mock.calls.length === 2)
+    expect(mockDiffRange.mock.calls[1]).toEqual(['c_ijklmnop', 'c_abcdefgh2', ['f.ts']])
   })
 
   // #38: split toggle is picker-local; `|` toggles it and must NOT bubble to

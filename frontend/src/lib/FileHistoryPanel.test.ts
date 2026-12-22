@@ -169,7 +169,17 @@ describe('FileHistoryPanel', () => {
   it('initialPin not in history → A falls back to the newest row', async () => {
     const { container } = await mount(vi.fn(), pinOf('nope'))
     await waitFor(() => container.querySelectorAll('.fh-row').length === 3)
+    await waitFor(() => container.querySelector('.fh-pinned')?.getAttribute('data-idx') === '0')
+    expect(container.querySelector('.fh-pin-lost')).not.toBeNull()
+  })
+
+  it('a pin whose lookup failed falls back to the newest row and says so, until Space', async () => {
+    mockHistoryAt.mockRejectedValue(new Error('timeout'))
+    const { component, container } = await mount(vi.fn(), pinOf('nope'))
+    await waitFor(() => container.querySelector('.fh-pin-lost') !== null)
     expect(container.querySelector('.fh-pinned')?.getAttribute('data-idx')).toBe('0')
+    kd(component, 'j'); kd(component, ' '); await tick()
+    expect(container.querySelector('.fh-pin-lost')).toBeNull()
   })
 
   const pinnedRow = (c: HTMLElement) => c.querySelector('.fh-pinned')?.getAttribute('data-idx')
@@ -210,8 +220,9 @@ describe('FileHistoryPanel', () => {
     const { component, container } = await mount(vi.fn(), pinOf('untouched'))
     await waitFor(() => mockHistoryAt.mock.calls.length === 1)
     kd(component, 'j'); kd(component, 'j'); kd(component, ' ')
-    answer([REVS[1]])
     await waitFor(() => pinnedRow(container) === '2')
+    expect(container.querySelector('.fh-empty-state')?.textContent).toContain('Same revision')
+    answer([REVS[1]])
     await new Promise(r => setTimeout(r, 20))
     expect(pinnedRow(container)).toBe('2')
   })
@@ -241,6 +252,39 @@ describe('FileHistoryPanel', () => {
     expect(container.querySelectorAll('.fh-row').length).toBe(3)
     operation('op-3')
     await waitFor(() => container.querySelector('.fh-error') === null)
+  })
+
+  it("never takes the other copy of a divergent change for a rewritten one", async () => {
+    const copy = (commit_id: string) => {
+      const e = entry('ijklmnop', commit_id)
+      return { ...e, commit: { ...e.commit, commit_id, divergent: true } }
+    }
+    mockHistory.mockResolvedValue([REVS[0], copy('c_one'), copy('c_two')])
+    const { component, container } = await mount()
+    kd(component, 'j'); kd(component, 'j'); kd(component, ' '); await tick()
+    expect(cardA(container)).toBe('c_two')
+    mockHistory.mockResolvedValue([REVS[0], copy('c_one'), copy('c_two2')])
+    operation('op-2')
+    await waitFor(() => container.querySelector('.fh-pin-lost') !== null)
+    expect(pinnedRow(container)).toBe('0')
+  })
+
+  it('WIP rows still say so while the full history loads and after it failed; the button retries', async () => {
+    let fail!: (e: Error) => void
+    const wip = REVS.slice(0, 2)
+    mockHistory.mockResolvedValueOnce(wip)
+    const { container } = await mount()
+    mockHistory.mockReturnValueOnce(new Promise((_, r) => { fail = r }))
+    await fireEvent.click(container.querySelector('.fh-load-full')!)
+    await waitFor(() => container.querySelector('.fh-scoped')?.textContent?.includes('Loading full history') === true)
+    expect(container.querySelector('.fh-scoped')?.textContent).toContain('showing your WIP only')
+    fail(new Error('timed out'))
+    await waitFor(() => container.querySelector('.fh-error') !== null)
+    expect(container.querySelector('.fh-scoped')?.textContent).toContain('showing your WIP only')
+    await fireEvent.click(container.querySelector('.fh-load-full')!)
+    await waitFor(() => container.querySelectorAll('.fh-row').length === 3)
+    expect(container.querySelector('.fh-scoped')).toBeNull()
+    expect(container.querySelector('.fh-error')).toBeNull()
   })
 
   it('an op-id during the index build does not load the mutable tier', async () => {

@@ -75,7 +75,7 @@ flowchart TD
 | GET | `/api/files` | File list + stats + conflict status (one `FilesTemplate` call) |
 | GET | `/api/file-show` | File content at a revision (conflict view, inline editor) |
 | GET | `/api/file-raw` | Raw bytes with Content-Type (markdown images; CSP-hardened) |
-| GET | `/api/file-history` | Log scoped to commits touching one file (`full=1` drops the mutable() scope; `at=<rev>` returns only the newest one at or before that revision) |
+| GET | `/api/file-history` | Log scoped to commits touching one file (`full=1` drops the mutable() scope; `at=<rev>` returns only the newest at or before that revision, one per side of a merge that combined several) |
 | GET | `/api/file-tree` | One directory's children in a revision's FULL tree (dirs first; per-commit cached `jj file list` index) |
 | GET | `/api/file-tree/search` | Ranked fuzzy path search over a revision's full tree (same cached index) |
 | POST | `/api/index-paths` | Build jj's changed-path index (streamed output) |

@@ -33,11 +33,13 @@
   // fast once jj's changed-path index is built (jj#7250). Index build is a
   // separate streaming call (no timeout) so first-build on large repos
   // doesn't hit the 30s read ceiling.
+  // `full` is the tier asked for; the loaded value carries its own, so WIP rows
+  // still on screen while the full list loads (or once it failed) say they are.
   let full = $state(false)
   let indexProgress = $state('')
   const history = createLoader(
-    ([p, f]: [string, boolean]) => api.fileHistory(p, f),
-    [] as LogEntry[],
+    async ([p, f]: [string, boolean]) => ({ rows: await api.fileHistory(p, f), full: f }),
+    { rows: [] as LogEntry[], full: false },
     undefined,
     { keepValueOnError: true },
   )
@@ -65,7 +67,7 @@
   // only on history.value, not on the outputs it writes.
   let shownFull = false
   $effect(() => {
-    const next = history.value
+    const { rows: next, full: nextFull } = history.value
     untrack(() => {
       const prev = revisions[selectedIndex]?.commit
       revisions = next
@@ -73,19 +75,30 @@
       // Carried row may sit far down a long full list — keep it on screen.
       // (Render effects flush before this user effect, so the row exists.) A
       // refresh that leaves the cursor's row in place leaves the scroll alone.
-      const scroll = idx !== selectedIndex || full !== shownFull
-      shownFull = full
+      const scroll = idx !== selectedIndex || nextFull !== shownFull
+      shownFull = nextFull
       selectedIndex = idx
       if (next.length > 0 && scroll) scrollTo(idx)
     })
   })
   $effect(() => { if (startFull) loadFull() })
 
+  // A focused row or button that a load unmounts would drop focus to <body>,
+  // and FileComparePicker's keys only work while focus is inside it.
+  let listEl: HTMLElement | undefined = $state()
+  let hadFocus = false
+  $effect.pre(() => {
+    void history.value; void history.loading; void history.error; void indexProgress; void full
+    hadFocus = !!listEl?.contains(document.activeElement)
+  })
+  $effect(() => {
+    void history.value; void history.loading; void history.error; void indexProgress; void full
+    if (hadFocus && !listEl?.contains(document.activeElement)) listEl?.focus()
+  })
+
   export async function loadFull() {
-    if (indexProgress || full) return  // re-entry guard
-    // The focused button or row is about to unmount, which would drop focus to
-    // <body>: FileComparePicker's keys only work while focus is inside it.
-    if (listEl?.contains(document.activeElement)) listEl.focus()
+    if (indexProgress) return  // re-entry guard
+    if (full) { void historySync.refresh(); return }  // asked for already: a retry
     const started = Date.now()
     const tick = () => {
       indexProgress = `Building path index… ${Math.floor((Date.now() - started) / 1000)}s`
@@ -106,14 +119,13 @@
 
   // ── Navigation ──────────────────────────────────────────────────────────
   let hoveredIdx = $state(-1)
-  let listEl: HTMLElement | undefined = $state()
 
   function scrollTo(i: number) {
     scrollIdxIntoView(listEl, i)
   }
 
   export function moveCursor(i: number) {
-    if (i < 0 || i >= history.value.length) return
+    if (i < 0 || i >= history.value.rows.length) return
     selectedIndex = i
     scrollTo(i)
   }
@@ -132,6 +144,14 @@
   }
 </script>
 
+{#snippet loadFullButton()}
+  {#if full && (history.loading || !history.error)}
+    <small>Loading full history…</small>
+  {:else}
+    <button class="fh-load-full" onclick={loadFull}>Load full history</button>
+  {/if}
+{/snippet}
+
 <!-- svelte-ignore a11y_no_static_element_interactions a11y_mouse_events_have_key_events -->
 <div class="fh-rail" bind:this={listEl} tabindex="-1"
   onmousemove={e => {
@@ -146,21 +166,22 @@
       <br><small>First run per repo builds jj's changed-path index (one-time). Subsequent loads are instant.</small>
       <br><small>Large repo? Run <code>jj debug index-changed-paths</code> in a terminal for a live progress bar.</small>
     </div>
-  {:else if history.loading && history.value.length === 0}
+  {:else if history.loading && history.value.rows.length === 0}
     <div class="fh-empty">Loading…</div>
-  {:else if history.error && history.value.length === 0}
+  {:else if history.error && history.value.rows.length === 0}
     <div class="fh-empty fh-error">{history.error}</div>
-  {:else if history.value.length === 0}
+    <div class="fh-empty">{@render loadFullButton()}</div>
+  {:else if history.value.rows.length === 0}
     <div class="fh-empty">
-      {full ? 'No revisions touch this file.' : 'No mutable revisions touch this file.'}
-      {#if !full}<br><button class="fh-load-full" onclick={loadFull}>Load full history</button>{/if}
+      {history.value.full ? 'No revisions touch this file.' : 'No mutable revisions touch this file.'}
+      {#if !history.value.full}<br>{@render loadFullButton()}{/if}
     </div>
   {:else}
     {#if history.error}
       <div class="fh-empty fh-error">Couldn't refresh: {history.error}</div>
     {/if}
     <!-- effectiveId: a rewritten revision keeps its row, and focus on it. -->
-    {#each history.value as rev, i (effectiveId(rev.commit))}
+    {#each history.value.rows as rev, i (effectiveId(rev.commit))}
       {@const c = rev.commit}
       <button
         class="fh-row"
@@ -177,10 +198,10 @@
         <span class="fh-age">{relativeTime(c.timestamp)}</span>
       </button>
     {/each}
-    {#if !full}
+    {#if !history.value.full}
       <div class="fh-scoped">
-        <small>{history.value.length} mutable commit{history.value.length === 1 ? '' : 's'} — showing your WIP only.</small>
-        <button class="fh-load-full" onclick={loadFull}>Load full history</button>
+        <small>{history.value.rows.length} mutable commit{history.value.rows.length === 1 ? '' : 's'} — showing your WIP only.</small>
+        {@render loadFullButton()}
       </div>
     {/if}
   {/if}

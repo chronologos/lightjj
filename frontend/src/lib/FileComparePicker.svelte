@@ -47,8 +47,8 @@
   let isSelf = $derived(selectedId === against)
 
   const diff = createLoader(
-    async (from: string) => {
-      const r = await api.diffRange(from, against, [path])
+    async (from: string, to: string) => {
+      const r = await api.diffRange(from, to, [path])
       return parseDiffContent(r.diff)
     },
     [] as ReturnType<typeof parseDiffContent>,
@@ -58,8 +58,9 @@
   $effect(() => {
     if (!selectedId || isSelf) { diff.reset(); return }
     const id = selectedId
+    const to = against // the viewed revision may be rewritten while this is open
     clearTimeout(debounce)
-    debounce = setTimeout(() => diff.load(id), DIFF_LOAD_DEBOUNCE_MS)
+    debounce = setTimeout(() => diff.load(id, to), DIFF_LOAD_DEBOUNCE_MS)
     return () => clearTimeout(debounce)
   })
 

@@ -40,16 +40,24 @@
   // revision whose version of the file it shows. Anything else (no pin given,
   // or its revision has left the list) latches onto the newest row — so a later
   // list swap ("Load full history") carries A with that commit instead of
-  // re-binding to the new row 0.
+  // re-binding to the new row 0. Where that replaces a pin, pinLost says so.
   let resolvePin = untrack(() => !!initialPin)
   let resolving = $state(false)
+  let pinLost = $state(false)
   $effect(() => {
     if (revisions.length === 0 || resolving || beyondList) return
     const first = resolvePin
     resolvePin = false
-    if (pinnedA >= 0) return
-    if (first && pin) void pinVersionShownBy(pin)
-    else pin = revisions[0].commit
+    const row = revisions[pinnedA]?.commit
+    if (row) {
+      // Follow a rewritten revision by what it is now, for the next rewrite.
+      if (row.commit_id !== pin?.commit_id) pin = row
+    } else if (first && pin) {
+      void pinVersionShownBy(pin)
+    } else {
+      pinLost = pin !== null
+      pin = revisions[0].commit
+    }
   })
   async function pinVersionShownBy(target: RevisionRef) {
     resolving = true
@@ -109,7 +117,11 @@
     if (railRef?.handleKeydown(e)) return true
     switch (e.key) {
       case ' ':
-        if (revisions[cursorB]) { pin = revisions[cursorB].commit; beyondList = null }
+        if (revisions[cursorB]) {
+          pin = revisions[cursorB].commit
+          beyondList = null
+          resolving = pinLost = false
+        }
         return true
       case '|':
         splitView = !splitView
@@ -165,6 +177,9 @@
         </div>
       {/if}
 
+      {#if pinLost}
+        <div class="fh-pin-lost">The revision that was pinned isn't in this list, so A is the newest one.</div>
+      {/if}
       <div class="fh-diff-scroll">
         {#if resolving}
           <div class="fh-empty-state">Finding the revision this file came from…</div>
@@ -277,6 +292,12 @@
     align-self: center;
     color: var(--subtext0);
     font-size: var(--fs-lg);
+  }
+  .fh-pin-lost {
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--surface0);
+    color: var(--amber);
+    font-size: var(--fs-sm);
   }
   .fh-diff-scroll {
     flex: 1;
