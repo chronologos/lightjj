@@ -117,6 +117,7 @@
   import { bookmarkRevset, buildVisibilityRevset, syncVisibility } from './lib/remote-visibility'
   import ConflictQueue from './lib/ConflictQueue.svelte'
   import FileHistoryPanel from './lib/FileHistoryPanel.svelte'
+  import type { RevisionRef } from './lib/file-history'
   import FileTreePanel from './lib/FileTreePanel.svelte'
   import { createMergeController } from './lib/merge-controller.svelte'
   import type { DocSession } from './lib/doc-session.svelte'
@@ -475,12 +476,12 @@
   // File history overlay — right-click file → "View history". Null = closed.
   // {#key fileHistoryPath} remounts per path (fresh cursors free).
   let fileHistoryPath: string | null = $state(null)
-  let fileHistoryPin: string | null = $state(null)
+  let fileHistoryPin: RevisionRef | null = $state.raw(null)
   let fileHistoryRef: FileHistoryPanel | undefined = $state()
 
-  function openFileHistory(path: string) {
+  function openFileHistory(path: string, from: { commitId: string; changeId: string } | null = loadedTarget?.kind === 'single' ? loadedTarget : null) {
     fileHistoryPath = path
-    fileHistoryPin = loadedTarget?.kind === 'single' ? loadedTarget.commitId : null
+    fileHistoryPin = from && { commit_id: from.commitId, change_id: from.changeId }
   }
 
   // Full-tree browser overlay (issue #39) — every file at the DISPLAYED
@@ -2577,7 +2578,7 @@
     const revs = effectiveRevisions
     if (revs.length === 0) return
     cancelInlineModes()
-    switchToLogView()
+    if (!goLog()) return // unsaved work kept the other view, where the graph is hidden
     rebaseExpect = operandsExpect(revs)
     rebase.enter(revs)
   }
@@ -4446,7 +4447,7 @@
             onrevisionchanged={(e) => showChangedUnderneathError(e, { modeOpen: false })}
             oncontextmenu={showContextMenu}
             onopenfile={editorConfigured ? handleOpenFile : undefined}
-            onfilehistory={openFileHistory}
+            onfilehistory={(p) => openFileHistory(p)}
             onopendoc={switchToDocView}
             covered={anyModalOpen}
           >
@@ -4609,7 +4610,7 @@
           changeId={fileTree.changeId}
           isWorkingCopy={fileTree.isWorkingCopy}
           onclose={() => { fileTree = null }}
-          onfilehistory={(p) => { fileTree = null; openFileHistory(p) }}
+          onfilehistory={(p) => { const from = fileTree; fileTree = null; openFileHistory(p, from) }}
           onopenfile={editorConfigured ? handleOpenFile : undefined}
         />
       {/key}

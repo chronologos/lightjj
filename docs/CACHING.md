@@ -214,6 +214,7 @@ policy lives in the syncs).
 | `prsSync` / `aliasesSync` / `remotesSync` | mirror loaders | throttled 60s (per-resource timestamps) |
 | `revsetSymbolsSync` | `revsetSymbols.load()` | throttled 60s; enabled while the revset filter is focused or its help is open. `bookmarksSync` is also enabled while it is focused |
 | `staleImmSync` | `staleImm` | throttled 60s + `startFresh` (the scan never runs at mount) |
+| `historySync` (FileHistoryRail) | a file's `history` | eager, with its own `onStale` subscription and no gate: App's holds while a modal is open, and the history overlay is one |
 
 Throttled means at most one auto refresh per window, never a dropped one: an
 op-id that lands inside the window is fetched when the window ends (for

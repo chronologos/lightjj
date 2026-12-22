@@ -234,6 +234,30 @@ describe('App.svelte interactions', () => {
     await waitFor(() => qs('.ft-root') === null)
   })
 
+  // The tree's revision often didn't change the file. History used to pin the
+  // newest row then, without a word; and it never saw a later operation, since
+  // App's own refreshes hold while an overlay is open.
+  it("H in the file tree pins the version the tree showed, and the open history refreshes", async () => {
+    const [wc, mid, trunk] = defaultFixtures().revisions
+    let rows = [mid, trunk]
+    setApiHandler('fileHistory', async () => rows)
+    setApiHandler('fileHistoryAt', async () => [trunk])
+    await mountApp()
+    await waitFor(() => qs('.detail-change-id') !== null)
+    await press('F')
+    await waitFor(() => qs('.ft-row .ft-name')?.textContent === 'README.md')
+    await press('j')
+    await waitFor(() => qs('.ft-root')!.textContent!.includes('History'))
+    await press('H')
+    await waitFor(() => qs('.fh-pinned')?.getAttribute('data-idx') === '1')
+    expect(calls.filter(c => c.method === 'fileHistoryAt').map(c => c.args)).toEqual([['README.md', 'kwc']])
+
+    rows = [wc, mid, trunk]
+    triggerStale('op-outside')
+    await waitFor(() => document.querySelectorAll('.fh-row').length === 3)
+    await waitFor(() => qs('.fh-pinned')?.getAttribute('data-idx') === '2')
+  })
+
   it('RevisionHeader "Files" button opens the file-tree overlay', async () => {
     await mountApp()
     await waitFor(() => qs('.browse-files-btn') !== null)
@@ -3358,6 +3382,39 @@ describe('merge view over SSH', () => {
     '>>>>>>> Conflict 1 of 1 ends',
     '',
   ].join('\n')
+
+  // The palette opens over the merge view, where the graph rebase works on is hidden.
+  it('Cmd+K Rebase, then keeping the unsaved merge result, starts no rebase', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    try {
+      setApiHandler('conflicts', async () => [
+        { commit_id: 'kmid', change_id: 'cmid', description: 'feature work', files: [{ path: 'a.go', sides: 2 }] },
+      ])
+      setApiHandler('fileShow', async () => ({ content: conflict }))
+      await mountApp()
+      const rebaseFromPalette = async () => {
+        await fireEvent.keyDown(document.body, { key: 'k', metaKey: true })
+        await waitFor(() => qs('.palette-input') !== null)
+        await fireEvent.input(qs('.palette-input')!, { target: { value: 'Rebase revision' } })
+        await fireEvent.keyDown(qs('.palette-input')!, { key: 'Enter' })
+        await waitFor(() => qs('.palette-input') === null)
+      }
+      await press('3')
+      await waitFor(() => qs('.cq-item') !== null)
+      await fireEvent.click(qs('.cq-item')!)
+      await waitFor(() => qs('.merge-btn-ours') !== null)
+      await fireEvent.click(qs('.merge-btn-ours')!)
+      await rebaseFromPalette()
+      expect(confirmSpy).toHaveBeenCalledTimes(1)
+      expect(qs('.merge-panel')).not.toBeNull()
+      expect(qs('.mode-badge')).toBeNull()
+      // Agreeing to discard goes to the graph and starts it there.
+      confirmSpy.mockReturnValue(true)
+      await rebaseFromPalette()
+      await waitFor(() => qs('.mode-badge') !== null)
+      expect(qs('.merge-panel')).toBeNull()
+    } finally { confirmSpy.mockRestore() }
+  })
 
   it('a resolve that moved @ keeps its notice, and the saved text is not held as unsaved', async () => {
     const f = defaultFixtures()

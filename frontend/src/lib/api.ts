@@ -1505,6 +1505,12 @@ export const api = {
   fileHistory: (path: string, full = false) =>
     request<LogEntry[]>(`/api/file-history?path=${encodeURIComponent(path)}${full ? '&full=1' : ''}`).then(guardEffectiveIdCollisions),
 
+  // The revision whose version of the file `revision` shows: the newest one at or
+  // before it that touched the file (itself, if it did). Several when a merge
+  // took changes from more than one side, none when the file wasn't there yet.
+  fileHistoryAt: (path: string, revision: string) =>
+    request<LogEntry[]>(`/api/file-history?path=${encodeURIComponent(path)}&at=${encodeURIComponent(revision)}`),
+
   // Build jj's changed-path index (jj#7250). Streaming because first build on
   // a large repo can take minutes (the 30s read timeout would kill it).
   // Segment-based: subsequent calls only append new commits. jj's progress

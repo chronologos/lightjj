@@ -261,7 +261,8 @@ func (s *Server) handleConflicts(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, r, http.StatusOK, jj.ParseConflictList(string(output)))
 }
 
-// handleFileHistory is handleLog scoped to commits touching one file.
+// handleFileHistory is handleLog scoped to commits touching one file. With
+// `at`, only the one whose version of the file that revision shows (FileLogAt).
 // Separate endpoint so EscapeFileName's root-file: escaping stays server-side.
 // full=1 assumes the changed-path index is built (via /api/index-paths) —
 // without it files() is O(commits×tree-diff) and can exceed the read timeout.
@@ -271,8 +272,11 @@ func (s *Server) handleFileHistory(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "path query param required")
 		return
 	}
-	full := r.URL.Query().Get("full") == "1"
-	output, err := s.Runner.Run(r.Context(), jj.FileLog(path, 500, full))
+	args := jj.FileLog(path, 500, r.URL.Query().Get("full") == "1")
+	if at := r.URL.Query().Get("at"); at != "" {
+		args = jj.FileLogAt(path, at)
+	}
+	output, err := s.Runner.Run(r.Context(), args)
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return

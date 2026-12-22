@@ -57,6 +57,20 @@ async function mount() {
 }
 
 describe('FileComparePicker', () => {
+  // The button unmounts while the index builds; focus falling to <body> would
+  // hand j/k to the graph, which moves the revision and closes the picker.
+  it('Load full history keeps the keyboard in the picker', async () => {
+    ;(api.indexPaths as Mock).mockResolvedValue(undefined)
+    const { container } = await mount()
+    const button = () => container.querySelector<HTMLElement>('.fh-load-full')
+    await waitFor(() => button() !== null)
+    button()!.focus()
+    await fireEvent.click(button()!)
+    await waitFor(() => mockHistory.mock.calls.some(([, full]) => full === true))
+    await waitFor(() => button() === null)
+    expect(container.querySelector('.fcp-root')!.contains(document.activeElement)).toBe(true)
+  })
+
   // #38: split toggle is picker-local; `|` toggles it and must NOT bubble to
   // App (the picker isn't in anyModalOpen — a leaked key would drive the graph).
   it("'|' and the header button toggle split view; the key doesn't bubble", async () => {

@@ -876,6 +876,14 @@ func FileLog(path string, limit int, full bool) CommandArgs {
 	return LogGraph(revset, limit)
 }
 
+// FileLogAt returns LogGraph args for the revision whose version of path a
+// revision shows: the newest one at or before it that touched the file. That is
+// the revision itself when it changed the file; a merge can name one on each
+// side. Same cost caveat as FileLog's full tier, so build the index first.
+func FileLogAt(path, revision string) CommandArgs {
+	return LogGraph("heads(::("+PinRevision(revision)+") & files("+EscapeFileName(path)+"))", 0)
+}
+
 // IndexChangedPaths builds jj's changed-path index (per-commit path Bloom
 // filter, .jj/repo/index/changed_paths/). Once built, files() revsets use it
 // automatically — ~70× speedup on merge-heavy repos per jj#4674. The index is

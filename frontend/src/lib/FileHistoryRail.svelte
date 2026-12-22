@@ -1,7 +1,9 @@
 <script lang="ts">
   import { untrack } from 'svelte'
-  import { api, type LogEntry } from './api'
+  import { api, effectiveId, onStale, type LogEntry } from './api'
   import { createLoader } from './loader.svelte'
+  import { createOpSync } from './op-sync.svelte'
+  import { findRevision } from './file-history'
   import { relativeTime, firstLine } from './time-format'
   import { scrollIdxIntoView } from './scroll-into-view'
 
@@ -36,31 +38,54 @@
   const history = createLoader(
     ([p, f]: [string, boolean]) => api.fileHistory(p, f),
     [] as LogEntry[],
+    undefined,
+    { keepValueOnError: true },
   )
   // startFull: skip the mutable tier ENTIRELY — don't race it against
   // loadFull(). FileHistoryPanel latches an unresolved pin onto the FIRST
   // non-empty list's row 0; if the mutable tier landed first, an initialPin
   // outside WIP would be discarded before the full list ever arrived.
-  $effect(() => { if (startFull && !full) return; history.load([path, full]) })
+  let tierReady = $derived(full || !startFull)
+  // Own op-id subscription and no gate: App's op-syncs hold while a modal is
+  // open, and the history overlay IS one — it would never refresh.
+  let opId = $state<string | null>(null)
+  $effect(() => onStale(id => { opId = id }))
+  const historySync = createOpSync({
+    run: () => history.load([path, full]),
+    opId: () => opId,
+    enabled: () => tierReady,
+  })
+  $effect(() => {
+    void path; void full
+    if (tierReady) untrack(() => void historySync.refresh())
+  })
   // List swap (mutable → full, or a refetch) re-binds a raw index to whatever
-  // row lands there. Carry the cursor across by commit_id (CLAUDE.md: key
+  // row lands there. Carry the cursor across by identity (CLAUDE.md: key
   // selection by identity, derive the index); untrack so this effect depends
   // only on history.value, not on the outputs it writes.
+  let shownFull = false
   $effect(() => {
     const next = history.value
-    const prevId = untrack(() => revisions[selectedIndex]?.commit.commit_id)
-    revisions = next
-    selectedIndex = Math.max(0, next.findIndex(r => r.commit.commit_id === prevId))
-    // Carried row may sit far down a long full list — keep it on screen.
-    // (Render effects flush before this user effect, so the row exists.)
-    if (next.length > 0) scrollTo(untrack(() => selectedIndex))
+    untrack(() => {
+      const prev = revisions[selectedIndex]?.commit
+      revisions = next
+      const idx = Math.max(0, findRevision(next, prev))
+      // Carried row may sit far down a long full list — keep it on screen.
+      // (Render effects flush before this user effect, so the row exists.) A
+      // refresh that leaves the cursor's row in place leaves the scroll alone.
+      const scroll = idx !== selectedIndex || full !== shownFull
+      shownFull = full
+      selectedIndex = idx
+      if (next.length > 0 && scroll) scrollTo(idx)
+    })
   })
   $effect(() => { if (startFull) loadFull() })
 
-  let sparse = $derived(!full && !history.loading && history.value.length < 5)
-
   export async function loadFull() {
     if (indexProgress || full) return  // re-entry guard
+    // The focused button or row is about to unmount, which would drop focus to
+    // <body>: FileComparePicker's keys only work while focus is inside it.
+    if (listEl?.contains(document.activeElement)) listEl.focus()
     const started = Date.now()
     const tick = () => {
       indexProgress = `Building path index… ${Math.floor((Date.now() - started) / 1000)}s`
@@ -108,7 +133,7 @@
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions a11y_mouse_events_have_key_events -->
-<div class="fh-rail" bind:this={listEl}
+<div class="fh-rail" bind:this={listEl} tabindex="-1"
   onmousemove={e => {
     const t = (e.target as Element).closest('[data-idx]')
     hoveredIdx = t ? Number(t.getAttribute('data-idx')) : -1
@@ -123,7 +148,7 @@
     </div>
   {:else if history.loading && history.value.length === 0}
     <div class="fh-empty">Loading…</div>
-  {:else if history.error}
+  {:else if history.error && history.value.length === 0}
     <div class="fh-empty fh-error">{history.error}</div>
   {:else if history.value.length === 0}
     <div class="fh-empty">
@@ -131,7 +156,11 @@
       {#if !full}<br><button class="fh-load-full" onclick={loadFull}>Load full history</button>{/if}
     </div>
   {:else}
-    {#each history.value as rev, i (rev.commit.commit_id)}
+    {#if history.error}
+      <div class="fh-empty fh-error">Couldn't refresh: {history.error}</div>
+    {/if}
+    <!-- effectiveId: a rewritten revision keeps its row, and focus on it. -->
+    {#each history.value as rev, i (effectiveId(rev.commit))}
       {@const c = rev.commit}
       <button
         class="fh-row"
@@ -148,9 +177,9 @@
         <span class="fh-age">{relativeTime(c.timestamp)}</span>
       </button>
     {/each}
-    {#if sparse}
-      <div class="fh-sparse">
-        <small>Only {history.value.length} mutable commit{history.value.length === 1 ? '' : 's'} — showing your WIP only.</small>
+    {#if !full}
+      <div class="fh-scoped">
+        <small>{history.value.length} mutable commit{history.value.length === 1 ? '' : 's'} — showing your WIP only.</small>
         <button class="fh-load-full" onclick={loadFull}>Load full history</button>
       </div>
     {/if}
@@ -165,6 +194,7 @@
     background: var(--mantle);
     border-right: 1px solid var(--surface0);
     user-select: none;
+    outline: none;
   }
   .fh-row {
     display: flex;
@@ -221,13 +251,13 @@
     color: var(--subtext0);
     font-family: var(--font-mono);
   }
-  .fh-sparse {
+  .fh-scoped {
     padding: 10px;
     text-align: center;
     color: var(--subtext0);
     border-top: 1px solid var(--surface0);
   }
-  .fh-sparse small { display: block; margin-bottom: 6px; font-size: var(--fs-xs); }
+  .fh-scoped small { display: block; margin-bottom: 6px; font-size: var(--fs-xs); }
   .fh-load-full {
     padding: 4px 10px;
     border: 1px solid var(--surface1);
