@@ -3577,3 +3577,34 @@ describe('App hunk review across a tab change', () => {
     expect(calls.find(c => c.method === 'splitHunks')?.base).toBe('/tab/0')
   })
 })
+
+// ◀ Ours / Theirs ▶ reads the file, then writes the side picked. Leaving the
+// diff panel during the read (Branches here; a tab switch in AppShell.test)
+// unmounts it: the resolution still lands, on the revision clicked, and says so.
+describe('App Ours/Theirs when the diff panel goes during the read', () => {
+  const conflict = ['<<<<<<<', '+++++++ s1', 'OURS', '------- base', 'BASE', '+++++++ s2', 'THEIRS', '>>>>>>>'].join('\n')
+
+  it('resolves the revision clicked and says so after a switch to Branches', async () => {
+    const f = defaultFixtures()
+    setFixtures({
+      diffs: { ...f.diffs, kmid: 'diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -1 +1 @@\n-a\n+b\n' },
+      files: { ...f.files, kmid: [mkFileChange({ path: 'x.ts', conflict: true, conflict_sides: 2 })] },
+    })
+    let land: (() => void) | undefined
+    setApiHandler('fileShow', () => new Promise(r => { land = () => r({ content: conflict }) }))
+    await mountApp()
+    await press('j')
+    await waitFor(() => selectedEntry() === '1')
+    const theirs = () => [...document.querySelectorAll('.resolve-quick')].find(b => b.textContent?.trim() === 'Theirs ▶') as HTMLElement | undefined
+    await waitFor(() => theirs() !== undefined)
+    await fireEvent.click(theirs()!)
+    await waitFor(() => land !== undefined)
+    await press('2')
+    await waitFor(() => qs('.diff-file') === null)
+    land!()
+    await waitFor(() => calls.some(c => c.method === 'mergeResolve'))
+    expect(calls.find(c => c.method === 'mergeResolve')?.args.slice(0, 3)).toEqual(['cmid', 'x.ts', 'THEIRS'])
+    await waitFor(() => qs('.message-bar.kind-success') !== null)
+    expect(qs('.message-bar.kind-success')?.textContent).toContain('Resolved x.ts')
+  })
+})

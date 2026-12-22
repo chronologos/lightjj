@@ -65,6 +65,12 @@ const RunHeader = "X-Lightjj-Run"
 // and follows its workspace, as for an id that 404s.
 const ErrCodeServerRestarted = "server_restarted"
 
+// ErrCodeTabNotOpen answers a request for a tab id this run has no tab for (404):
+// closed, from another window or by an agent, or an id from an earlier run sent
+// without its token. Nothing ran; the page says so instead of "Not Found" for an
+// action that outlived its tab.
+const ErrCodeTabNotOpen = "tab_not_open"
+
 // ErrCodeShuttingDown refuses a write that arrives while lightjj waits for the
 // running ones before it exits (Drain): it didn't run.
 const ErrCodeShuttingDown = "shutting_down"
@@ -369,7 +375,7 @@ func (m *TabManager) handleDispatch(w http.ResponseWriter, r *http.Request) {
 	t := m.tabs[id]
 	m.mu.RUnlock()
 	if t == nil || t.handler == nil {
-		http.NotFound(w, r)
+		writeJSONErrorCode(w, http.StatusNotFound, ErrCodeTabNotOpen, "this tab is no longer open, so this didn't run")
 		return
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {

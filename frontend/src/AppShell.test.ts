@@ -455,6 +455,24 @@ describe('AppShell and an operation that outlives its tab', () => {
     expect(bar()).toBeNull()
   })
 
+  // The launch tab's App mounts before the page's first tab list: that list,
+  // not one after a restart (which may give id 0 to another workspace), names
+  // where it ran.
+  it('names where it ran after a restart, for an App mounted before the first list', async () => {
+    const op = hold('undo')
+    await startOnA('undo', undo)
+    await switchToB()
+    const lists = shell.adopted.length
+    shell.run = 'run2'
+    shell.tabs = [tab('0', '/a'), tab('2001', '/b')]
+    shell.tabsChanged!()
+    await waitFor(() => shell.adopted.length > lists)
+    await settle()
+    op.fail(new Error('undo refused'))
+    await waitFor(() => qs('.message-bar.kind-error') !== null)
+    expect(qs('.message-bar.kind-error')?.textContent).toContain('In /a: undo refused')
+  })
+
   // The shell's own warnings (an Update-all failure here; the restart warnings
   // likewise) say something the user still has to act on.
   async function updateAllFailsOnB() {
@@ -526,6 +544,27 @@ describe('AppShell and an operation that outlives its tab', () => {
     op.fail(new Error('restore refused'))
     await waitFor(() => bar() !== null)
     expect(qs('.message-bar.kind-error')?.textContent).toContain('In /a: Discard x.ts failed: restore refused')
+  })
+
+  // ◀ Ours / Theirs ▶ reads the file before it writes: a switch during the
+  // read used to drop the resolution without a word.
+  it('resolves a conflict whose read lands after the switch, and says so', async () => {
+    const f = defaultFixtures()
+    setFixtures({
+      diffs: { ...f.diffs, kwc: 'diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -1 +1 @@\n-a\n+b\n' },
+      files: { ...f.files, kwc: [mkFileChange({ path: 'x.ts', conflict: true, conflict_sides: 2 })] },
+    })
+    const read = hold('fileShow')
+    const theirs = () => [...document.querySelectorAll('.resolve-quick')].find(b => b.textContent?.trim() === 'Theirs ▶') as HTMLElement | undefined
+    await startOnA('fileShow', async () => {
+      await waitFor(() => theirs() !== undefined)
+      await fireEvent.click(theirs()!)
+    })
+    await switchToB()
+    read.land({ content: ['<<<<<<<', '+++++++ s1', 'OURS', '------- base', 'BASE', '+++++++ s2', 'THEIRS', '>>>>>>>'].join('\n') })
+    await waitFor(() => bar() !== null)
+    expect(calls.find(c => c.method === 'fileWrite')?.args.slice(0, 2)).toEqual(['x.ts', 'THEIRS'])
+    expect(qs('.message-bar.kind-success')?.textContent).toContain('In /a: Resolved x.ts')
   })
 
   // Adding a workspace opens it as a tab when it lands; by then the user has

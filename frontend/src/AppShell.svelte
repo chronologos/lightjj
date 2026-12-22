@@ -28,16 +28,14 @@
   // replace a warning or error.
   const waiting: Message[] = []
   let shellLate = false // shellMessage is a late warning or error
-  // Bumped by each tab list from a new server run: a tab id may name another
-  // workspace from then on.
-  let runGen = 0
+  // Mounts whose tab the page had no list for yet (the launch tab's first
+  // page): the next list names its workspace, unless it is from a new server
+  // run, in which the id may name another one. Emptied by every list.
+  const unplaced: ((list: TabInfo[]) => void)[] = []
   function leftBehindFrom(id: string): (m: Message) => void {
-    // The launch tab may have no list yet: then its path is looked up when the
-    // message comes, unless a restart has given its id to another workspace.
-    const mountedOn = tabs.find(t => t.id === id)?.path
-    const gen = runGen
+    let where = tabs.find(t => t.id === id)?.path
+    if (where === undefined) unplaced.push(list => { where = list.find(t => t.id === id)?.path })
     return m => {
-      const where = mountedOn ?? (gen === runGen ? tabs.find(t => t.id === id)?.path : undefined)
       const late = where === undefined ? m : { ...m, text: `In ${where}: ${m.text}` }
       if (shellMessage && shellMessage.kind !== 'success') {
         if (late.kind !== 'success') waiting.push(late)
@@ -141,7 +139,7 @@
     // With the list, synchronously: from here on requests carry this run, and the
     // follow below moves the page before any of them can be sent.
     const restarted = adoptRun(run, new Map(next.map(t => [t.id, tabWhere(t)])))
-    if (restarted) runGen++
+    for (const place of unplaced.splice(0)) if (!restarted) place(next)
     const refused = actionRefused
     actionRefused = null
     // The page's first list, from another run than the one that served the page

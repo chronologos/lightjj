@@ -17,9 +17,13 @@
 //   - previewGen barrier: bumped once per bulk clear / identity change to
 //     invalidate ALL in-flight per-file preview fetches. Deliberately NOT a
 //     createLoader (no single `.value` — it guards per-key Map writes).
-//   - gone (deps.isGone): the panel was destroyed while an action was out.
-//     stillOn() is false from then on, so no follow-up step runs, and an
-//     outcome goes to deps.leftBehind instead of the banner (report()).
+//   - gone (deps.isGone): the panel was destroyed while an action was out
+//     (a tab switch, or another view in the same tab). stillOn() is false from
+//     then on, so no step for the panel runs (opening an editor, a reload, a
+//     banner), and an outcome goes to deps.leftBehind instead (report()). A
+//     write the user asked for is not such a step: a resolution goes on,
+//     bound to the target captured at the click (goesOn()), and a write that
+//     lands reports it.
 //   - mutation lock (deps.getMutationLock): jj mutations route through App's
 //     withMutation when present; an `undefined` result means blocked → bail.
 //     The `&& lock` on the bail checks is load-bearing: without a lock
@@ -209,10 +213,24 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
   }
 
   function stillOn(revId: string): boolean {
-    // Gone: the target is dead with the panel, and nothing after an await is ours to do.
+    // Gone: the target is dead with the panel, and no step for the panel is ours to do.
     if (deps.isGone?.()) return false
     const t = deps.getDiffTarget()
     return t?.kind === 'single' && t.changeId === revId
+  }
+
+  /** May an action started on revId take its next step toward a write? While
+   *  the panel is up, only on the revision it still shows: j/k away drops it
+   *  (and keeps the SSH fallback from moving @ there). Once the panel is gone,
+   *  an editor has nowhere to open, but a resolution the user asked for goes
+   *  on: its target was captured at the click and its requests are bound to
+   *  the tab (bindTab), and after a view change the live target may be another
+   *  revision. */
+  const goesOn = (revId: string, opensEditor: boolean) => deps.isGone?.() ? !opensEditor : stillOn(revId)
+
+  /** A write that landed after the panel went: nothing on screen shows it. */
+  function landed(text: string): void {
+    if (deps.isGone?.()) report(text, 'success')
   }
 
   /** Which revision's content previews render. Multi-select previews the
@@ -294,7 +312,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
       // undefined = withMutation rejected (busy). It already setMessage'd the
       // warning at App.svelte — don't duplicate it in editError.
       if (result === undefined && lock) return
-      if (!stillOn(revId)) return
+      if (!stillOn(revId)) return landed(`Discarded the changes to ${path}`)
       // Explicit refresh — onjjmutation is withMutation (lock only, no log refresh).
       // The log's op-sync also sees the header-driven op-id, but its auto-refresh
       // defers until `mutating` clears; calling onfilesaved here refreshes
@@ -309,7 +327,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
   }
 
   /** Shared prologue for the edit/merge/resolve flows: guard, fetch file
-   *  content, post-await identity guards. Returns undefined on any bail
+   *  content, post-await identity guards (goesOn). Returns undefined on any bail
    *  (concurrent op, navigation during await, network error). The tricky
    *  post-await guards live here so a race fix lands in one place.
    *
@@ -320,13 +338,19 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
    *  through writeResolution → conflict-resolve.ts, which never moves @ in
    *  local mode.
    *
+   *  `resolution`: the target quickResolve captured at its click. Given, the
+   *  read goes on to the write once the panel is gone (goesOn); without it,
+   *  the read is for an editor, which stops.
+   *
    *  Returns the content with what it was read from: `readAt`, the commit, and
    *  `changeId` (undefined when divergent), both captured BEFORE the read's
    *  await. They are the write's base: a snapshot landing during the read gives
    *  the target a new commit_id the content does not come from, so re-deriving
    *  them from the target afterwards would take that change as already seen. */
-  async function fetchFileForEdit(path: string, errorPrefix: string, moveWorkingCopy: boolean): Promise<ReadFile | undefined> {
-    const target = deps.getDiffTarget()
+  async function fetchFileForEdit(
+    path: string, errorPrefix: string, moveWorkingCopy: boolean, resolution?: DiffTarget,
+  ): Promise<ReadFile | undefined> {
+    const target = resolution ?? deps.getDiffTarget()
     if (target?.kind !== 'single' || editBusy.has(path)) return undefined
     const { changeId: revId, commitId, isWorkingCopy } = target
     const expect = targetExpect(target)
@@ -341,10 +365,10 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
       // with exactly what the displayed diff (also commit_id-keyed) shows.
       // Mutations (api.edit below) and identity guards keep change_id.
       const resp = await api.fileShow(commitId, path)
-      if (!stillOn(revId)) return undefined
+      if (!goesOn(revId, !resolution)) return undefined
       // Before moving @: a file we can't write back is no reason to touch it.
       if (resp.lossy) {
-        editError = notUtf8Message(path)
+        report(notUtf8Message(path))
         return undefined
       }
       if (moveWorkingCopy && !isWorkingCopy) {
@@ -362,7 +386,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
         }
       }
       // Post-await identity guard — j/k navigation is possible during await.
-      if (!stillOn(revId)) return undefined
+      if (!goesOn(revId, !resolution)) return undefined
       return { content: resp.content, readAt: commitId, changeId: realChangeId(target), copy: target.divergent ? commitId : undefined }
     } catch (e) {
       failed(what(errorPrefix, path), e)
@@ -397,8 +421,10 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
   async function writeResolution(
     path: string, content: string, errorPrefix: string,
     baseCommitId: string | undefined, sides: MergeSides, onChanged?: () => void,
+    // The revision the user acted on, captured at the click: after a read, the
+    // live target may be dead with the panel or, after a view change, another one.
+    target = deps.getDiffTarget(),
   ): Promise<boolean> {
-    const target = deps.getDiffTarget()
     if (target?.kind !== 'single' || editBusy.has(path)) return false
     const revId = target.changeId
     editBusy.add(path)
@@ -411,8 +437,9 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
           // App at navigate time, change_id-derived) — expressed here as the
           // change_id rule conflict-resolve.ts documents.
           getWorkingCopyChangeId: () => (target.isWorkingCopy ? target.changeId : undefined),
-          // j/k nav during the await → the SSH fallback must not move @.
-          isStale: () => !stillOn(revId),
+          // j/k nav during the await → the SSH fallback must not move @; with
+          // the panel gone, it moves @ as asked, and says so below.
+          isStale: () => !goesOn(revId, false),
         },
         // effectiveId for non-@ ops: follows rewrites, commit_id when divergent
         // — then bound to it, so a copy rewritten outside isn't brought back.
@@ -434,7 +461,11 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
       // undefined uniquely means "blocked".
       const lock = deps.getMutationLock()
       const outcome = lock ? await lock(run) : await run()
-      if (outcome === undefined) return false
+      if (outcome === undefined) {
+        // Blocked after a read: App's refusal says only that something else runs.
+        if (deps.isGone?.()) report(`${path} was not resolved: another operation was running. Resolve it again.`, 'warning')
+        return false
+      }
       if (!outcome.ok) {
         if (outcome.reason === 'error') {
           const e = outcome.error
@@ -468,7 +499,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
         // the post-resolve refresh: the target's change_id is unchanged, so
         // the reset effect takes its sameChange (soft) branch.
         report(`Resolved ${path}; working copy moved to ${revId.slice(0, 8)} (remote mode).`, 'warning')
-      }
+      } else landed(`Resolved ${path}`)
       // Post-await identity guard: nav during the resolve → the write already
       // happened, but don't run post-steps (reload) for the wrong revision.
       if (!stillOn(revId)) return false
@@ -569,10 +600,13 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
    *  SSH → explicit jj-edit fallback). N-way / git-style / auto-resolved-race
    *  → fall back to the editor, same as startMerge. */
   async function quickResolve(path: string, side: 'ours' | 'theirs') {
-    const read = await fetchFileForEdit(path, 'Resolve', false)
+    const target = deps.getDiffTarget() // bound at the click: see writeResolution
+    const read = await fetchFileForEdit(path, 'Resolve', false, target)
     if (!read) return
     const sides = reconstructSides(read.content)
     if (!sides || sides.ours === sides.theirs) {
+      // The editor it would fall back to went with the panel.
+      if (deps.isGone?.()) return report(`${path} was not resolved: it needs the editor. Open it again to resolve it.`, 'warning')
       await openEditorFallback(path, 'Resolve')
       return
     }
@@ -581,7 +615,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
     // the file. writeResolution hands that '' to jj's own :ours/:theirs
     // (conflict-resolve.ts), which deletes or empties the file as that side has it.
     const chosen = side === 'ours' ? sides.ours : sides.theirs
-    if (!await writeResolution(path, withEol(chosen, sides.eol), 'Resolve', read.readAt, sides)) return
+    if (!await writeResolution(path, withEol(chosen, sides.eol), 'Resolve', read.readAt, sides, undefined, target)) return
     await deps.getOnFileSaved()?.()
   }
 
@@ -621,7 +655,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
       const result = lock ? await lock(write) : await write()
       if (result === undefined && lock) return
       // Guard: display target may have changed during the await (navigation)
-      if (!stillOn(revId)) return
+      if (!stillOn(revId)) return landed(`Saved ${path}`)
       clearEditState(path)
       // Reload to show updated diff. Scroll position is preserved by the
       // stale-while-revalidate pattern in the panel-content {#if} — it keeps
