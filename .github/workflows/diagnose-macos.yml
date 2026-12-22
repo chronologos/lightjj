@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
   statuses: write
-concurrency: { group: mac-tests-ending, cancel-in-progress: true }
+concurrency: { group: mac-tests-0ce6464, cancel-in-progress: true }
 jobs:
   part:
     name: part ${{ matrix.part }}
@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [q1, q2, q3, q4]
+        part: [r1, r2, r3, r4]
     env:
       GH_TOKEN: ${{ github.token }}
       SHELL_TESTS: '^TestSSHRunner_(LoginShells|RemoteSh|LegacyLocales|WriteFile_.*)$'
@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/checkout@v7
         with:
-          ref: 4afc68ea195eee49daf000a742d2408bd85343eb
+          ref: 0ce6464f845c94a903702228399c94e71b432906
           path: src
       - uses: actions/setup-go@v7
         with: { go-version-file: src/go.mod, cache-dependency-path: src/go.sum }
@@ -34,9 +34,6 @@ jobs:
           echo "8a1d713103bb968c771617c9b2c48b0b5982193090ee74dec935bff710af2082  $f" | shasum -a 256 -c -
           sudo tar xzf "$f" -C /usr/local/bin ./jj
           jj --version
-      - name: Take in the patches
-        working-directory: src
-        run: git apply ../.github/diag/tests.patch ../.github/diag/script.patch
       - name: Build the tests first
         working-directory: src
         run: for p in api jj runner parser; do go test -tags integration -c -o /dev/null ./internal/$p; done
