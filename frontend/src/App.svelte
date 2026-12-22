@@ -78,6 +78,7 @@
   import MessageBar, { errorMessage, SUCCESS_CLEAR_MS, type Message } from './lib/MessageBar.svelte'
   import { clearDiffCaches, parseDiffCached } from './lib/diff-cache'
   import { withRenameSources } from './lib/diff-parser'
+  import { planReturnCheck, revisionAbove, returnedFiles, type ReturnCheck } from './lib/squash-returned'
   import { apiErrorCode } from './lib/api-error'
   import { bindTab } from './lib/tab-scope'
   import { notUtf8Message } from './lib/eol'
@@ -2886,10 +2887,11 @@
     if (squash.sources.length === 0) return
     if (refuseWhileMutating()) return
     if (!typedDest && !selectedRevision) return
-    const destination = typedDest ?? effectiveId(selectedRevision!.commit)
+    const destCommit = typedDest ? undefined : selectedRevision!.commit
+    const destination = typedDest ?? effectiveId(destCommit!)
     // A destination picked on a row is bound to it when it goes by commit_id
     // (squashing into a hidden commit brings it back); a typed one goes as typed.
-    const expect = typedDest ? squashExpect : { ...squashExpect, ...commitIdOperandsExpect([selectedRevision!.commit]) }
+    const expect = typedDest ? squashExpect : { ...squashExpect, ...commitIdOperandsExpect([destCommit!]) }
     const tabApi = bindTab(api) // a typed destination makes this two requests
     const intoSource = typedDest
       ? await typedDestIsSource(tabApi, typedDest, squash)
@@ -2916,6 +2918,9 @@
         const files = fileSel.set.size < fileSel.total
           ? withRenameSources([...fileSel.set], squashFiles)
           : undefined
+        // Not for a typed destination: the log may not hold it.
+        const returnCheck = destCommit && planReturnCheck(revisions, squash.sources, destCommit,
+          files ?? withRenameSources(squashFiles.map(f => f.path), squashFiles), squashFiles)
         const { sources, keepEmptied, ignoreImmutable, descMode } = squash
         // Order sources by graph position so multi-source "combine" composes a
         // DETERMINISTIC description — `sources` arrives in checkbox-click order,
@@ -2936,15 +2941,32 @@
         const msg = sources.length > 1
           ? `Squashed ${sources.length} revisions into ${destLabel ?? destination.slice(0, 8)}`
           : `Squashed ${sources[0].slice(0, 8)} into ${destLabel ?? destination.slice(0, 8)}`
-        setMessage(mutationMessage(msg, result))
+        const shown = mutationMessage(msg, result)
+        setMessage(shown)
         clearChecks()
         await logSync.refresh()
+        // Not awaited: the squash is done, and a second one may start.
+        if (returnCheck) void warnReturnedFiles(tabApi, returnCheck, shown, msg, destination.slice(0, 8))
       } catch (e) {
         // W1: keep squash mode active so user can retry or Escape — unless a
         // source changed: then its file list is stale, and the mode ends.
         showChangedUnderneathError(e)
       }
     })
+  }
+
+  /** Says so when files the squash was to delete are back above it
+   *  (squash-returned.ts). Silent once anything else has happened since, an undo
+   *  above all, and when jj can't be asked: the squash itself went through. */
+  async function warnReturnedFiles(tabApi: typeof api, check: ReturnCheck, shown: Message, msg: string, dest: string) {
+    const above = revisionAbove(check, revisions)
+    if (!above) return
+    const back = await returnedFiles(tabApi, check, above).catch(() => [])
+    if (back.length === 0 || destroyed || mutating || (message && message.text !== shown.text)
+      || revisionAbove(check, revisions)?.commit_id !== above.commit_id) return
+    const [names, are, them] = back.length === 1 ? [back[0], 'is', 'it'] : [`${back[0]} and ${back.length - 1} more`, 'are', 'them']
+    setMessage({ kind: 'warning', details: shown.details,
+      text: `${msg}, but ${names} ${are} back in the revisions above: ${dest} doesn't have ${them}, so there was nothing to delete there. u undoes the squash` })
   }
 
   // ── Hunk-level review support ────────────────────────────────────────────
@@ -4500,6 +4522,7 @@
             fileSelectionMode={squash.active ? 'squash' : (split.active && !split.review) ? 'split' : false}
             selectionFiles={squash.active ? squashFiles : undefined}
             pulledInCount={impliedCommitIds.size}
+            pulledInFailed={nav.pulledInFailed}
             {hunkReview}
             selectedFiles={fileSel.set}
             ontogglefile={fileSel.toggle}
@@ -4522,7 +4545,6 @@
                    (what's actually displayed) so the remount tracks the DIFF,
                    not the cursor. `locked`: no operation starts from the header
                    while an inline mode is open, as from the row menu. -->
-            pulledInFailed={nav.pulledInFailed}
               {#if headerRevision}
               {#key loadedTarget?.kind === 'single' ? loadedTarget.changeId : ''}
               <RevisionHeader

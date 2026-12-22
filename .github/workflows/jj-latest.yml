@@ -103,7 +103,8 @@ jobs:
       # pinned versions (frontend/src/lib/divergence-keep.jj.test.ts): where
       # jj's rebase and abandon put commits, bookmarks and working copies is
       # what a jj release can change, and so is what jj split reads back from
-      # the diff editor (hunk-review.jj.test.ts). No pnpm cache, for the reason
+      # the diff editor (hunk-review.jj.test.ts), and what it calls a rename
+      # (squash-files.jj.test.ts). No pnpm cache, for the reason
       # above.
       - uses: pnpm/action-setup@v6
         with:
@@ -111,12 +112,12 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - name: Keep and hunk review on real jj
+      - name: Keep, hunk review and squash files on real jj
         working-directory: frontend
         run: |
           pnpm install --frozen-lockfile
           go build -o "$RUNNER_TEMP/lightjj" ../cmd/lightjj
-          LIGHTJJ_BIN="$RUNNER_TEMP/lightjj" pnpm exec vitest run --reporter=verbose src/lib/divergence-keep.jj.test.ts src/lib/hunk-review.jj.test.ts
+          LIGHTJJ_BIN="$RUNNER_TEMP/lightjj" pnpm exec vitest run --reporter=verbose src/lib/divergence-keep.jj.test.ts src/lib/hunk-review.jj.test.ts src/lib/squash-files.jj.test.ts
 
       - name: Report a newer jj that passes
         if: steps.jj.outputs.newer == 'true'
