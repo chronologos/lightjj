@@ -28,8 +28,8 @@ export interface ReturnCheck {
   deleted: string[]
   /** There were more. */
   cut: boolean
-  /** The destination's commit_id before the squash. */
-  into: string
+  /** The destination before the squash. */
+  into: Commit
   /** A revision on a source, as it was; undefined = nothing was on one, and the
    *  working copy was a source: jj leaves a new one in its place. */
   above?: Commit
@@ -61,7 +61,7 @@ export function planReturnCheck(
   const before = above ?? from.find(c => c.is_working_copy)
   return before && {
     deleted: deleted.slice(0, MAX_PATHS), cut: deleted.length > MAX_PATHS,
-    into: into.commit_id, above, before: before.commit_id, onDest: isBelow(log, into.commit_id, before),
+    into, above, before: before.commit_id, onDest: isBelow(log, into.commit_id, before),
   }
 }
 
@@ -73,10 +73,13 @@ function isBelow(log: readonly LogEntry[], id: string, of: Commit): boolean {
   return reached.has(id)
 }
 
-/** The revision to look at in the log after the squash, if it shows it. */
-export function revisionAbove(check: ReturnCheck, log: readonly LogEntry[]): Commit | undefined {
-  const id = check.above && effectiveId(check.above)
-  return log.find(r => id === undefined ? r.commit.is_working_copy : effectiveId(r.commit) === id)?.commit
+/** The revision above and the destination in the log after the squash, if it
+ *  shows both. */
+export function afterSquash(check: ReturnCheck, log: readonly LogEntry[]): { above: Commit; dest: Commit } | undefined {
+  const find = (id: string) => log.find(r => effectiveId(r.commit) === id)?.commit
+  const above = check.above ? find(effectiveId(check.above)) : log.find(r => r.commit.is_working_copy)?.commit
+  const dest = find(effectiveId(check.into))
+  return above && dest && { above, dest }
 }
 
 export interface Returned {
@@ -86,24 +89,29 @@ export interface Returned {
   absent: boolean
 }
 
-/** The files that are back: new in `above`. One that the destination had is
- *  back only with the destination below: its deletion went there, and a revision
- *  that stayed adds the file again on the way up. Above another branch it is
- *  there because the deletion left, which is what moving it means. */
+/** The files that are back: in `above` now and not before, and not in the
+ *  destination. When it has one, another source brought it there (one branch
+ *  deletes it, another adds it), or an edit that moved along put a conflict in
+ *  it. A file that the destination had is back only with the destination below:
+ *  its deletion went there, and a revision that stayed adds it again on the way
+ *  up. Above another branch it is there because the deletion left, which is
+ *  what moving it means. */
 export async function returnedFiles(
-  client: { diffRange(from: string, to: string, files: string[]): Promise<{ diff: string }> }, check: ReturnCheck, above: Commit,
+  client: { diffRange(from: string, to: string, files: string[]): Promise<{ diff: string }> }, check: ReturnCheck,
+  { above, dest }: { above: Commit; dest: Commit },
 ): Promise<Returned> {
-  // A conflict there says it already, and can be the file: when an edit to it
-  // moved along with its deletion, the destination has a conflict in it now.
+  // A conflict there says it already, and can be the file.
   if (above.conflicted) return { files: [], absent: false }
-  const added = async (from: string, files: string[]) => {
-    if (files.length === 0) return [] // usually after the first
+  const newSince = async (from: string, files: string[]) => {
     const { diff } = await client.diffRange(from, above.commit_id, files)
     return fileChangesOf(parseDiffContent(diff), []).filter(f => f.type !== 'M' && f.type !== 'D').map(f => f.path)
   }
-  const back = await added(check.before, check.deleted)
-  const absent = await added(check.into, back)
-  return { files: check.onDest ? back : absent, absent: absent.length === back.length || !check.onDest }
+  const appeared = await newSince(check.before, check.deleted)
+  if (appeared.length === 0) return { files: [], absent: false } // as a rule
+  const [notInDest, neverInDest] = await Promise.all([dest.commit_id, check.into.commit_id].map(id => newSince(id, appeared)))
+  const absent = notInDest.filter(p => neverInDest.includes(p))
+  const files = check.onDest ? notInDest : absent
+  return { files, absent: files.length === absent.length }
 }
 
 const UNMATCHED = 'Warning: No matching entries for paths: '

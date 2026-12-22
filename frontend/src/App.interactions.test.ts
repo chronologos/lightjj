@@ -1443,8 +1443,9 @@ describe('App write targets', () => {
       const merge = mkRevision({ change_id: 'cm', commit_id: 'km', description: 'merge', parent_ids: ['ka', 'kb'] })
       const top = mkRevision({ change_id: 'ctop', commit_id: 'ktop', is_working_copy: true, parent_ids: ['km'] })
       const top2 = mkRevision({ change_id: 'ctop', commit_id: 'ktop2', is_working_copy: true, parent_ids: ['ka', 'kb'] })
+      const trunk2 = { ...trunk, commit: { ...trunk.commit, commit_id: 'ktrunk2' } }
       setFixtures({ revisions: [top, merge, b, a, trunk], files: { km: [...gone.map(path => mkFileChange({ path, type: 'D' })), mkFileChange({ path: 'm.ts' })] } })
-      setLogHandler(async () => calls.some(c => c.method === 'undo') || !writes().length ? [top, merge, b, a, trunk] : [top2, b, a, trunk])
+      setLogHandler(async () => calls.some(c => c.method === 'undo') || !writes().length ? [top, merge, b, a, trunk] : [top2, b, a, trunk2])
       render(App)
       await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 5)
       await fireEvent.click(row(1))
@@ -1464,7 +1465,7 @@ describe('App write targets', () => {
       await press('Enter')
       await waitFor(() => qs('.message-bar.kind-warning') !== null)
       expect(text()).toContain("Squashed cm into ctrunk, but f.ts is back in the revisions above: ctrunk doesn't have it")
-      expect(asked()).toEqual([['ktop', 'ktop2', ['f.ts']], ['ktrunk', 'ktop2', ['f.ts']]])
+      expect(asked()).toEqual([['ktop', 'ktop2', ['f.ts']], ['ktrunk2', 'ktop2', ['f.ts']], ['ktrunk', 'ktop2', ['f.ts']]])
     })
 
     it('says nothing when it is not', async () => {
@@ -1485,9 +1486,19 @@ describe('App write targets', () => {
       expect(asked()).toEqual([])
     })
 
+    // Another source on another branch adds it, say.
+    it('says nothing when the destination has the file afterwards', async () => {
+      setApiHandler('diffRange', async (from) => ({ diff: from === 'ktrunk2' ? '' : FROM_B }))
+      await squashMerge(4)
+      await press('Enter')
+      await waitFor(() => asked().length === 3)
+      await sleep(50)
+      expect(text()).toBe('Squashed cm into ctrunk')
+    })
+
     // The destination had it, and a revision in between adds it again.
     it('says so when a revision that stayed adds the file again', async () => {
-      setApiHandler('diffRange', async (from) => ({ diff: from === 'ktop' ? FROM_B : '' }))
+      setApiHandler('diffRange', async (from) => ({ diff: from === 'ktrunk' ? '' : FROM_B }))
       await squashMerge(4)
       await press('Enter')
       await waitFor(() => qs('.message-bar.kind-warning') !== null)
@@ -1519,18 +1530,16 @@ describe('App write targets', () => {
     // A success message clears itself, so the bar being empty says nothing about
     // what ran since; `u` would undo that instead.
     it('says nothing once another operation has run', async () => {
-      let answer!: (v: unknown) => void
-      setApiHandler('diffRange', () => new Promise(r => { answer = r }))
+      const answers: ((v: unknown) => void)[] = []
+      setApiHandler('diffRange', () => new Promise(r => { answers.push(r) }))
       await squashMerge(4)
       await press('Enter')
-      await waitFor(() => asked().length === 1)
+      await waitFor(() => answers.length === 1)
       triggerStale('op-later')
+      answers[0]({ diff: FROM_B })
+      await waitFor(() => answers.length === 3)
+      answers.slice(1).forEach(answer => answer({ diff: FROM_B }))
       await sleep(50)
-      answer({ diff: FROM_B })
-      await sleep(50)
-      answer({ diff: FROM_B })
-      await sleep(50)
-      expect(asked()).toHaveLength(2)
       expect(text()).not.toContain('is back')
     })
 

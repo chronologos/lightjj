@@ -19,7 +19,7 @@ import { join } from 'node:path'
 import { api, effectiveId, idRevset, type LogEntry } from './api'
 import { bindTab } from './tab-scope'
 import { withRenameSources } from './diff-parser'
-import { planReturnCheck, revisionAbove, returnedFiles, withoutMovedDeletions } from './squash-returned'
+import { planReturnCheck, afterSquash, returnedFiles, withoutMovedDeletions } from './squash-returned'
 
 declare const process: { env: Record<string, string | undefined> }
 const BIN = process.env.LIGHTJJ_BIN
@@ -154,6 +154,10 @@ const shapes: Shape[] = [
     { name: 'base', files: { 'k.txt': 'k\n' } }, { name: 'add', files: { 'f.txt': text } },
     { name: 'edit', files: { 'f.txt': edited } }, { name: 'del', on: ['add'], files: { 'f.txt': null } }],
     from: ['edit', 'del'], into: 'base', after: {} },
+  { name: 'not back: the destination keeps the file, since another branch that moves too adds it', revs: [
+    { name: 'base', files: { 'f.txt': 'f\n' } }, { name: 'gone', files: { 'f.txt': null } }, { name: 'again', files: { 'f.txt': 'f\n' } },
+    { name: 'del', on: ['base'], files: { 'f.txt': null } }, { name: 'up', files: { 'u.txt': 'u\n' } }],
+    from: ['again', 'del'], into: 'base', after: { base: { 'f.txt': 'f\n' }, up: { 'f.txt': 'f\n' } } },
   { name: 'not back: into a revision above', revs: [
     { name: 'base', files: { 'f.txt': 'f\n' } }, { name: 'del', files: { 'f.txt': null } }, { name: 'up', files: { 'u.txt': 'u\n' } }],
     from: ['del'], into: 'up', after: { base: { 'f.txt': 'f\n' }, up: { 'f.txt': null } } },
@@ -222,8 +226,9 @@ async function check(s: Shape, i: number) {
     }
     const count = async (revset: string) => (await jj('log', '--no-graph', '-r', revset, '-T', '"x"')).length
     expect([await count('divergent()'), await count('conflicts()') > 0], 'divergent, conflicted').toEqual([0, !!s.conflicts])
-    const above = plan && revisionAbove(plan, await c.log('all()'))
-    const back = plan && above ? await returnedFiles(c, plan, above) : { files: [], absent: true }
+    const now = plan && afterSquash(plan, await c.log('all()'))
+    if (plan) expect(now, 'the revision above, and the destination').toBeDefined()
+    const back = plan && now ? await returnedFiles(c, plan, now) : { files: [], absent: true }
     expect(back.files, 'said to be back').toEqual(s.back ?? [])
     if (s.back) expect(back.absent, 'the destination had none').toBe(!s.readded)
   } finally {

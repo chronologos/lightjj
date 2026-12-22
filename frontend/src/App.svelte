@@ -83,7 +83,7 @@
   import MessageBar, { errorMessage, SUCCESS_CLEAR_MS, type Message } from './lib/MessageBar.svelte'
   import { clearDiffCaches, parseDiffCached } from './lib/diff-cache'
   import { withRenameSources } from './lib/diff-parser'
-  import { planReturnCheck, revisionAbove, returnedFiles, withoutMovedDeletions, type ReturnCheck } from './lib/squash-returned'
+  import { planReturnCheck, afterSquash, returnedFiles, withoutMovedDeletions, type ReturnCheck } from './lib/squash-returned'
   import { apiErrorCode, StreamError } from './lib/api-error'
   import { bindTab, getActiveBase } from './lib/tab-scope'
   import { aliasRunIn, trackAliasRun } from './lib/alias-runs.svelte'
@@ -3048,9 +3048,9 @@
    *  aren't back. Silent too when one is running, when another message is up, and
    *  when jj can't be asked: the squash itself went through. */
   async function warnReturnedFiles(tabApi: typeof api, check: ReturnCheck, op: string | null, shown: Message, msg: string, dest: string) {
-    const above = revisionAbove(check, revisions)
-    if (!above) return
-    const { files, absent } = await returnedFiles(tabApi, check, above).catch(() => ({ files: [], absent: false }))
+    const now = afterSquash(check, revisions)
+    if (!now) return
+    const { files, absent } = await returnedFiles(tabApi, check, now).catch(() => ({ files: [], absent: false }))
     if (files.length === 0 || destroyed || mutating || currentOpId !== op || (message && message.text !== shown.text)) return
     const one = files.length === 1 && !check.cut, them = one ? 'it' : 'them'
     const more = files.length === 1 ? 'maybe others' : `${check.cut ? 'at least ' : ''}${files.length - 1} more`
