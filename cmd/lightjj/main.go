@@ -352,9 +352,22 @@ flags:
 	// across all tabs (which ends the event streams) and let every response
 	// leave before exiting: a write counts as done when its tab handler returns,
 	// before the gzip writer and net/http have sent its answer. A second signal
-	// exits at once.
+	// ends the aliases that still run and exits, a third exits at once.
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	// The terminal was closed: lightjj ends at once, as it would without this,
+	// but not before its aliases, which this signal doesn't reach. Under nohup it
+	// stays ignored.
+	if !signal.Ignored(syscall.SIGHUP) {
+		hup := make(chan os.Signal, 1)
+		signal.Notify(hup, syscall.SIGHUP)
+		go func() {
+			<-hup
+			session.Remove()
+			tm.StopAliases()
+			os.Exit(1)
+		}()
+	}
 	shutDown := make(chan struct{})
 	go func() {
 		defer close(shutDown)
@@ -366,6 +379,11 @@ flags:
 		go func() {
 			<-sigCh
 			log.Printf("shutting down: second signal, exiting now")
+			go func() {
+				<-sigCh
+				os.Exit(1)
+			}()
+			tm.StopAliases()
 			os.Exit(1)
 		}()
 		tm.Drain(api.ShutdownWait)
