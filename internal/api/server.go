@@ -925,6 +925,9 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, args []string, r
 	}, output.add)
 
 	closeErr := rc.Close()
+	if run != nil {
+		run.end()
+	}
 	if r.Context().Err() != nil {
 		// Client gone: jj ran to its end all the same. Skip refreshOpId (~440ms
 		// in SSH mode) and the dead write; the watcher reports the new op.

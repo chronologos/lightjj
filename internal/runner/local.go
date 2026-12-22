@@ -128,17 +128,17 @@ func ResolveLocalTabPath(path string) (string, error) {
 }
 
 func (r *LocalRunner) Run(ctx context.Context, args []string) ([]byte, error) {
-	return r.run(ctx, args, "")
+	return r.run(ctx, args, "", nil)
 }
 
 func (r *LocalRunner) RunWithInput(ctx context.Context, args []string, stdin string) ([]byte, error) {
-	return r.run(ctx, args, stdin)
+	return r.run(ctx, args, stdin, nil)
 }
 
 // runSeparate executes a jj command and returns stdout and stderr separately
 // on success. On non-zero exit, stderr is baked into the error message
-// (stdout/stderr are nil).
-func (r *LocalRunner) runSeparate(ctx context.Context, args []string, stdin string) ([]byte, []byte, error) {
+// (stdout/stderr are nil). prepare, when not nil, gets the command before it starts.
+func (r *LocalRunner) runSeparate(ctx context.Context, args []string, stdin string, prepare func(*exec.Cmd)) ([]byte, []byte, error) {
 	args = r.prependJJFlags(args)
 	cmd := exec.CommandContext(ctx, r.Binary, args...)
 	cmd.Dir = r.RepoDir
@@ -155,6 +155,9 @@ func (r *LocalRunner) runSeparate(ctx context.Context, args []string, stdin stri
 	// with empty output and the user never sees why nothing happened.
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
+	if prepare != nil {
+		prepare(cmd)
+	}
 	output, err := cmd.Output()
 	// ErrWaitDelay = process exited 0 but pipe-drain timed out. Only
 	// returned on clean exit (process killed → ExitError instead). output
@@ -217,13 +220,20 @@ func CommandMissing(err error) bool {
 	return errors.Is(err, exec.ErrNotFound) || errors.As(err, &exit) && exit.code == 127
 }
 
-func (r *LocalRunner) run(ctx context.Context, args []string, stdin string) ([]byte, error) {
-	stdout, _, err := r.runSeparate(ctx, args, stdin)
+// Killed reports whether err, from RunRaw or RunSession on this machine, means that
+// a signal ended the program (exitError: code).
+func Killed(err error) bool {
+	var exit *exitError
+	return errors.As(err, &exit) && exit.code == -1
+}
+
+func (r *LocalRunner) run(ctx context.Context, args []string, stdin string, prepare func(*exec.Cmd)) ([]byte, error) {
+	stdout, _, err := r.runSeparate(ctx, args, stdin, prepare)
 	return stdout, err
 }
 
 func (r *LocalRunner) RunForMutation(ctx context.Context, args []string, stdin string) ([]byte, []byte, error) {
-	return r.runSeparate(ctx, args, stdin)
+	return r.runSeparate(ctx, args, stdin, nil)
 }
 
 // ReadBytes executes a jj command and returns stdout byte-exact. Unlike Run,
@@ -256,10 +266,14 @@ func (r *LocalRunner) ReadBytes(ctx context.Context, args []string) ([]byte, err
 }
 
 func (r *LocalRunner) RunRaw(ctx context.Context, argv []string) ([]byte, error) {
+	return r.raw(ctx, argv, nil)
+}
+
+func (r *LocalRunner) raw(ctx context.Context, argv []string, prepare func(*exec.Cmd)) ([]byte, error) {
 	// Fresh struct rather than mutating r.Binary — Server.Runner is shared
 	// across HTTP handler goroutines. Reuses run()'s exit-code/stderr handling.
 	sub := &LocalRunner{Binary: argv[0], RepoDir: r.RepoDir}
-	return sub.run(ctx, argv[1:], "")
+	return sub.run(ctx, argv[1:], "", prepare)
 }
 
 // WriteFile writes content to relPath under RepoDir. relPath MUST be

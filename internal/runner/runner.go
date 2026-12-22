@@ -85,3 +85,12 @@ func StreamSession(ctx context.Context, r CommandRunner, args []string) (io.Read
 	}
 	return r.StreamCombined(ctx, args)
 }
+
+// RunSession is r.RunRaw for a command that must outlive a Ctrl-C at lightjj's
+// terminal, or its closing: on this machine it gets a session of its own (OwnSession).
+func RunSession(ctx context.Context, r CommandRunner, argv []string) ([]byte, error) {
+	if local, ok := r.(*LocalRunner); ok {
+		return local.raw(ctx, argv, OwnSession)
+	}
+	return r.RunRaw(ctx, argv)
+}

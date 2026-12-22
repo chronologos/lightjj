@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/chronologos/lightjj/internal/jj"
+	"github.com/chronologos/lightjj/internal/runner"
 )
 
 // An alias can run anything, so one can wait for good: on an editor its script
@@ -28,6 +29,7 @@ type aliasRun struct {
 	cancelled bool
 	unstopped bool   // cancelled, but stopAlias couldn't end all of it
 	locks     string // Git lock files that were still there after the cancel, one per line
+	ended     bool   // jj has exited and its output is complete: nothing is left to cancel
 }
 
 // Codes on a failed alias run's done frame.
@@ -45,6 +47,10 @@ const codeNotRunning = "not_running"
 // run to end and 6 after that (stopAliasScript: late), and a round trip to a
 // remote that may not answer.
 const stopAliasTimeout = 20 * time.Second
+
+// finishedGrace is what a run that came to its own end under a cancel gets for the
+// rest of its output, which something it left behind can hold for good.
+const finishedGrace = 2 * time.Second
 
 func newAliasRun() *aliasRun {
 	b := make([]byte, 16)
@@ -81,6 +87,13 @@ func (a *aliasRun) stopped() error {
 	return nil
 }
 
+// end notes that the run's output is complete, once a cancel at work has its verdict.
+func (a *aliasRun) end() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.ended = true
+}
+
 type cancelAliasRequest struct {
 	Run string `json:"run"`
 }
@@ -110,12 +123,21 @@ func (s *Server) handleCancelAlias(w http.ResponseWriter, r *http.Request) {
 func (s *Server) cancelRun(run *aliasRun) {
 	run.mu.Lock()
 	defer run.mu.Unlock()
-	if run.cancelled && !run.unstopped {
-		return // a second press, with nothing left to find
+	if run.ended || run.cancelled && !run.unstopped {
+		return // too late, or a second press: nothing is left to find
 	}
 	locks, err := s.stopAlias(run.id)
 	if locks == aliasFinished {
-		return // the stream reports what it came to
+		// The stream reports what it came to, if its output ends too.
+		time.AfterFunc(finishedGrace, func() {
+			run.mu.Lock()
+			defer run.mu.Unlock()
+			if !run.ended {
+				run.cancelled, run.unstopped = true, true
+				run.abort()
+			}
+		})
+		return
 	}
 	if err != nil {
 		log.Printf("cancel alias: %v", err)
@@ -167,12 +189,19 @@ func (m *TabManager) StopAliases() {
 func (s *Server) stopAlias(id string) (locks string, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), stopAliasTimeout)
 	defer cancel()
-	out, err := s.Runner.RunRaw(ctx, []string{"sh", "-c", stopAliasScript, "sh", id})
+	argv := []string{"sh", "-c", stopAliasScript, "sh", id}
+	out, err := runner.RunSession(ctx, s.Runner, argv)
+	if runner.Killed(err) && ctx.Err() == nil {
+		// A closing terminal signals lightjj's process group more than once (its
+		// shell does, then the system), and one can come before sh has left it.
+		out, err = runner.RunSession(ctx, s.Runner, argv)
+	}
 	return strings.TrimSpace(string(out)), err
 }
 
 // aliasFinished is what stopAliasScript prints for a run that came to its own end
-// while it was given time to (a Git lock), and so was never asked to.
+// before it was asked to: between the looks, or while it was given time to (a Git
+// lock).
 const aliasFinished = "finished"
 
 // stopAliasScript ends the run as Ctrl-C does in a terminal: by its process
@@ -190,9 +219,10 @@ const aliasFinished = "finished"
 //     they run ($known), also once their parent has gone, each with the group it
 //     was in: an id that was given to another program comes with another one. The
 //     run's group counts only while it has a member, for its number can be
-//     another's after that. A ps that fails (no process left to start one) says
-//     nothing: all of them stay. The second ps is busybox's, which has neither
-//     option. A zombie has ended.
+//     another's after that. One on its way out is listed without its arguments,
+//     as (jj) or [jj], and still counts as holding the id ($held). A ps that
+//     fails (no process left to start one) says nothing: all of them stay. The
+//     second ps is busybox's, which has neither option. A zombie has ended.
 //   - It looks until two looks in a row agree (for about a second, where the run
 //     keeps starting others): one that is just moving to another group would lose
 //     the parent that leads to it, and live on in a run reported as cancelled.
@@ -218,6 +248,7 @@ const aliasFinished = "finished"
 //     started may not be there yet.
 const stopAliasScript = `id=$1
 all=
+held=
 known=
 group=
 CDPATH=
@@ -239,17 +270,21 @@ locks() (
 ) 2>/dev/null
 look() {
   eval "$({ ps -A -ww -o pid= -o ppid= -o pgid= -o stat= -o args= 2>/dev/null || ps -o pid,ppid,pgid,stat,args; } |
-  awk -v id="$id" -v known="$known" -v group="$group" '
-BEGIN { n = split(known, k, " "); for (i = 1; i <= n; i++) was[k[i]] = 1; known = "" }
+  awk -v id="$id" -v held="$held" -v known="$known" -v group="$group" '
+BEGIN {
+  n = split(known, k, " "); for (i = 1; i <= n; i++) was[k[i]] = 1; known = ""
+  n = split(held, k, " "); for (i = 1; i <= n; i++) had[k[i]] = 1; held = ""
+}
 $1 ~ /^[0-9]+$/ { seen = 1 }
 $1 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && $4 !~ /^Z/ {
   up[$1] = $2
   of[$1] = $3
   if (($1 ":" $3) in was) ours[$1] = 1
-  if (index($0, "` + jj.AliasRunKey + `=" id)) holds[$1] = ours[$1] = 1
+  if (index($0, "` + jj.AliasRunKey + `=" id) || ($5 ~ /^[[(]/ && ($1 ":" $3) in had)) holds[$1] = ours[$1] = 1
 }
 END {
   if (!seen) exit
+  for (p in holds) held = held p ":" of[p] " "
   for (p in holds) if (of[p] > 1 && (of[p] in holds)) group = of[p]
   for (p in up) if (group != "" && of[p] == group) { ours[p] = 1; members = 1 }
   if (!members) group = ""
@@ -262,7 +297,7 @@ END {
     if (!(p in holds)) rest = rest p " "
     if (group == "" || of[p] != group) { single = single p " "; known = known p ":" of[p] " " }
   }
-  printf "all=\"%s\" rest=\"%s\" single=\"%s\" known=\"%s\" group=\"%s\"", all, rest, single, known, group
+  printf "all=\"%s\" rest=\"%s\" single=\"%s\" held=\"%s\" known=\"%s\" group=\"%s\"", all, rest, single, held, known, group
 }')"
 }
 signal() { kill -s $1 -- ${group:+-$group} $single 2>/dev/null; }

@@ -65,15 +65,18 @@ line, `{"run":"<id>"}`; what it already changed stays. A last line with
 `"code": "alias_left_lock"` ends its output with the path of a Git lock file:
 jj may fail until that is deleted, once no Git or jj command is running.
 An alias that ends by itself just as it is cancelled can be reported as
-cancelled.
+cancelled. A jj that needs more than half a second after writing to Git is ended
+before it has recorded that: the next jj command takes in what Git has.
 
 A program in the alias can't ask for a password in the terminal lightjj was
 started from: it fails, or uses its own password window. `sudo` fails too, even
 right after you used it there. On macOS and Linux, the first Ctrl-C in that
 terminal lets a local alias finish, for up to 10 minutes, and it can't be
-cancelled any more then; a second Ctrl-C, or closing the terminal, ends it. With
-an SSH remote lightjj exits at once and the alias keeps running there, so cancel
-it first.
+cancelled any more then; a second Ctrl-C, or closing the terminal, ends it. A
+third exits without waiting for that, and the alias ends a moment later. Ctrl-\,
+or a single Ctrl-C when lightjj's messages go through a pipe (`lightjj 2>&1 | tee
+log`), can stop lightjj at once and leave the alias running. With an SSH remote
+lightjj exits at once and the alias keeps running there, so cancel it first.
 
 **Quote query strings.** A bare `&` backgrounds the shell command:
 
