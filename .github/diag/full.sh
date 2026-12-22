@@ -2,6 +2,7 @@
 # The integration step as CI runs it, while a watcher posts what is running as a
 # commit status, so that something is known even if the machine stops.
 n=$1
+shift
 out="$RUNNER_TEMP/full-$n.json"
 : > "$out"
 (
@@ -17,7 +18,8 @@ out="$RUNNER_TEMP/full-$n.json"
   done
 ) &
 watcher=$!
-go test -count=1 -json -timeout 4m -tags integration -skip "$SHELL_TESTS" ./internal/... > "$out" 2>&1
+if [ $# = 0 ]; then set -- -count=1 -timeout 5m -skip "$SHELL_TESTS" ./internal/...; fi
+go test -json -tags integration "$@" > "$out" 2>&1
 code=$?
 kill $watcher
 python3 - "$out" <<'E'
@@ -31,7 +33,7 @@ for l in open(sys.argv[1]):
         continue
     if d.get('Test') and d['Action'] in ('pass', 'fail', 'skip'):
         c[d['Action']] += 1
-        if d['Action'] == 'fail' or d.get('Elapsed', 0) > 5:
+        if d['Action'] == 'fail' or d.get('Elapsed', 0) > 15:
             print(d['Action'], d['Elapsed'], d['Package'].split('/')[-1], d['Test'])
     elif not d.get('Test') and d['Action'] in ('pass', 'fail'):
         print('PACKAGE', d['Action'], d['Elapsed'], d['Package'])

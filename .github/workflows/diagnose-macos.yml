@@ -1,4 +1,4 @@
-name: Diagnose macOS hang (temporary)
+name: Mac tests (temporary)
 on:
   push:
     branches: [claude/diagnose-macos-hang-229]
@@ -6,23 +6,23 @@ permissions:
   contents: read
   statuses: write
 jobs:
-  full:
-    name: full ${{ matrix.sha }} ${{ matrix.copy }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+  part:
+    name: part ${{ matrix.part }}
+    runs-on: macos-latest
+    timeout-minutes: 22
     strategy:
       fail-fast: false
       matrix:
-        sha: [37c456a1962dd5a237566d5e380f6ed017759181]
-        os: [macos-latest]
-        copy: [a, b, c]
+        part: [one, two, three]
     env:
+      GH_TOKEN: ${{ github.token }}
       SHELL_TESTS: '^TestSSHRunner_(LoginShells|RemoteSh|LegacyLocales|WriteFile_.*)$'
+      CANCEL: 'TestIntegration_Alias_(Cancel.*|ExpiredAfterClientLeft)$'
     steps:
       - uses: actions/checkout@v7
       - uses: actions/checkout@v7
         with:
-          ref: ${{ matrix.sha }}
+          ref: 37c456a1962dd5a237566d5e380f6ed017759181
           path: src
       - uses: actions/setup-go@v7
         with: { go-version-file: src/go.mod, cache-dependency-path: src/go.sum }
@@ -34,26 +34,68 @@ jobs:
           echo "8a1d713103bb968c771617c9b2c48b0b5982193090ee74dec935bff710af2082  $f" | shasum -a 256 -c -
           sudo tar xzf "$f" -C /usr/local/bin ./jj
           jj --version
-      - name: Integration tests as CI runs them, 1
+      - name: Build the tests first
+        working-directory: src
+        run: for p in api jj runner parser; do go test -tags integration -c -o /dev/null ./internal/$p; done
+      - name: Without some tests, 1
+        if: matrix.part == 'one'
         continue-on-error: true
         timeout-minutes: 6
         working-directory: src
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash ../.github/diag/full.sh "$(echo ${{ matrix.sha }} | cut -c1-7)-${{ matrix.copy }}-1"
-      - name: Integration tests as CI runs them, 2
+        run: |
+          bash ../.github/diag/full.sh one-1 -count=1 -timeout 5m -skip "$SHELL_TESTS|$CANCEL" ./internal/...
+      - name: Some tests alone
+        if: matrix.part == 'one'
         continue-on-error: true
         timeout-minutes: 6
         working-directory: src
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash ../.github/diag/full.sh "$(echo ${{ matrix.sha }} | cut -c1-7)-${{ matrix.copy }}-2"
-      - name: Integration tests as CI runs them, 3
+        run: |
+          bash ../.github/diag/full.sh one-2 -count=3 -timeout 5m -run "$CANCEL" ./internal/api
+      - name: Some tests beside one package
+        if: matrix.part == 'one'
         continue-on-error: true
         timeout-minutes: 6
         working-directory: src
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash ../.github/diag/full.sh "$(echo ${{ matrix.sha }} | cut -c1-7)-${{ matrix.copy }}-3"
-      - name: What is still running
-        run: ps -A -o user=,ppid=,stat=,args= | grep "^runner" | grep -v " /System/\| /usr/libexec/" | cut -c1-160 | sort | uniq -c | sort -rn | head -60
+        run: |
+          bash ../.github/diag/full.sh one-3 -count=3 -timeout 5m -run "$CANCEL|^TestBuilders" ./internal/api ./internal/jj
+      - name: Some tests beside the others
+        if: matrix.part == 'one'
+        continue-on-error: true
+        timeout-minutes: 6
+        working-directory: src
+        run: |
+          bash ../.github/diag/full.sh one-4 -count=1 -timeout 5m -skip "$SHELL_TESTS" ./internal/...
+      - name: With notes
+        if: matrix.part == 'two'
+        continue-on-error: true
+        timeout-minutes: 6
+        working-directory: src
+        env: { NOTE: two }
+        run: |
+          python3 ../.github/diag/edit.py note "$GITHUB_WORKSPACE/.github/diag/note.sh"
+          bash ../.github/diag/full.sh two-1 -count=1 -timeout 5m -skip "$SHELL_TESTS" ./internal/...
+      - name: Variant, 1
+        if: matrix.part == 'three'
+        continue-on-error: true
+        timeout-minutes: 6
+        working-directory: src
+        run: |
+          python3 ../.github/diag/edit.py plain
+          bash ../.github/diag/full.sh three-1 -count=1 -timeout 5m -skip "$SHELL_TESTS" ./internal/...
+      - name: Variant, 2
+        if: matrix.part == 'three'
+        continue-on-error: true
+        timeout-minutes: 6
+        working-directory: src
+        run: |
+          bash ../.github/diag/full.sh three-2 -count=1 -timeout 5m -skip "$SHELL_TESTS" ./internal/...
+      - name: Variant, 3
+        if: matrix.part == 'three'
+        continue-on-error: true
+        timeout-minutes: 6
+        working-directory: src
+        run: |
+          bash ../.github/diag/full.sh three-3 -count=1 -timeout 5m -skip "$SHELL_TESTS" ./internal/...
+      - name: Answers to the notes
+        if: matrix.part == 'two'
+        run: sort "$RUNNER_TEMP/note.codes" | uniq -c
