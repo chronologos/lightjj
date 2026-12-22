@@ -666,6 +666,86 @@ describe('DiffPanel', () => {
     })
   })
 
+  describe('conflict-only files follow the large-file rules', () => {
+    // jj's diff-style markers around one region, then `extra` plain lines.
+    const conflictBody = (extra: number) => [
+      '<<<<<<< Conflict 1 of 1',
+      '%%%%%%% Changes from base to side #1',
+      '-line 2',
+      '+left 2',
+      '+++++++ Contents of side #2',
+      'right 2',
+      '>>>>>>> Conflict 1 of 1 ends',
+      ...Array.from({ length: extra }, (_, i) => `line ${i + 3}`),
+    ].join('\n') + '\n'
+    const manyFiles = (n: number, lines: number) => Array.from({ length: n }, (_, f) =>
+      `diff --git a/f${f}.go b/f${f}.go\n--- a/f${f}.go\n+++ b/f${f}.go\n@@ -0,0 +1,${lines} @@\n` +
+      Array.from({ length: lines }, (_, i) => `+v${i}`).join('\n') + '\n').join('')
+    const fileEl = (c: HTMLElement, path: string) => c.querySelector(`[data-file-path="${path}"]`)!
+    const expandedAttr = (c: HTMLElement, path: string) =>
+      fileEl(c, path).querySelector('.diff-file-header')!.getAttribute('aria-expanded')
+
+    it('one past the line limit arrives collapsed, keeps its conflict count, and opens on demand', async () => {
+      // A lockfile the selected commit doesn't touch, conflicted in its parent.
+      mockFileShow.mockResolvedValue({ content: conflictBody(600) })
+      const { container, component } = render(DiffPanel, { props: props({
+        diffTarget: target('co-A', 'ch-X'),
+        diffContent: '',
+        changedFiles: [mkFile('big.lock', { conflict: true, conflict_sides: 2 })],
+      }) })
+      await settle()
+      const big = fileEl(container, 'big.lock')
+      expect(expandedAttr(container, 'big.lock')).toBe('false')
+      expect(big.querySelector('.diff-line')).toBeNull()                       // header only
+      expect(big.querySelector('.conflict-indicator')!.textContent).toContain('1 conflict')
+      // Expand-all is offered even though the commit's own diff is empty.
+      expect(container.querySelector('.diff-toolbar button[aria-label="Expand all files"]')).not.toBeNull()
+
+      await fireEvent.click(big.querySelector('.diff-file-header')!)
+      await settle()
+      expect(big.querySelector('.diff-line')).not.toBeNull()
+
+      // A programmatic jump (file tab, search, annotation) reveals it too.
+      await fireEvent.click(big.querySelector('.diff-file-header')!)
+      await settle()
+      expect(big.querySelector('.diff-line')).toBeNull()
+      component.scrollToFile('big.lock')
+      await settle()
+      expect(big.querySelector('.diff-line')).not.toBeNull()
+    })
+
+    it('count toward the total only for themselves: diff files on screen stay open', async () => {
+      // 4 × 400 = 1600 diff lines (each file and the total under the limits),
+      // plus a 457-line conflict-only file: 2057 in all, over the 2000 total.
+      mockFileShow.mockResolvedValue({ content: conflictBody(450) })
+      const { container } = render(DiffPanel, { props: props({
+        diffTarget: target('co-A', 'ch-X'),
+        diffContent: manyFiles(4, 400),
+        changedFiles: [
+          ...[0, 1, 2, 3].map(f => mkFile(`f${f}.go`, { additions: 400 })),
+          mkFile('c.txt', { conflict: true, conflict_sides: 2 }),
+        ],
+      }) })
+      await settle()
+      // aria-expanded, not body rows: c.txt is past the eager-mount budget, so an
+      // open body would still be a placeholder here.
+      expect(expandedAttr(container, 'c.txt')).toBe('false')   // over the total
+      for (const f of [0, 1, 2, 3]) expect(expandedAttr(container, `f${f}.go`)).toBe('true') // not snapped shut
+    })
+
+    it('a small one still renders open', async () => {
+      mockFileShow.mockResolvedValue({ content: conflictBody(10) })
+      const { container } = render(DiffPanel, { props: props({
+        diffTarget: target('co-A', 'ch-X'),
+        diffContent: '',
+        changedFiles: [mkFile('c.txt', { conflict: true, conflict_sides: 2 })],
+      }) })
+      await settle()
+      expect(expandedAttr(container, 'c.txt')).toBe('true')
+      expect(fileEl(container, 'c.txt').querySelector('.diff-line')).not.toBeNull()
+    })
+  })
+
   describe('auto-collapse by char count', () => {
     // Giant one-liner (minified JS, lockfile): 1 line but 20k+ chars.
     // Line-count triggers miss these; char-count catches them.

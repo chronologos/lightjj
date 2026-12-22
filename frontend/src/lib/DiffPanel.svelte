@@ -1360,6 +1360,15 @@
     for (const f of parsedDiff) n += fileLineCount(f)
     return n
   })
+  // The same total with the conflict-only files added. They are fetched once
+  // the parsed diff shows what is missing, so they land after the diff files
+  // have rendered: only their OWN collapse decision counts them, or their
+  // arrival would collapse (or hide) diff files the user is already reading.
+  let totalRenderLines = $derived.by(() => {
+    let n = totalDiffLines
+    for (const f of conflictFiles) n += fileLineCount(f)
+    return n
+  })
 
   // One-shot force-show for the current diff. Reset in the per-identity reset
   // effect so each new revision gets a fresh gate. Cmd+F search also forces
@@ -1381,9 +1390,8 @@
   // stronger than the old pinned-at-collapse-time defense).
   function autoCollapsed(file: DiffFile): boolean {
     if (fileActions.previewContents.has(file.filePath) || fileActions.editingFiles.has(file.filePath)) return false
-    if (isConflictOnly(file.filePath)) return false
     if (fileLineCount(file) > AUTO_COLLAPSE_LINE_LIMIT || isOversize(file)) return true
-    return totalDiffLines > AUTO_COLLAPSE_TOTAL_LINES
+    return (isConflictOnly(file.filePath) ? totalRenderLines : totalDiffLines) > AUTO_COLLAPSE_TOTAL_LINES
   }
   // Precedence: explicit intent (expand, then collapse) > session pin > auto.
   // Pins sit BELOW userCollapsed so an explicit collapse click still works on
@@ -1944,7 +1952,7 @@
       {/if}
     </div>
   {/if}
-  {#if parsedDiff.length > 0}
+  {#if renderFiles.length > 0}
     <!-- Derived from RENDERED files via the live collapse decision — intent
          sets can hold stale paths (sameChange rewrite drops a file; cache
          restore after a rebase) which must not stick the button on
