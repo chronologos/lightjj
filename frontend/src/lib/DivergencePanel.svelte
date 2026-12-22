@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte'
   import { api } from './api'
   import { classify, copyLabel, buildKeepPlan, bookmarksOffAbandoned, carriedOff, computeRefinedKind, findCrossColumnMerge, type DivergenceGroup, type KeepPlan, type RefinedKind } from './divergence'
   import { createLoader } from './loader.svelte'
@@ -20,9 +21,26 @@
     // revset), no bookmark repoint plan. Just `jj abandon <mutable>`.
     onabandon: (commitId: string) => Promise<void>
     onclose: () => void
+    // The latest op-id the server reported (App's currentOpId).
+    opId: string | null
+    // The graph beside the panel predates it: App holds the graph's refresh
+    // back while the panel is open.
+    graphStale: boolean
+    // Mounts this panel anew and refreshes the graph.
+    onreload: () => void
   }
 
-  let { changeId, onkeep, onsplit, onsquash, onabandon, onclose }: Props = $props()
+  let { changeId, onkeep, onsplit, onsquash, onabandon, onclose, opId, graphStale, onreload }: Props = $props()
+
+  // jj renumbers a change's copies on any rewrite of one, a snapshot of an
+  // edited file included, so after an outside operation every /N on the page
+  // may name another copy. Nothing reloads by itself: columns that swapped
+  // under the pointer, or under an open confirm, would turn a click meant for
+  // one copy into a Keep of the other. Say so, and let the user reload. The
+  // load starts with the mount and a reload is a new mount, so the op-id read
+  // here is the one the panel's data reflects.
+  const loadedOpId = untrack(() => opId)
+  let outOfDate = $derived(graphStale || opId !== loadedOpId)
 
   // Escape-to-close while focused. divergence.active is in anyModalOpen so
   // keyboard-gate swallows other keys before escapeStack runs. Auto-focus
@@ -63,8 +81,9 @@
   )
 
   // A column goes by jj's number for its copy of the root change. Rows above
-  // the root carry their own, which can differ (alignColumns).
-  const colLabel = (i: number) => copyLabel(group?.versions[0][i])
+  // the root carry their own, which can differ (alignColumns). An uneven stack
+  // can have a column without a copy of the root: "—", like its empty cell.
+  const colLabel = (i: number) => group?.versions[0][i] ? copyLabel(group.versions[0][i]) : '—'
 
   // --- Cross-diff (works for both stack tips and single-change versions) ---
   // Loader-scoped: crossDiff.error is rendered inline in the compare-section,
@@ -108,7 +127,8 @@
   let pendingPlan: KeepPlan | null = $state(null)
 
   // Version load runs exactly once per mount — {#if divergence.active} in
-  // App.svelte unmounts on cancel(), so changeId never changes in-place. No
+  // App.svelte unmounts on cancel(), and its {#key} remounts for another
+  // changeId and for Reload, so changeId never changes in-place. No
   // gen counter or reset block needed; there's no second run to race against.
   $effect(() => {
     const id = changeId
@@ -335,6 +355,17 @@
     </span>
     <button class="close-btn" onclick={onclose} aria-label="Close">×</button>
   </div>
+
+  <!-- Above .panel-content, so the confirm's overlay doesn't cover it. Not while
+       an action runs: its own operations move the op-id, and it ends by closing
+       the panel or by refreshing the graph. -->
+  {#if outOfDate && keepingIdx < 0 && !strategyBusy}
+    <div class="out-of-date" role="alert">
+      <span class="warn-icon" aria-hidden="true">⚠</span>
+      <span class="warn-text">The repository has changed since the copy numbers here and in the graph were loaded, so they may now be wrong.</span>
+      <button class="btn btn-sm" onclick={onreload}>Reload</button>
+    </div>
+  {/if}
 
   {#if loading}
     <div class="panel-content">
@@ -659,6 +690,14 @@
     background: var(--surface0); border-left: 3px solid var(--amber);
     border-radius: 4px; font-size: var(--fs-sm);
   }
+  .out-of-date {
+    display: flex; gap: 8px; align-items: center; flex-shrink: 0;
+    padding: 8px 12px; font-size: var(--fs-sm);
+    background: color-mix(in srgb, var(--amber) 12%, var(--base));
+    border-bottom: 1px solid var(--amber);
+  }
+  .out-of-date .warn-text { flex: 1; color: var(--text); }
+  .out-of-date .btn { flex-shrink: 0; color: var(--amber); border-color: var(--amber); }
   .warn-icon { color: var(--amber); flex-shrink: 0; }
   .warn-text { color: var(--subtext0); }
   .warn-id { color: var(--text); font-family: var(--font-mono); }

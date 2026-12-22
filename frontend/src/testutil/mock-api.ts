@@ -47,7 +47,7 @@ const nextId = () => (++_seq).toString(16).padStart(12, '0')
 export function mkRevision(over: {
   change_id?: string; commit_id?: string; description?: string
   is_working_copy?: boolean; immutable?: boolean; divergent?: boolean; hidden?: boolean
-  parent_ids?: string[]
+  parent_ids?: string[]; change_offset?: number
 } = {}): LogEntry {
   const change_id = over.change_id ?? `c${nextId()}`
   const commit_id = over.commit_id ?? `k${nextId()}`
@@ -64,6 +64,7 @@ export function mkRevision(over: {
       empty: false,
       mine: true,
       parent_ids: over.parent_ids,
+      change_offset: over.change_offset,
     },
     description: over.description ?? `commit ${change_id}`,
     graph_lines: [

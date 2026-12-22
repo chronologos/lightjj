@@ -148,7 +148,7 @@ Maps the taxonomy above into a ranked `Strategy[]` — what the panel recommends
 - Endpoint: `GET /api/divergence` (`handlers.go`)
 - Classifier: `frontend/src/lib/divergence.ts` — `classify()` + `alignColumns()` + `refineRebaseKind()`
 - **Strategy engine (2026-03-10):** `frontend/src/lib/divergence-strategy.ts` — `recommend()` pure function; `POST /api/metaedit-change-id` for split-identity
-- Panel: `DivergencePanel.svelte` — unified column rendering + strategy card; `{#key changeId}` in parent enforces single-mount
+- Panel: `DivergencePanel.svelte` — unified column rendering + strategy card; `{#key}` in parent makes every load, Reload included, a fresh mount
 - 45 frontend tests, 11 backend
 
 ### Column alignment (found during review, not in initial design)

@@ -250,6 +250,14 @@ while stale, so the effect re-fires the moment one clears. **Explicit
 `mutating` is still true) and resolves only after the value is applied, so
 callers can read the mirror right after the await.
 
+**A held-back refresh whose old value can mislead must say so.** jj renumbers a
+divergent change's copies on any rewrite of one, so while the divergence panel
+is open an old `/N` in the graph or the panel can name the other copy. The panel
+reads `logSync.stale` (the same comparison, for display only) and compares the
+op-id it was mounted at with the current one. It then shows a warning with
+Reload: a new mount plus `logSync.refresh()`. It doesn't reload by itself,
+because its columns are a choice the user is making.
+
 **Critical implementation rule: the effect reads its staleness inputs RAW**
 (`opId()`, `reflectsOpId`, the completion `epoch`) — never through a memoized
 boolean `$derived`. A derived that recomputes true→true does not advance its
