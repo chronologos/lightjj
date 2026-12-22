@@ -1922,6 +1922,67 @@ func TestIntegrationSquash(t *testing.T) {
 	assert.Contains(t, byPath, "b.txt", "parent should now have squashed b.txt")
 }
 
+// Several checked revisions where one is a merge and only one of its parents is
+// checked, by the revsets the frontend composes (multiRevset, enterSquashMode).
+// jj diffs the range (it refuses connected(X), which has a gap), nothing lies between the
+// two, and squashing them moves their own files and leaves the other parent, and
+// what is built on the merge, as they were.
+func TestIntegrationSquash_MergeWithOneParent(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+
+	writeFile(t, r.RepoDir, "base.txt", "base")
+	jjExec("describe", "-m", "base")
+	jjExec("bookmark", "create", "base", "-r", "@")
+	for _, side := range []string{"a", "b"} {
+		jjExec("new", "base", "-m", "side "+side)
+		writeFile(t, r.RepoDir, side+".txt", side)
+		jjExec("bookmark", "create", side, "-r", "@")
+	}
+	jjExec("new", "a", "b", "-m", "merge")
+	writeFile(t, r.RepoDir, "m.txt", "m")
+	jjExec("new", "-m", "top")
+	jjExec("status") // snapshots
+
+	srv := NewServer(r, "")
+	rows := getLogRows(t, srv, "")
+	id := func(desc string) string { return findRow(t, rows, desc).Commit.CommitId }
+	paths := func(revset string) []string {
+		var files []jj.FileChange
+		w := apiGet(t, srv, "/api/files?revision="+url.QueryEscape(revset))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &files))
+		got := []string{}
+		for _, f := range files {
+			got = append(got, f.Path)
+		}
+		slices.Sort(got)
+		return got
+	}
+	x := "commit_id(" + id("merge") + ")|commit_id(" + id("side a") + ")"
+	span := "roots(" + x + ")-..heads(" + x + ")"
+
+	apiGet(t, srv, "/api/diff?revision="+url.QueryEscape(span)) // jj takes it
+	assert.Len(t, getLogRows(t, srv, "revset="+url.QueryEscape(span)), 3, "the range takes in side b")
+	assert.Empty(t, getLogRows(t, srv, "revset="+url.QueryEscape("connected("+x+") ~ ("+x+")")))
+	assert.Equal(t, []string{"a.txt", "m.txt"}, paths(x))
+
+	treeBefore := jjExec("file", "list", "-r", "@")
+	w := apiPost(t, srv, "/api/squash", map[string]any{
+		"revisions":   []string{findRow(t, rows, "merge").Commit.ChangeId, findRow(t, rows, "side a").Commit.ChangeId},
+		"destination": findRow(t, rows, "base").Commit.ChangeId,
+	})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	after := getLogRows(t, srv, "")
+	assert.Equal(t, []string{"a.txt", "base.txt", "m.txt"}, paths(findRow(t, after, "base").Commit.CommitId))
+	assert.Equal(t, []string{"b.txt"}, paths(findRow(t, after, "side b").Commit.CommitId))
+	assert.Equal(t, treeBefore, jjExec("file", "list", "-r", "@"))
+	for _, row := range after {
+		assert.NotContains(t, []string{"merge", "side a"}, row.Description)
+		assert.False(t, row.Commit.Divergent)
+	}
+}
+
 // A description that opens with a "- " bullet must survive every path that
 // hands it to jj as an option value; as a separate argument jj's parser reads
 // it as an option and refuses the whole command.

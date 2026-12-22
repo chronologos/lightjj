@@ -300,7 +300,7 @@ export function newSideAddedLines(hunks: readonly DiffHunk[]): Set<number> {
 
 /** The file list of a parsed diff: status from its git header, counts from its
  *  hunks, as jj's own stats count them (a binary or mode-only change has none).
- *  For a diff of several revisions at once (`jj diff -r 'connected(…)'`), whose
+ *  For a diff of several revisions at once (multiRevset, api.ts), whose
  *  per-commit file list (/api/files) sums each revision's own changes: a file
  *  added in one and deleted in a later one isn't in the combined diff, one
  *  added and then edited is an addition. Conflict state comes from `known`,

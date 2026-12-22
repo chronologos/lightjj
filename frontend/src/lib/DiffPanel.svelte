@@ -2,7 +2,7 @@
   import { tick, untrack, onDestroy } from 'svelte'
   import type { Snippet } from 'svelte'
   import { SvelteSet, SvelteMap } from 'svelte/reactivity'
-  import { api, diffTargetKey, imageBaseRevision, FILE_TYPE_LABELS, type FileChange, type DiffTarget, type DiffSide } from './api'
+  import { api, diffTargetKey, imageBaseRevision, MAX_RANGE_IDS, FILE_TYPE_LABELS, type FileChange, type DiffTarget, type DiffSide } from './api'
   import { parseDiffContent, fileChangesOf, firstChangedLine, hunkIndexForLine, type DiffFile, type DiffLine } from './diff-parser'
   import { showsSplit } from './split-view'
   import { expandGaps, type ExpandedDiff } from './context-expand'
@@ -63,6 +63,11 @@
     /** When truthy, shows the file-selection panel (checkbox list). The string
      *  value drives title/count labels. `false` = normal diff view. */
     fileSelectionMode: 'squash' | 'split' | false
+    /** What that panel lists, when it isn't changedFiles: squash moves the checked
+     *  revisions' own files, and the diff of several can take in others. */
+    selectionFiles?: FileChange[]
+    /** Revisions a multi-check diff takes in besides the checked ones. */
+    pulledInCount?: number
     selectedFiles: SvelteSet<string>
     ontogglefile: (path: string) => void
     /** Hunk-level review state. When non-null the diff IS the selection UI:
@@ -103,7 +108,7 @@
   }
 
   let {
-    diffContent, changedFiles, diffTarget,
+    diffContent, changedFiles, diffTarget, selectionFiles, pulledInCount = 0,
     diffLoading, diffPending = false, diffContentKey, splitView = $bindable(false), vis, header,
     fileSelectionMode, selectedFiles, ontogglefile, hunkReview = null,
     onfilesaved, onjjmutation, onrevisionchanged, oncontextmenu, onopenfile, onfilehistory, onopendoc,
@@ -909,7 +914,7 @@
   let conflictLoadedFor = ''
   $effect(() => {
     const paths = conflictedPaths
-    // `jj file show -r 'connected(a|b)' path` is undefined — gate on single.
+    // `jj file show` of several revisions is undefined — gate on single.
     if (paths.length === 0 || diffTarget?.kind !== 'single') {
       conflictFetch.reset()
       conflictLoadedFor = ''
@@ -1855,7 +1860,10 @@
     <div class="panel-header">
       <span class="panel-title">
         Changes in
-        <span class="header-change-id">{diffTarget.commitIds.length === 1 ? diffTarget.commitIds[0].slice(0, 12) : `${diffTarget.commitIds.length} revisions`}</span>
+        <span class="header-change-id">{diffTarget.commitIds.length === 1 ? diffTarget.commitIds[0].slice(0, 12) : `${diffTarget.commitIds.length} checked revisions`}</span>
+        {#if pulledInCount > 0}
+          <span title="Marked ◌ in the graph: those between the checked ones, and what a checked merge brings in">and {pulledInCount}{pulledInCount + diffTarget.commitIds.length >= MAX_RANGE_IDS ? '+' : ''} other{pulledInCount === 1 ? '' : 's'}</span>
+        {/if}
       </span>
     </div>
   {:else}
@@ -1864,7 +1872,7 @@
     </div>
   {/if}
   {#if fileSelectionMode}
-    <FileSelectionPanel mode={fileSelectionMode} files={changedFiles} selected={selectedFiles} ontoggle={ontogglefile} {oncontextmenu} {renameSources} />
+    <FileSelectionPanel mode={fileSelectionMode} files={selectionFiles ?? changedFiles} selected={selectedFiles} ontoggle={ontogglefile} {oncontextmenu} {renameSources} />
   {/if}
   {#if diffTarget && listedFiles.length > 0 && !fileSelectionMode}
     <div class="file-list-bar">

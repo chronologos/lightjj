@@ -200,6 +200,8 @@ export const mockApi = new Proxy({} as Record<string, (...args: unknown[]) => Pr
       const a0 = args[0] as string | undefined
       switch (method) {
         case 'log': return _logHandler ? _logHandler(a0) : Promise.resolve(_fixtures.revisions)
+        // What a multi-check diff takes in: nothing else, unless a test says so.
+        case 'rangeCommitIds': return Promise.resolve([])
         case 'info': return Promise.resolve(_fixtures.info)
         case 'workspaces': return Promise.resolve(_fixtures.workspaces)
         case 'aliases': return Promise.resolve(_fixtures.aliases)
