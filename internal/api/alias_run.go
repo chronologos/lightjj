@@ -7,7 +7,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/chronologos/lightjj/internal/jj"
@@ -20,10 +20,12 @@ import (
 
 // aliasRun is an alias run in progress (Server.aliasRuns).
 type aliasRun struct {
-	id        string
-	abort     context.CancelFunc // set by stream before the run is listed
-	cancelled atomic.Bool
-	unstopped atomic.Bool // cancelled, but stopAlias couldn't tell its processes to end
+	id    string
+	abort context.CancelFunc // set by stream before the run is listed
+
+	mu        sync.Mutex // held while a cancel is at work, so the stream reports how that went
+	cancelled bool
+	unstopped bool // cancelled, but stopAlias couldn't end all of it
 }
 
 // Codes on a failed alias run's done frame.
@@ -36,7 +38,7 @@ const (
 // codeNotRunning answers a cancel for a run that has ended.
 const codeNotRunning = "not_running"
 
-// stopAliasTimeout bounds stopAlias: the script's own 3 s, and a round trip
+// stopAliasTimeout bounds stopAlias: the script's own 5 s, and a round trip
 // to a remote that may not answer.
 const stopAliasTimeout = 15 * time.Second
 
@@ -48,10 +50,12 @@ func newAliasRun() *aliasRun {
 
 // errorCode is the code for the run's failure, "" for one of its own making.
 func (a *aliasRun) errorCode(output string) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	switch {
-	case a.unstopped.Load():
+	case a.unstopped:
 		return codeAliasNotStopped
-	case a.cancelled.Load():
+	case a.cancelled:
 		return codeAliasCancelled
 	case strings.Contains(output, jj.NoEditor):
 		return codeNeedsEditor
@@ -63,8 +67,8 @@ type cancelAliasRequest struct {
 	Run string `json:"run"`
 }
 
-// handleCancelAlias stops an alias run and answers once it has been told to
-// stop; the run's own stream reports how it ended.
+// handleCancelAlias stops an alias run and answers once that is done; the run's
+// own stream reports how it ended.
 func (s *Server) handleCancelAlias(w http.ResponseWriter, r *http.Request) {
 	var req cancelAliasRequest
 	if err := decodeBody(w, r, &req); err != nil {
@@ -81,12 +85,16 @@ func (s *Server) handleCancelAlias(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	run := v.(*aliasRun)
-	run.cancelled.Store(true)
-	if err := s.stopAlias(run.id); err != nil {
-		log.Printf("cancel alias: %v", err)
-		run.unstopped.Store(true)
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if !run.cancelled || run.unstopped { // else a second press, with nothing left to find
+		err := s.stopAlias(run.id)
+		if err != nil {
+			log.Printf("cancel alias: %v", err)
+		}
+		run.cancelled, run.unstopped = true, err != nil
+		run.abort()
 	}
-	run.abort()
 	s.writeJSON(w, r, http.StatusOK, map[string]string{})
 }
 
@@ -96,8 +104,9 @@ func (s *Server) handleCancelAlias(w http.ResponseWriter, r *http.Request) {
 // jj doesn't notice. So it goes first, while jj still leads to the rest, and
 // the caller cancels the context after it: that alone stops jj where the
 // script can't run (Windows has no sh). An error means that some of the run
-// may still be there: the script didn't run, the connection failed, or it
-// found nothing to stop (jj has exited, leaving a process that holds its output).
+// may still be there: the script didn't run, the connection failed, it found
+// nothing to stop (jj has exited, leaving a process that holds its output), or
+// something didn't end.
 func (s *Server) stopAlias(id string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), stopAliasTimeout)
 	defer cancel()
@@ -107,33 +116,96 @@ func (s *Server) stopAlias(id string) error {
 
 // stopAliasScript finds the processes whose command line holds the run's id
 // (jj; in SSH mode also the login shell that started it, if it waits) and all
-// their descendants, and asks them to end, then kills what is left after two
-// seconds. One that detached itself from its parent is not found, as Ctrl-C
-// wouldn't reach it either. No process of the script's own holds the key and
-// the id side by side, so it can't match itself. The second ps is busybox's,
-// which has neither option. It looks for a second before it gives up: in SSH
-// mode a run that has just started may not be there yet.
-const stopAliasScript = `find_run() { { ps -A -ww -o pid= -o ppid= -o args= 2>/dev/null || ps -o pid,ppid,args; } |
-awk -v id="$1" '
-{ up[$1] = $2; if (index($0, "` + jj.AliasRunKey + `=" id)) ours[$1] = 1 }
+// their descendants, and ends them: jj and that shell at once, the rest on
+// request, with two seconds before they are killed (git takes its lock files
+// away, a script runs its trap). It exits 1 when some are still there after
+// that (another user's, started through sudo). One that detached itself from
+// its parent is not found, as Ctrl-C wouldn't reach it either. No process of
+// the script's own holds the key and the id side by side, so it can't match
+// itself.
+//
+//   - look lists them in $all: those of the last look that still run, and what
+//     descends from them, also once jj has gone. So a process id that was freed
+//     and given to another program isn't carried along. $own are the ones that
+//     hold the id, and $moving says that some aren't stopped. The second ps is
+//     busybox's, which has neither option. A zombie has ended.
+//   - freeze stops them (as Ctrl-Z does) and looks again until nobody new turns
+//     up: a process started between a look and the signal would outlive its
+//     parent, and the run would be reported as cancelled. The look that counts
+//     is one that began with all of them stopped ($was, the $moving of the look
+//     before it, is empty), since one that is just starting another when the
+//     signal comes finishes that first. One that can't be stopped ends the wait
+//     after 20 looks. The kill needs all this as much as the request to end
+//     does: a parent that ignored the request went on. What was stopped stays in
+//     $all whatever the last look said, so that nothing is left frozen.
+//   - $own is killed while it is frozen. jj handles the request to end in a
+//     thread of its own (0.40, 0.48): woken up for it, it could still start the
+//     alias's command, and a run that was only just starting sometimes missed
+//     the request altogether. It costs the temporary files that jj would have
+//     removed. The others are woken before that, since the system hangs up on
+//     stopped processes that lose their parent.
+//   - It looks for a second before it gives up: in SSH mode a run that has just
+//     started may not be there yet.
+const stopAliasScript = `id=$1
+all=
+look() {
+  eval "$({ ps -A -ww -o pid= -o ppid= -o stat= -o args= 2>/dev/null || ps -o pid,ppid,stat,args; } |
+  awk -v id="$id" -v known="$all" '
+BEGIN { n = split(known, k, " "); for (i = 1; i <= n; i++) ours[k[i]] = 1 }
+$1 ~ /^[0-9]+$/ && $3 !~ /^Z/ {
+  up[$1] = $2
+  if ($3 !~ /^T/) running[$1] = 1
+  if (index($0, "` + jj.AliasRunKey + `=" id)) { ours[$1] = 1; own = own $1 " " }
+  if ($1 in ours) all = all $1 " "
+}
 END {
-  do { more = 0; for (p in up) if (!(p in ours) && (up[p] in ours)) { ours[p] = 1; more = 1 } } while (more)
-  for (p in ours) printf "%s ", p
-}'; }
+  do {
+    more = 0
+    for (p in up) if (!(p in ours) && (up[p] in ours)) { ours[p] = 1; all = all p " "; more = 1 }
+  } while (more)
+  for (p in running) if (p in ours) moving = 1
+  printf "all=\"%s\" own=\"%s\" moving=%s", all, own, moving
+}')"
+}
+freeze() {
+  held=' '
+  was=1
+  n=0
+  while [ $n -lt 20 ]; do
+    new=
+    for p in $all; do case $held in *" $p "*) ;; *) new="$new$p " ;; esac; done
+    [ -n "$new$was" ] || break
+    held=$held$new
+    kill -STOP $held 2>/dev/null
+    was=$moving
+    look
+    n=$((n + 1))
+  done
+  all=$held
+}
+gone() {
+  i=0
+  while look; [ -n "$all" ]; do
+    [ $i -lt $1 ] || return 1
+    sleep 0.1
+    i=$((i + 1))
+  done
+}
 i=0
-while pids=$(find_run "$1"); [ -z "$pids" ]; do
+while look; [ -z "$all" ]; do
   [ $i -lt 5 ] || { echo 'no process of the alias run found' >&2; exit 1; }
   sleep 0.2
   i=$((i + 1))
 done
-kill -TERM $pids 2>/dev/null
-i=0
-while [ $i -lt 20 ]; do
-  left=
-  for p in $pids; do kill -0 $p 2>/dev/null && left="$left $p"; done
-  [ -n "$left" ] || exit 0
-  sleep 0.1
-  i=$((i + 1))
-done
-kill -KILL $left 2>/dev/null
-exit 0`
+freeze
+rest=
+for p in $all; do case " $own" in *" $p "*) ;; *) rest="$rest$p " ;; esac; done
+kill -TERM $rest 2>/dev/null
+kill -CONT $rest 2>/dev/null
+kill -KILL $own 2>/dev/null
+gone 20 && exit 0
+freeze
+kill -KILL $all 2>/dev/null
+gone 10 && exit 0
+echo "still running: $all" >&2
+exit 1`

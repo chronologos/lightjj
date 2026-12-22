@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -218,6 +219,74 @@ func TestIntegration_Alias_CancelStubborn(t *testing.T) {
 	run, child, _ := startWaitingAlias(t, t.Context(), hs.URL)
 	require.Equal(t, http.StatusOK, apiPost(t, srv, "/api/alias/cancel", map[string]string{"run": run}).Code)
 	assert.Eventually(t, func() bool { return !alive(child) }, 5*time.Second, 20*time.Millisecond)
+}
+
+// shimPs puts a ps on the PATH that runs the real one, then the given lines of
+// sh, in a new directory that it returns.
+func shimPs(t *testing.T, after string) string {
+	t.Helper()
+	ps, err := exec.LookPath("ps")
+	require.NoError(t, err)
+	dir := t.TempDir()
+	script := "#!/bin/sh\n'" + ps + "' \"$@\" || exit\ncd '" + dir + "' || exit\n" + after + "\nexit 0\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "ps"), []byte(script), 0o755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return dir
+}
+
+// latePid is the pid that an alias's script wrote to file.
+func latePid(t *testing.T, file string) int {
+	t.Helper()
+	b, err := os.ReadFile(file)
+	require.NoError(t, err)
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	return pid
+}
+
+// What the alias starts while Cancel is at work is stopped too: a process
+// started right after the list of them was read, and one that a process started
+// instead of ending when asked to.
+func TestIntegration_Alias_CancelLateChild(t *testing.T) {
+	for _, tt := range []struct{ name, script string }{
+		// The first ps lets the script go on, and answers once the second sleep runs.
+		{"started after the look", "sleep 60 & echo $!; until [ -e go ]; do sleep 0.01; done; sleep 60 & echo $! > pid; mv pid late; wait"},
+		{"started when asked to end", "trap 'sleep 60 & echo $! > late' TERM; sleep 60 & echo $!; while :; do wait; done"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := shimPs(t, "[ -e go ] || { : > go; case $(cat script) in *mv*) until [ -e late ]; do sleep 0.01; done ;; esac; }")
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "script"), []byte(tt.script), 0o644))
+			r, _ := aliasRepo(t, map[string]string{"wait": `["util", "exec", "--", "sh", "-c", "cd '` + dir + `' && . ./script"]`})
+			srv := NewServer(r, r.RepoDir)
+			hs := httptest.NewServer(srv.Mux)
+			t.Cleanup(hs.Close)
+			run, child, _ := startWaitingAlias(t, t.Context(), hs.URL)
+			require.Equal(t, http.StatusOK, apiPost(t, srv, "/api/alias/cancel", map[string]string{"run": run}).Code)
+			assert.False(t, alive(child))
+			assert.False(t, alive(latePid(t, filepath.Join(dir, "late"))), "the late one is gone")
+		})
+	}
+}
+
+// A run that Cancel couldn't end isn't reported as cancelled. The process that
+// stays is only a line in what ps prints: another user's can't be had here.
+func TestIntegration_Alias_CancelUnkillable(t *testing.T) {
+	dir := shimPs(t, "cat extra 2>/dev/null")
+	r, _ := aliasRepo(t, map[string]string{"wait": waitAlias})
+	srv := NewServer(r, r.RepoDir)
+	hs := httptest.NewServer(srv.Mux)
+	t.Cleanup(hs.Close)
+	run, child, frames := startWaitingAlias(t, t.Context(), hs.URL)
+	// No system gives out a pid that high.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "extra"), []byte("99999999 1 S sudo "+jj.AliasRunKey+"="+run+"\n"), 0o644))
+	require.Equal(t, http.StatusOK, apiPost(t, srv, "/api/alias/cancel", map[string]string{"run": run}).Code)
+	assert.False(t, alive(child))
+	var done map[string]any
+	for frames.Scan() {
+		require.NoError(t, json.Unmarshal(frames.Bytes(), &done))
+	}
+	assert.Equal(t, "alias_not_stopped", done["code"])
 }
 
 // Once the page has gone, the time an alias gets to finish ends what it

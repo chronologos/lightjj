@@ -127,3 +127,21 @@ func TestHandleCancelAlias_Refusals(t *testing.T) {
 		}
 	}
 }
+
+// A second press before the stream has ended finds nothing left to stop. That
+// isn't a failure to stop it.
+func TestHandleCancelAlias_Twice(t *testing.T) {
+	mock := testutil.NewMockRunner(t)
+	defer mock.Verify()
+	srv := NewServer(mock, "")
+	run := newAliasRun()
+	run.abort = func() {}
+	srv.aliasRuns.Store(run.id, run)
+	mock.Expect([]string{"sh", "-c", stopAliasScript, "sh", run.id})
+	for range 2 {
+		w := httptest.NewRecorder()
+		srv.Mux.ServeHTTP(w, jsonPost("/api/alias/cancel", []byte(`{"run":"`+run.id+`"}`)))
+		assert.Equal(t, 200, w.Code)
+	}
+	assert.Equal(t, codeAliasCancelled, run.errorCode(""))
+}
