@@ -212,6 +212,17 @@ describe('save()', () => {
     expect(mockApi.fileWrite).toHaveBeenLastCalledWith('a.go', 'fixed', { expectChangeId: 'zzz' })
   })
 
+  it.each(['content_changed', 'revision_changed', 'wc_moved'])('refused (%s) once the panel is gone: no second save is offered', async (code) => {
+    mockApi.fileWrite.mockRejectedValueOnce(new ApiError('a.go changed since you opened it', 409, code))
+    const mc = createMergeController({ ...deps, panelGone: () => true })
+    mc.selectFile(item('a.go'))
+    await flush()
+    expect(await mc.save('fixed')).toBe(false)
+    expect(onError).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      message: 'Not saved — a.go changed since you opened it. If it still has a conflict, open it again in the merge view.',
+    }))
+  })
+
   it('non-@: a conflict changed outside since it was read is not replaced; Save again overwrites', async () => {
     // `jj resolve -r` at a revision other than @: a parent rewritten outside
     // (the conflict now holds other sides), or the file resolved there by hand.

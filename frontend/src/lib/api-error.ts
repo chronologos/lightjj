@@ -11,6 +11,17 @@ export class ApiError extends Error {
   }
 }
 
+/** ApiError code, never the server's: an operation's answer was cut short. */
+export const ANSWER_CUT = 'answer_cut'
+
+/** An operation's answer, for whoever reads it. api.ts gives undefined for one it
+ *  can't read (cut short on the way): an error, as for a read (request),
+ *  but the operation itself may well have run, so it says that. */
+export function operationAnswer<T>(answer: T | undefined): T {
+  if (answer === undefined) throw new ApiError('The answer was cut short — the operation may have completed (check the log)', 200, ANSWER_CUT)
+  return answer
+}
+
 /** Longest text a StreamError shows; the rest is in its output. */
 const STREAM_ERROR_MAX = 300
 

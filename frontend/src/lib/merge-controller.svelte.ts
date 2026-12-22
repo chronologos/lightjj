@@ -70,6 +70,9 @@ export interface MergeControllerDeps {
   onError: (e: unknown) => void
   onWarning: (text: string) => void
   withMutation: <T>(fn: () => Promise<T>) => Promise<T | undefined>
+  /** The merge view was left (another view or tab) while a save was out, and the
+   *  panel with its result went with it: there is no "save again" to offer. */
+  panelGone?: () => boolean
   reload: () => Promise<void>
   getWorkingCopyChangeId: () => string | undefined
   /** The working copy's commit_id: decides whether a divergent item, which
@@ -252,23 +255,26 @@ export function createMergeController(deps: MergeControllerDeps): MergeControlle
           if (outcome.reason !== 'error') return false  // 'stale' is silent: gen check above already covers it
           const code = apiErrorCode(outcome.error)
           const msg = outcome.error instanceof Error ? outcome.error.message : String(outcome.error)
+          /** `next` is what the user can do in the panel. */
+          const refused = (next: string) => deps.onError(new Error(`Not saved — ${msg}. ${deps.panelGone?.()
+            ? 'If it still has a conflict, open it again in the merge view.' : next}`))
           if (code === 'content_changed') {
             // Changed outside since it was read (resolved by hand, `jj resolve`):
             // the panel's result was built from the old conflict.
             writeBases.set(key, undefined)
-            deps.onError(new Error(`Not saved — ${msg}. Save again to overwrite it (the other version stays in jj evolog).`))
+            refused('Save again to overwrite it (the other version stays in jj evolog).')
           } else if (code === 'revision_changed') {
             // The revision itself was rewritten or abandoned outside (or, for a
             // divergent item, by this panel's own earlier save): saving again
             // would be refused again. The panel (and its buffer) stays; the
             // reloaded list holds the conflicts as they are now.
-            deps.onError(new Error(`Not saved — ${msg}. The list now shows its conflicts as they are; saving this panel again would be refused.`))
+            refused('The list now shows its conflicts as they are; saving this panel again would be refused.')
           } else if (code === 'wc_moved') {
             // Decided `@` from a log that hadn't caught up: something outside
             // moved the working copy (onto the other copy of a divergent
             // change, say). Nothing was written; reload the log so the next
             // Save sees where `@` is and resolves the item in place.
-            deps.onError(new Error(`Not saved — ${msg}. Save again to resolve it in its own revision.`))
+            refused('Save again to resolve it in its own revision.')
             await deps.reload().catch(() => {})
             return false
           } else {

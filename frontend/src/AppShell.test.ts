@@ -609,6 +609,56 @@ describe('AppShell and an operation that outlives its tab', () => {
     expect(bar()).toBeNull()
   })
 
+  // Squash and split end their mode when they land, which takes the focus out
+  // of an empty field: in the new tab, the next letters were shortcuts then.
+  it.each([
+    ['squash', 'S', 'lands'], ['squash', 'S', 'is refused'],
+    ['split', 's', 'lands'], ['split', 's', 'is refused'],
+  ])("%s (%s) that %s leaves the focus in the new tab's field", async (method, key, how) => {
+    const f = defaultFixtures()
+    setFixtures({ files: { ...f.files, kwc: [mkFileChange({ path: 'a.ts' }), mkFileChange({ path: 'b.ts' })] } })
+    const op = hold(method)
+    await startOnA(method, async () => {
+      await waitFor(() => document.querySelectorAll('.graph-row.node-row').length > 1)
+      await settle()
+      await fireEvent.keyDown(document.body, { key })
+      await waitFor(() => document.querySelectorAll('.file-select-row').length === 2)
+      await fireEvent.click(qs('.file-select-row')!)
+      await fireEvent.keyDown(document.body, { key: 'Enter' })
+    })
+    await switchToB()
+    const field = qs('.revset-input') as HTMLInputElement
+    field.focus()
+    if (how === 'lands') op.land({ output: '' })
+    else op.fail(new ApiError('cwc changed since you opened it', 409, 'revision_changed'))
+    await waitFor(() => bar() !== null)
+    await settle()
+    expect(document.activeElement).toBe(field)
+  })
+
+  it('a merge save refused after the switch says what to do, not to save again', async () => {
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    onTestFinished(() => confirm.mockRestore())
+    setApiHandler('conflicts', async () => [
+      { commit_id: 'kmid', change_id: 'cmid', description: 'feature work', files: [{ path: 'a.go', sides: 2 }] },
+    ])
+    setApiHandler('fileShow', async () => ({ content: ['<<<<<<<', '+++++++ s1', 'OURS', '------- base', 'BASE', '+++++++ s2', 'THEIRS', '>>>>>>>'].join('\n') }))
+    const op = hold('mergeResolve')
+    await startOnA('mergeResolve', async () => {
+      await fireEvent.keyDown(document.body, { key: '3' })
+      await waitFor(() => qs('.cq-item') !== null)
+      await fireEvent.click(qs('.cq-item')!)
+      await waitFor(() => qs('.merge-btn-ours') !== null)
+      await fireEvent.click(qs('.merge-btn-ours')!)
+      await fireEvent.click(qs('.merge-panel .btn-success')!)
+    })
+    await switchToB()
+    op.fail(new ApiError('a.go changed since you opened it', 409, 'content_changed'))
+    await waitFor(() => bar() !== null)
+    expect(qs('.message-bar.kind-error')?.textContent)
+      .toContain('In /a: Not saved — a.go changed since you opened it. If it still has a conflict, open it again in the merge view.')
+  })
+
   // DiffPanel reports a file action in its own banner, which went with the App.
   it("shows a diff panel action's failure in the shell", async () => {
     const f = defaultFixtures()
