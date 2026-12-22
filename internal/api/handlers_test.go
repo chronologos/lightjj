@@ -2525,6 +2525,60 @@ func TestHandleDescribeCommit_BaseCommitId(t *testing.T) {
 	})
 }
 
+// expect_change_id / expect_commit_id: `jj commit` takes whatever @ is, so the
+// client names the change its message was written for. Commit refuses (409
+// wc_moved) when @ is another one: moved outside before the client's log showed it.
+func TestHandleCommit_ExpectWorkingCopy(t *testing.T) {
+	at := func(commit, change string) []byte {
+		return []byte(`{"commit_id":"` + commit + `","change_id":"` + change + `","hidden":false}` + "\n")
+	}
+	post := func(runner *testutil.MockRunner, body commitRequest) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(body)
+		w := httptest.NewRecorder()
+		newTestServer(runner).Mux.ServeHTTP(w, jsonPost("/api/commit", b))
+		return w
+	}
+	t.Run("@ is still that commit: one look, no description read", func(t *testing.T) {
+		runner := testutil.NewMockRunner(t)
+		defer runner.Verify()
+		runner.Expect(jj.SnapshotIdentity("@")).SetOutput(at("c1", "z1"))
+		runner.Expect(jj.CommitWorkingCopy("mine")).SetOutput([]byte(""))
+		w := post(runner, commitRequest{Message: "mine", BaseCommitId: "c1", ExpectChangeId: "z1"})
+		assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	})
+	t.Run("the change was rewritten (files changed): its description decides", func(t *testing.T) {
+		runner := testutil.NewMockRunner(t)
+		defer runner.Verify()
+		runner.Expect(jj.SnapshotIdentity("@")).SetOutput(at("c2", "z1"))
+		runner.Expect(jj.GetDescription("@")).SetOutput([]byte("theirs\n"))
+		runner.Expect(jj.GetDescription("c1")).SetOutput([]byte("theirs\n"))
+		runner.Expect(jj.CommitWorkingCopy("mine")).SetOutput([]byte(""))
+		w := post(runner, commitRequest{Message: "mine", BaseCommitId: "c1", ExpectChangeId: "z1"})
+		assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	})
+	// The descriptions aren't read (MockRunner fails on it): the client says the
+	// working copy moved, not that a description changed.
+	for name, out := range map[string][]byte{
+		"@ is another change":      at("c9", "y9"),
+		"jj's answer didn't parse": []byte("?"),
+	} {
+		t.Run(name+": refused, nothing committed", func(t *testing.T) {
+			runner := testutil.NewMockRunner(t)
+			defer runner.Verify()
+			runner.Expect(jj.SnapshotIdentity("@")).SetOutput(out)
+			w := post(runner, commitRequest{Message: "mine", BaseCommitId: "c1", ExpectChangeId: "z1"})
+			assert.Equal(t, http.StatusConflict, w.Code)
+			assert.JSONEq(t, `{"error":"the working copy is no longer at z1","code":"wc_moved"}`, w.Body.String())
+		})
+	}
+	t.Run("ids only, never revset syntax", func(t *testing.T) {
+		runner := testutil.NewMockRunner(t)
+		defer runner.Verify()
+		assert.Equal(t, http.StatusBadRequest, post(runner, commitRequest{ExpectChangeId: "all()"}).Code)
+		assert.Equal(t, http.StatusBadRequest, post(runner, commitRequest{ExpectCommitId: "@-"}).Code)
+	})
+}
+
 func TestHandleCommit_RunnerError(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
 	runner.Expect(jj.CommitWorkingCopy("")).SetError(errors.New("nothing to commit"))

@@ -1485,25 +1485,42 @@ type commitRequest struct {
 	// BaseCommitId (optional): the commit @'s description was read from for
 	// the editor; see checkDescriptionBase.
 	BaseCommitId string `json:"base_commit_id,omitempty"`
+	// ExpectChangeId / ExpectCommitId (optional): the change the message was
+	// written for must still be @, as for file-write (checkWorkingCopy).
+	// `jj commit` takes no revision, and two changes without a description
+	// pass the base check.
+	ExpectChangeId string `json:"expect_change_id,omitempty"`
+	ExpectCommitId string `json:"expect_commit_id,omitempty"`
 }
 
-// handleCommit is hand-rolled for base_commit_id, checked against the repo
-// before the commit. No message validation: an empty one is valid for
-// `jj commit`.
+// handleCommit is hand-rolled for its preconditions, checked right before the
+// commit, under the same snapshot pause. No message validation: an empty one
+// is valid for `jj commit`.
 func (s *Server) handleCommit(w http.ResponseWriter, r *http.Request) {
 	var req commitRequest
 	if err := decodeBody(w, r, &req); err != nil {
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if req.BaseCommitId != "" && !expectIdRe.MatchString(req.BaseCommitId) {
-		s.writeError(w, http.StatusBadRequest, "base_commit_id must be a commit id")
-		return
+	for _, id := range []string{req.ExpectChangeId, req.ExpectCommitId, req.BaseCommitId} {
+		if id != "" && !expectIdRe.MatchString(id) {
+			s.writeError(w, http.StatusBadRequest, "invalid precondition id")
+			return
+		}
 	}
-	if !s.checkDescriptionBase(r.Context(), w, "@", req.BaseCommitId) {
-		return
+	check := func(ctx context.Context, w http.ResponseWriter, _ []jj.Expectation) bool {
+		if req.ExpectChangeId != "" || req.ExpectCommitId != "" {
+			at, ok := s.checkWorkingCopy(ctx, w, req.ExpectChangeId, req.ExpectCommitId)
+			if !ok {
+				return false
+			}
+			if at.CommitId == req.BaseCommitId {
+				return true // the same commit has the same description
+			}
+		}
+		return s.checkDescriptionBase(ctx, w, "@", req.BaseCommitId)
 	}
-	s.runMutation(w, r, jj.CommitWorkingCopy(req.Message))
+	s.runMutationReporting(w, r, jj.CommitWorkingCopy(req.Message), "", check, nil)
 }
 
 func (s *Server) handleOpLog(w http.ResponseWriter, r *http.Request) {

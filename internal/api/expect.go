@@ -242,32 +242,48 @@ func (s *Server) checkFileWrite(ctx context.Context, w http.ResponseWriter, req 
 	}
 	// Snapshots too — also the safety net for the write itself: whatever is on disk now
 	// becomes recoverable from the evolog before it is replaced.
-	out, err := s.Runner.Run(ctx, jj.SnapshotIdentity("@"))
-	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, err.Error())
-		return jj.RevIdentity{}, false
-	}
-	id, ok := jj.ParseIdentity(string(out))
+	id, ok := s.checkWorkingCopy(ctx, w, req.ExpectChangeId, req.ExpectCommitId)
 	if !ok {
-		id = jj.RevIdentity{}
-	}
-	if req.ExpectChangeId != "" && (!ok || id.ChangeId != req.ExpectChangeId) {
-		s.refreshOpId()
-		s.writeConflict(w, codeWCMoved, fmt.Sprintf("the working copy is no longer at %s", shortID(req.ExpectChangeId)))
-		return jj.RevIdentity{}, false
-	}
-	if req.ExpectCommitId != "" && !(ok && s.inLineage(ctx, id, req.ExpectCommitId)) {
-		s.refreshOpId()
-		s.writeConflict(w, codeWCMoved, fmt.Sprintf("the working copy is no longer at %s", shortID(req.ExpectCommitId)))
 		return jj.RevIdentity{}, false
 	}
 	// Same commit = same content. Otherwise something else changed: was it this file?
-	if req.BaseCommitId != "" && !(ok && id.CommitId == req.BaseCommitId) && !s.fileUnchanged(ctx, "@", req.BaseCommitId, path) {
+	if req.BaseCommitId != "" && id.CommitId != req.BaseCommitId && !s.fileUnchanged(ctx, "@", req.BaseCommitId, path) {
 		s.refreshOpId()
 		s.writeConflict(w, codeContentChanged, fmt.Sprintf("%s changed since you opened it", path))
 		return jj.RevIdentity{}, false
 	}
 	return id, true
+}
+
+// checkWorkingCopy enforces the expect_change_id / expect_commit_id of the two
+// commands that act on whatever @ is, file-write and commit: @ must still be
+// that change, and that commit or a later version of the same copy (inLineage).
+// It snapshots first, as the command will: in a colocated repo that is when jj
+// notices a `git commit` or `git checkout` made outside and moves @ off the
+// change. It returns @ after that snapshot; zero when jj's answer didn't parse,
+// which no expectation accepts. On failure it has written the response.
+func (s *Server) checkWorkingCopy(ctx context.Context, w http.ResponseWriter, changeId, commitId string) (jj.RevIdentity, bool) {
+	out, err := s.Runner.Run(ctx, jj.SnapshotIdentity("@"))
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, err.Error())
+		return jj.RevIdentity{}, false
+	}
+	at, ok := jj.ParseIdentity(string(out))
+	if !ok {
+		at = jj.RevIdentity{}
+	}
+	moved := ""
+	if changeId != "" && at.ChangeId != changeId {
+		moved = changeId
+	} else if commitId != "" && !(ok && s.inLineage(ctx, at, commitId)) {
+		moved = commitId
+	}
+	if moved != "" {
+		s.refreshOpId()
+		s.writeConflict(w, codeWCMoved, fmt.Sprintf("the working copy is no longer at %s", shortID(moved)))
+		return jj.RevIdentity{}, false
+	}
+	return at, true
 }
 
 // inLineage reports whether commit is at, or a version at was made from and

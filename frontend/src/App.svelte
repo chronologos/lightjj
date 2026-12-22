@@ -2398,18 +2398,20 @@
     const edit = descEdit
     const { targetId, draft, baseCommitId } = edit
     // @ moved while the editor was open (CLI `jj edit`, agent): committing now
-    // would commit a different change with this message.
-    if (!workingCopyEntry || effectiveId(workingCopyEntry.commit) !== targetId) {
-      setMessage({ kind: 'warning', text: `Not committed — the working copy moved off ${targetId.slice(0, 8)}. Your draft is kept.` })
-      return
-    }
+    // would commit a different change with this message. The log may not show
+    // it yet, so the server checks again (409 wc_moved).
+    const moved = () => setMessage({ kind: 'warning', text: `Not committed — the working copy is no longer at ${targetId.slice(0, 8)}. Your text is still here: choose Describe to save it there.` })
+    if (!workingCopyEntry || effectiveId(workingCopyEntry.commit) !== targetId) return moved()
+    // A copy of a divergent change is named by its commit; targetId is that.
+    const at = workingCopyEntry.commit.divergent ? { expectCommitId: targetId } : { expectChangeId: targetId }
     return withMutation(async () => {
       try {
-        const result = await api.commit(draft, baseCommitId)
+        const result = await api.commit(draft, baseCommitId, at)
         setMessage(mutationMessage('Committed working copy', result))
         await descEditSaved('commit', edit, draft)
       } catch (e) {
-        if (!descriptionChangedOutside(e, targetId, 'Not committed')) showError(e)
+        if (apiErrorCode(e) === 'wc_moved') moved()
+        else if (!descriptionChangedOutside(e, targetId, 'Not committed')) showError(e)
       }
     })
   }

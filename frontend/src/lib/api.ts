@@ -1639,9 +1639,13 @@ export const api = {
 
   unlockRepo: () => post<MutationResult>('/api/unlock-repo', {}),
 
-  /** baseCommitId: as for describe, for @'s description. */
-  commit: (message: string = '', baseCommitId?: string) =>
-    post<MutationResult>('/api/commit', { message, base_commit_id: baseCommitId }),
+  /** baseCommitId: as for describe, for @'s description. `jj commit` takes
+   *  whatever @ is, so `at` says which change that must be (409 wc_moved), as
+   *  in fileWrite's guard. */
+  commit: (message: string = '', baseCommitId?: string, at?: Pick<FileWriteGuard, 'expectChangeId' | 'expectCommitId'>) =>
+    post<MutationResult>('/api/commit', {
+      message, base_commit_id: baseCommitId, expect_change_id: at?.expectChangeId, expect_commit_id: at?.expectCommitId,
+    }),
 
   bookmarkSet: (revision: string, name: string, expect?: Expect) =>
     post<MutationResult>('/api/bookmark/set', { revision, name }, expect),

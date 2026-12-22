@@ -886,7 +886,7 @@ describe('App write targets', () => {
     await waitFor(() => qs('.message-text')?.textContent?.includes(notDone) === true)
     expect(qs('.message-text')!.textContent).toContain('save again to overwrite')
     expect(editor()!.value).toBe('DRAFT')
-    const bound = method === 'describe' ? [{}] : [] // cmid goes by change_id: nothing to bind
+    const bound = method === 'describe' ? [{}] : [{ expectChangeId: 'cwc' }] // cmid goes by change_id: nothing to bind
     expect(writes()).toMatchObject([{ method, args: [...args, base, ...bound] }])
     await save()
     await waitFor(() => writes().length === 2)
@@ -948,7 +948,7 @@ describe('App write targets', () => {
     await waitFor(() => qs('.palette') === null)
   }
   const DESCRIBE = { key: 'e', command: 'Edit description', title: 'Description for cwc', method: 'describe', saved: ['cwc', 'TYPED', 'kwc', {}] }
-  const COMMIT = { key: 'c', command: 'Commit working copy', title: 'Commit cwc', method: 'commit', saved: ['TYPED', 'kwc'] }
+  const COMMIT = { key: 'c', command: 'Commit working copy', title: 'Commit cwc', method: 'commit', saved: ['TYPED', 'kwc', { expectChangeId: 'cwc' }] }
   const SWITCHES = [['Describe to Commit', DESCRIBE, COMMIT], ['Commit to Describe', COMMIT, DESCRIBE]] as const
 
   // Describe and Commit edit the same message. Choosing one over the other used
@@ -1032,7 +1032,36 @@ describe('App write targets', () => {
     expect(editor()!.value).toBe('TYPED')
     await save()
     await waitFor(() => writes().length === 2)
-    expect(writes()[1]).toMatchObject({ method: 'commit', args: ['TYPED', 'kwc2'] })
+    expect(writes()[1]).toMatchObject({ method: 'commit', args: ['TYPED', 'kwc2', { expectChangeId: 'cwc' }] })
+  })
+
+  // `jj commit` takes whatever @ is, and the log can be behind it: `jj new` in
+  // a terminal, then Commit at once, gave the new change the old one's message.
+  it.each([
+    ['its change', {}, 'cwc', { expectChangeId: 'cwc' }],
+    ['its commit when divergent', { divergent: true }, 'kwc', { expectCommitId: 'kwc' }],
+  ])('a commit names @ by %s; refused because @ moved, it keeps the text', async (_, extra, id, at) => {
+    const [wc, ...rest] = defaultFixtures().revisions
+    setFixtures({ revisions: [{ ...wc, commit: { ...wc.commit, ...extra } }, ...rest] })
+    await mountApp()
+    await press('c')
+    await waitFor(() => editor() !== null)
+    await type('TYPED')
+    setMutationError('commit', new ApiError(`the working copy is no longer at ${id}`, 409, 'wc_moved'))
+    // Pressing again is refused the same way, not taken as "commit anyway".
+    for (let n = 1; n <= 2; n++) {
+      await save()
+      await waitFor(() => writes().length === n)
+      expect(writes()[n - 1]).toMatchObject({ method: 'commit', args: ['TYPED', 'kwc', at] })
+      await waitFor(() => qs('.message-text')?.textContent?.includes(`Not committed — the working copy is no longer at ${id}`) === true)
+      expect(editor()!.value).toBe('TYPED')
+    }
+    // What the message offers.
+    await fireEvent.click(qs('.describe-btn')!)
+    await waitFor(() => label() === 'Description for cwc')
+    await save()
+    await waitFor(() => writes().length === 3)
+    expect(writes()[2]).toMatchObject({ method: 'describe', args: [id, 'TYPED', 'kwc', 'divergent' in extra ? { kwc: 'kwc' } : {}] })
   })
 
   // The commit closed the editor whatever had been typed since.
