@@ -2,8 +2,10 @@ package api
 
 import (
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"testing"
 
@@ -56,6 +58,12 @@ func TestBuildEditorArgv(t *testing.T) {
 			tmpl: []string{sh, "{relpath}"},
 			sub:  editorSubst{File: "/repo/x.go", RelPath: "x.go"},
 			want: []string{sh, "x.go"},
+		},
+		{
+			name: "{urlpath} counts as path placeholder; {file} in a URL stays raw",
+			tmpl: []string{sh, "zed://ssh/{host}{urlpath}", "scp://{host}/{file}"},
+			sub:  editorSubst{File: "/r/a b.go", URLPath: "/r/a%20b.go", Host: "u@h"},
+			want: []string{sh, "zed://ssh/u@h/r/a%20b.go", "scp://u@h//r/a b.go"},
 		},
 		{
 			name: "{host}+{file} for SSH-URI editors",
@@ -311,4 +319,55 @@ func TestValidateRepoRelativePath(t *testing.T) {
 		_, err := validateRepoRelativePath(ok)
 		assert.NoError(t, err, ok)
 	}
+}
+
+// The Zed template docs/CONFIG.md gives for --remote mode, on names holding what
+// a URL gives a meaning: a URL parser must read the whole path back, and only
+// {urlpath} is encoded.
+func TestDocumentedRemoteEditorURL(t *testing.T) {
+	doc, err := os.ReadFile(filepath.Join("..", "..", "docs", "CONFIG.md"))
+	require.NoError(t, err)
+	m := regexp.MustCompile(`(?m)^\{ "editorArgsRemote": .*\}$`).FindSubmatch(doc)
+	require.NotNil(t, m, "docs/CONFIG.md's editorArgsRemote example")
+	cfgPath := withConfigDir(t)
+	require.NoError(t, os.MkdirAll(filepath.Dir(cfgPath), 0o755))
+	require.NoError(t, os.WriteFile(cfgPath, m[0], 0o644))
+
+	srv := NewServer(testutil.NewMockRunner(t), "")
+	srv.RepoPath = `/home/u/my "odd" repo's dir`
+	srv.SSHHost = "u@devbox"
+	names := []string{
+		"a b.md", "notes #1.md", "what?.md", "100%.md", "a%20b.md", "ü日.md", "a+b&c=d;e,f.md", "[x].md", "src/x.go",
+	}
+	if runtime.GOOS != "windows" { // where it separates directories
+		names = append(names, `back\slash.md`)
+	}
+	for _, name := range names {
+		tmpl, sub, err := srv.editorTemplate(filepath.FromSlash(name), nil)
+		require.NoError(t, err)
+		require.Equal(t, "zed", tmpl[0])
+		argv, err := buildEditorArgv(append([]string{shellBin()}, tmpl[1:]...), sub) // zed needn't be installed
+		require.NoError(t, err)
+		require.Len(t, argv, 2, name)
+		assert.NotContains(t, argv[1], " ", name)
+		u, err := url.Parse(argv[1])
+		require.NoError(t, err, argv[1])
+		assert.Equal(t, "zed", u.Scheme)
+		assert.Equal(t, "ssh", u.Host)
+		assert.Equal(t, "/u@devbox"+srv.RepoPath+"/"+name, u.Path, argv[1])
+		assert.Empty(t, u.RawQuery, argv[1])
+		assert.Empty(t, u.Fragment, argv[1])
+	}
+}
+
+func TestEditorTemplate_LocalURLPath(t *testing.T) {
+	path := withConfigDir(t)
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	require.NoError(t, os.WriteFile(path, []byte(`{"editorArgs": ["x", "vscode://file{urlpath}:{line}"]}`), 0o644))
+	srv := NewServer(testutil.NewMockRunner(t), filepath.FromSlash("/re po"))
+	_, sub, err := srv.editorTemplate(filepath.Join("src", "a #1.go"), nil)
+	require.NoError(t, err)
+	assert.Equal(t, "/re%20po/src/a%20%231.go", sub.URLPath)
+	assert.Equal(t, filepath.FromSlash("/re po/src/a #1.go"), sub.File, "{file} stays as it is")
+	assert.Equal(t, "/C:/re%20po/a.go", urlPath("C:/re po/a.go"))
 }

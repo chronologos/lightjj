@@ -27,7 +27,7 @@ vi.stubGlobal('fetch', async () => new Response(null, { status: 204 }))
 
 import App from './App.svelte'
 import {
-  resetMockApi, calls, triggerNavigate, triggerStale,
+  resetMockApi, calls, triggerNavigate, triggerStale, triggerPollFail,
   setFixtures, defaultFixtures, mkRevision, setLogHandler, setEvologHandler, setMutationError, setApiDelay, setApiHandler, mkInfo, mkFileChange,
 } from './testutil/mock-api'
 import { multiRevset, idRevset, type LogEntry } from './lib/api'
@@ -3635,6 +3635,20 @@ describe('App message bar: notice order', () => {
     await press('t')
     await waitFor(() => barText().startsWith(shows), { timeout: 3000 })
   }
+
+  // A lock gone since the poll that reported it, or one the server found none
+  // of, must not read as deleted.
+  it.each([
+    [true, 'Deleted the git lockfile'],
+    [false, 'No git lockfile found — it may already be gone'],
+  ])('Delete git lockfile with removed: %s says so', async (removed, text) => {
+    setApiHandler('unlockRepo', async () => ({ output: '', removed }))
+    await mountApp()
+    triggerPollFail("Could not acquire lock for index file: '/r/.git/worktrees/ws/index.lock'")
+    await waitFor(() => barText().startsWith('Auto-refresh failing'))
+    await fireEvent.click([...document.querySelectorAll('.message-bar button')].find(b => b.textContent === 'Delete git lockfile')!)
+    await waitFor(() => barText() === text)
+  })
 
   it('stale working copy > read-only config > stale immutable; a config syntax error above all three', async () => {
     setApiHandler('staleImmutable', async () => [{

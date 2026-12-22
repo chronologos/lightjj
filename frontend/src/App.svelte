@@ -2219,7 +2219,9 @@
   const handleUnlockRepo = () =>
     runMutation(
       () => api.unlockRepo(),
-      'Deleted .git/index.lock',
+      // The lock may have gone since the poll that reported it; say so rather
+      // than claim a deletion.
+      r => r.removed ? 'Deleted the git lockfile' : 'No git lockfile found — it may already be gone',
       { after: () => { pollFailError = null } },
     )
   const handleRetrySnapshot = () =>
@@ -2231,7 +2233,7 @@
   const pollFailMessage: Message | null = $derived(pollFailError ? (
     pollFailError.includes('index.lock') ? {
       kind: 'warning' as const,
-      text: 'Auto-refresh failing — stale .git/index.lock detected',
+      text: 'Auto-refresh failing — stale git index.lock detected',
       details: pollFailError,
       action: { label: 'Delete git lockfile', onClick: handleUnlockRepo },
     } : {

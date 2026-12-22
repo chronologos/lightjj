@@ -920,7 +920,7 @@ func TestHandleWorkspaceUpdateStale(t *testing.T) {
 func TestHandleUnlockRepo(t *testing.T) {
 	runner := testutil.NewMockRunner(t)
 	// RunRaw routes through the same expectation table as Run.
-	runner.Expect([]string{"rm", "-f", ".git/index.lock"}).SetOutput([]byte(""))
+	runner.Expect(unlockArgv).SetOutput([]byte("a login banner\n" + unlockRemoved + "\n"))
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -935,35 +935,15 @@ func TestHandleUnlockRepo(t *testing.T) {
 	srv.Mux.ServeHTTP(w, req)
 
 	assert.Equal(t, http.StatusOK, w.Code)
+	assert.JSONEq(t, `{"output":"","removed":true}`, w.Body.String())
 	assert.Empty(t, next(t, srv.Watcher, sub).PollError, "cleared, and subscribers told")
 }
 
-// Locally no `rm` is needed, and the lock is the primary workspace's even when the
-// tab shows a secondary one.
-func TestHandleUnlockRepo_LocalSecondaryWorkspace(t *testing.T) {
-	root := t.TempDir()
-	primary, secondary := filepath.Join(root, "main"), filepath.Join(root, "ws")
-	require.NoError(t, os.MkdirAll(filepath.Join(primary, ".jj", "repo"), 0o755))
-	require.NoError(t, os.MkdirAll(filepath.Join(primary, ".git"), 0o755))
-	require.NoError(t, os.MkdirAll(filepath.Join(secondary, ".jj"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(secondary, ".jj", "repo"), []byte("../../main/.jj/repo"), 0o644))
-	lock := filepath.Join(primary, ".git", "index.lock")
-	require.NoError(t, os.WriteFile(lock, nil, 0o644))
-
-	srv := NewServer(testutil.NewMockRunner(t), secondary) // fails on any command
-	for range 2 {                                          // second time: already gone
-		w := httptest.NewRecorder()
-		srv.Mux.ServeHTTP(w, jsonPost("/api/unlock-repo", []byte("{}")))
-		assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
-		assert.NoFileExists(t, lock)
-	}
-}
-
 func TestHandleUnlockRepo_RunnerError(t *testing.T) {
-	// If rm fails (e.g. permission denied on SSH remote), surface as 500 —
+	// If the script fails (e.g. permission denied on SSH remote), surface as 500 —
 	// don't falsely clear the poll-fail state.
 	runner := testutil.NewMockRunner(t)
-	runner.Expect([]string{"rm", "-f", ".git/index.lock"}).SetError(errors.New("rm: permission denied"))
+	runner.Expect(unlockArgv).SetError(errors.New("rm: permission denied"))
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -4699,7 +4679,7 @@ func TestUnifiedSuccessEnvelope(t *testing.T) {
 
 	t.Run("unlock-repo", func(t *testing.T) {
 		runner := testutil.NewMockRunner(t)
-		runner.Expect([]string{"rm", "-f", ".git/index.lock"}).SetOutput([]byte(""))
+		runner.Expect(unlockArgv).SetOutput([]byte(""))
 		defer runner.Verify()
 		srv := newTestServer(runner)
 

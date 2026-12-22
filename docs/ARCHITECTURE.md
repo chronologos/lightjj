@@ -80,7 +80,7 @@ flowchart TD
 | GET | `/api/file-tree/search` | Ranked fuzzy path search over a revision's full tree (same cached index) |
 | POST | `/api/index-paths` | Build jj's changed-path index (streamed output) |
 | POST | `/api/file-write` | Write file to working copy (path-validated). Optional `expect_change_id` / `expect_commit_id` (one copy of a divergent change: `@` is that commit or a later version of it that no other copy also comes from) / `base_commit_id` preconditions → 409 `wc_moved` / `content_changed`; returns the resulting `commit_id` |
-| POST | `/api/open-file` | Open file in the user's editor (`{file}`/`{line}` substitution) |
+| POST | `/api/open-file` | Open file in the user's editor (`{file}`/`{urlpath}`/`{line}` substitution) |
 
 **Mutations**
 
@@ -100,7 +100,7 @@ flowchart TD
 | POST | `/api/undo` | Undo the last operation; 409 when it is another workspace's or a working-copy snapshot (undo.go) |
 | POST | `/api/commit` | Commit working copy with a message; optional `base_commit_id` as for describe |
 | POST | `/api/snapshot` | On-demand working-copy snapshot (tab focus) |
-| POST | `/api/unlock-repo` | Remove stale `.git/index.lock` |
+| POST | `/api/unlock-repo` | Remove the workspace's stale git `index.lock`; `removed` says whether there was one |
 
 A revision a mutation rewrites, builds on or lands on that names a hidden commit (rewritten or abandoned) is 409 `hidden_revision`: jj would bring it back, as one more copy of its change when it was rewritten. That covers new, edit, describe, metaedit-change-id, restore, restore-from's `to`, split, split-hunks, resolve, merge-resolve (without `base_commit_id`, which refuses it as `revision_changed`), rebase and squash (sources and destinations), workspace add's `revision`, bookmark set/move/advance, and git push's `--change` values (`streamMutationOn`, before the stream starts) (`checkHidden`, expect.go). Bookmark track and set-to-remote land the local bookmark on the remote bookmark's target (`jj.RemoteBookmark`: `remote_bookmarks(exact:"name", exact:"remote")`, not the symbol `"name"@"remote"`, which from jj 0.48 names a same-named remote tag first), which after a pushed commit is rewritten locally is the old, hidden version: `checkRemoteTarget` (expect.go) refuses that with the same code, naming `name@remote`, answers set-to-remote's missing remote bookmark with 409 `no_remote_bookmark` and its conflicted one (several targets) with 409 `not_one_revision` (track of a bookmark not yet on the remote is jj's "not created yet" tracking, and goes; track of a conflicted one goes too, and the local bookmark takes on the conflict). Not abandon (jj skips a hidden revision and says so), not restore-from's `from` (the evolog restores old versions, which are hidden), and not untrack, which moves no bookmark.
 

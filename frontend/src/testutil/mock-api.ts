@@ -156,6 +156,7 @@ export function resetMockApi(): void {
   _seq = 0
   _navCb = null
   _staleCbs.clear()
+  _pollFailCb = null
   _logHandler = null
   _evologHandler = null
 }
@@ -242,6 +243,13 @@ export function triggerNavigate(p: NavigatePayload): void {
   _navCb?.(p)
 }
 
+let _pollFailCb: ((err: string | null) => void) | null = null
+/** Fire the poll-failure handler App registered via `onPollFail(cb)`: the
+ *  error while auto-refresh keeps failing, null once it works again. */
+export function triggerPollFail(err: string | null): void {
+  _pollFailCb?.(err)
+}
+
 const _staleCbs = new Set<(opId: string) => void>()
 /** Fire the op-id staleness handlers registered via `onStale(cb)` (App's, and an
  *  open file history's) — simulates an external operation observed via SSE/header. */
@@ -258,7 +266,7 @@ export const netStubs = {
   onStale: (cb: (opId: string) => void) => { _staleCbs.add(cb); return () => { _staleCbs.delete(cb) } },
   onStaleWC: noopSub,
   onTabsChanged: noopSub,
-  onPollFail: noopSub,
+  onPollFail: (cb: (err: string | null) => void) => { _pollFailCb = cb; return () => { _pollFailCb = null } },
   onSSEState: noopSub,
   onNavigate: (cb: (p: NavigatePayload) => void) => { _navCb = cb; return () => { _navCb = null } },
   clearAllCaches: () => {},

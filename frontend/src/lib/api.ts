@@ -1649,7 +1649,8 @@ export const api = {
   // Safe/idempotent — a no-op on a fresh workspace.
   updateStaleWorkspace: (name: string) => post<MutationResult>('/api/workspace/update-stale-other', { name }),
 
-  unlockRepo: () => post<MutationResult>('/api/unlock-repo', {}),
+  // removed: whether there was a lock to remove (handleUnlockRepo, unlock.go).
+  unlockRepo: () => post<MutationResult & { removed: boolean }>('/api/unlock-repo', {}),
 
   /** baseCommitId: as for describe, for @'s description. */
   commit: (message: string = '', baseCommitId?: string) =>
