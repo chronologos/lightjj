@@ -64,7 +64,10 @@
       if (!res.ok) throw new Error((await readConfigError(res)).error)
       // Take effect immediately, deleted keys included. The config save-effect
       // then echoes to localStorage. Unknown keys in `parsed` are ignored.
-      config.applySavedFile(parsed as Record<string, unknown>)
+      // `content` is still the text the editor opened with; when that was broken,
+      // jsonc-parser reads what it can of it.
+      const opened = (parseJsonc(content, [], { allowTrailingComma: true }) ?? {}) as Record<string, unknown>
+      config.applySavedFile(parsed as Record<string, unknown>, opened)
       onclose()
     } catch (e) {
       onerror(e)

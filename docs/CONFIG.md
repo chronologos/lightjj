@@ -4,7 +4,7 @@ lightjj stores user config at `$XDG_CONFIG_HOME/lightjj/config.json` (or the pla
 
 Edit it via **Cmd+K → "Edit config (JSON)"** for an in-app CodeMirror editor with live-apply on save, or edit the file directly. If the file has a syntax error, a warning appears in the message bar and your in-memory settings stay as they are — the file is not silently overwritten.
 
-Every field is optional. Delete one to go back to its default: at once when you save in the app's editor, at the next page load when you edit the file directly.
+Every field is optional. Delete one to go back to its default: at once when you save in the app's editor, at the next page load when you edit the file directly. The exception is a change made in lightjj that the page never saw saved (a refused save, a tab closed at the same moment): that browser keeps it until the setting is changed or saved again.
 
 The config file lives in your local config directory regardless of mode — only jj commands are proxied over SSH, not config reads.
 

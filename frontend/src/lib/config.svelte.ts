@@ -286,11 +286,16 @@ function createConfig() {
     lastError = null
   }
 
-  // The user saved the whole file by hand, so it also wins over changes that
-  // hadn't reached it: posting those now would put back a key they deleted.
-  function applySavedFile(file: Partial<Config>) {
-    dirtyKeys.clear()
-    markUnsaved(configKeys, false)
+  // The user saved the whole file by hand, so it also wins over a change that
+  // hadn't reached it, for each key they had in front of them: one in the saved
+  // text, or in the text the editor opened with (posting that change now would
+  // put back a key they deleted). A change to a key in neither text stays, and
+  // is posted by the flush these state writes trigger: "open the editor to fix"
+  // a syntax error is just when earlier saves have been refused.
+  function applySavedFile(file: Partial<Config>, opened: Partial<Config>) {
+    const decided = configKeys.filter(k => file[k] !== undefined || opened[k] !== undefined)
+    for (const k of decided) dirtyKeys.delete(k)
+    markUnsaved(decided, false)
     applyFile(file)
   }
 
@@ -474,7 +479,8 @@ function createConfig() {
 
     /** Take over the parsed text of a config.json the user just saved whole
      *  (ConfigModal), so its values apply without a reload — and the keys it no
-     *  longer has go back to their defaults. */
+     *  longer has go back to their defaults. `opened` is the parsed text the
+     *  editor started from: it tells a deleted key from one that was never there. */
     applySavedFile,
 
     /** Non-null when the on-disk config has a JSONC syntax error (422 from

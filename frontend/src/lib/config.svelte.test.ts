@@ -104,7 +104,7 @@ describe('config dirty-key saves (cross-instance lost-update fix)', () => {
   it('applySavedFile (ConfigModal live-apply) does not POST', async () => {
     const config = await loadConfig()
 
-    config.applySavedFile({ theme: 'gruvbox-dark', fontSize: 13 })
+    config.applySavedFile({ theme: 'gruvbox-dark', fontSize: 13 }, remoteConfig)
     flushSync()
     await vi.advanceTimersByTimeAsync(1000)
 
@@ -152,10 +152,34 @@ describe('a key config.json lacks is at its default', () => {
     const config = await loadConfig()
     config.fontSize = 11
     flushSync()
-    config.applySavedFile({ splitView: true })
+    config.applySavedFile({ splitView: true }, remoteConfig) // opened with theme and fontSize
     expect([config.theme, config.fontSize, config.splitView]).toEqual(['dark', 14, true])
     await settle()
     expect(posts()).toHaveLength(0) // posting fontSize would put the deleted key back
+  })
+
+  // The syntax-error notice sends the user to the editor just when their
+  // earlier changes were refused. Fixing the file there isn't deleting a key
+  // that its text never had.
+  it.each([422, 500, 409])('but a change refused with %i is saved after an Edit config save that never showed its key', async status => {
+    remoteConfig = { splitView: true, fontSize: 11 }
+    stubSaves(status)
+    let config = await loadConfig()
+    config.theme = 'light'
+    config.fontSize = 15
+    await settle()
+    expect(posts()).toHaveLength(1)
+
+    stubSaves(200)
+    config.applySavedFile({ splitView: true }, remoteConfig)
+    // fontSize was there and the user deleted it: default, refused change or not.
+    expect([config.theme, config.fontSize]).toEqual(['light', 14])
+    await settle()
+    expect(posts().slice(1).map(p => JSON.parse(p.body!))).toEqual([{ theme: 'light' }])
+
+    remoteConfig = { splitView: true } // saved, then deleted from the file by hand
+    config = await reload()
+    expect([config.theme, config.fontSize]).toEqual(['dark', 14])
   })
 
   it('but the cached copy stays when the file could not be read', async () => {

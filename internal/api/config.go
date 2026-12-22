@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -216,6 +217,12 @@ func handleConfigGet(w http.ResponseWriter, r *http.Request) {
 		// keep whatever it already has. The raw endpoint still serves the
 		// unparseable bytes so the user can open the modal and fix the typo.
 		writeJSONError(w, http.StatusUnprocessableEntity, "config file has a syntax error: "+err.Error())
+		return
+	}
+	// Valid JSON that isn't an object (`[]`) holds no settings, and would read as
+	// "every setting is at its default". standardizeJSONC blanked the comments.
+	if !bytes.HasPrefix(bytes.TrimSpace(std), []byte("{")) {
+		writeJSONError(w, http.StatusUnprocessableEntity, "config must be a JSON object")
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

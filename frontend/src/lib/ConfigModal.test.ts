@@ -32,17 +32,65 @@ describe('jsonc-parser integration', () => {
 })
 
 describe('saving', () => {
+  // `raw` is the text the editor opens with; settings saves answer `status`.
+  let raw: string, status: number, saves: Record<string, unknown>[]
+  beforeEach(() => {
+    saves = []
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (init?.method !== 'POST') return new Response(raw)
+      if (url === '/api/config/raw') return new Response(null)
+      saves.push(JSON.parse(init.body as string))
+      return new Response('{"error": "refused"}', { status })
+    })
+  })
   afterEach(() => { cleanup(); vi.unstubAllGlobals() })
 
-  it('a key the saved text no longer has goes back to its default at once', async () => {
-    vi.stubGlobal('fetch', async () => new Response('{ "splitView": true }'))
-    config.theme = 'light'
+  /** Opens the editor on `raw`, replaces its text and saves. */
+  async function editTo(text: string) {
     const onclose = vi.fn()
     const r = render(ConfigModal, { props: { open: true, onclose, onerror: vi.fn() } })
     await waitFor(() => r.container.querySelector('.cm-editor') !== null)
+    const view = EditorView.findFromDOM(r.container.querySelector('.cm-editor') as HTMLElement)!
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } })
     await fireEvent.click([...r.container.querySelectorAll('button')].find(b => b.textContent === 'Save')!)
     await waitFor(() => onclose.mock.calls.length === 1)
+  }
+
+  it('a key deleted from the text goes back to its default at once', async () => {
+    status = 200
+    raw = '{ "theme": "light", "splitView": true }'
+    config.theme = 'light'
+    await editTo('{ "splitView": true }')
     expect([config.theme, config.splitView]).toEqual(['dark', true])
+  })
+
+  // "Config has a syntax error — open the editor to fix": the theme picked
+  // before that was refused, and the text never had it.
+  it('fixing a syntax error keeps, and saves, a change it had refused', async () => {
+    status = 422
+    raw = '{ "splitView": true }}'
+    config.theme = 'light'
+    await waitFor(() => saves.length === 1 && config.lastError === 'refused', { timeout: 3000 })
+
+    status = 200
+    await editTo('{ "splitView": true }')
+    expect(config.theme).toBe('light')
+    await waitFor(() => saves.length === 2, { timeout: 3000 })
+    expect(saves[1]).toEqual({ theme: 'light' })
+  })
+
+  it('a key deleted while fixing a syntax error goes back to its default', async () => {
+    status = 422
+    raw = '{ "theme": "nord", "splitView": true }}'
+    config.theme = 'light'
+    config.fontSize = 12
+    await waitFor(() => saves.length === 1 && config.lastError === 'refused', { timeout: 3000 })
+
+    status = 200
+    await editTo('{ "splitView": true }')
+    expect([config.theme, config.fontSize]).toEqual(['dark', 12])
+    await waitFor(() => saves.length === 2, { timeout: 3000 })
+    expect(saves[1]).toEqual({ fontSize: 12 })
   })
 })
 

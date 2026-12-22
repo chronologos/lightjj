@@ -93,6 +93,22 @@ func TestHandleConfigGet_ZeroByteFile(t *testing.T) {
 	assert.Empty(t, data, "a read leaves the file alone")
 }
 
+// Valid JSON but no object: a 200 would reset every setting on screen.
+func TestHandleConfigGet_NonObjectReturns422(t *testing.T) {
+	path := withConfigDir(t)
+	srv := NewServer(testutil.NewMockRunner(t), t.TempDir())
+	for body, want := range map[string]int{
+		"// mine\n[]":                   http.StatusUnprocessableEntity,
+		"null":                          http.StatusUnprocessableEntity,
+		"// mine\n{\"theme\":\"nord\"}": http.StatusOK,
+	} {
+		seedConfig(t, path, body)
+		w := httptest.NewRecorder()
+		srv.Mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/config", nil))
+		assert.Equal(t, want, w.Code, body)
+	}
+}
+
 // The frontend resets every key the answer lacks to its default, so a file that
 // can't be read must be an error, not {}. A directory in its place fails the
 // read even for root, whom chmod doesn't stop.
