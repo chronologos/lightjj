@@ -36,6 +36,7 @@ function makeEntry(overrides: Partial<{
   immutable: boolean
   conflicted: boolean
   divergent: boolean
+  change_offset: number
   empty: boolean
   mine: boolean
   author_email: string
@@ -56,6 +57,7 @@ function makeEntry(overrides: Partial<{
       immutable: overrides.immutable ?? false,
       conflicted: overrides.conflicted ?? false,
       divergent: overrides.divergent ?? false,
+      change_offset: overrides.change_offset,
       empty: overrides.empty ?? false,
       mine: overrides.mine ?? true,
       author_email: overrides.author_email,
@@ -191,6 +193,35 @@ describe('RevisionGraph', () => {
       const { container } = render(RevisionGraph, { props: defaultProps({ revisions: [entry] }) })
       const hiddenRows = container.querySelectorAll('.graph-row.hidden-rev')
       expect(hiddenRows.length).toBeGreaterThan(0)
+    })
+
+    // The graph used to number the copies by row, and jj's graph puts the
+    // working copy's branch first, whatever its number: typed into jj, the
+    // graph's /0 acted on the other copy.
+    describe("a copy's /N", () => {
+      const names = (rows: Parameters<typeof makeEntry>[0][]) => {
+        const revisions = rows.map(r => makeEntry({ change_id: 'xyzxyzxyzxyz', ...r }))
+        const { container } = render(RevisionGraph, { props: defaultProps({ revisions }) })
+        return [...container.querySelectorAll('.change-id')].map(el => el.textContent)
+      }
+
+      it("is jj's number, not the row order", () => {
+        expect(names([
+          { commit_id: 'older', divergent: true, change_offset: 1 },
+          { commit_id: 'newer', divergent: true, change_offset: 0 },
+        ])).toEqual(['xyzxyzxyzxyz/1', 'xyzxyzxyzxyz/0'])
+      })
+
+      it('stays when the filter hides the other copy', () => {
+        expect(names([{ commit_id: 'older', divergent: true, change_offset: 1 }])).toEqual(['xyzxyzxyzxyz/1'])
+      })
+
+      it('is on a hidden row, and on no row that the change id names by itself', () => {
+        expect(names([
+          { commit_id: 'visible' },
+          { commit_id: 'rewritten', hidden: true, change_offset: 0 },
+        ])).toEqual(['xyzxyzxyzxyz', 'xyzxyzxyzxyz/0'])
+      })
     })
 
     // Regression: two rows sharing a change_id with divergent=false && hidden=false

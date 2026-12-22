@@ -10,7 +10,13 @@ type Commit struct {
 	Immutable     bool   `json:"immutable"`
 	Conflicted    bool   `json:"conflicted"`
 	Divergent     bool   `json:"divergent"`
-	Empty         bool   `json:"empty"`
+	// ChangeOffset is jj's own number for this copy of the change: `<change
+	// id>/N` names this commit. Set where the bare change id doesn't (a divergent
+	// or a hidden commit), as in jj's log; nil elsewhere. It can't be derived
+	// from the rows: jj counts every copy it has indexed, newest first, the
+	// hidden ones and those outside the revset included.
+	ChangeOffset *int `json:"change_offset,omitempty"`
+	Empty        bool `json:"empty"`
 	// Mine: author.email matches user.email config. Drives the author-chip:
 	// shown only when false (bot commits like atlantis, teammates' work).
 	Mine          bool     `json:"mine"`

@@ -195,27 +195,6 @@
       : gutter.padEnd(maxGutterLen)
   }
 
-  // Compute divergence offsets: for divergent commits sharing a change_id,
-  // assign /0, /1, ... in jj's emission order (GlobalCommitPosition — NOT
-  // commit_id sort; see divergence.go:65-68). `revisions` is already in that
-  // order, so encounter order during iteration is correct.
-  let divergenceOffsets = $derived.by(() => {
-    const map = new Map<string, string>() // commit_id → "/N"
-    const groups = new Map<string, string[]>() // change_id → [commit_id, ...]
-    for (const entry of revisions) {
-      if (!entry.commit.divergent) continue
-      const cid = entry.commit.change_id
-      if (!groups.has(cid)) groups.set(cid, [])
-      groups.get(cid)!.push(entry.commit.commit_id)
-    }
-    for (const commitIds of groups.values()) {
-      for (let i = 0; i < commitIds.length; i++) {
-        map.set(commitIds[i], `/${i}`)
-      }
-    }
-    return map
-  })
-
   let flatLines = $derived.by(() => {
     const lines: FlatLine[] = []
     revisions.forEach((entry, i) => {
@@ -522,9 +501,8 @@
               {#if activeMode && showPreview}
                 <span class="rebase-preview">{commandPreview[activeMode.kind](entry.commit.change_id)}</span>
               {:else}
-                {@const divOffset = divergenceOffsets.get(entry.commit.commit_id)}
                 <span class="meta-line">
-                  <span class="change-id">{entry.commit.change_id.slice(0, entry.commit.change_prefix)}<span class="id-rest">{entry.commit.change_id.slice(entry.commit.change_prefix, 12)}</span>{#if divOffset}<span class="div-offset">{divOffset}</span>{/if}</span>
+                  <span class="change-id">{entry.commit.change_id.slice(0, entry.commit.change_prefix)}<span class="id-rest">{entry.commit.change_id.slice(entry.commit.change_prefix, 12)}</span>{#if entry.commit.change_offset != null}<span class="div-offset">/{entry.commit.change_offset}</span>{/if}</span>
                   <span class="commit-id">{entry.commit.commit_id.slice(0, entry.commit.commit_prefix)}<span class="id-rest">{entry.commit.commit_id.slice(entry.commit.commit_prefix, 12)}</span></span>
                   {#if !entry.commit.mine && entry.commit.author_email}
                     <span class="author-chip" title={entry.commit.author_email}>{entry.commit.author_email.split('@')[0]}</span>

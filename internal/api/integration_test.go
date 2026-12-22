@@ -2943,6 +2943,109 @@ func TestIntegrationDivergentLogChangeIdRevset(t *testing.T) {
 	}
 }
 
+// copyNumbers fetches path and returns, for each copy of changeId in it, the
+// change_offset by commit id, in row order (commits); absent and null are -1.
+// It reads the raw JSON, which is what the frontend gets.
+func copyNumbers(t *testing.T, srv *Server, path, changeId string) (commits []string, offset map[string]int) {
+	t.Helper()
+	type commit struct {
+		ChangeId     string `json:"change_id"`
+		CommitId     string `json:"commit_id"`
+		ChangeOffset *int   `json:"change_offset"`
+	}
+	var rows []struct {
+		commit         // /api/divergence
+		Commit *commit `json:"commit"` // /api/log
+	}
+	require.NoError(t, json.Unmarshal(apiGet(t, srv, path).Body.Bytes(), &rows))
+	offset = map[string]int{}
+	for _, r := range rows {
+		c := r.commit
+		if r.Commit != nil {
+			c = *r.Commit
+		}
+		if c.ChangeId != changeId {
+			continue
+		}
+		id := c.CommitId[:12]
+		commits = append(commits, id)
+		offset[id] = -1
+		if c.ChangeOffset != nil {
+			offset[id] = *c.ChangeOffset
+		}
+	}
+	return commits, offset
+}
+
+// The number shown on a copy must be the one jj takes: `jj abandon X/1` typed
+// from the graph acted on the other copy. The graph counted its rows, and jj's
+// graph puts the working copy's branch first; the divergence panel counted its
+// entries, which leave out the hidden and immutable copies that jj counts.
+func TestIntegrationCopyNumbersAreJJs(t *testing.T) {
+	r, jjExec := jjTestRepo(t)
+	t.Parallel()
+	srv := NewServer(r, "")
+
+	id := func(rev string) string {
+		return strings.TrimSpace(jjExec("log", "--no-graph", "--ignore-working-copy", "-r", rev, "-T", "commit_id.short()"))
+	}
+	logPath := func(revset string) string { return "/api/log?revset=" + url.QueryEscape(revset) }
+	// Every numbered copy is the commit jj resolves `<change id>/N` to.
+	check := func(path, changeId string, want int) []string {
+		t.Helper()
+		commits, offset := copyNumbers(t, srv, path, changeId)
+		require.Len(t, commits, want, path)
+		for _, c := range commits {
+			require.GreaterOrEqual(t, offset[c], 0, "%s: no number on %s", path, c)
+			assert.Equal(t, c, id(fmt.Sprintf("%s/%d", changeId, offset[c])), "%s: %s/%d", path, changeId, offset[c])
+		}
+		return commits
+	}
+
+	lastOp := func() string {
+		return strings.TrimSpace(jjExec("op", "log", "--no-graph", "--limit", "1", "-T", "self.id().short()"))
+	}
+
+	x := createDivergence(t, r, jjExec) // @ sits on version A, the older copy
+	jjExec("status")                    // reconciles the two operations
+	a, b := id(`description(substring:"version A")`), id(`description(substring:"version B")`)
+	require.Equal(t, []string{b, a}, []string{id(x + "/0"), id(x + "/1")})
+	assert.Equal(t, []string{a, b}, check(logPath("change_id("+x+") | @"), x, 2), "the graph lists /1 first")
+	check("/api/divergence", x, 2)
+	// The filter hides one copy; the other keeps its number.
+	check(logPath(a), x, 1)
+	check(logPath(b), x, 1)
+
+	// One visible copy, older than a hidden one (an undone describe): jj calls
+	// it /1, but the bare change id names it, so it gets no number.
+	jjExec("new", "root()", "-m", "y")
+	y, op := strings.TrimSpace(jjExec("log", "--no-graph", "-r", "@", "-T", "change_id.short()")), lastOp()
+	jjExec("describe", "-m", "y A")
+	jjExec("describe", "-m", "y undone")
+	undone := id(y)
+	jjExec("undo")
+	yA := id(y)
+	require.Equal(t, []string{undone, yA}, []string{id(y + "/0"), id(y + "/1")})
+	_, offset := copyNumbers(t, srv, logPath("change_id("+y+")"), y)
+	assert.Equal(t, map[string]int{yA: -1}, offset)
+	// The hidden one does: the bare change id names the other.
+	_, offset = copyNumbers(t, srv, logPath("change_id("+y+") | "+undone), y)
+	assert.Equal(t, map[string]int{yA: -1, undone: 0}, offset)
+
+	// Divergent, with that hidden copy between the two visible ones.
+	jjExec("describe", "--at-op", op, "-r", y, "-m", "y B")
+	jjExec("status")
+	yB := id(`description(substring:"y B")`)
+	require.Equal(t, []string{yB, undone, yA}, []string{id(y + "/0"), id(y + "/1"), id(y + "/2")})
+	assert.Equal(t, []string{yB, yA}, check("/api/divergence", y, 2))
+	check(logPath("change_id("+y+")"), y, 2)
+	check(logPath("change_id("+y+") | "+undone), y, 3)
+
+	// An immutable copy isn't in the panel's list, but jj counts it.
+	jjExec("config", "set", "--repo", `revset-aliases."immutable_heads()"`, "commit_id("+yB+")")
+	assert.Equal(t, []string{yA}, check("/api/divergence", y, 1))
+}
+
 // A hidden commit resurrected by an explicit revset reference renders with a
 // NORMAL `○` glyph (not `◌`), so graph-glyph inference misses it. The
 // self.hidden() template marker is what flags it. Without hidden=true the old

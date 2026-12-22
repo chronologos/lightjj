@@ -72,7 +72,7 @@ export function locatorRevset(ref: string): string {
  *  wins; else a UNIQUE prefix match against change_id or commit_id in EITHER
  *  direction (agents paste short prefixes; `jj log -T` prints ids longer than
  *  the log's 12-char short form). Several prefix candidates that are all the same change
- *  (divergent versions) resolve to the first in log order — jj's /0; any other
+ *  (divergent versions) resolve to the first in log order, whichever /N it is; any other
  *  ambiguity is a miss (widening can't disambiguate, so the caller warns). */
 export function findRevisionIndexByRef(rows: readonly LogEntry[], ref: string): number {
   if (!ref) return -1

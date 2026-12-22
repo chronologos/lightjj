@@ -10,7 +10,13 @@ A **divergent change** = one change_id, 2+ visible commit_ids. Happens when a co
 
 ### `/N` offset ordering — NOT timestamp
 
-`xyz/0` = lowest offset = most recently **inserted into jj's index** (`lib/src/index.rs:217-221`, `GlobalCommitPosition` descending). This is "when jj learned about the commit", not `committer_ts`. A fetch can bring in a commit with newer committer_ts that gets `/1` because the local rewrite was indexed first. **Do not sort by committer_ts to match jj's `/N`.** Use the order `jj log -r 'change_id(X)'` emits them (that IS index order).
+`xyz/0` = lowest offset = most recently **inserted into jj's index** (`lib/src/index.rs:217-221`, `GlobalCommitPosition` descending). This is "when jj learned about the commit", not `committer_ts`. A fetch can bring in a commit with newer committer_ts that gets `/1` because the local rewrite was indexed first. **Do not sort by committer_ts to match jj's `/N`.** **Do not count the copies either:** ask jj, with the `change_offset` template keyword (jj 0.40 and 0.48). Counting goes wrong because
+
+- `jj log` with a graph puts the working copy's branch first, so its order isn't index order (`--no-graph`'s is);
+- hidden copies count: after `jj undo` of a describe, the visible commit is `/1` and the undone one `/0`, and a later divergence can have `/0` and `/2` visible;
+- so do copies that the revset leaves out: the other one when a filter hides it, an immutable one in the panel's `& mutable()`.
+
+lightjj shows `/N` where jj's log does, on divergent and hidden commits. A change with one visible commit is named by its bare change id, whatever that commit's number.
 
 ## Empirical findings
 

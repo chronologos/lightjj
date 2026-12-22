@@ -192,6 +192,24 @@ func TestParseGraphLog_DivergentCommit(t *testing.T) {
 	assert.Equal(t, "divergent change", rows[0].Description)
 }
 
+// change_offset is jj's number for a copy. 0 is one (the wire must carry it),
+// null is none.
+func TestParseGraphLog_ChangeOffset(t *testing.T) {
+	rows := ParseGraphLog(
+		"@  " + jj.JJUIPrefix + `{"change_id":"other","commit_id":"c0","divergent":false,"change_offset":null}` + "\n" +
+			"○  " + jj.JJUIPrefix + `{"change_id":"dddd","commit_id":"c1","divergent":true,"change_offset":1}` + "\n" +
+			"○  " + jj.JJUIPrefix + `{"change_id":"dddd","commit_id":"c2","divergent":true,"change_offset":0}` + "\n")
+	require.Len(t, rows, 3)
+	wire := func(i int) string {
+		b, err := json.Marshal(rows[i].Commit)
+		require.NoError(t, err)
+		return string(b)
+	}
+	assert.NotContains(t, wire(0), "change_offset")
+	assert.Contains(t, wire(1), `"change_offset":1`)
+	assert.Contains(t, wire(2), `"change_offset":0`)
+}
+
 func TestParseGraphLog_EmptyCommit(t *testing.T) {
 	rows := ParseGraphLog(node("@  ", logRecord{ChangeShortest: "e", CommitShortest: "6", Empty: true}))
 	require.Len(t, rows, 1)

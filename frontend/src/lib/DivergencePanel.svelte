@@ -1,6 +1,6 @@
 <script lang="ts">
   import { api } from './api'
-  import { classify, buildKeepPlan, bookmarksOffAbandoned, carriedOff, computeRefinedKind, findCrossColumnMerge, type DivergenceGroup, type KeepPlan, type RefinedKind } from './divergence'
+  import { classify, copyLabel, buildKeepPlan, bookmarksOffAbandoned, carriedOff, computeRefinedKind, findCrossColumnMerge, type DivergenceGroup, type KeepPlan, type RefinedKind } from './divergence'
   import { createLoader } from './loader.svelte'
   import { recommend, immutableSiblingCopy, type Strategy } from './divergence-strategy'
   import { parseDiffContent } from './diff-parser'
@@ -61,6 +61,10 @@
   let nVersions = $derived(
     group ? Math.max(...group.versions.map(l => l.length)) : 0
   )
+
+  // A column goes by jj's number for its copy of the root change. Rows above
+  // the root carry their own, which can differ (alignColumns).
+  const colLabel = (i: number) => copyLabel(group?.versions[0][i])
 
   // --- Cross-diff (works for both stack tips and single-change versions) ---
   // Loader-scoped: crossDiff.error is rendered inline in the compare-section,
@@ -305,8 +309,8 @@
   // recommend() only emits keep/squash; split-identity is immutable-sibling
   // only (hardcoded buttons, doesn't go through strategyCard).
   const strategyLabel: Record<'keep' | 'squash', { verb: string; cmd: (s: Strategy) => string }> = {
-    'keep':   { verb: 'Keep',   cmd: s => s.targetIdx === null ? 'jj abandon <other>' : `Keep /${s.targetIdx} (abandons others)` },
-    'squash': { verb: 'Squash', cmd: s => `jj squash --from /${s.targetIdx === null ? '?' : 1 - s.targetIdx} --into /${s.targetIdx ?? '?'}` },
+    'keep':   { verb: 'Keep',   cmd: s => s.targetIdx === null ? 'jj abandon <other>' : `Keep ${colLabel(s.targetIdx)} (abandons others)` },
+    'squash': { verb: 'Squash', cmd: s => s.targetIdx === null ? 'jj squash --from /? --into /?' : `jj squash --from ${colLabel(1 - s.targetIdx)} --into ${colLabel(s.targetIdx)}` },
   }
 </script>
 
@@ -452,7 +456,7 @@
         — {nVersions} copies
         {#if group.liveVersion !== null}
           <span class="live-hint" title="@ descends from this column — likely your active work">
-            (copy {group.liveVersion} is live)
+            (copy {colLabel(group.liveVersion)} is live)
           </span>
         {/if}
       </div>
@@ -470,7 +474,7 @@
           {@const rootV = group.versions[0][colIdx]}
           <div class="version-col" class:col-live={group.liveVersion === colIdx} class:col-from={colIdx === compareFrom} class:col-to={colIdx === compareTo}>
             <div class="col-header">
-              <span class="col-idx">/{colIdx}</span>
+              <span class="col-idx">{colLabel(colIdx)}</span>
               {#if group.liveVersion === colIdx}<span class="live-dot" title="@ descends from here">●</span>{/if}
             </div>
             <!-- Description line — the metadata-only discriminator. first_line()
@@ -490,7 +494,7 @@
             {#each group.changeIds as cid, levelIdx}
               {@const v = group.versions[levelIdx][colIdx]}
               <div class="version-cell">
-                <span class="cell-change-id">{cid.slice(0, 8)}</span>
+                <span class="cell-change-id">{cid.slice(0, 8)}{v ? copyLabel(v) : ''}</span>
                 <span class="cell-commit-id">{v?.commit_id.slice(0, 8) ?? '—'}</span>
                 {#if v && v.bookmarks.length > 0}
                   <span class="cell-bookmarks">{v.bookmarks.join(', ')}</span>
@@ -521,14 +525,14 @@
       {#if nVersions >= 2}
         <div class="compare-section">
           <div class="compare-header">
-            <span class="compare-label">Diff /{compareFrom} → /{compareTo}</span>
+            <span class="compare-label">Diff {colLabel(compareFrom)} → {colLabel(compareTo)}</span>
             {#if nVersions > 2}
               <select class="compare-select" bind:value={compareFrom}>
-                {#each Array(nVersions) as _, i}<option value={i}>/{i}</option>{/each}
+                {#each Array(nVersions) as _, i}<option value={i}>{colLabel(i)}</option>{/each}
               </select>
               <span class="compare-arrow">→</span>
               <select class="compare-select" bind:value={compareTo}>
-                {#each Array(nVersions) as _, i}<option value={i}>/{i}</option>{/each}
+                {#each Array(nVersions) as _, i}<option value={i}>{colLabel(i)}</option>{/each}
               </select>
             {/if}
             {#if fileUnion.size > 0}
@@ -588,7 +592,7 @@
     <div class="strategy-card conf-{primary.confidence}">
       <div class="strategy-head">
         <span class="strategy-verb">{label.verb}
-          {#if primary.targetIdx !== null}<span class="strategy-target">/{primary.targetIdx}</span>{/if}
+          {#if primary.targetIdx !== null}<span class="strategy-target">{colLabel(primary.targetIdx)}</span>{/if}
         </span>
         <span class="strategy-conf">{primary.confidence}</span>
       </div>
@@ -608,9 +612,9 @@
             <button class="strategy-apply"
               onclick={() => applyStrategy({ ...primary, targetIdx: into })}
               disabled={strategyBusy || keepingIdx >= 0}
-              title="jj squash --from /{1 - into} --into /{into}"
+              title="jj squash --from {colLabel(1 - into)} --into {colLabel(into)}"
             >
-              {strategyBusy ? '…' : `Into /${into}`}
+              {strategyBusy ? '…' : `Into ${colLabel(into)}`}
             </button>
           {/each}
         {/if}
@@ -623,7 +627,7 @@
             disabled={strategyBusy || keepingIdx >= 0}
             title="{s.reason} — {sLabel.cmd(s)}"
           >
-            {sLabel.verb}{#if s.targetIdx !== null} /{s.targetIdx}{/if}
+            {sLabel.verb}{#if s.targetIdx !== null} {colLabel(s.targetIdx)}{/if}
           </button>
         {/each}
       </div>

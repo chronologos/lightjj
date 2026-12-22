@@ -42,12 +42,19 @@ export interface DivergenceGroup {
   entries: DivergenceEntry[]
 }
 
+/** How to name a version to the user: jj's own `/N` for that copy. Never its
+ *  index in versions[]: the entries leave out hidden and immutable copies,
+ *  which jj counts, and alignColumns reorders the levels above the root. */
+export function copyLabel(v: DivergenceEntry | undefined): string {
+  return `/${v?.change_offset ?? '?'}`
+}
+
 export function classify(entries: DivergenceEntry[]): DivergenceGroup[] {
   const divergent = entries.filter(e => e.divergent)
   const descendants = entries.filter(e => !e.divergent)
 
   // Group divergent by change_id. Map preserves insertion order = jj's index
-  // order = /N offsets. versions[0] is /0, versions[1] is /1, etc.
+  // order = ascending /N. The index isn't the number: see copyLabel.
   const byChange = new Map<string, DivergenceEntry[]>()
   for (const e of divergent) {
     const arr = byChange.get(e.change_id) ?? []

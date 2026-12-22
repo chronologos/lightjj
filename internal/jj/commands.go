@@ -106,11 +106,15 @@ func LogGraph(revset string, limit int) CommandArgs {
 // `ancestors(OLD, 20) | @`) renders with a NORMAL `○` glyph, so without it two
 // rows can share a change_id yet both report divergent=false && hidden=false →
 // identical effectiveId() → duplicate Svelte each-keys → crashed reactive flush.
+//
+// change_offset is the N of the `/N` that tells a change's copies apart (see
+// Commit.ChangeOffset). It is asked of jj, never counted from the rows.
 const logGraphTemplate = `'` + JJUIPrefix + `{"change_shortest":' ++ json(change_id.shortest().prefix()) ++ ` +
 	`',"commit_shortest":' ++ json(commit_id.shortest().prefix()) ++ ` +
 	`',"change_id":' ++ json(change_id.short()) ++ ` +
 	`',"commit_id":' ++ json(commit_id.short()) ++ ` +
 	`',"divergent":' ++ json(divergent) ++ ` +
+	`',"change_offset":' ++ if(divergent || self.hidden(), json(change_offset), "null") ++ ` +
 	`',"empty":' ++ json(empty) ++ ` +
 	`',"mine":' ++ json(mine) ++ ` +
 	`',"author_email":' ++ json(author.email()) ++ ` +

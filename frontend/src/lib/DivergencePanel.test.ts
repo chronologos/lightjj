@@ -114,6 +114,41 @@ describe('DivergencePanel — mount flow', () => {
   })
 })
 
+// jj counts the hidden and immutable copies that the panel's data leaves out,
+// so a column's index isn't its number.
+describe("DivergencePanel — jj's numbers", () => {
+  it('names the copies by change_offset, everywhere it names one', async () => {
+    mockDivergence.mockResolvedValue([
+      e({ change_id: 'X', commit_id: 'x1', change_offset: 1, parent_commit_ids: ['p'], parent_change_ids: ['P'] }),
+      e({ change_id: 'X', commit_id: 'x3', change_offset: 3, parent_commit_ids: ['q'], parent_change_ids: ['Q'], wc_reachable: true }),
+    ])
+    const { container } = render(DivergencePanel, { props: { changeId: 'X', ...handlers() } })
+    await settle()
+    const text = (sel: string) => [...container.querySelectorAll(sel)].map(el => el.textContent?.trim())
+    expect(text('.col-idx')).toEqual(['/1', '/3'])
+    expect(text('.cell-change-id')).toEqual(['X/1', 'X/3'])
+    expect(text('.compare-label')).toEqual(['Diff /1 → /3'])
+    expect(text('.live-hint')).toEqual(['(copy /3 is live)'])
+    expect(text('.strategy-target')).toEqual(['/3'])
+    expect(container.querySelector('.strategy-apply')!.getAttribute('title')).toBe('Keep /3 (abandons others)')
+    expect(container.textContent).not.toMatch(/\/[02]\b/)
+  })
+
+  it('each level of a stack carries its own numbers', async () => {
+    mockDivergence.mockResolvedValue([
+      e({ change_id: 'A', commit_id: 'a0', change_offset: 0, parent_commit_ids: ['t0'], parent_change_ids: ['T'] }),
+      e({ change_id: 'A', commit_id: 'a1', change_offset: 1, parent_commit_ids: ['t1'], parent_change_ids: ['T'] }),
+      e({ change_id: 'B', commit_id: 'b0', change_offset: 0, parent_commit_ids: ['a1'], parent_change_ids: ['A'] }),
+      e({ change_id: 'B', commit_id: 'b1', change_offset: 1, parent_commit_ids: ['a0'], parent_change_ids: ['A'] }),
+    ])
+    const { container } = render(DivergencePanel, { props: { changeId: 'A', ...handlers() } })
+    await settle()
+    const cols = [...container.querySelectorAll('.version-col')].map(c =>
+      [...c.querySelectorAll('.cell-change-id, .cell-commit-id')].map(el => el.textContent))
+    expect(cols).toEqual([['A/0', 'a0', 'B/1', 'b1'], ['A/1', 'a1', 'B/0', 'b0']])
+  })
+})
+
 describe('DivergencePanel — fileUnion ordering', () => {
   it('diffRange called exactly once, WITH fileUnion filter', async () => {
     // Observable effect of the ordering invariant (fileUnion set BEFORE group):
