@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
   statuses: write
-concurrency: { group: mac-tests-new, cancel-in-progress: true }
+concurrency: { group: mac-tests-first-line, cancel-in-progress: true }
 jobs:
   part:
     name: part ${{ matrix.part }}
@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [n1, n2, n3]
+        part: [p1, p2, p3, p4]
     env:
       GH_TOKEN: ${{ github.token }}
       SHELL_TESTS: '^TestSSHRunner_(LoginShells|RemoteSh|LegacyLocales|WriteFile_.*)$'
@@ -28,7 +28,7 @@ jobs:
         with: { go-version-file: src/go.mod, cache-dependency-path: src/go.sum }
       - name: Install jj
         run: |
-          sw_vers; sysctl hw.ncpu hw.memsize; bash --version | head -1
+          sw_vers; sysctl hw.ncpu hw.memsize kern.maxprocperuid; ulimit -u; bash --version | head -1
           f=jj-v0.40.0-aarch64-apple-darwin.tar.gz
           curl -fsSLO "https://github.com/jj-vcs/jj/releases/download/v0.40.0/$f"
           echo "8a1d713103bb968c771617c9b2c48b0b5982193090ee74dec935bff710af2082  $f" | shasum -a 256 -c -
@@ -44,10 +44,9 @@ jobs:
         run: bash ../.github/diag/full.sh ${{ matrix.part }}-1 -count=1 -timeout 6m -skip "$SHELL_TESTS" ./internal/...
       - name: One test many times
         continue-on-error: true
-        timeout-minutes: 8
+        timeout-minutes: 12
         working-directory: src
-        env: { TRACE: /tmp/trace.txt }
         run: |
           python3 ../.github/diag/trace.py
-          for i in 1 2 3 4 5 6; do (while :; do :; done) & done
-          bash ../.github/diag/full.sh ${{ matrix.part }}-2 -count=120 -failfast -timeout 7m -run 'TestIntegration_Alias_Cancel$' ./internal/api
+          git apply ../.github/diag/start.patch
+          bash ../.github/diag/again.sh 480

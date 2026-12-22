@@ -62,6 +62,8 @@ E
 if [ $code != 0 ]; then
   echo "PLACES"; grep -oE '(alias|shutdown)[a-z_]*_test\.go:[0-9]+' "$out" | sort | uniq -c
   grep -oE 'code\\*"?:\\*"[a-z_]+' "$out" | sort | uniq -c
+  # the line that a test took for a number
+  grep -oE 'Messages:.*\{.*line.*' "$out" | sed -E 's#/[^ ]*/#…/#g' | cut -c1-300
   if [ -n "$TRACE" ]; then echo "NOTES"; tail -90 "$TRACE"; fi
 fi
 exit $code
