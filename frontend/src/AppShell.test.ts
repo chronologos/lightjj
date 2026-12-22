@@ -84,6 +84,7 @@ import { waitFor } from './testutil/wait-for'
 import { config } from './lib/config.svelte'
 import { APP_VERSION } from './lib/version'
 import { _testInternals } from './lib/api'
+import { ApiError } from './lib/api-error'
 import { trackAliasRun } from './lib/alias-runs.svelte'
 
 const qs = (sel: string) => document.querySelector(sel)
@@ -492,6 +493,46 @@ describe('AppShell and an operation that outlives its tab', () => {
     await waitFor(() => bar() !== null)
     expect(qs('.message-bar.kind-success')?.textContent).toContain('In /a: Undo successful')
     await vi.advanceTimersByTimeAsync(SUCCESS_CLEAR_MS)
+    expect(bar()).toBeNull()
+  })
+
+  // Both are refused before anything ran, because @ is another change by then.
+  it('shows a refused push in the shell', async () => {
+    const op = hold('gitPush')
+    await startOnA('gitPush', () => fireEvent.keyDown(document.body, { key: 'p' }))
+    await switchToB()
+    op.fail(new ApiError('the working copy is no longer at cwc', 409, 'wc_moved'))
+    await waitFor(() => bar() !== null)
+    expect(qs('.message-bar.kind-warning')?.textContent).toContain('In /a: Not pushed — the working copy is no longer at cwc')
+  })
+
+  // Without "your text is still here": the editor went with the App.
+  it('shows a refused commit in the shell, and offers no text that is gone', async () => {
+    const op = hold('commit')
+    await startOnA('commit', async () => {
+      await fireEvent.keyDown(document.body, { key: 'c' })
+      await waitFor(() => qs('.desc-editor textarea') !== null)
+      await fireEvent.keyDown(qs('.desc-editor textarea')!, { key: 'Enter', metaKey: true })
+    })
+    await switchToB()
+    op.fail(new ApiError('the working copy is no longer at cwc', 409, 'wc_moved'))
+    await waitFor(() => bar() !== null)
+    expect(qs('.message-bar.kind-warning .message-text')?.textContent).toBe('In /a: Not committed — the working copy is no longer at cwc.')
+  })
+
+  // The editor it was for would have opened in the tab the user left.
+  it.each(['e', 'c'])("'%s': says nothing about a description that couldn't be read", async key => {
+    await startOnA('log', () => {})
+    await waitFor(() => qs('.graph-row.node-row') !== null)
+    await settle()
+    const op = hold('description')
+    const reads = count('description')
+    await fireEvent.keyDown(document.body, { key })
+    await waitFor(() => count('description') > reads)
+    const { fail } = op // the editor's read: /b's App reads its own
+    await switchToB()
+    fail(new Error('jj said no'))
+    await settle()
     expect(bar()).toBeNull()
   })
 

@@ -2514,7 +2514,7 @@
     if (activeView !== 'log') switchToLogView()
     const wcId = effectiveId(workingCopyEntry.commit)
     if (selectedId !== wcId && !selectByChangeId(wcId)) return
-    await openDescEditor('commit').catch(showError)
+    await openDescEditor('commit').catch(showReadError)
   }
 
   async function executeCommit() {
@@ -2524,7 +2524,8 @@
     // @ moved while the editor was open (CLI `jj edit`, agent): committing now
     // would commit a different change with this message. The log may not show
     // it yet, so the server checks again (409 wc_moved).
-    const moved = () => setMessage({ kind: 'warning', text: `Not committed — the working copy is no longer at ${targetId.slice(0, 8)}. Your text is still here: choose Describe to save it there.` })
+    // Gone (a tab switch): the editor and its text went with the App.
+    const moved = () => setMessage({ kind: 'warning', text: `Not committed — the working copy is no longer at ${targetId.slice(0, 8)}.${destroyed ? '' : ' Your text is still here: choose Describe to save it there.'}` })
     if (!workingCopyEntry || effectiveId(workingCopyEntry.commit) !== targetId) return moved()
     const at = shownWorkingCopy()
     return withMutation(async () => {
@@ -3478,7 +3479,7 @@
 
   async function startDescriptionEdit() {
     if (activeView !== 'log') switchToLogView() // the editor lives in the diff header
-    await openDescEditor('describe').catch(showError)
+    await openDescEditor('describe').catch(showReadError)
   }
 
   // User-intent refresh — dismisses any stale error/warning. Background
