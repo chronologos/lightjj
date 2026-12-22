@@ -56,6 +56,15 @@ minutes to finish. Read `GET <base>/api/oplog` to see whether it did, and
 don't send it again until then. Give a push or fetch a timeout long enough
 for the remote, so you see its outcome.
 
+Their lines come as plain text, without colour codes. An alias runs with no
+terminal, and jj opens no editor for it: one that needs an editor fails with
+`"code": "needs_editor"` in its last line (a script the alias runs, or an
+editor it names itself, can still wait for one). To stop one that hangs, POST
+`{"run": "<id>"}` to `<base>/api/alias/cancel`, with the id from its first
+line, `{"run":"<id>"}`; what it already changed stays. A last line with
+`"code": "alias_left_lock"` ends its output with the path of a Git lock file:
+jj may fail until that is deleted, once no Git or jj command is running.
+
 **Quote query strings.** A bare `&` backgrounds the shell command:
 
 ```sh

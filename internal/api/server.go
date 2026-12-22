@@ -2,13 +2,11 @@
 package api
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"maps"
 	"net/http"
@@ -58,6 +56,9 @@ type Server struct {
 	// (handleFileWrite), newest last: snapshots that undo may undo (undo.go).
 	savedOps   []string
 	savedOpsMu sync.Mutex
+
+	// aliasRuns are the alias runs in progress, by id (*aliasRun; alias_run.go).
+	aliasRuns sync.Map
 
 	// Watcher provides SSE auto-refresh. Nil only on --no-watch or constructor
 	// failure. Set by main.go after NewServer; routes() tolerates nil.
@@ -315,6 +316,7 @@ func (s *Server) routes() {
 	reg("GET /api/aliases", s.handleAliases)
 	reg("GET /api/revset-symbols", s.handleRevsetSymbols)
 	reg("POST /api/alias", s.handleRunAlias)
+	reg("POST /api/alias/cancel", s.handleCancelAlias)
 
 	reg("GET /api/pull-requests", s.handlePullRequests)
 	reg("GET /api/symbol", s.handleSymbol)
@@ -532,6 +534,9 @@ func mutationContext(r *http.Request) (context.Context, context.CancelFunc) {
 // var so tests can shorten it.
 var streamGrace = mutationTimeout
 
+// streamDrain is how long a cancelled command's output is still read.
+const streamDrain = time.Second
+
 // streamContext is mutationContext for a streamed command (git push and fetch,
 // an alias, the path index: streamMutation). A client that goes away — a tab
 // closed or reloaded, `lightjj api` interrupted — no longer kills jj: killed on
@@ -542,8 +547,9 @@ var streamGrace = mutationTimeout
 // partway the same way (jj 0.40, 0.48, local and SSH). While the client is
 // there the command has no bound, as a push over a slow link needs; once it has
 // gone, the command gets streamGrace to finish, so a wedged one can't hold the
-// snapshot pause for good.
-func streamContext(r *http.Request) (context.Context, context.CancelFunc) {
+// snapshot pause for good. expired, when not nil, runs once that time is up,
+// before the context is cancelled: while jj still runs.
+func streamContext(r *http.Request, expired func()) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
 	grace := streamGrace
 	finished := make(chan struct{})
@@ -558,6 +564,9 @@ func streamContext(r *http.Request) (context.Context, context.CancelFunc) {
 		select {
 		case <-finished:
 		case <-t.C:
+			if expired != nil {
+				expired()
+			}
 			cancel()
 		}
 	}()
@@ -812,7 +821,8 @@ func hasLine(stderr, line string) bool {
 
 // streamMutation is runMutation for slow network ops (git push/fetch). Streams
 // combined stdout+stderr line-by-line as NDJSON: `{"line":"..."}` per progress
-// line, terminated by `{"done":true,"output"|"error":...,"op_id":...}`.
+// line, terminated by `{"done":true,"output"|"error":...,"op_id":...}`. An
+// alias run's first line is `{"run":id}`, the id that cancels it.
 //
 // The command runs detached from the request (streamContext): when the client
 // goes away it runs on to its end, with nobody to write to, and its output is
@@ -823,6 +833,10 @@ func hasLine(stderr, line string) bool {
 // but by then the stream already carried jj's error text as lines, so closeErr
 // is effectively a boolean; the accumulated output becomes the error message
 // (its end only, past doneOutputMax: outputTail).
+//
+// Lines go out as text, without terminal codes and cut past lineMax
+// (readTerminalLines). Only the exit status, or a read that broke off, makes
+// the stream an error.
 //
 // Status 200 is committed before the process runs; errors surface in-band only.
 // op_id rides the terminal frame (header slot already flushed) so the frontend
@@ -837,6 +851,12 @@ func (s *Server) streamMutation(w http.ResponseWriter, r *http.Request, args []s
 // a refusal is a plain 409 written before the stream starts. The look runs
 // detached (mutationContext), as runMutation's does: it snapshots.
 func (s *Server) streamMutationOn(w http.ResponseWriter, r *http.Request, args []string, revs []string) {
+	s.stream(w, r, args, revs, nil)
+}
+
+// stream is streamMutationOn; run, when not nil, is the alias run that args
+// belong to, which handleCancelAlias can stop while it streams.
+func (s *Server) stream(w http.ResponseWriter, r *http.Request, args []string, revs []string, run *aliasRun) {
 	resume := s.pauseSnapshot()
 	defer resume()
 	if len(revs) > 0 {
@@ -847,14 +867,27 @@ func (s *Server) streamMutationOn(w http.ResponseWriter, r *http.Request, args [
 			return
 		}
 	}
-	ctx, cancel := streamContext(r)
+	var expired func()
+	if run != nil {
+		expired = func() { _, _ = s.stopAlias(run.id) }
+	}
+	ctx, cancel := streamContext(r, expired)
 	defer cancel()
+	if run != nil {
+		run.abort = cancel
+		s.aliasRuns.Store(run.id, run)
+		defer s.aliasRuns.Delete(run.id)
+	}
 	rc, err := s.Runner.StreamCombined(ctx, args)
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	defer rc.Close() // idempotent; panic safety net — reaps subprocess
+	// Once the context has killed the command, stop reading too: a process it
+	// started can hold the pipe open for as long as it lives (WaitDelay closes
+	// pipes only for exec's own copying). streamDrain is for what jj had printed.
+	defer context.AfterFunc(ctx, func() { time.AfterFunc(streamDrain, func() { _ = rc.Close() }) })()
 
 	// Disable WriteTimeout — push over slow network can exceed 120s.
 	// Returns ErrNotSupported on httptest.ResponseRecorder; ignored.
@@ -873,23 +906,17 @@ func (s *Server) streamMutationOn(w http.ResponseWriter, r *http.Request, args [
 
 	var output outputTail
 	enc := json.NewEncoder(w)
-	sc := bufio.NewScanner(rc)
-	// Remote git hooks can dump arbitrary stderr; default 64KB token limit
-	// would silently truncate mid-push (ErrTooLong looks like EOF here).
-	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
-	for sc.Scan() {
-		line := sc.Text()
-		output.add(line)
+	if run != nil {
+		_ = enc.Encode(map[string]string{"run": run.id})
+	}
+	flush() // a command that prints nothing for a while has started all the same
+	readErr := readTerminalLines(rc, func(line string) {
 		if line == "" || r.Context().Err() != nil {
-			continue // no empty frames (the frontend would filter them), and none once the client has gone
+			return // no empty frames (the frontend would filter them), and none once the client has gone
 		}
 		_ = enc.Encode(map[string]string{"line": line})
 		flush()
-	}
-	scanErr := sc.Err()
-	// A line past the buffer stops the scanner: read the rest anyway, so jj
-	// runs to its end instead of dying on the pipe Close shuts.
-	_, _ = io.Copy(io.Discard, rc)
+	}, output.add)
 
 	closeErr := rc.Close()
 	if r.Context().Err() != nil {
@@ -901,12 +928,17 @@ func (s *Server) streamMutationOn(w http.ResponseWriter, r *http.Request, args [
 
 	done := map[string]any{"done": true, "op_id": opId}
 	out := output.String()
-	if err := errors.Join(closeErr, scanErr); err != nil {
+	if err := errors.Join(closeErr, readErr); err != nil {
 		msg := out
 		if msg == "" {
 			msg = err.Error()
 		}
 		done["error"] = msg
+		if run != nil {
+			if code, text := run.failure(msg); code != "" {
+				done["code"], done["error"] = code, text
+			}
+		}
 	} else {
 		// StreamCombined merges stdout+stderr (jj git push writes everything
 		// to stderr). Post-process the output (outputTail keeps the first
@@ -935,7 +967,7 @@ const doneOutputMax = 1 << 20
 
 // outputTail is a stream's output for its done frame: whole lines, the last
 // doneOutputMax bytes of them (or the last line alone, when that is longer:
-// up to the scanner's 1 MiB), after a line saying how much came before. The
+// up to lineMax and the note that it was cut), after a line saying how much came before. The
 // first Warning: line is kept ahead of that when it scrolled out, so the
 // frame still reports the warning (hasWarningLine) and the toast still shows
 // it.

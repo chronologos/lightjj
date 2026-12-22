@@ -9,9 +9,13 @@
     split: SplitMode
     splitFileCount: { selected: number, total: number } | null
     megamerge: MegamergeMode
+    /** The running command can be stopped: shows Cancel beside statusText. */
+    onCancel?: () => void
+    /** Cancel was pressed and the command hasn't ended yet. */
+    cancelling?: boolean
   }
 
-  let { statusText, rebase, squash, squashFileCount, split, splitFileCount, megamerge }: Props = $props()
+  let { statusText, rebase, squash, squashFileCount, split, splitFileCount, megamerge, onCancel, cancelling = false }: Props = $props()
 
   // At most one mode is active (App's enter* helpers cancel the others first).
   let activeMode: ModeBase | null = $derived(
@@ -121,6 +125,9 @@
   {:else}
     <div class="statusbar-left">
       <span class="status-item">{statusText}</span>
+      {#if onCancel}
+        <button class="btn cancel-btn" disabled={cancelling} onclick={onCancel}>{cancelling ? 'Cancelling…' : 'Cancel'}</button>
+      {/if}
     </div>
   {/if}
 </footer>
@@ -161,6 +168,22 @@
     display: flex;
     align-items: center;
     gap: 12px;
+    min-width: 0;
+  }
+
+  /* A line of a command's output can be any length: one line, and what follows
+     it stays in view. */
+  .status-item {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .cancel-btn {
+    flex-shrink: 0;
+    padding: 0 8px;
+    font-size: var(--fs-xs);
+    line-height: 1.5;
   }
 
   /* --- Inline mode (rebase/squash/split) --- */

@@ -1945,7 +1945,8 @@ func (s *Server) handleRunAlias(w http.ResponseWriter, r *http.Request) {
 	// Stream rather than buffer: aliases are user-defined and can wrap slow
 	// network ops (fetch+rebase on a large repo) that outlive the 120s
 	// WriteTimeout a buffered runMutation response is bound to.
-	s.streamMutation(w, r, []string{req.Name})
+	run := newAliasRun()
+	s.stream(w, r, jj.RunAlias(req.Name, run.id), nil, run)
 }
 
 // --- File write handler ---

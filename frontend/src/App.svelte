@@ -83,8 +83,9 @@
   import MessageBar, { errorMessage, SUCCESS_CLEAR_MS, type Message } from './lib/MessageBar.svelte'
   import { clearDiffCaches, parseDiffCached } from './lib/diff-cache'
   import { withRenameSources } from './lib/diff-parser'
-  import { apiErrorCode } from './lib/api-error'
-  import { bindTab } from './lib/tab-scope'
+  import { apiErrorCode, StreamError } from './lib/api-error'
+  import { bindTab, getActiveBase } from './lib/tab-scope'
+  import { aliasRunIn, trackAliasRun } from './lib/alias-runs.svelte'
   import { notUtf8Message } from './lib/eol'
   import { createUnsaved, provideUnsaved, type UnsavedHandle } from './lib/unsaved'
   import { hunkKey, fileSelectionState, planHunkSpec, resolvePlan, normalizeFileType } from './lib/hunk-apply'
@@ -239,7 +240,7 @@
   ]
   function showError(e: unknown) {
     const msg = errorMessage(e)
-    if (STALE_WC_PATTERNS.some(p => msg.text.includes(p))) workspaceStale = true
+    if (STALE_WC_PATTERNS.some(p => msg.text.includes(p) || msg.details?.includes(p))) workspaceStale = true
     setMessage(msg)
   }
   const dismissMessage = () => setMessage(null)
@@ -1001,9 +1002,19 @@
   // Live progress line from streamMutation (git push/fetch). Takes precedence
   // over the generic "Working..." while a stream is feeding it.
   let mutationProgress: string = $state('')
+  /** One progress line. Blank ones are skipped, so the status doesn't flash
+   *  empty; a script can print a whole file as one, so only its start is kept. */
+  const progressText = (line: string, before: string) => line.trim().slice(0, 300) || before
+  const showProgress = (line: string) => { mutationProgress = progressText(line, mutationProgress) }
+
+  // This tab's alias run, if any: the status bar and the palette offer to
+  // cancel it. Kept outside App, so a switch to another tab and back finds it.
+  const tabBase = getActiveBase()
+  let aliasRun = $derived(aliasRunIn(tabBase))
 
   let statusText = $derived.by(() => {
     if (inlineMode) return ''
+    if (aliasRun) return aliasRun.status
     if (mutating) return mutationProgress || 'Working...'
     if (loading) return revisions.length > 0 ? 'Refreshing...' : 'Loading revisions...'
     if (diffLoading) return 'Loading diff...'
@@ -1072,18 +1083,15 @@
   }
 
   // --- Alias duplicate filtering ---
+  // An alias for one of these alone does what lightjj has a key, button or view
+  // for. With arguments (`rebase -d main`, `log -r …`) it is the user's own.
   const BUILTIN_COMMANDS = new Set([
     'new', 'edit', 'abandon', 'rebase', 'squash', 'split', 'commit',
     'describe', 'bookmark', 'undo', 'restore', 'absorb', 'resolve',
     'git push', 'git fetch',
     'log', 'status', 'diff', 'file', 'op',
   ])
-
-  function isBuiltinAlias(a: Alias): boolean {
-    const cmd = a.command[0]
-    if (cmd === 'git' && a.command[1]) return BUILTIN_COMMANDS.has(`git ${a.command[1]}`)
-    return BUILTIN_COMMANDS.has(cmd)
-  }
+  const isBuiltinAlias = (a: Alias) => BUILTIN_COMMANDS.has(a.command.join(' '))
 
   // --- Command palette ---
   // Split into static (allocated once) + dynamic (rebuilt only when labels change).
@@ -1168,6 +1176,7 @@
 
     // Actions
     { label: 'Undo last operation', shortcut: 'u', category: 'Actions', action: handleUndo, when: () => !inlineMode },
+    { label: 'Cancel the running alias', category: 'Actions', action: cancelAlias, when: () => !!aliasRun?.id && !aliasRun.cancelling },
     { label: 'Clear checked revisions', shortcut: 'Esc', category: 'Actions', action: clearChecksAndReload, when: () => checkedRevisions.size > 0 },
     { label: 'Command palette', shortcut: '\u2318K', category: 'Actions', action: noop, infoOnly: true },
 
@@ -1453,16 +1462,42 @@
   }
 
   function handleRunAlias(name: string) {
-    // Streamed like handleGitOp: aliases can wrap slow network ops. Progress
-    // lines feed mutationProgress; .finally() clears it on resolve and reject.
-    const onLine = (line: string) => { if (line.trim()) mutationProgress = line.trim() }
+    // Streamed like handleGitOp: aliases can wrap slow network ops.
     runMutation(
-      // Seed INSIDE the wrapped fn: if the mutation gate rejects (another op in
-      // flight), nothing runs and nothing needs clearing — seeding outside would
-      // leave a stale "Running alias…" line that .finally() never removes.
-      () => { mutationProgress = `Running alias: ${name}…`; return api.runAlias(name, onLine).finally(() => { mutationProgress = '' }) },
+      () => trackAliasRun(tabBase, name, run => api.runAlias(name,
+        line => { run.status = progressText(line, run.status) },
+        id => { run.id = id })),
       `Ran alias: ${name}`,
+      { failure: e => aliasFailure(name, e) },
     )
+  }
+
+  /** The ways an alias ends that aren't a failure of its command. */
+  function aliasFailure(name: string, e: unknown): Message | undefined {
+    const details = e instanceof StreamError ? e.output : undefined
+    switch (apiErrorCode(e)) {
+      case 'alias_cancelled':
+        return { kind: 'warning', text: `Cancelled alias: ${name}`, details }
+      case 'alias_left_lock':
+        return { kind: 'warning', text: `Cancelled alias: ${name}. A Git lock file is there, and jj may fail until you delete it: ${details?.split('\n').at(-1)}`, details }
+      case 'alias_not_stopped':
+        return { kind: 'error', text: `Stopped waiting for alias ${name}, but lightjj couldn't stop it: some of it may still be running`, details }
+      case 'needs_editor':
+        return { kind: 'error', text: `Alias ${name} opens an editor, which lightjj can't do. Run it in a terminal: jj ${name}`, details }
+    }
+  }
+
+  async function cancelAlias() {
+    const run = aliasRun
+    if (!run?.id || run.cancelling) return
+    run.cancelling = true
+    try {
+      await api.cancelAlias(run.id)
+    } catch (e) {
+      if (apiErrorCode(e) === 'not_running') return // it ended by itself, and says so
+      run.cancelling = false
+      showError(e)
+    }
   }
 
 
@@ -2110,7 +2145,7 @@
   async function runMutation<R extends MutationResult>(
     fn: () => Promise<R>,
     successMsg: string | ((result: R) => string),
-    opts?: { before?: () => void, after?: () => void, changedText?: string },
+    opts?: { before?: () => void, after?: () => void, changedText?: string, failure?: (e: unknown) => Message | undefined },
   ) {
     return withMutation(async () => {
       try {
@@ -2119,7 +2154,11 @@
         setMessage(mutationMessage(typeof successMsg === 'string' ? successMsg : successMsg(result), result))
         opts?.after?.()
         await logSync.refresh()
-      } catch (e) { showChangedUnderneathError(e, { modeOpen: false, text: opts?.changedText }) }
+      } catch (e) {
+        const failure = opts?.failure?.(e)
+        if (failure) setMessage(failure)
+        else showChangedUnderneathError(e, { modeOpen: false, text: opts?.changedText })
+      }
     })
   }
 
@@ -2471,15 +2510,14 @@
 
   const handleGitOp = (type: 'push' | 'fetch', flags: string[]) => {
     // Stream progress to status bar. mutationProgress wins over "Working..."
-    // in statusText; blank lines skipped so it doesn't flash empty. .finally()
+    // in statusText. .finally()
     // clears it on both resolve and reject — runMutation's `after` only runs
     // on success, which would leak a stale line into the next (non-streaming)
     // mutation's status.
-    const onLine = (line: string) => { if (line.trim()) mutationProgress = line.trim() }
     return runMutation(
       // Seeded inside the wrapped fn so a gate-rejected call leaves no stale line.
       () => { mutationProgress = `git ${type}…`
-              return (type === 'push' ? api.gitPush : api.gitFetch)(flags, onLine)
+              return (type === 'push' ? api.gitPush : api.gitFetch)(flags, showProgress)
               .finally(() => { mutationProgress = '' }) },
       `Git ${type} complete`,
       // We caused the change — refresh both immediately, bypassing the throttle.
@@ -4651,6 +4689,8 @@
       {split}
       {splitFileCount}
       {megamerge}
+      onCancel={aliasRun?.id ? cancelAlias : undefined}
+      cancelling={aliasRun?.cancelling}
     />
   </div>
 

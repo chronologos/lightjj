@@ -40,6 +40,24 @@ func TestParseAliases(t *testing.T) {
 	}, got)
 }
 
+// jj reads a name that begins with a dash as an option: such an alias can't be
+// run, and `--config=…` would run the default command instead.
+func TestParseAliases_NamesJJCannotRun(t *testing.T) {
+	assert.Equal(t, []Alias{{Name: "a-b", Command: []string{"log"}}}, ParseAliases(
+		`{"key":"aliases.-x","value":["log"]}`+"\n"+
+			`{"key":"aliases.\"--config=ui.color=always\"","value":["log"]}`+"\n"+
+			`{"key":"aliases.\"\"","value":["log"]}`+"\n"+
+			`{"key":"aliases.--t.definition","value":["log"]}`+"\n"+
+			`{"key":"aliases.a-b","value":["log"]}`+"\n"))
+}
+
+func TestRunAlias(t *testing.T) {
+	none := `=["lightjj cannot open an editor: run this in a terminal"]`
+	assert.Equal(t, CommandArgs{"--color=never",
+		"--config=ui.editor" + none, "--config=ui.diff-editor" + none, "--config=ui.merge-editor" + none,
+		"--config=lightjj.alias-run=r1", "my alias"}, RunAlias("my alias", "r1"))
+}
+
 func TestParseAliases_None(t *testing.T) {
 	assert.Equal(t, []Alias{}, ParseAliases(""))
 	assert.Equal(t, []Alias{}, ParseAliases("Warning: No matching config key for aliases\n"))

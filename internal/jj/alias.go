@@ -35,13 +35,41 @@ func ConfigRevsetAliases() CommandArgs {
 		"-T", configEntryTemplate}
 }
 
+// NoEditor is what RunAlias has jj run in place of an editor. No program has
+// this name, so a command that needs one fails at once, and jj's error quotes
+// it: it reads as the reason. A program that prints a message and fails would
+// have to exist on every platform and, in SSH mode, on the remote.
+const NoEditor = "lightjj cannot open an editor: run this in a terminal"
+
+// AliasRunKey is a config key jj knows nothing of. RunAlias sets it to the
+// run's id, so the run's process can be found by its command line, on whichever
+// machine jj runs (stopAliasScript, internal/api/alias_run.go).
+const AliasRunKey = "lightjj.alias-run"
+
+// RunAlias runs a user's alias with nobody at a terminal: no colour codes, and
+// no editor (NoEditor stands in for the text, diff and merge editors: a terminal
+// one would wait for keys nobody can type, a GUI one would open on the machine
+// jj runs on). An alias that names its own, with --config or --tool, still gets
+// it, and so does a jj that an alias's script starts. runID: see AliasRunKey.
+func RunAlias(name, runID string) CommandArgs {
+	none := `=["` + NoEditor + `"]`
+	return []string{"--color=never",
+		"--config=ui.editor" + none, "--config=ui.diff-editor" + none, "--config=ui.merge-editor" + none,
+		"--config=" + AliasRunKey + "=" + runID, name}
+}
+
 // ParseAliases parses ConfigListAliases output. An alias is either a list
 // (`aliases.l = [...]`) or a table, which arrives as one entry per sub-field
 // (`aliases.s.definition`, `aliases.s.doc`). Entries that never yield a runnable
-// command are dropped; so are lines that aren't ours (jj warnings).
+// command are dropped; so are lines that aren't ours (jj warnings), and names
+// jj can't run as an alias: one that begins with a dash is an option to it
+// (`--config=…` ran the default command), and an empty one is nothing.
 func ParseAliases(output string) []Alias {
 	aliases := []Alias{}
 	for _, e := range parseAliasTable(output, "aliases.") {
+		if e.name == "" || strings.HasPrefix(e.name, "-") {
+			continue
+		}
 		a := Alias{Name: e.name, Doc: e.doc}
 		// A value of the wrong type leaves the field empty: jj rejects it too.
 		if json.Unmarshal(e.definition, &a.Command) == nil && len(a.Command) > 0 {
