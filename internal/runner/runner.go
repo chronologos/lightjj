@@ -52,9 +52,10 @@ type CommandRunner interface {
 	// ASSUMED lexically-validated (the handler does `..`/`.jj`/absolute
 	// checks). Both check where the write really lands first (no escape
 	// from the repo, no .git/.jj at any depth, by identity): local with
-	// os.SameFile, then os.WriteFile; SSH on the remote with its POSIX
-	// tools (cd -P, pwd -P, test -ef), then pipes content to `cat` with
-	// stdout pointed at the file.
+	// os.SameFile, then writing only to the file it checked
+	// (RewriteChecked); SSH on the remote with its POSIX tools (cd -P,
+	// pwd -P, test -ef), then pipes content to `cat` with stdout pointed at
+	// the file.
 	WriteFile(ctx context.Context, relPath string, content []byte) error
 }
 
