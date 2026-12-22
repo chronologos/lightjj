@@ -166,7 +166,10 @@ func (s *Server) stopAlias(id string) (locks string, err error) {
 //     with 0, so that the run would be reported as a success.
 //   - locks looks where jj's repository says that Git's is, which also holds in
 //     a secondary workspace and where .git is a file: the locks jj takes there
-//     are on the index (of each worktree), HEAD, the config and the refs.
+//     are on the index and HEAD of this workspace's own git dir, and on the
+//     config, HEAD and refs that all workspaces share. Another workspace's
+//     index lock is not looked for: it never blocks this one, and a live command
+//     may hold it (handleUnlockRepo).
 //   - It looks for a second before it gives up: in SSH mode a run that has just
 //     started may not be there yet.
 const stopAliasScript = `id=$1
@@ -177,6 +180,9 @@ CDPATH=
 t0=$(date +%s)
 late() { [ $(($(date +%s) - t0)) -ge $1 ]; }
 locks() (
+  own=$(pwd)/.git
+  [ -f "$own" ] && own=$(sed -n 's/^gitdir: //p' "$own")
+  [ -d "$own" ] && own=$(cd "$own" && pwd)
   cd .jj || exit
   r=repo
   [ -f repo ] && r=$(cat repo)
@@ -185,7 +191,7 @@ locks() (
   cd "$g" || exit
   [ -f commondir ] && { cd "$(cat commondir)" || exit; }
   g=$(pwd)
-  find "$g/index.lock" "$g/HEAD.lock" "$g/config.lock" "$g/packed-refs.lock" "$g/refs" "$g/worktrees" -name '*.lock'
+  find "$own/index.lock" "$own/HEAD.lock" "$g/HEAD.lock" "$g/config.lock" "$g/packed-refs.lock" "$g/refs" -name '*.lock' | sort -u
 ) 2>/dev/null
 look() {
   moving=1
