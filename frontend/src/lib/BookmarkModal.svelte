@@ -91,6 +91,7 @@
   // domain semantics (confirm-gate disarm, tiered Escape, filter focus) on top.
   const cursor = createListCursor({
     count: () => filtered.length,
+    key: i => filtered[i]?.name, // the bookmarks land, and are sorted again, while it is open
     container: () => modalEl,
     inputFocused: () => inputFocused,
     onLeaveInput: () => modalEl?.focus(),

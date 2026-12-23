@@ -325,6 +325,18 @@ use from the press on: a jump that went ahead in between would call it off. Aski
 another list or revision with an editor open lets go of it, after the question about
 unsaved text, until something is typed in it again.
 
+**The checked revisions stay too** (`dropChecks`, `checksInUse`): with none checked, New,
+Abandon, Rebase and Squash take the cursor's row, so a check that went by itself beneath
+the palette would put another revision there. Three things take checks off without the
+user: a list without them, an operation that has used them (`doneWithChecks`) and a new
+filter. While the palette, a dialog or a mode is open, all three wait until it closes. A
+check whose revision has been abandoned by then is sent all the same, and refused. The
+rest that is read only when an action runs is remembered at the opening as well: where `@`
+was, for a push of the bookmarks up to it (`wcOnOpen`) and "Add as parent of @", and what
+the diff or the evolog showed, for their menus (`menuOver`). The highlight in the palette
+and the dialogs follows its item, not its place (`key` in `createListCursor`). After an
+await, nothing selects a revision again: the cursor stays on a slid one by its identity.
+
 **Critical implementation rule: the effect reads its staleness inputs RAW**
 (`opId()`, `reflectsOpId`, the completion `epoch`) — never through a memoized
 boolean `$derived`. A derived that recomputes true→true does not advance its

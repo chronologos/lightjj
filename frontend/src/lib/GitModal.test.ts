@@ -386,4 +386,20 @@ describe('GitModal', () => {
       expect(container.querySelector('.modal')).toBeNull()
     })
   })
+
+  it('bookmarks that land while it is open leave the highlight on its row', async () => {
+    let land!: (b: Bookmark[]) => void
+    mockBookmarks.mockReturnValue(new Promise(res => { land = res }))
+    mockRemotes.mockResolvedValue({ remotes: ['origin'] })
+    const props = defaultProps()
+    const { container } = render(GitModal, { props })
+    await waitForCmds(container)
+    for (let i = 0; i < 9; i++) await fireEvent.keyDown(container.querySelector('.modal')!, { key: 'j' }) // to the last one
+    const active = () => container.querySelector('.git-item-active')?.textContent
+    const before = active()
+    expect(before).toContain('--tracked')
+    land([localBm('one'), localBm('two')])
+    await waitFor(() => expect(container.textContent).toContain('two'))
+    expect(active()).toContain('--tracked')
+  })
 })

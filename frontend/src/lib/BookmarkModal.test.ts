@@ -680,4 +680,19 @@ describe('BookmarkModal', () => {
       expect(input.getAttribute('aria-hidden')).toBe('true')
     })
   })
+
+  it('Enter moves the bookmark that was highlighted before the list was read again', async () => {
+    mockBookmarks.mockResolvedValue([makeBookmark({ name: 'main' }), makeBookmark({ name: 'two' })])
+    const props = defaultProps()
+    const { rerender } = await renderSettled(props)
+    await rerender({ ...props, open: false })
+    let land!: (b: Bookmark[]) => void
+    mockBookmarks.mockReturnValue(new Promise(res => { land = res }))
+    await rerender({ ...props, open: true })
+    expect(items()[0].textContent).toContain('main') // as read before
+    land([makeBookmark({ name: 'new', conflict: true }), makeBookmark({ name: 'main' }), makeBookmark({ name: 'two' })])
+    await waitFor(() => expect(items()).toHaveLength(3))
+    await fireEvent.keyDown(modal(), { key: 'Enter' })
+    expect(props.onexecute).toHaveBeenCalledWith({ action: 'move', bookmark: 'main' })
+  })
 })

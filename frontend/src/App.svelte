@@ -76,7 +76,7 @@
   // warning; we DO want the mount-time snapshot.
   const init = untrack(() => initialState)
 
-  import { api, effectiveId, idRevset, pinRevision, prLabel, prNoun, multiRevset, getCached, prefetchRevision, onStale, onStaleWC, onPollFail, onSSEState, onNavigate, wireAutoRefresh, clearAllCaches, bookmarkPushFlags, agentBaseURL, type LogEntry, type FileChange, type OpEntry, type EvologEntry, type Workspace, type Alias, type PullRequest, type DiffTarget, type Bookmark, type RemoteVisibility, type MutationResult, type RemotesResponse, type RevsetSymbols, type StaleImmutableGroup, type NavigatePayload, type TabInfo, type Expect, commitIdOperandsExpect, idOperandsExpect } from './lib/api'
+  import { api, diffTargetKey, effectiveId, idRevset, pinRevision, prLabel, prNoun, multiRevset, getCached, prefetchRevision, onStale, onStaleWC, onPollFail, onSSEState, onNavigate, wireAutoRefresh, clearAllCaches, bookmarkPushFlags, agentBaseURL, type LogEntry, type FileChange, type OpEntry, type EvologEntry, type Workspace, type Alias, type PullRequest, type DiffTarget, type Bookmark, type RemoteVisibility, type MutationResult, type RemotesResponse, type RevsetSymbols, type StaleImmutableGroup, type NavigatePayload, type TabInfo, type Expect, commitIdOperandsExpect, idOperandsExpect } from './lib/api'
   import { groupTabs } from './lib/tab-groups'
   import RevsetInput from './lib/RevsetInput.svelte'
   import { REVSET_FUNCTIONS, aliasDoc, type RevsetSources } from './lib/revset-complete'
@@ -107,7 +107,7 @@
   import BookmarkInput from './lib/BookmarkInput.svelte'
   import DestinationInput from './lib/DestinationInput.svelte'
   import GitModal from './lib/GitModal.svelte'
-  import ContextMenu, { type ContextMenuItem } from './lib/ContextMenu.svelte'
+  import ContextMenu, { type ContextMenuItem, type ContextMenuHandler } from './lib/ContextMenu.svelte'
   import DivergencePanel from './lib/DivergencePanel.svelte'
   import { executeKeepPlan, KeepStopped, keepStoppedText, changedOutside, splitIdentity, squashDivergent, abandonMutable, type DivergenceActionResult } from './lib/divergence-actions'
   import { createRebaseMode, createSquashMode, createSplitMode, createMegamergeMode, createDivergenceMode, createFileSelection, targetModeLabel, type ModeKind } from './lib/modes.svelte'
@@ -306,8 +306,8 @@
   // the mode or dialog ends. `row` is the last row of the revision that the header
   // names, for when the list has it no longer. `note` is what was said
   // of the editor, null once nothing had to be. `due`: no editor is in use, so it
-  // ends with the mode or dialog.
-  interface Held { row: LogEntry; then: string | null; note: string | null; due: boolean }
+  // ends with the mode or dialog. `path`: the file that a link opens in `then`.
+  interface Held { row: LogEntry; then: string | null; note: string | null; due: boolean; path?: string }
   let held = $state.raw<Held | null>(null)
   // The editor that was asked for and isn't there yet; TypeAhead has the keys for it.
   let onItsWay = $state.raw<{ editor: OnItsWay; failed: boolean } | null>(null)
@@ -533,6 +533,9 @@
   // dialog acts on: the list may load without it, or give it other bookmarks,
   // before the user picks (openModal).
   let dialogRow = $state.raw<LogEntry | null>(null)
+  // Where @ was when the palette or a dialog opened, for their pushes that take the
+  // bookmarks up to it.
+  let wcOnOpen: ReturnType<typeof shownWorkingCopy>
   // `/` in rebase/squash mode → type a destination (off-revset bookmark or
   // change_id) instead of j/k cursor. Submit calls executeRebase/Squash
   // directly with the typed value; no state survives close. A modal like
@@ -837,6 +840,17 @@
   const showContextMenu = (items: ContextMenuItem[], x: number, y: number) => {
     contextMenu = { items, x, y }
   }
+  /** showContextMenu for a panel that can load another revision beneath its menu: the
+   *  items act on what the panel showed when the menu opened, or say that it has gone. */
+  const menuOver = (shown: () => string | undefined): ContextMenuHandler => (items, x, y) => {
+    const on = shown()
+    showContextMenu(items.map(item => ({ ...item, action: item.action && (() => {
+      if (shown() === on) item.action!()
+      else setMessage({ kind: 'warning', text: `Not done: ${item.label} — what the menu was opened on has changed. Open it again.` })
+    }) })), x, y)
+  }
+  const diffMenu = menuOver(() => loadedTarget && diffTargetKey(loadedTarget))
+  const evologMenu = menuOver(() => evolog.value.entries[0]?.commit_id)
 
   // Open-in-editor is enabled iff the mode-appropriate editorArgs config field
   // is set. Derived from reactive config so a ConfigModal save takes effect
@@ -1138,6 +1152,28 @@
   function clearChecks() {
     checkedRevisions.clear()
     lastCheckedIndex = -1
+    checksDone = false
+  }
+
+  /** The palette, a dialog and a mode act on the checked revisions, or on the cursor's
+   *  row when none is checked. So checks go by themselves (an operation or a new filter
+   *  is done with them, the list has them no longer) only while none of these is open:
+   *  "Abandon 1 checked" would become "Abandon selected revision" under the user's Enter.
+   *  Not anyModalOpen: the divergence panel leaves the bar with the checks in reach. */
+  const checksInUse = () => inlineMode || otherModalOpen
+  let checksDone = false
+  /** True when it took any off. */
+  function dropChecks(): boolean {
+    if (destroyed || checksInUse()) return false
+    const gone = [...checkedRevisions].filter(id => checksDone || !rowOf(id))
+    if (checksDone) clearChecks()
+    else for (const id of gone) checkedRevisions.delete(id)
+    return gone.length > 0
+  }
+  /** What was asked for with the checked revisions is done, or another list is. */
+  function doneWithChecks() {
+    checksDone = checkedRevisions.size > 0
+    dropChecks()
   }
 
   function clearChecksAndReload() {
@@ -1217,7 +1253,7 @@
 
     // Git
     { label: 'Git fetch', shortcut: 'f', category: 'Git', action: () => handleGitOp('fetch', []) },
-    { label: 'Git push', shortcut: 'p', category: 'Git', action: () => handleGitOp('push', []) },
+    { label: 'Git push', shortcut: 'p', category: 'Git', action: () => handleGitOp('push', [], wcOnOpen) },
     { label: 'Git operations (advanced)', shortcut: 'g', category: 'Git', action: () => openModal('git') },
 
     // Bookmarks
@@ -1726,11 +1762,14 @@
     if (!held || destroyed || idInEdit()) return
     if (cursorInUse()) { dropHeldNote(); held = { ...held, note: null, due: true }; return }
     const moves = held.then !== null || heldIsGone || selectedIndex < 0
-    const { then } = held
+    const { then, path } = held
     letGoOfHeld()
     noteHiddenDraft() // a view switch hides the description editor, with its text, without asking
     if (!moves) return
-    if (then !== null && rowOf(then)) selectedId = then
+    if (then !== null && rowOf(then)) {
+      selectedId = then
+      if (path) pendingNavScroll = { changeId: then, path }
+    }
     reconcileCursor(false)
     followCursor()
   }
@@ -1754,6 +1793,7 @@
   // The description editor isn't in `unsaved` for as long as it is mounted.
   $effect(() => { if (!descEditVisible) untrack(releaseHeld) })
   $effect(() => { if (!cursorInUse()) untrack(() => { if (held?.due) releaseHeld() }) })
+  $effect(() => { if (!checksInUse()) untrack(() => { if (dropChecks() && !heldIsGone) followCursor() }) })
 
   /** The cursor stays on its revision while the list has it, else (or on a
    *  reset) it goes to the working copy. */
@@ -1808,7 +1848,7 @@
       if (at && cursorInUse()) { held = { then: null, note: null, ...held, row: rowOf(effectiveId(at.commit)) ?? at, due: true }; return }
       // Not in use any more (nothing typed, no focus), so this load may close it: the
       // jump that waited goes ahead, unless the user has asked for another list since.
-      if (held?.then && !resetRequested && !pendingSelect) pendingSelect = { ref: held.then, widen: false }
+      if (held?.then && !resetRequested && !pendingSelect) pendingSelect = { ref: held.then, widen: false, path: held.path }
       letGoOfHeld()
     })
     // A tab switch remounted App while the log was out: this instance's deriveds
@@ -1870,7 +1910,7 @@
         if (held.note && message?.text === held.note) setMessage(null)
         if (note) setMessage({ kind: 'warning', text: note })
       }
-      held = { ...held, then: waits ? then : null, note }
+      held = { ...held, then: waits ? then : null, note, path: pend.hit ? pend.path : held.path }
     } else if (pend.hit) {
       selectedId = pend.hit
     } else {
@@ -1885,12 +1925,7 @@
     // agent-navigate pendingNavScroll machinery (waits for that diff to be the
     // loadedTarget; identity-checked, so a j/k away drops it).
     if (pend.path && selectedId !== null && !held) pendingNavScroll = { changeId: selectedId, path: pend.path }
-    if (checkedRevisions.size > 0) {
-      const validIds = new Set(revisions.map(r => effectiveId(r.commit)))
-      for (const id of [...checkedRevisions]) {
-        if (!validIds.has(id)) checkedRevisions.delete(id)
-      }
-    }
+    dropChecks()
     lastCheckedIndex = -1
     if (!heldIsGone) followCursor()
     // Oplog/bookmarks panels are NOT chained here — their op-syncs notice the
@@ -2101,7 +2136,7 @@
     if (revsetDraft === revsetFilter) revsetDraft = p.restoreRevset!
     revsetFilter = p.restoreRevset!
     nav.cancelSchedule()
-    clearChecks()
+    doneWithChecks()
     pendingResetSelection = true
     void logSync.refresh()
   }
@@ -2266,6 +2301,13 @@
     handleRevsetSubmit()
   }
 
+  /** Selects the row a menu was opened on and acts on it. The list may have loaded
+   *  without it beneath the menu. */
+  function onRow(id: string, act: () => unknown) {
+    if (!rowOf(id)) setMessage({ kind: 'warning', text: `${id.slice(0, 8)} isn't in the list any more` })
+    else if (selectByChangeId(id)) act()
+  }
+
   function openRevisionContextMenu(changeId: string, x: number, y: number) {
     const idx = revisions.findIndex(r => effectiveId(r.commit) === changeId)
     const entry = idx >= 0 ? revisions[idx] : undefined
@@ -2280,16 +2322,16 @@
     const items: ContextMenuItem[] = [
       { label: 'Edit working copy', disabled: inlineMode, action: () => handleEdit(changeId) },
       { label: 'New revision', shortcut: 'n', disabled: inlineMode, action: () => handleNew(changeId) },
-      { label: 'Describe', shortcut: 'e', disabled: inlineMode, action: () => { if (selectByChangeId(changeId)) startDescriptionEdit() } },
+      { label: 'Describe', shortcut: 'e', disabled: inlineMode, action: () => onRow(changeId, () => startDescriptionEdit()) },
       { separator: true },
-      { label: 'Rebase...', shortcut: 'R', disabled: inlineMode, action: () => { if (selectByChangeId(changeId)) enterRebaseMode() } },
-      { label: 'Squash...', shortcut: 'S', disabled: inlineMode, action: () => { if (selectByChangeId(changeId)) enterSquashMode() } },
-      { label: 'Split...', shortcut: 's', disabled: inlineMode, action: () => { if (selectByChangeId(changeId)) enterSplitMode() } },
-      { label: 'Edit parents…', shortcut: 'M', disabled: inlineMode || !!entry?.commit.immutable, action: () => { if (selectByChangeId(changeId)) enterMegamergeMode(changeId) } },
-      { label: 'Slide up', shortcut: '⇧K', disabled: inlineMode || !slideUp.ok, action: () => { if (selectByChangeId(changeId)) handleSlide('up') } },
-      { label: 'Slide down', shortcut: '⇧J', disabled: inlineMode || !slideDown.ok, action: () => { if (selectByChangeId(changeId)) handleSlide('down') } },
+      { label: 'Rebase...', shortcut: 'R', disabled: inlineMode, action: () => onRow(changeId, () => enterRebaseMode()) },
+      { label: 'Squash...', shortcut: 'S', disabled: inlineMode, action: () => onRow(changeId, () => enterSquashMode()) },
+      { label: 'Split...', shortcut: 's', disabled: inlineMode, action: () => onRow(changeId, () => enterSplitMode()) },
+      { label: 'Edit parents…', shortcut: 'M', disabled: inlineMode || !!entry?.commit.immutable, action: () => onRow(changeId, () => enterMegamergeMode(changeId)) },
+      { label: 'Slide up', shortcut: '⇧K', disabled: inlineMode || !slideUp.ok, action: () => onRow(changeId, () => handleSlide('up')) },
+      { label: 'Slide down', shortcut: '⇧J', disabled: inlineMode || !slideDown.ok, action: () => onRow(changeId, () => handleSlide('down')) },
       { separator: true },
-      { label: 'Set bookmark...', shortcut: 'B', disabled: inlineMode, action: () => { if (selectByChangeId(changeId)) openModal('bookmarkInput') } },
+      { label: 'Set bookmark...', shortcut: 'B', disabled: inlineMode, action: () => onRow(changeId, () => openModal('bookmarkInput')) },
       { separator: true },
       // Add-here passes the change_id as the new workspace's parent revision
       // (`-r` → `jj new` semantics). Local-fs only (handleWorkspaceAdd derives a
@@ -2309,13 +2351,13 @@
         items.push({
           label: 'Remove from parents of @',
           disabled: inlineMode || wcParents.length <= 1,
-          action: () => editWorkingCopyParent(commitId, 'remove'),
+          action: () => editWorkingCopyParent(effectiveId(wc.commit), commitId, 'remove'),
         })
       } else {
         items.push({
           label: 'Add as parent of @',
           disabled: inlineMode,
-          action: () => editWorkingCopyParent(commitId, 'add'),
+          action: () => editWorkingCopyParent(effectiveId(wc.commit), commitId, 'add'),
         })
       }
     }
@@ -2619,14 +2661,14 @@
     const revs = effectiveRevisions
     if (revs.length === 0) return
     const msg = revs.length > 1 ? `Abandoned ${revs.length} revisions` : `Abandoned ${revs[0].slice(0, 8)}`
-    runMutation(() => api.abandon(revs, false, operandsExpect(revs)), msg, { after: clearChecks })
+    runMutation(() => api.abandon(revs, false, operandsExpect(revs)), msg, { after: doneWithChecks })
   }
 
   function handleNewFromChecked() {
     const revs = effectiveRevisions
     if (revs.length === 0) return
     const msg = revs.length > 1 ? `Created new revision from ${revs.length} revisions` : `Created new revision from ${revs[0].slice(0, 8)}`
-    runMutation(() => api.newRevision(revs, operandsExpect(revs)), msg, { after: clearChecks })
+    runMutation(() => api.newRevision(revs, operandsExpect(revs)), msg, { after: doneWithChecks })
   }
 
   /** A save refused because the description changed outside since the editor
@@ -2812,12 +2854,13 @@
     return wc && (wc.divergent ? { expectCommitId: wc.commit_id } : { expectChangeId: wc.change_id })
   }
 
-  const handleGitOp = (type: 'push' | 'fetch', flags: string[]) => {
+  // `wc`: that change as it was when a dialog or the palette opened.
+  const handleGitOp = (type: 'push' | 'fetch', flags: string[], wc = shownWorkingCopy()) => {
     // Flags that name at most the remote leave what to push to where @ is: the
     // push is then refused once @ is another change than the list shows. That
     // reloads the list, so the next press goes.
     const upToWC = type === 'push' && flags.every((f, i) => f === '--remote' || flags[i - 1] === '--remote')
-    const at = upToWC ? shownWorkingCopy() : undefined
+    const at = upToWC ? wc : undefined
     // Stream progress to status bar. mutationProgress wins over "Working..."
     // in statusText. .finally()
     // clears it on both resolve and reject — runMutation's `after` only runs
@@ -3097,7 +3140,7 @@
           ? `Rebased ${sources.length} revisions ${modeLabel} ${destLabel ?? destination.slice(0, 8)}`
           : `Rebased ${sources[0].slice(0, 8)} ${modeLabel} ${destLabel ?? destination.slice(0, 8)}`
         setMessage(mutationMessage(msg, result))
-        clearChecks()
+        doneWithChecks()
         await logSync.refresh()
       } catch (e) {
         showChangedUnderneathError(e)
@@ -3172,7 +3215,7 @@
         const result = await api.rebase([target], ids, '-r', '-d', { expect })
         const noun = parents.length === 1 ? 'parent' : 'parents'
         setMessage(mutationMessage(`Set ${parents.length} ${noun} on ${target.slice(0, 8)}`, result))
-        clearChecks()
+        doneWithChecks()
         await logSync.refresh()
       } catch (e) {
         showChangedUnderneathError(e)
@@ -3182,10 +3225,15 @@
 
   // One-shot parent edits from the context menu: add/remove revision X to/from
   // @'s parent set, then rebase @ onto the resulting set. Shares the plural
-  // rebase API with megamerge mode. `op` picks the set transform.
-  async function editWorkingCopyParent(xCommitId: string, op: 'add' | 'remove') {
+  // rebase API with megamerge mode. `op` picks the set transform. `wcId` is what @
+  // was when the menu opened: it may be another revision by now.
+  async function editWorkingCopyParent(wcId: string, xCommitId: string, op: 'add' | 'remove') {
     const wc = workingCopyEntry
-    if (!wc || wc.commit.immutable) return
+    if (!wc || effectiveId(wc.commit) !== wcId) {
+      setMessage({ kind: 'warning', text: `Parents not changed — the working copy is no longer at ${wcId.slice(0, 8)}` })
+      return
+    }
+    if (wc.commit.immutable) return
     const current = wc.commit.parent_ids ?? []
     const next = op === 'add'
       ? [...current, xCommitId]
@@ -3202,7 +3250,7 @@
         const result = await api.rebase([effectiveId(wc.commit)], ids, '-r', '-d', { expect })
         const verb = op === 'add' ? 'Added' : 'Removed'
         setMessage(mutationMessage(`${verb} parent ${xCommitId.slice(0, 8)} ${op === 'add' ? 'to' : 'from'} @`, result))
-        clearChecks()
+        doneWithChecks()
         await logSync.refresh()
       } catch (e) {
         showChangedUnderneathError(e)
@@ -3211,9 +3259,9 @@
   }
 
   // Shift+J/K: jj-arrange-style single-step swap with topological neighbor.
-  // Gate logic lives in slide.ts (pure, tested). Cursor follows the moved
-  // change_id post-reload — commit_id changes, so loadLog's index-preservation
-  // alone would land on the swapped neighbor.
+  // Gate logic lives in slide.ts (pure, tested). The cursor stays on the moved
+  // change by its identity (selectedId). Nothing selects it afterwards: the user
+  // may be on another row by then, with the palette or a mode open on it.
   async function handleSlide(dir: SlideDir) {
     const s = computeSlide(revisions, selectedIndex, dir)
     if (!s.ok) return setMessage({ kind: 'warning', text: s.reason })
@@ -3226,7 +3274,6 @@
         const r = await api.rebase([changeId], s.dest, '-r', s.targetMode, { expect })
         setMessage(mutationMessage(`Slid ${changeId.slice(0, 8)} ${dir}`, r))
         await logSync.refresh()
-        selectByChangeId(changeId)
       } catch (e) {
         showChangedUnderneathError(e)
       }
@@ -3245,6 +3292,7 @@
   async function enterSquashMode() {
     const revs = effectiveRevisions
     if (revs.length === 0) return
+    checksDone = false // from the palette, which kept them: still wanted
     // The diff of several checked revisions takes in others (multiRevset), but
     // squash moves only the checked ones, so jj is asked for two things.
     // What lies between them, in the log or hidden by the revset: refused, as
@@ -3363,7 +3411,7 @@
           : `Squashed ${sources[0].slice(0, 8)} into ${destLabel ?? destination.slice(0, 8)}`
         const shown = mutationMessage(msg, result)
         setMessage(shown)
-        clearChecks()
+        doneWithChecks()
         await logSync.refresh()
         // Not awaited: the squash is done, and a second one may start.
         if (returnCheck) void warnReturnedFiles(tabApi, returnCheck, op, shown, msg, destination.slice(0, 8))
@@ -3544,7 +3592,7 @@
         const result = await api.split(revision, files, split.parallel || undefined, splitExpect, fullDescription)
         endSentMode(sent)
         setMessage(mutationMessage(`Split ${revision.slice(0, 8)} (${kept} files stay)`, result))
-        clearChecks()
+        doneWithChecks()
         await logSync.refresh()
       } catch (e) {
         showChangedUnderneathError(e, { sent })
@@ -3584,7 +3632,7 @@
           const result = await api.split(revision, withRenameSources(acceptedPaths, changedFiles), undefined, splitExpect, sourceDesc)
           endSentMode(sent)
           setMessage(mutationMessage(`Reviewed ${revision.slice(0, 8)} (${accepted}/${total} hunks)`, result))
-          clearChecks()
+          doneWithChecks()
           await logSync.refresh()
         } catch (e) { showChangedUnderneathError(e, { sent }) }
       })
@@ -3640,7 +3688,7 @@
         const result = await tabApi.splitHunks(revision, spec, sourceDesc, splitExpect)
         endSentMode(sent)
         setMessage(mutationMessage(`Reviewed ${revision.slice(0, 8)} (${accepted}/${total} hunks)`, result))
-        clearChecks()
+        doneWithChecks()
         await logSync.refresh()
       } catch (e) {
         // 501 in SSH lands here with a clear backend message. User can
@@ -3670,6 +3718,7 @@
   function openPalette() {
     if (configModalOpen && !configModalRef?.requestClose()) return
     closeModals()
+    wcOnOpen = shownWorkingCopy()
     paletteOpen = true
   }
 
@@ -3755,6 +3804,7 @@
   function openModal(name: ModalName) {
     closeAllModals()
     dialogRow = selectedRevision
+    wcOnOpen = shownWorkingCopy()
     switch (name) {
       case 'git': gitModalOpen = true; break
       case 'bookmark': bookmarkModalOpen = true; break
@@ -3812,7 +3862,7 @@
       return Promise.resolve(false)
     }
     nav.cancelSchedule()
-    clearChecks()
+    doneWithChecks()
     return userRefresh(true)
   }
 
@@ -5012,7 +5062,7 @@
             onrevisionchanged={(e) => showChangedUnderneathError(e)}
             onleftbehind={setMessage}
             movesOn={held !== null && (held.then !== null || heldIsGone)}
-            oncontextmenu={showContextMenu}
+            oncontextmenu={diffMenu}
             onopenfile={editorConfigured ? handleOpenFile : undefined}
             onfilehistory={(p) => openFileHistory(p)}
             onopendoc={switchToDocView}
@@ -5068,7 +5118,7 @@
             onrefresh={() => { if (selectedRevision) void evolog.load(effectiveId(selectedRevision.commit)) }}
             onclose={() => { evologOpen = false }}
             onrestoreversion={handleRestoreVersion}
-            oncontextmenu={showContextMenu}
+            oncontextmenu={evologMenu}
           />
         {/key}
       {/if}
@@ -5124,7 +5174,7 @@
     bind:open={gitModalOpen}
     currentRevisionId={dialogRow && !dialogRow.commit.hidden ? effectiveId(dialogRow.commit) : null}
     currentBookmarks={dialogRow?.bookmarks?.map(b => b.name) ?? []}
-    onexecute={handleGitOp}
+    onexecute={(type, flags) => handleGitOp(type, flags, wcOnOpen)}
   />
 
   <BookmarkInput

@@ -282,6 +282,39 @@ describe('createListCursor — bounds clamping effect', () => {
   })
 })
 
+describe('createListCursor — a list that changes while it is open (key)', () => {
+  function keyed(first: string[]) {
+    let items = $state.raw(first)
+    const c = withRoot(() => createListCursor({ count: () => items.length, key: i => items[i] }))
+    return { c, set: (next: string[]) => { items = next; flushSync() }, at: () => items[c.index] }
+  }
+
+  it('the cursor stays on its row, or on none once that has gone', () => {
+    const { c, set, at } = keyed(['a', 'b', 'c'])
+    c.moveTo(1)
+    set(['new', 'a', 'b', 'c'])
+    expect(at()).toBe('b')
+    set(['new', 'a'])
+    expect(c.index).toBe(-1)
+    c.moveBy(1)
+    expect(at()).toBe('new')
+    set([])
+    set(['a', 'new'])
+    expect(at()).toBe('new')
+  })
+
+  it('starts on the first row, and goes where it is put', () => {
+    const { c, set, at } = keyed([])
+    set(['a', 'b'])
+    expect(at()).toBe('a')
+    set(['b', 'a'])
+    expect(at()).toBe('a')
+    c.index = 0
+    set(['a', 'b'])
+    expect(at()).toBe('b')
+  })
+})
+
 describe('createListCursor — hover tracking', () => {
   it('panel mode: mousemove over [data-idx] sets hovered; off-row clears; cursor untouched', () => {
     const { container, rows } = mkRows(3)

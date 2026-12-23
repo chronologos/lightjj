@@ -133,6 +133,7 @@
   // single-char hotkeys layer on top in handleKeydown.
   const cursor = createListCursor({
     count: () => filtered.length,
+    key: i => filtered[i] && [filtered[i].title, filtered[i].scope, filtered[i].bookmark].join('/'), // the bookmarks land while it is open
     container: () => modalEl,
     inputFocused: () => inputFocused,
     onLeaveInput: () => modalEl?.focus(),

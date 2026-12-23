@@ -14,7 +14,7 @@ vi.stubGlobal('fetch', async () => new Response(null, { status: 204 }))
 
 import App from './App.svelte'
 import {
-  resetMockApi, calls, triggerStale, setFixtures, defaultFixtures, mkRevision, setLogHandler, setApiHandler, mkFileChange,
+  resetMockApi, calls, triggerStale, setFixtures, defaultFixtures, mkRevision, setLogHandler, setApiHandler, setEvologHandler, mkFileChange,
 } from './testutil/mock-api'
 import { waitFor } from './testutil/wait-for'
 import type { LogEntry } from './lib/api'
@@ -277,6 +277,278 @@ it.each(WAYS)('Space in Edit parents takes the row it pointed to, or none: $name
   await sleep(30)
   expect(sent('rebase')).toEqual([])
   if (stays) expect(said()).toMatch(/at least one parent/)
+})
+
+/** Open the palette on `query`. */
+async function palette(query: string) {
+  await fireEvent.keyDown(document.body, { key: 'k', ctrlKey: true })
+  await waitFor(() => qs('.palette-input') !== null)
+  await fireEvent.input(qs('.palette-input')!, { target: { value: query } })
+}
+const enter = () => press('Enter', qs('.palette-input')!)
+const check = (id: string) => fireEvent.click(row(id), { ctrlKey: true })
+const badge = () => qs('.panel-badge')!.textContent
+
+describe('checked revisions that go beneath the palette', () => {
+  /** cmid is checked and the cursor on ctrunk; cmid is abandoned in a terminal, and the
+   *  list says so only beneath the palette. */
+  async function goneBeneath(query: string) {
+    await check('cmid')
+    await fireEvent.click(row('ctrunk'))
+    await sleep(80)
+    const land = hold()
+    triggerStale('op-gone')
+    await sleep(20)
+    await palette(query)
+    calls.length = 0
+    land(GONE())
+    await waitFor(() => rows().length === 2)
+    await sleep(60)
+  }
+
+  it.each([
+    ['abandon', 'abandon'], ['New revision', 'newRevision'],
+  ])('its "%s" is of them, not of the cursor\'s row', async (query, method) => {
+    await goneBeneath(query)
+    await enter()
+    await sleep(40)
+    expect(sent(method).map(a => a[0])).toEqual([['cmid']])
+  })
+
+  it.each([['Rebase revision', 'rebase'], ['Squash revision', 'squash']])('its "%s" starts from them', async (query, method) => {
+    await goneBeneath(query)
+    await enter()
+    await waitFor(() => qs('.mode-badge') !== null)
+    await fireEvent.click(row('ctrunk'))
+    await press('Enter', document.body)
+    await waitFor(() => sent(method).length > 0)
+    expect(sent(method)[0].slice(0, 2)).toEqual([['cmid'], 'ctrunk'])
+  })
+
+  it('are unchecked once it has closed, and the diff follows the cursor', async () => {
+    await goneBeneath('abandon')
+    expect(badge()).toContain('1 checked')
+    await press('Escape', qs('.palette-input')!)
+    await waitFor(() => sent('diff').some(a => a[0] === 'ktrunk'))
+    expect(badge()).not.toContain('checked')
+    await press('n', document.body)
+    await waitFor(() => sent('newRevision').length > 0)
+    expect(sent('newRevision').map(a => a[0])).toEqual([['ctrunk']])
+  })
+
+  /** What unchecks them all, with the palette opened before it does. */
+  const DONE = {
+    'an operation on them is done': async () => {
+      let done!: (r: { output: string }) => void
+      setApiHandler('newRevision', () => new Promise(res => { done = res }))
+      await press('n', document.body)
+      await waitFor(() => done !== undefined)
+      return () => done({ output: '' })
+    },
+    'another window shows a remote': async () => () => { config.remoteVisibility = { '/test/repo': { origin: { visible: true } } } },
+  }
+  it.each(Object.entries(DONE))('stay what "abandon" is of when %s, until it closes', async (_, starts) => {
+    await check('cmid')
+    await fireEvent.click(row('ctrunk'))
+    await sleep(80)
+    const lands = await starts()
+    await palette('abandon')
+    const before = logs()
+    lands()
+    await waitFor(() => logs() > before)
+    await sleep(60)
+    const item = () => qs('.palette-item')!.textContent
+    expect(item()).toContain('Abandon 1 checked')
+    await press('Escape', qs('.palette-input')!)
+    await waitFor(() => !badge()!.includes('checked'))
+    calls.length = 0
+    await palette('abandon')
+    expect(item()).toContain('Abandon selected revision')
+  })
+
+  it('and "Squash" is still of them after an operation on them', async () => {
+    setLogHandler(async revset => revset?.startsWith('connected(') ? [] : [wc(), mid(), trunk()])
+    await check('cmid')
+    await check('cwc')
+    await sleep(80)
+    const lands = await DONE['an operation on them is done']()
+    await palette('Squash revision')
+    lands()
+    await waitFor(() => logs() > 1)
+    await sleep(60)
+    await enter()
+    await waitFor(() => qs('.mode-badge') !== null)
+    expect([...document.querySelectorAll('.badge-source')]).toHaveLength(2)
+  })
+})
+
+describe('a slide that is done only after the user has moved on', () => {
+  /** cmid goes down; the user selects cwc before the list is back. */
+  async function slides(open: () => Promise<unknown>) {
+    const land = hold()
+    const before = logs()
+    await press('J', document.body)
+    await waitFor(() => logs() > before)
+    await open()
+    calls.length = 0
+    land([wc(), trunk(), mid()])
+    await waitFor(() => rows().map(idOf).join() === 'cwc,ctrunk,cmid')
+    await sleep(60)
+  }
+  const toWc = async () => { await fireEvent.click(row('cwc')); await sleep(80) }
+
+  it('leaves the palette on their row', async () => {
+    await slides(async () => { await toWc(); await palette('Abandon selected') })
+    await enter()
+    await waitFor(() => sent('abandon').length > 0)
+    expect(sent('abandon').map(a => a[0])).toEqual([['cwc']])
+  })
+
+  it('leaves a rebase on the destination they picked', async () => {
+    await slides(async () => { await toWc(); await opens('R', '.mode-badge')(); await fireEvent.click(row('ctrunk')) })
+    await press('Enter')
+    await waitFor(() => sent('rebase').length > 0)
+    expect(sent('rebase')[0].slice(0, 2)).toEqual([['cwc'], 'ctrunk'])
+  })
+
+  it('leaves the cursor where they went, and on the slid revision if they stayed', async () => {
+    await slides(async () => {})
+    expect(cursor()).toBe('cmid')
+    await slides(toWc)
+    expect(cursor()).toBe('cwc')
+  })
+})
+
+describe('the working copy moves beneath it', () => {
+  const MOVED = () => [mkRevision({ change_id: 'cfar', commit_id: 'kfar', is_working_copy: true }), { ...wc(), commit: { ...wc().commit, is_working_copy: false } }, mid(), trunk()]
+  async function moves(open: () => Promise<unknown>) {
+    const land = hold()
+    triggerStale('op-moved')
+    await sleep(20)
+    await open()
+    calls.length = 0
+    land(MOVED())
+    await waitFor(() => rows().length === 4)
+    await sleep(60)
+  }
+
+  it.each([
+    ['the palette', () => palette('Git push'), enter],
+    ['the Git dialog', opens('g', '.git-item'), () => press('p')],
+  ])("a push of the bookmarks up to it, from %s, is held to where it was", async (_, open, go) => {
+    await moves(open)
+    await go()
+    await waitFor(() => sent('gitPush').length > 0)
+    expect(sent('gitPush').map(a => a[2])).toEqual([{ expectChangeId: 'cwc' }])
+  })
+
+  it('and p, with nothing open, to where the list shows it', async () => {
+    await moves(async () => { await palette('Git push'); await press('Escape', qs('.palette-input')!) })
+    await press('p', document.body)
+    await waitFor(() => sent('gitPush').length > 0)
+    expect(sent('gitPush').map(a => a[2])).toEqual([{ expectChangeId: 'cfar' }])
+  })
+
+  it('"Add as parent of @" changes no other working copy', async () => {
+    await menuThenList('ctrunk', MOVED())
+    await fireEvent.click(menuItem('Add as parent of @'))
+    await sleep(40)
+    expect([sent('rebase'), said()]).toEqual([[], 'Parents not changed — the working copy is no longer at cwc'])
+  })
+})
+
+/** No list is asked for while a menu is open, but for a filter from another window. */
+async function menuThenList(id: string, list: LogEntry[]) {
+  await fireEvent.contextMenu(row(id))
+  await waitFor(() => qs('.ctx-menu') !== null)
+  setLogHandler(async () => list)
+  config.remoteVisibility = { '/test/repo': { origin: { visible: true } } }
+  await waitFor(() => rows().length === list.length)
+  await sleep(60)
+}
+afterEach(() => { config.remoteVisibility = {} })
+const menuItem = (label: string) => [...document.querySelectorAll('.ctx-item')].find(b => b.textContent!.includes(label))!
+
+it.each(['Describe', 'Rebase...', 'Squash...', 'Split...', 'Edit parents…', 'Set bookmark...'])(
+  "a row's menu says so when the list has the row no longer: %s", async label => {
+    await fireEvent.click(row('ctrunk'))
+    await sleep(80)
+    await menuThenList('cmid', GONE())
+    await fireEvent.click(menuItem(label))
+    await sleep(40)
+    expect([said(), qs('.mode-badge, .modal, .type-ahead'), cursor()]).toEqual(["cmid isn't in the list any more", null, 'ctrunk'])
+  })
+
+describe('a menu on what another revision has replaced', () => {
+  const refused = (label: string) => `Not done: ${label} — what the menu was opened on has changed. Open it again.`
+
+  it('discards nothing of the diff that landed beneath it', async () => {
+    let land!: () => void
+    setApiHandler('diff', id => id === 'ktrunk' ? new Promise(res => { land = () => res({ diff: DIFF }) }) : Promise.resolve({ diff: DIFF }))
+    setApiHandler('files', async () => ['a.ts', 'b.ts'].map(path => mkFileChange({ path })))
+    await fireEvent.click(row('ctrunk'))
+    await fireEvent.contextMenu(qs('.diff-file-header')!) // still cmid's: the load waits for j/k to settle
+    await waitFor(() => qs('.ctx-menu') !== null && land !== undefined)
+    land()
+    await waitFor(() => qs('.diff-panel')!.textContent!.includes('ctrunk'))
+    await sleep(40)
+    await fireEvent.click(menuItem('Discard changes'))
+    await sleep(40)
+    expect([sent('restore'), said()]).toEqual([[], refused('Discard changes')])
+  })
+
+  it('restores no version of the revision whose history landed beneath it', async () => {
+    const entry = (id: string) => ({ commit_id: id, time: '2026-01-01T00:00:00', operation: 'snapshot', predecessor_ids: ['p'], diff: '' })
+    let land!: () => void
+    setEvologHandler(id => id === 'cmid' ? Promise.resolve([entry('kmid'), entry('kmidold')])
+      : new Promise(res => { land = () => res([entry('ktrunk'), entry('ktrunkold')]) }))
+    await press('5')
+    await waitFor(() => document.querySelectorAll('.evolog-entry').length === 2)
+    await fireEvent.click(row('ctrunk'))
+    await waitFor(() => land !== undefined)
+    await fireEvent.contextMenu(document.querySelectorAll('.evolog-entry')[1])
+    await waitFor(() => qs('.ctx-menu') !== null)
+    land()
+    await waitFor(() => qs('.evolog-panel')!.textContent!.includes('ktrunkold'))
+    await fireEvent.click(menuItem('Restore this version'))
+    await sleep(40)
+    expect(sent('restoreFrom')).toEqual([])
+    expect(said()).toMatch(/^Not done: Restore this version/)
+  })
+})
+
+it('Enter runs no other command once the one it was on has left the palette', async () => {
+  const ask = vi.spyOn(window, 'prompt').mockReturnValue(null)
+  await landsBeneath(way('an abandon in a terminal'), async () => {
+    await palette('new')
+    while (!qs('.palette-item-active')!.textContent!.includes('New revision')) await press('ArrowDown', qs('.palette-input')!)
+  })
+  expect(qs('.palette-results')!.textContent).toContain('New workspace')
+  expect(qs('.palette-item-active')).toBeNull()
+  await enter()
+  await sleep(40)
+  expect([qs('.palette-input') !== null, ask.mock.calls, sent('newRevision')]).toEqual([true, [], []])
+  ask.mockRestore()
+})
+
+it('a link to a file still opens at it when its list lands beneath a dialog', async () => {
+  const went = vi.spyOn(Element.prototype, 'scrollIntoView').mockImplementation(() => {})
+  const at = () => went.mock.contexts.map(e => (e as Element).getAttribute('data-file-path'))
+  cleanup()
+  let land!: (r: LogEntry[]) => void
+  const target = mkRevision({ change_id: 'xtrst', commit_id: 'ff00aa' })
+  setLogHandler(revset => revset ? new Promise(res => { land = res }) : Promise.resolve([wc(), mid(), trunk()]))
+  setApiHandler('diff', async id => ({ diff: id === 'ff00aa' ? DIFF : '' }))
+  render(App, { props: { initialState: { selectedId: null, revsetFilter: '', activeView: 'log', diffScrollTop: 0, selectRef: 'xtrst', selectPath: 'b.ts' } } })
+  await waitFor(() => land !== undefined && rows().length === 3)
+  await opens('g', '.git-item')()
+  land([wc(), target])
+  await waitFor(() => rows().length === 2)
+  await sleep(60)
+  expect(at()).not.toContain('b.ts')
+  await press('Escape', qs('.modal')!)
+  await waitFor(() => at().includes('b.ts'))
+  went.mockRestore()
 })
 
 describe('r before the answer to a filter is that filter still', () => {

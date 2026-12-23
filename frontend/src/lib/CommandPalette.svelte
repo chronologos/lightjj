@@ -71,6 +71,9 @@
   // still navigate the list.
   const cursor = createListCursor({
     count: () => filteredCommands.length,
+    // "Abandon selected revision" goes when a list lands without that revision:
+    // Enter must not run the command that moved up into its place.
+    key: i => filteredCommands[i] && `${filteredCommands[i].category}/${filteredCommands[i].label}`,
     container: () => resultsEl,
     inputFocused: () => true,
     onEnter: () => {
