@@ -51,8 +51,9 @@
 <style>
   .type-ahead {
     position: absolute;
-    /* Clear of the panel's buttons, which open the editor again. */
-    bottom: 12px;
+    /* Clear of the panel's buttons, which open the editor again, and of the message
+       bar, which lies over the bottom and says why it didn't open. */
+    bottom: 48px;
     right: 24px;
     z-index: 20;
     width: min(460px, 60%);
