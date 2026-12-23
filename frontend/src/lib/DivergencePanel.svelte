@@ -672,6 +672,8 @@
             <div class="diff-empty">
               {#if maybeMissed}
                 No difference in the files jj lists for these copies, but its lists can lack a deleted file, so they may still differ
+              {:else if !group.alignable}
+                The top changes are alike. Those below them weren't compared, so the copies may still differ
               {:else if group.kind === 'same-parent'}
                 Trees identical — only metadata differs
               {:else}
@@ -681,6 +683,8 @@
           {:else}
             {#if onlyBelow}
               <div class="below-note">The top changes are alike, but the copies differ below them:</div>
+            {:else if isStack}
+              <div class="below-note">This is how the top changes differ. Those below them weren't compared, and may differ too:</div>
             {/if}
             {#each levelDiffs as { levels, files }}
               <div class="cross-diff">

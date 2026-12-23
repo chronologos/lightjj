@@ -488,7 +488,8 @@ describe('DivergencePanel — the levels of a stack', () => {
     const { text, badge } = await open(stack(), { b0: DIFF('b.go') })
     expect(badge()).toBe('rebase + edit')
     expect(mockDiffRange).toHaveBeenCalledTimes(1)
-    expect(text('.below-note, .level-label')).toEqual([])
+    expect(text('.below-note')).toEqual(["This is how the top changes differ. Those below them weren't compared, and may differ too:"])
+    expect(text('.level-label')).toEqual([])
     expect(text('.cross-diff')).toHaveLength(1)
   })
 
@@ -500,8 +501,10 @@ describe('DivergencePanel — the levels of a stack', () => {
   it('columns that are no lines of descent: the tops alone', async () => {
     // Both copies of B sit on a0.
     const crossed = stack().map(v => v.commit_id === 'b1' ? { ...v, parent_commit_ids: ['a0'] } : v)
-    const { badge } = await open(crossed)
+    const { container, badge } = await open(crossed)
     expect(badge()).toBe('compound')
+    expect(container.textContent).toContain("weren't compared, so the copies may still differ")
+    expect(container.textContent).not.toMatch(/No content drift/)
     expect(mockDiffRange).toHaveBeenCalledTimes(1)
   })
 })
