@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick, untrack } from 'svelte'
   import { api, type DivergenceEntry } from './api'
-  import { classify, copyLabel, shownState, buildKeepPlan, bookmarksOffAbandoned, carriedOff, comparedFiles, computeRefinedKind, findCrossColumnMerge, type ComparedFiles, type DivergenceGroup, type KeepPlan, type RefinedKind } from './divergence'
+  import { classify, copyLabel, shownState, buildKeepPlan, bookmarksOffAbandoned, carriedOff, comparedFiles, compareCopies, computeRefinedKind, findCrossColumnMerge, type ComparedFiles, type DivergenceGroup, type KeepPlan, type LevelDiff, type RefinedKind } from './divergence'
   import { createLoader } from './loader.svelte'
   import { createOpSync } from './op-sync.svelte'
   import { recommend, immutableSiblingCopy, type Strategy } from './divergence-strategy'
@@ -82,17 +82,28 @@
   // buttons (`{:else if error}` replaces the entire group view).
   let compareFrom = $state(0)
   let compareTo = $state(1)
-  // null = no answer (not in yet, failed, or nothing to compare). '' is an
-  // answer: no difference in the files compared. Never let the first stand for it.
-  const crossDiff = createLoader<string | null, [from: string, to: string, files?: string[]]>(
-    // No files is no difference, not no limit: that would show trunk's changes.
-    async (from, to, files) => files?.length === 0 ? '' : (await api.diffRange(from, to, files)).diff,
+  // null = no answer (not in yet, failed, or nothing to compare). [] is an answer:
+  // no difference in the files compared, at any level. Never let the first stand for it.
+  const crossDiff = createLoader<LevelDiff[] | null, [group: DivergenceGroup, from: number, to: number, limits: ComparedFiles['limits']]>(
+    (g, from, to, limits) => compareCopies(g, from, to, limits, api.diffRange),
     null,
   )
-  let compared = $state.raw<ComparedFiles>({ union: new Set(), limit: undefined, incomplete: false })
-  let maybeMissed = $derived(crossDiff.value === '' && compared.incomplete)
+  let compared = $state.raw<ComparedFiles>({ union: new Set(), limits: [], incomplete: false })
+  let maybeMissed = $derived(crossDiff.value?.length === 0 && compared.incomplete)
 
-  let parsedCrossDiff = $derived(parseDiffContent(crossDiff.value ?? ''))
+  // Levels with one and the same difference (a file that only the root of one
+  // copy adds is missing at each level above, too) show it once.
+  let levelDiffs = $derived.by(() => {
+    const out: { levels: number[]; diff: string }[] = []
+    for (const { level, diff } of crossDiff.value ?? []) {
+      const same = out.find(d => d.diff === diff)
+      if (same) same.levels.push(level)
+      else out.push({ levels: [level], diff })
+    }
+    return out.map(({ levels, diff }) => ({ levels, files: parseDiffContent(diff) }))
+  })
+  // The tops are alike, and these levels below them aren't.
+  let onlyBelow = $derived(!!group && !!crossDiff.value?.length && crossDiff.value[0].level < group.versions.length - 1)
 
   // The commits compared: the two columns' tips. Null for a column compared
   // with itself, and for one without a copy of the tip (an uneven stack).
@@ -107,7 +118,7 @@
   let refinedKind = $derived(
     computeRefinedKind(
       group,
-      maybeMissed ? 'unknown' : crossDiff.value !== null ? parsedCrossDiff.map(f => f.filePath)
+      maybeMissed ? 'unknown' : crossDiff.value !== null ? levelDiffs.flatMap(d => d.files.map(f => f.filePath))
         : comparedPair && !crossDiff.error ? 'pending' : 'unknown',
       compared.union,
     )
@@ -258,8 +269,8 @@
   })
 
   async function compare(): Promise<boolean> {
-    if (!comparedPair) return false
-    return crossDiff.load(comparedPair.from, comparedPair.to, compared.limit)
+    if (!group || !comparedPair) return false
+    return crossDiff.load(group, compareFrom, compareTo, compared.limits)
   }
 
   // The error stays until the answer (load() clears it only on success), and
@@ -654,7 +665,7 @@
             {#if compareFrom !== compareTo && !comparedPair}
               <div class="diff-empty">Nothing to compare: one of these columns has no copy of the top change</div>
             {/if}
-          {:else if crossDiff.value === ''}
+          {:else if crossDiff.value.length === 0}
             <!-- For same-parent the whole trees were compared: "only metadata".
                  For differing parents only the files THIS change owns: the trees
                  may still differ via trunk churn (which was filtered out). -->
@@ -668,19 +679,32 @@
               {/if}
             </div>
           {:else}
-            <div class="cross-diff">
-              {#each parsedCrossDiff as file}
-                <DiffFileView
-                  {file}
-                  fileStats={undefined}
-                  isCollapsed={false}
-                  isExpanded={false}
-                  splitView={false}
-                  highlightedLines={new Map()}
-                  wordDiffs={new Map()}
-                />
-              {/each}
-            </div>
+            {#if onlyBelow}
+              <div class="below-note">The top changes are alike, but the copies differ below them:</div>
+            {/if}
+            {#each levelDiffs as { levels, files }}
+              <div class="cross-diff">
+                {#if onlyBelow}
+                  <div class="level-label">
+                    {#each levels as level, i}
+                      {@const at = group.versions[level]}
+                      {i > 0 ? ', ' : ''}<span class="level-id">{group.changeIds[level].slice(0, 8)}</span> {copyLabel(at[compareFrom])} → {copyLabel(at[compareTo])}
+                    {/each}
+                  </div>
+                {/if}
+                {#each files as file}
+                  <DiffFileView
+                    {file}
+                    fileStats={undefined}
+                    isCollapsed={false}
+                    isExpanded={false}
+                    splitView={false}
+                    highlightedLines={new Map()}
+                    wordDiffs={new Map()}
+                  />
+                {/each}
+              </div>
+            {/each}
           {/if}
         </div>
       {/if}
@@ -931,6 +955,9 @@
   }
   .diff-error { color: var(--red); }
   .cross-diff { margin-top: 4px; }
+  .below-note { color: var(--subtext0); font-size: var(--fs-md); }
+  .level-label { color: var(--subtext0); font-size: var(--fs-sm); margin: 10px 0 4px; }
+  .level-id { font-family: var(--font-mono); }
 
   .confirm-overlay {
     position: absolute; inset: 0; z-index: 10;

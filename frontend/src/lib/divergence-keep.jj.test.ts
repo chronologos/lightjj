@@ -47,7 +47,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { api } from './api'
 import { bindTab, setActiveBase } from './tab-scope'
-import { classify, buildKeepPlan, bookmarksOffAbandoned, carriedOff, comparedFiles, computeRefinedKind, type KeepPlan, type RefinedKind, type NonEmptyDescendantsChoice } from './divergence'
+import { classify, buildKeepPlan, bookmarksOffAbandoned, carriedOff, comparedFiles, compareCopies, computeRefinedKind, type KeepPlan, type RefinedKind, type NonEmptyDescendantsChoice } from './divergence'
 import { executeKeepPlan, KeepStopped, changedOutside } from './divergence-actions'
 import { apiErrorCode } from './api-error'
 import { parseDiffContent } from './diff-parser'
@@ -911,7 +911,7 @@ describe.skipIf(!BIN)(`Keep on real jj (${JJ_VERSION})`, () => {
 })
 
 // ---- Which copies the panel calls alike ----
-// Its verdict (comparedFiles → api.diffRange → computeRefinedKind) rests on what
+// Its verdict (comparedFiles → compareCopies → computeRefinedKind) rests on what
 // jj's file lists hold: a rename's old name, and which deletions a merge's lacks.
 
 /** path → content, or null to delete it. */
@@ -920,17 +920,21 @@ interface Copies {
   name: string
   /** Each copy of x: what it does to its parents' files. On "base" unless said;
    *  "trunk" is a commit on base that edits t.txt, "side" one that renames old.txt
-   *  to side.txt, "edits" one that edits old.txt. */
-  copies: { on?: string[]; files: Files }[]
+   *  to side.txt, "edits" one that edits old.txt. above: what the copies of the
+   *  changes stacked on x do, in order; every copy has as many. */
+  copies: { on?: string[]; files: Files; above?: Files[] }[]
   kind: RefinedKind
   /** The files shown for the first two copies. */
   shown: string[]
+  /** The levels (0 is x) they are shown for, if not the top. */
+  levels?: number[]
 }
 
 const text = Array.from({ length: 20 }, (_, i) => `line ${i}\n`).join('')
 const renamed: Files = { 'old.txt': null, 'new.txt': text }
 const kept: Files = { 'new.txt': text }
 const trunkCopy = { on: ['trunk'] }
+const low: Files = { 'low.txt': 'low\n' }, high: Files = { 'high.txt': 'high\n' }
 
 const comparisons: Copies[] = [
   { name: 'one renames a file, the other keeps it and adds the new one', copies: [{ files: renamed }, { files: kept }], kind: 'edit-conflict', shown: ['old.txt'] },
@@ -947,6 +951,21 @@ const comparisons: Copies[] = [
   // side.txt's rename, which its other parent made.
   { name: 'a merge deletes a file that a parent renamed, the other copy keeps it', copies: [
     { on: ['edits', 'side'], files: { 'old.txt': null, 'f.txt': 'f\n' } }, { ...trunkCopy, files: { 'f.txt': 'f\n' } }], kind: 'unknown', shown: [] },
+  // Stacks whose tops are alike: only the levels below tell.
+  { name: 'a stack: one lower copy adds a file that its top deletes, on different parents', copies: [
+    { files: { ...low, 'gone.txt': 'g\n' }, above: [{ ...high, 'gone.txt': null }] }, { ...trunkCopy, files: low, above: [high] }], kind: 'rebase-edit', shown: ['gone.txt'], levels: [0] },
+  { name: 'the same, on the same parent', copies: [
+    { files: { ...low, 'gone.txt': 'g\n' }, above: [{ ...high, 'gone.txt': null }] }, { files: low, above: [high] }], kind: 'edit-conflict', shown: ['gone.txt'], levels: [0] },
+  { name: 'a stack of three: only the middle differs, on different parents', copies: [
+    { files: low, above: [{ 'mid.txt': 'one\n' }, { ...high, 'mid.txt': 'end\n' }] },
+    { ...trunkCopy, files: low, above: [{ 'mid.txt': 'two\n' }, { ...high, 'mid.txt': 'end\n' }] }], kind: 'rebase-edit', shown: ['mid.txt'], levels: [1] },
+  { name: 'a stack: one lower copy renames a file that the other keeps, and both tops delete it', copies: [
+    { files: renamed, above: [high] }, { ...trunkCopy, files: kept, above: [{ ...high, 'old.txt': null }] }], kind: 'rebase-edit', shown: ['old.txt'], levels: [0] },
+  { name: 'a stack alike at every level, on different parents', copies: [{ files: low, above: [high] }, { ...trunkCopy, files: low, above: [high] }], kind: 'pure-rebase', shown: [] },
+  { name: 'a stack alike at every level, on the same parent', copies: [{ files: low, above: [high] }, { files: low, above: [high] }], kind: 'metadata-only', shown: [] },
+  // Below the top, t.txt differs by trunk's edit alone.
+  { name: 'a stack alike at every level, whose tops delete a file that trunk edited', copies: [
+    { files: low, above: [{ 't.txt': null }] }, { ...trunkCopy, files: low, above: [{ 't.txt': null }] }], kind: 'pure-rebase', shown: [] },
 ]
 
 async function runCompare(s: Copies, i: number) {
@@ -967,12 +986,15 @@ async function runCompare(s: Copies, i: number) {
   }
   const names = s.copies.map((_, n) => `x ${n}`)
   await r.jj('new', pin(base), '-m', 'x')
+  for (const i of s.copies[0].above?.keys() ?? []) await r.jj('new', '-m', `above ${i}`)
   await r.jj('new', pin(base), '-m', 'elsewhere')
   await diverge(r, desc('x'), names)
   for (const [n, c] of s.copies.entries()) {
-    if (c.on) await r.jj('rebase', '--keep-divergent', '-r', desc(names[n]), ...c.on.flatMap(p => ['-d', desc(p)]))
-    await r.jj('edit', desc(names[n]))
-    await write(c.files)
+    if (c.on) await r.jj('rebase', '--keep-divergent', '-s', desc(names[n]), ...c.on.flatMap(p => ['-d', desc(p)]))
+    for (const [level, files] of [c.files, ...c.above ?? []].entries()) {
+      await r.jj('edit', desc(names[n]) + '+'.repeat(level))
+      await write(files)
+    }
   }
   await r.jj('new', pin(base))
 
@@ -982,12 +1004,14 @@ async function runCompare(s: Copies, i: number) {
     const groups = classify(await tab.divergence())
     expect(groups.map(g => g.versions[0].length)).toEqual([names.length])
     const [group] = groups
-    const [from, to] = [0, 1].map(n => group.versions[0].find(v => v.description === names[n])!.commit_id)
-    const { union, limit, incomplete } = comparedFiles(group, await Promise.all(group.versions.flat().map(v => tab.files(v.commit_id))))
-    const diff = limit?.length === 0 ? '' : (await tab.diffRange(from, to, limit)).diff
-    const shown = parseDiffContent(diff).map(f => f.filePath)
+    expect(group.versions.length).toBe(1 + (s.copies[0].above?.length ?? 0))
+    const [from, to] = [0, 1].map(n => group.versions[0].findIndex(v => v.description === names[n]))
+    const { union, limits, incomplete } = comparedFiles(group, await Promise.all(group.versions.flat().map(v => tab.files(v.commit_id))))
+    const diffs = await compareCopies(group, from, to, limits, tab.diffRange)
+    const shown = diffs.flatMap(d => parseDiffContent(d.diff).map(f => f.filePath))
     expect(shown).toEqual(s.shown)
-    expect(computeRefinedKind(group, diff === '' && incomplete ? 'unknown' : shown, union)).toBe(s.kind)
+    expect(diffs.map(d => d.level)).toEqual(s.levels ?? (s.shown.length > 0 ? [group.versions.length - 1] : []))
+    expect(computeRefinedKind(group, diffs.length === 0 && incomplete ? 'unknown' : shown, union)).toBe(s.kind)
   } finally {
     server.proc.kill()
   }
