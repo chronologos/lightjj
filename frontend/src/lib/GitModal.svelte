@@ -51,7 +51,7 @@
   let previousFocus: HTMLElement | null = null
   const data = createLoader(
     () => Promise.all([api.bookmarks({ local: true }), api.remotes()]),
-    [[], { remotes: [], github_repo: '', forge: '', repo_url: '' }] as [Bookmark[], RemotesResponse],
+    [[], { remotes: [], github_repo: '', forge: '', repo_url: '', repo_urls: {} }] as [Bookmark[], RemotesResponse],
   )
   let bookmarks = $derived(data.value[0])
   let remotes = $derived(data.value[1].remotes)
@@ -77,7 +77,7 @@
       ops.push({ type: 'push', group: 'common', title: 'Push current change', hotkey: 'c', revisionId: short, flags: ['--change', revisionId, ...r] })
     }
     ops.push({ type: 'push', group: 'common', title: 'Push tracking bookmarks in current revset', hotkey: 'p', flags: r })
-    ops.push({ type: 'push', group: 'common', title: 'Push all bookmarks (incl. new + deleted)', hotkey: 'a', scope: 'all', flags: ['--all', ...r] })
+    ops.push({ type: 'push', group: 'common', title: 'Push all bookmarks (incl. new)', hotkey: 'a', scope: 'all', flags: ['--all', ...r] })
 
     // Bookmarks get 1-9 (first 9 only — beyond that, j/k is faster than scanning for a digit).
     // Bookmarks on the selected revision sort first so `g 1` pushes the one under your cursor.
@@ -94,7 +94,7 @@
 
     // Other — rarely-used scoped pushes + per-remote fetch variants.
     ops.push({ type: 'push', group: 'other', title: 'Push deleted bookmarks', hotkey: 'd', scope: 'deleted', flags: ['--deleted', ...r] })
-    ops.push({ type: 'push', group: 'other', title: 'Push tracked bookmarks (incl. deleted)', hotkey: 't', scope: 'tracked', flags: ['--tracked', ...r] })
+    ops.push({ type: 'push', group: 'other', title: 'Push tracked bookmarks', hotkey: 't', scope: 'tracked', flags: ['--tracked', ...r] })
     if (allRemotes.length > 1) {
       // Fetch's --remote is a pattern on every supported jj: bare, a remote
       // called `a|b` would fetch from remotes a and b.

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -196,10 +197,15 @@ func handleConfigGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	data, err := os.ReadFile(path)
-	if err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-store")
-		w.Write([]byte("{}"))
+	switch {
+	case errors.Is(err, fs.ErrNotExist), err == nil && len(data) == 0:
+		// Missing or zero-byte: fresh, nothing set (mirrors readOrTemplate).
+		data = []byte("{}")
+	case err != nil:
+		// The file is there but unreadable (EACCES, EIO). {} would say "every
+		// setting is at its default", and the frontend would take that over
+		// the values it has.
+		writeJSONError(w, http.StatusInternalServerError, "cannot read config: "+err.Error())
 		return
 	}
 	// Comments/trailing-commas would break the browser's JSON.parse — strip
@@ -211,6 +217,12 @@ func handleConfigGet(w http.ResponseWriter, r *http.Request) {
 		// keep whatever it already has. The raw endpoint still serves the
 		// unparseable bytes so the user can open the modal and fix the typo.
 		writeJSONError(w, http.StatusUnprocessableEntity, "config file has a syntax error: "+err.Error())
+		return
+	}
+	// Valid JSON that isn't an object (`[]`) holds no settings, and would read as
+	// "every setting is at its default". standardizeJSONC blanked the comments.
+	if !bytes.HasPrefix(bytes.TrimSpace(std), []byte("{")) {
+		writeJSONError(w, http.StatusUnprocessableEntity, "config must be a JSON object")
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -253,6 +265,8 @@ func handleConfigSet(w http.ResponseWriter, r *http.Request) {
 // the whole cycle.
 // Comments attached to EXISTING members survive; added-by-patch members get
 // no comments (acceptable — nobody hand-comments programmatic values).
+// Two keys hold many separate choices, and a save names only the ones it
+// changes (mergeChoices): their other choices stay as the file has them.
 //
 // If the file doesn't exist, configTemplate seeds it (fresh install gets
 // teaching comments on first save). If it's unparseable, the error propagates
@@ -286,6 +300,9 @@ func mergeAndWriteConfig(path string, incoming map[string]json.RawMessage) error
 	keys := make(map[string][]byte, len(incoming))
 	for k, v := range incoming {
 		keys[k] = []byte(v)
+	}
+	if err := mergeChoices(existing, keys); err != nil {
+		return err
 	}
 	out, err := patchConfigKeys(existing, keys)
 	if err != nil {

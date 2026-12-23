@@ -69,6 +69,16 @@ func main() {
 	copyFile := flag.String("copy-file", "", "Internal: merge-tool re-entry. Args: <src> $output")
 	var allowedHosts hostList
 	flag.Var(&allowedHosts, "allowed-host", "Extra `hostname` to accept in Host/Origin, e.g. when behind a reverse proxy (repeatable or comma-separated; exact match, no wildcards). lightjj has no auth — anyone who can reach it via this host can run jj commands")
+	flag.Usage = func() {
+		fmt.Fprint(os.Stderr, `usage: lightjj [flags]                  open the UI for the current repo
+       lightjj api METHOD PATH [BODY]  call a running lightjj's HTTP API
+       lightjj sessions [--json]       list running instances
+       lightjj skill [install]         print or install the agent skill
+
+flags:
+`)
+		flag.PrintDefaults()
+	}
 	flag.Parse()
 
 	if *showVersion {
@@ -110,7 +120,7 @@ func main() {
 	// Stray positional args: today the server ignores them, so a typo'd verb
 	// (`lightjj API`) silently launches the server. Error instead.
 	if flag.NArg() > 0 {
-		fmt.Fprintf(os.Stderr, "lightjj: unexpected argument %q (did you mean a subcommand? try `lightjj api` or `lightjj sessions`)\n", flag.Arg(0))
+		fmt.Fprintf(os.Stderr, "lightjj: unexpected argument %q (did you mean a subcommand? try `lightjj api`, `lightjj sessions` or `lightjj skill`)\n", flag.Arg(0))
 		os.Exit(2)
 	}
 
@@ -342,9 +352,22 @@ func main() {
 	// across all tabs (which ends the event streams) and let every response
 	// leave before exiting: a write counts as done when its tab handler returns,
 	// before the gzip writer and net/http have sent its answer. A second signal
-	// exits at once.
+	// ends the aliases that still run and exits, a third exits at once.
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	// The terminal was closed: lightjj ends at once, as it would without this,
+	// but not before its aliases, which this signal doesn't reach. Under nohup it
+	// stays ignored.
+	if !signal.Ignored(syscall.SIGHUP) {
+		hup := make(chan os.Signal, 1)
+		signal.Notify(hup, syscall.SIGHUP)
+		go func() {
+			<-hup
+			session.Remove()
+			tm.StopAliases()
+			os.Exit(1)
+		}()
+	}
 	shutDown := make(chan struct{})
 	go func() {
 		defer close(shutDown)
@@ -356,6 +379,11 @@ func main() {
 		go func() {
 			<-sigCh
 			log.Printf("shutting down: second signal, exiting now")
+			go func() {
+				<-sigCh
+				os.Exit(1)
+			}()
+			tm.StopAliases()
 			os.Exit(1)
 		}()
 		tm.Drain(api.ShutdownWait)

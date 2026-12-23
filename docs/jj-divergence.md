@@ -10,7 +10,13 @@ A **divergent change** = one change_id, 2+ visible commit_ids. Happens when a co
 
 ### `/N` offset ordering — NOT timestamp
 
-`xyz/0` = lowest offset = most recently **inserted into jj's index** (`lib/src/index.rs:217-221`, `GlobalCommitPosition` descending). This is "when jj learned about the commit", not `committer_ts`. A fetch can bring in a commit with newer committer_ts that gets `/1` because the local rewrite was indexed first. **Do not sort by committer_ts to match jj's `/N`.** Use the order `jj log -r 'change_id(X)'` emits them (that IS index order).
+`xyz/0` = lowest offset = most recently **inserted into jj's index** (`lib/src/index.rs:217-221`, `GlobalCommitPosition` descending). This is "when jj learned about the commit", not `committer_ts`. A fetch can bring in a commit with newer committer_ts that gets `/1` because the local rewrite was indexed first. **Do not sort by committer_ts to match jj's `/N`.** **Do not count the copies either:** ask jj, with the `change_offset` template keyword (jj 0.40 and 0.48). Counting goes wrong because
+
+- `jj log` with a graph puts the working copy's branch first, so its order isn't index order (`--no-graph`'s is);
+- hidden copies count: after `jj undo` of a describe, the visible commit is `/1` and the undone one `/0`, and a later divergence can have `/0` and `/2` visible;
+- so do copies that the revset leaves out: the other one when a filter hides it, an immutable one in the panel's `& mutable()`.
+
+lightjj shows `/N` where jj's log does, on divergent and hidden commits. A change with one visible commit is named by its bare change id, whatever that commit's number.
 
 ## Empirical findings
 
@@ -36,7 +42,7 @@ Abandoning one copy immediately makes the survivor non-divergent (`index.rs:245-
 | Signal | Template | Meaning |
 |---|---|---|
 | **Parents match?** | `parents.map(\|p\| p.commit_id()).join(",")` — compare client-side | Same → both rewrote from same base (concurrent edit). Different → one was rebased. |
-| **Tree delta empty?** | `api.diffRange(v1, v2)` | Empty → only metadata differs. Non-empty → content at stake. |
+| **Tree delta empty?** | `api.diffRange(v1, v2)` | Empty → only metadata differs. Non-empty → content at stake. No answer (the request failed) is neither: the copies count as not compared, and nothing is recommended. |
 | **WC-reachable?** | `if(self.contained_in("::working_copies()"), "1", "")` | See "jj edit inversion" below — must be guarded. |
 
 ### `::working_copies()` guard — the `jj edit` inversion
@@ -54,6 +60,8 @@ Without the guard, the UI would recommend keeping whichever version the user mos
 | **Later `committer_ts` = intentional** | `--at-op` stamps `now()`, so it's ALWAYS the newer ts, and it's ALWAYS the rewrite from the oldest view. Structurally inverted, not clock skew. Plus clock skew across workspaces/machines is also possible. |
 | **commit_id sort matches jj's `/N`** | `/N` is index-insertion order (`GlobalCommitPosition`). commit_id is a content hash — unrelated. An early `DivergencePanel` revision sorted by commit_id and mislabeled; current code preserves jj's emission order. |
 | **Tree delta has files outside `fileUnion` → trunk noise → reclassify as pure rebase** | One-bit test poisons a multi-file delta. If trunk touched one unrelated file AND the stale version has a real edit, the real edit gets classified as "trunk noise" too. Correct: **subtract** outside-fileUnion files from the delta, then check if remainder is empty. |
+| **Limiting the diff to the paths in each copy's file list** | A renamed file is listed under its new name only. A copy that renamed `old` to `new` and one that kept `old` and added the same `new` came out identical, and on different parents with "Keep", high confidence. `comparedFiles` adds the old names (`renamed_from`), and sets no limit for copies on the same parent, where there is no trunk churn to leave out. |
+| **An empty diff over a merge's listed files = no difference** | jj leaves a deletion out of a merge's own file list when one of its parents renamed that file (0.40 through 0.48), and nothing in the list tells. For copies on different parents, a non-empty merge without a difference is "not compared". |
 | **"Will clear on its own" for immutable** | Never clears. Trunk ancestry is permanent. |
 
 ## Taxonomy
@@ -65,6 +73,7 @@ Without the guard, the UI would recommend keeping whichever version the user mos
 | Different | empty | **Pure rebase** | Weak yes — trees identical, question is which trunk point. "Fresher trunk" = parent closer to `trunk()`. |
 | Different | non-empty (after subtracting outside-`fileUnion` files) | **Rebase + edit** | No — WC-reachable is a hint (when not tautological), but warn on content delta. |
 | Different | empty after subtraction | **Pure rebase** (misfiled above) | See row 3. |
+| Different | empty, but the list of files compared may lack one (`ComparedFiles.incomplete`) | **Not compared** | No — nothing is recommended. |
 | Mixed (N>2 copies) | — | **Compound** | No — group by parent, recurse into 2-way subcases. |
 
 **No case is "High confidence, zero content at risk" for one-click auto-resolve.** The safest thing a UI can do is show the right information and make the right action one click — not pick the side.
@@ -101,7 +110,7 @@ Fix (`divergence.ts:56-78`): require `vs.length >= 2` (single-copy entries aren'
 Revset: `(stale_root::):: ~ ::keeper_tip ~ divergent()` — finds them correctly. But **do not silently abandon**:
 
 - If all found descendants are `empty` → abandon without prompt (warm-merge noise) — unless something hangs on one: a commit, a bookmark or a working copy (some workspace's `@` is that commit — `any_working_copy`, the `working_copies()` revset: the commit's `working_copies` keyword is empty in a single-workspace repo; a working copy higher up is a commit on it, unless only what the plan abandons stands between: jj moves that working copy itself). Such a one is rebased onto the keeper like a non-empty descendant, without the prompt (it holds no content to decide about), and what sits on it follows. Abandoning it made jj move what sat on it onto the abandoned commits' surviving parents: in the megamerge workflow (an empty merge of the stack and other branches, the work on top), the work landed on the other branches alone, without the kept change (jj 0.48), or the abandon failed ("merge commits with the root commit", jj 0.40); a bookmark or `@` on it went to its surviving parents the same way (a merge's: a conflicted bookmark, `@` on their merge). An empty descendant on which only what the plan abandons sits (a losing version, another such empty descendant, a non-empty one the confirm's [Abandon anyway] abandons) is abandoned too. One with a kept version above it is still abandoned: rebased onto that keeper, it would sit on its own descendant.
-- If ANY is non-empty → enumerate in a confirm modal: `"This will also abandon: abc12345 'fix the thing' (+340/-12)"` with [Abandon anyway] / [Rebase onto keeper instead]. The latter is usually what the user wants — `jj rebase -s <descendant> -d <keeper_at_same_level>` before the abandon. **Same level, not tip** — a branch-off from the stack's root rebases onto the keeper's root; landing on the tip would add the intermediate levels' changes to its base. Same pattern as bookmark repoint below. A merge descendant keeps its other parents: `-d` sets the whole parent set, so the rebase names each of them, with the losing ones replaced by the keeper (`-d <other parent> -d <keeper>`); a bare `-d <keeper>` dropped the rest, and their content, from its tree. Either answer plans the Keep again (`buildKeepPlan(group, keeperIdx, 'rebase' | 'abandon')`): [Abandon anyway] counts the descendants as losing, so an empty descendant only they sat on is abandoned with them, and one that stays takes their parents in their place — the keeper for a losing version among them, any other parent as it is, as jj's abandon would keep it (kept as its parent, their abandon moved it onto the losing stack's base: a redundant trunk parent, or on `root()` a merge jj 0.40 refuses, which stopped the Keep partway).
+- If ANY is non-empty → enumerate in a confirm modal: `"This will also abandon: abc12345 'fix the thing' (+340/-12)"` with [Rebase onto keeper] / [Abandon anyway] / [Cancel]. The first is usually what the user wants — `jj rebase -s <descendant> -d <keeper_at_same_level>` before the abandon. **Same level, not tip** — a branch-off from the stack's root rebases onto the keeper's root; landing on the tip would add the intermediate levels' changes to its base. Same pattern as bookmark repoint below. A merge descendant keeps its other parents: `-d` sets the whole parent set, so the rebase names each of them, with the losing ones replaced by the keeper (`-d <other parent> -d <keeper>`); a bare `-d <keeper>` dropped the rest, and their content, from its tree. Either answer plans the Keep again (`buildKeepPlan(group, keeperIdx, 'rebase' | 'abandon')`): [Abandon anyway] counts the descendants as losing, so an empty descendant only they sat on is abandoned with them, and one that stays takes their parents in their place — the keeper for a losing version among them, any other parent as it is, as jj's abandon would keep it (kept as its parent, their abandon moved it onto the losing stack's base: a redundant trunk parent, or on `root()` a merge jj 0.40 refuses, which stopped the Keep partway).
 
 ### 2. Conflicted bookmarks
 
@@ -127,10 +136,11 @@ Maps the taxonomy above into a ranked `Strategy[]` — what the panel recommends
 | `pure-rebase` | set | keep live | **high** |
 | `pure-rebase` | null | keep (no target — user picks) | medium |
 | `metadata-only` | any | keep (no target) | low |
-| `edit-conflict` | any | squash (into live if set) | medium |
+| `edit-conflict` | any | squash (into live if set); for a stack: keep live if set, else nothing | medium (keep: low) |
 | `rebase-edit` | set | keep live (+ warn) | medium |
-| `rebase-edit` | null | squash (no target) | low |
+| `rebase-edit` | null | squash (no target); for a stack: nothing | low |
 | `compound` / non-alignable / N>2 | — | *(empty — manual only)* | — |
+| `pending` / `unknown` (comparison not in, failed, or of files that may not be all) | — | *(empty)* | — |
 
 **Immutable-sibling** (1-copy group, the other filtered by `& mutable()`): two hardcoded buttons — NOT routed through `Strategy[]` (would overload `'keep'` with inverted semantics). Split-identity primary (preserves mutable work as a new change); abandon-mutable secondary ("accept trunk's version").
 
@@ -140,9 +150,9 @@ Maps the taxonomy above into a ranked `Strategy[]` — what the panel recommends
 
 - Template/parser: `internal/jj/divergence.go` — 11 fields, NO `committer.timestamp` (see §"Failed heuristics")
 - Endpoint: `GET /api/divergence` (`handlers.go`)
-- Classifier: `frontend/src/lib/divergence.ts` — `classify()` + `alignColumns()` + `refineRebaseKind()`
+- Classifier: `frontend/src/lib/divergence.ts` — `classify()` + `alignColumns()` + `comparedFiles()` + `refineRebaseKind()`
 - **Strategy engine (2026-03-10):** `frontend/src/lib/divergence-strategy.ts` — `recommend()` pure function; `POST /api/metaedit-change-id` for split-identity
-- Panel: `DivergencePanel.svelte` — unified column rendering + strategy card; `{#key changeId}` in parent enforces single-mount
+- Panel: `DivergencePanel.svelte` — unified column rendering + strategy card; `{#key}` in parent makes every load, Reload included, a fresh mount
 - 45 frontend tests, 11 backend
 
 ### Column alignment (found during review, not in initial design)
@@ -163,7 +173,7 @@ Force-push from another machine creates immutable divergence: both copies are in
 
 **Detection:** `GET /api/stale-immutable` runs `jj log -r 'divergent() & immutable()'`, groups by change_id, filters to actionable pairs (exactly 2 copies, bookmark asymmetry — one has bookmarks, the other doesn't). The bookmarked copy is the keeper (remote considers it canonical after force-push).
 
-**Trigger:** Post-git-fetch/push only. Zero overhead during normal editing.
+**Trigger:** Right after a git fetch or push from lightjj, and, throttled, after any other operation, including ones run outside lightjj.
 
 **Resolution:** MessageBar warning with "Clean up" button → `POST /api/abandon` with `ignore_immutable: true` and the stale commit_ids. Reuses the existing abandon endpoint — jj accepts commit_id prefixes in `-r` flags, which disambiguates divergent copies that share a change_id.
 

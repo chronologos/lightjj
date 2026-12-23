@@ -1,4 +1,4 @@
-import { ApiError } from './api-error'
+import { ApiError, StreamError } from './api-error'
 import { getActiveBase, setActiveBase, requestBase, requestRun, adoptRun as adoptTabRun, _resetRuns } from './tab-scope'
 import { revsetQuote } from './remote-visibility'
 
@@ -21,6 +21,10 @@ export interface LogEntry {
     immutable: boolean
     conflicted: boolean
     divergent: boolean
+    /** jj's own number for this copy: `<change_id>/N` names this commit. Only on
+     *  a divergent or hidden row, where the bare change_id doesn't name it.
+     *  Never count rows for it: jj counts hidden and filtered-out copies too. */
+    change_offset?: number
     empty: boolean
     mine: boolean
     author_email?: string
@@ -107,6 +111,7 @@ export interface DivergenceEntry {
   change_id: string
   commit_id: string
   divergent: boolean
+  change_offset: number | null // jj's /N for this copy; null when not divergent
   parent_commit_ids: string[]
   parent_change_ids: string[]
   parent_descriptions: string[] // each parent's first line, aligned with parent_commit_ids
@@ -788,11 +793,15 @@ function post<T>(url: string, body: unknown, expect?: Expect, opts?: RequestOpts
 /** Consumes an NDJSON stream from streamMutation: `{"line":...}` progress
  *  lines until `{"done":true, output|error}`. onLine fires per progress line
  *  as it arrives (live status-bar update). Resolves/rejects on the terminal
- *  message — same `{output}` shape as runMutation so callers stay unchanged. */
+ *  message — same `{output}` shape as runMutation so callers stay unchanged.
+ *  what names the command in the error (StreamError). onStart gets the id of
+ *  a command that can be cancelled (`{"run":id}`, before any line). */
 async function streamPost(
+  what: string,
   url: string,
   body: unknown,
   onLine: (line: string) => void,
+  onStart?: (run: string) => void,
 ): Promise<MutationResult> {
   const full = tabScoped(url)
   const action = userInputs
@@ -830,9 +839,10 @@ async function streamPost(
           // dedup parity with runMutation so the watcher's broadcast doesn't
           // fire a redundant loadLog().
           if (msg.op_id && fromActiveTab(full)) notifyOpId(msg.op_id)
-          if (msg.error) throw new Error(msg.error)
+          if (msg.error) throw new StreamError(what, msg.error, msg.code)
           return { output: msg.output ?? '', warnings: msg.warnings }
         }
+        if (msg.run !== undefined) onStart?.(msg.run)
         if (msg.line !== undefined) onLine(msg.line)
       }
     }
@@ -849,7 +859,18 @@ async function streamPost(
   throw new Error('stream ended without completion marker')
 }
 
-async function cachedRequest<T>(cacheId: string, url: string): Promise<T> {
+/** request() for a read that always has an answer. request() gives undefined for
+ *  a body it can't read, so one was cut short on the way: an error, not data. */
+async function requestAnswer<T>(url: string): Promise<T> {
+  const answer = await request<T | undefined>(url)
+  if (answer === undefined) throw new Error('The answer was cut short')
+  return answer
+}
+
+async function cachedRequest<T>(cacheId: string, url: string): Promise<T>
+/** `keep` picks the part of the answer to cache and return. */
+async function cachedRequest<R, T>(cacheId: string, url: string, keep: (answer: R) => T): Promise<T>
+async function cachedRequest<T>(cacheId: string, url: string, keep = (answer: T) => answer): Promise<T> {
   if (cache.has(cacheId)) {
     // LRU bump: delete + re-insert moves entry to newest position.
     const v = cache.get(cacheId) as T
@@ -858,7 +879,8 @@ async function cachedRequest<T>(cacheId: string, url: string): Promise<T> {
     return v
   }
   return inFlight(url, async () => {
-    const result = await request<T>(url)
+    // A cut-short answer throws here: cached, it would fail every later try too.
+    const result = keep(await requestAnswer<T>(url))
     storeInCache(cacheId, result)
     return result
   })
@@ -954,8 +976,11 @@ export interface RemotesResponse {
   github_repo: string
   /** Which forge hosts the repo; '' = none recognized (hides Create-PR). */
   forge: Forge | ''
-  /** The repository's web page on that forge, '' = none. */
+  /** Web page, on that forge, of the repository PRs go to; '' = none. */
   repo_url: string
+  /** Remote name → web page of its repository, for the remotes on that forge.
+   *  Differs from repo_url for a fork (prHeadRepo, bookmark-sync.ts). */
+  repo_urls: Record<string, string>
 }
 
 export type Forge = 'github' | 'gitlab'
@@ -979,6 +1004,9 @@ export interface FileChange {
   deletions: number
   conflict: boolean
   conflict_sides: number // 2 for 2-sided, 3+ for N-way. 0 if unknown.
+  /** The paths it was renamed from, where the rename deletes them. Absent for
+   *  any other file; several when several revisions each renamed one to it. */
+  renamed_from?: string[]
 }
 
 export const FILE_TYPE_LABELS: Record<string, string> = { A: 'Added', D: 'Deleted', M: 'Modified', R: 'Renamed', C: 'Copied' }
@@ -1065,10 +1093,13 @@ export interface PullRequest {
   /** Authored by the gh/glab-authenticated user. Aggregates ("PRs" chip count +
    *  revset, palette entry) count only these; per-bookmark badges and
    *  Create-PR eligibility use every entry (a colleague's open PR on a branch
-   *  you have locally still badges, and still suppresses "Create PR…"). */
+   *  you have locally still badges, and still suppresses "Create PR…" unless the
+   *  branch is in your fork: canCreatePR). */
   mine: boolean
   /** Forge login of the author; surfaced on non-mine badges ("by bob"). */
   author?: string
+  /** Kept from an earlier listing: gh/glab failed the last time it was asked. */
+  stale?: boolean
 }
 
 /** What the forge calls it. */
@@ -1078,9 +1109,10 @@ export const prNoun = (forge: Forge | '') => forge === 'gitlab' ? 'MR' : 'PR'
 export const prRef = (pr: PullRequest) => `${pr.forge === 'gitlab' ? '!' : '#'}${pr.number}`
 
 /** Tooltip/label prefix for a PR: "Draft PR #7 by bob" / "MR !12". Non-mine
- *  PRs name their author so a colleague's badge is visibly not yours. */
+ *  PRs name their author so a colleague's badge is visibly not yours; stale
+ *  ones say so. */
 export function prLabel(pr: PullRequest): string {
-  return `${pr.is_draft ? 'Draft ' : ''}${prNoun(pr.forge)} ${prRef(pr)}${!pr.mine && pr.author ? ` by ${pr.author}` : ''}`
+  return `${pr.is_draft ? 'Draft ' : ''}${prNoun(pr.forge)} ${prRef(pr)}${!pr.mine && pr.author ? ` by ${pr.author}` : ''}${pr.stale ? ' (may be out of date)' : ''}`
 }
 
 export interface SymbolHit {
@@ -1297,52 +1329,6 @@ export function multiRevset(ids: string[]): string {
   return `roots(${x})-..heads(${x})`
 }
 
-/** The commits of the visible log that multiRevset's set includes:
- *  ancestors of the checked commits that aren't ancestors of the parents of
- *  their roots. Used to visually mark the revisions a diff of the checked ones
- *  takes in. Keys on commit_id (unique) since parent_ids refer to commit IDs. */
-export function computeConnectedCommitIds(
-  checkedCommitIds: Set<string>,
-  revisions: LogEntry[],
-): Set<string> {
-  if (checkedCommitIds.size <= 1) return new Set(checkedCommitIds)
-
-  const byCommitId = new Map<string, LogEntry>()
-  const children = new Map<string, string[]>()
-  for (const r of revisions) {
-    const cid = r.commit.commit_id
-    byCommitId.set(cid, r)
-    for (const pid of r.commit.parent_ids ?? []) {
-      if (!children.has(pid)) children.set(pid, [])
-      children.get(pid)!.push(cid)
-    }
-  }
-  const parents = (id: string) => byCommitId.get(id)?.commit.parent_ids ?? []
-
-  // BFS helper — index-based queue to avoid O(n²) from Array.shift()
-  const bfs = (start: Iterable<string>, next: (id: string) => string[]): Set<string> => {
-    const seen = new Set<string>()
-    const queue = [...start]
-    for (let i = 0; i < queue.length; i++) {
-      const id = queue[i]
-      if (seen.has(id)) continue
-      seen.add(id)
-      for (const n of next(id)) queue.push(n)
-    }
-    return seen
-  }
-
-  // Roots: checked commits that descend from no other checked commit.
-  const below = bfs([...checkedCommitIds].flatMap(id => children.get(id) ?? []), id => children.get(id) ?? [])
-  const roots = [...checkedCommitIds].filter(id => !below.has(id))
-  const base = bfs(roots.flatMap(parents), id => parents(id).filter(p => byCommitId.has(p)))
-  const result = new Set<string>()
-  for (const id of bfs(checkedCommitIds, id => parents(id).filter(p => byCommitId.has(p)))) {
-    if (!base.has(id) && byCommitId.has(id)) result.add(id)
-  }
-  return result
-}
-
 // ── Annotation client ────────────────────────────────────────────────────────
 // Namespaced like api.docComments — annotations and doc-comments are sibling
 // review stores and their clients share one shape: {list, save/upsert, remove,
@@ -1366,12 +1352,24 @@ const annotationsClient = {
     request<void>(`/api/annotations?changeId=${encodeURIComponent(changeId)}`, { method: 'DELETE' }),
 }
 
+/** /api/log's own cap (maxLogLimit, handlers.go). */
+export const MAX_RANGE_IDS = 1000
+
 export const api = {
   log: (revset?: string, limit?: number) => {
     const params = new URLSearchParams()
     if (revset) params.set('revset', revset)
     if (limit) params.set('limit', String(limit))
     return request<LogEntry[]>(`/api/log?${params}`).then(guardEffectiveIdCollisions)
+  },
+
+  /** The commit_ids a multi-check diff takes in: its revset's own, asked of jj,
+   *  since the log on screen may hide some. Newest first, at most MAX_RANGE_IDS.
+   *  Only the ids are cacheable (the revset names commit_ids), so only they are
+   *  kept: a row's bookmarks and flags can change. */
+  rangeCommitIds: (revset: string) => {
+    const params = new URLSearchParams({ revset, limit: String(MAX_RANGE_IDS) })
+    return cachedRequest('range:' + revset, `/api/log?${params}`, (rows: LogEntry[]) => rows.map(e => e.commit.commit_id))
   },
 
   bookmarks: (opts?: { revset?: string; local?: boolean }) => {
@@ -1503,8 +1501,9 @@ export const api = {
 
   // Uncached: depends on op state (a mutation can create/resolve divergence
   // without changing any commit_id the panel already holds). Fetched on panel
-  // open + after any mutation — same cadence as evolog.
-  divergence: () => request<DivergenceEntry[]>('/api/divergence'),
+  // open + after any mutation — same cadence as evolog. A cut-short answer must
+  // fail: the panel warns about old copy numbers only when its check says so.
+  divergence: () => requestAnswer<DivergenceEntry[]>('/api/divergence'),
 
   // Uncached: same reasoning as divergence — any mutation can resolve/create
   // conflicts without changing commit_ids the merge-mode queue already holds.
@@ -1521,6 +1520,12 @@ export const api = {
   fileHistory: (path: string, full = false) =>
     request<LogEntry[]>(`/api/file-history?path=${encodeURIComponent(path)}${full ? '&full=1' : ''}`).then(guardEffectiveIdCollisions),
 
+  // The revision whose version of the file `revision` shows: the newest one at or
+  // before it that touched the file (itself, if it did). Several when a merge
+  // took changes from more than one side, none when the file wasn't there yet.
+  fileHistoryAt: (path: string, revision: string) =>
+    request<LogEntry[]>(`/api/file-history?path=${encodeURIComponent(path)}&at=${encodeURIComponent(revision)}`),
+
   // Build jj's changed-path index (jj#7250). Streaming because first build on
   // a large repo can take minutes (the 30s read timeout would kill it).
   // Segment-based: subsequent calls only append new commits. jj's progress
@@ -1529,7 +1534,7 @@ export const api = {
   // buys timeout-freedom, not live feedback; callers should show their own
   // indeterminate indicator.
   indexPaths: (onLine: (line: string) => void) =>
-    streamPost('/api/index-paths', {}, onLine),
+    streamPost('Building the path index', '/api/index-paths', {}, onLine),
 
   staleImmutable: () => request<StaleImmutableGroup[]>('/api/stale-immutable'),
 
@@ -1648,7 +1653,8 @@ export const api = {
   // Safe/idempotent — a no-op on a fresh workspace.
   updateStaleWorkspace: (name: string) => post<MutationResult>('/api/workspace/update-stale-other', { name }),
 
-  unlockRepo: () => post<MutationResult>('/api/unlock-repo', {}),
+  // removed: whether there was a lock to remove (handleUnlockRepo, unlock.go).
+  unlockRepo: () => post<MutationResult & { removed: boolean }>('/api/unlock-repo', {}),
 
   /** baseCommitId: as for describe, for @'s description. `jj commit` takes
    *  whatever @ is, so `at` says which change that must be (409 wc_moved), as
@@ -1687,10 +1693,10 @@ export const api = {
     post<MutationResult>('/api/bookmark/untrack', { name, remote }),
 
   gitPush: (flags: string[] | undefined, onLine: (line: string) => void) =>
-    streamPost('/api/git/push', { flags }, onLine),
+    streamPost('git push', '/api/git/push', { flags }, onLine),
 
   gitFetch: (flags: string[] | undefined, onLine: (line: string) => void) =>
-    streamPost('/api/git/fetch', { flags }, onLine),
+    streamPost('git fetch', '/api/git/fetch', { flags }, onLine),
 
   revsetSymbols: () => request<RevsetSymbols>('/api/revset-symbols'),
 
@@ -1700,8 +1706,16 @@ export const api = {
 
   // Streaming (like gitPush/gitFetch): aliases are user-defined and can wrap
   // slow network ops that outlive the buffered path's write timeout.
-  runAlias: (name: string, onLine: (line: string) => void) =>
-    streamPost('/api/alias', { name }, onLine),
+  // onStart gets the run's id, for cancelAlias. A failure's code says when it
+  // was cancelled ('alias_cancelled', 'alias_left_lock' when a Git lock file is
+  // there, its path the output's last line, or 'alias_not_stopped' when some of
+  // it may still run) or wanted an editor ('needs_editor').
+  runAlias: (name: string, onLine: (line: string) => void, onStart: (run: string) => void) =>
+    streamPost(`Alias ${name}`, '/api/alias', { name }, onLine, onStart),
+
+  /** Stops an alias run and all it started; its runAlias then rejects. 404
+   *  'not_running' when it has ended by itself. */
+  cancelAlias: (run: string) => post<object>('/api/alias/cancel', { run }),
 
   // Annotation client — see annotationsClient above. Namespaced
   // (api.annotations.list/save/remove/clear), mirroring api.docComments.

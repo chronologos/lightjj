@@ -1,4 +1,6 @@
 <script module lang="ts">
+  import { StreamError } from './api-error'
+
   export interface Message {
     kind: 'error' | 'warning' | 'success'
     text: string
@@ -10,14 +12,16 @@
 
   /** How long a success message stays before clearing itself. Errors and
    *  warnings stay until dismissed or replaced. Every host of a MessageBar
-   *  (App's setMessage, AppShell's setShellMessage) applies it: a success
-   *  that never clears sits on top of the other host's bar at the same fixed
-   *  position and hides its errors. */
+   *  (App's setMessage, AppShell's setShellMessage) applies it. */
   export const SUCCESS_CLEAR_MS = 3000
 
-  /** Unknown → error Message. Shared coercion for catch blocks. */
-  export const errorMessage = (e: unknown): Message =>
-    ({ kind: 'error', text: e instanceof Error ? e.message : String(e) })
+  /** Unknown → error Message. Shared coercion for catch blocks. A streamed
+   *  command's output goes in the details, unless it's the one line shown. */
+  export const errorMessage = (e: unknown): Message => ({
+    kind: 'error',
+    text: e instanceof Error ? e.message : String(e),
+    ...(e instanceof StreamError && !e.message.endsWith(e.output.replace(/^error:\s*/i, '')) ? { details: e.output } : {}),
+  })
 </script>
 
 <script lang="ts">
@@ -25,8 +29,7 @@
     message: Message
     expanded?: boolean
     onDismiss: () => void
-    /** Omit to hide the expand affordance entirely (e.g. shell errors never
-     *  have details, so AppShell passes only onDismiss). */
+    /** Omit to hide the expand affordance entirely. */
     onExpandToggle?: () => void
   }
   let { message, expanded = false, onDismiss, onExpandToggle }: Props = $props()
@@ -74,14 +77,8 @@
 
 <style>
   .message-bar {
-    /* Fixed overlay above StatusBar (24px) — no layout shift on mount/unmount.
-       column-reverse keeps .message-main anchored at bottom; expanded details
-       grow upward into workspace space. */
-    position: fixed;
-    bottom: 24px;
-    left: 0;
-    right: 0;
-    z-index: 50;
+    /* App's .message-bars places it. column-reverse keeps .message-main at the
+       bottom; expanded details grow upward into workspace space. */
     display: flex;
     flex-direction: column-reverse;
     /* --msg-bg vars are translucent tints (theme.css: rgba ~0.1 alpha). As a

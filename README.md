@@ -24,12 +24,12 @@ A fast, powerful UI for Jujutsu VCS didn't exist, so I built one! In addition to
 - **Inline rebase** — pick source (`-r`/`-s`/`-b`) and target (onto/after/before) modes, cursor to destination, Enter
 - **Multi-select** — batch abandon, squash, rebase across revisions with `Space`
 - **Op log & evolog** — full operation history with undo/restore, per-revision evolution with inter-diffs
-- **File history** — right-click any diff line, two-cursor compare (j/k + Space to pin), scoped to mutable for speed
+- **File history** — right-click any diff line, two-cursor compare (j/k + Space to pin). Opened from one revision it shows the file's full history; opened from several checked revisions it starts with your mutable commits, for speed
 - **Inline annotations** — per-line review comments keyed by `change_id`; auto-re-anchor on rewrite; export markdown/JSON
 - **Doc mode** — open any `.md` as a ProseMirror document (`Doc` button in the file header). View/Edit toggle, mermaid blocks render with a per-block source toggle, content-addressed comments that survive edits. Coding agents can `POST` suggestions and steer your view (`/api/navigate`) over plain HTTP. Accept/Reject inline; Save commits back to `@` with stale-detection.
 - **Agent CLI** — `lightjj api METHOD PATH [BODY]` makes the same HTTP request your browser does, from the same binary. Auto-discovers the running instance by repo dir (no port-hunting), validates the destination is loopback, sets `Content-Type` correctly. Built for harnesses that denylist `curl`. `lightjj sessions` lists running instances; `lightjj api GET /tab/0/api/agent` returns the API contract. **`lightjj skill install`** drops a SKILL.md into `~/.claude/skills/lightjj/` so Claude Code (and similar harnesses) discover the API automatically — no copy-pasting hints. See [docs/design-notes/api-cli.md](docs/design-notes/api-cli.md).
 - **Stale-WC detection** — concurrent CLI op left the working copy stale? Warning bar with one-click recovery
-- **Themes** — 7 hand-tuned builtins + 486 derived from Ghostty's palette set; `t` toggles dark/light, full picker in Cmd+K
+- **Themes** — 7 hand-tuned builtins + 479 derived from Ghostty's palette set; `t` toggles dark/light, full picker in Cmd+K
 
 ## Install & Usage
 

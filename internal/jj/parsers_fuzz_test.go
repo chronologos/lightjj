@@ -197,7 +197,8 @@ func FuzzRecordRoundTrip(f *testing.F) {
 		}
 
 		// Divergence / StaleImmutable.
-		de := DivergenceEntry{ChangeId: "k1", CommitId: "c1", Divergent: flag, ParentCommitIds: []string{"p"}, ParentChangeIds: []string{"q"}, ParentDescriptions: []string{text}, AnyWorkingCopy: flag, Bookmarks: []string{name, text}, Description: text}
+		offset := len(text)
+		de := DivergenceEntry{ChangeId: "k1", CommitId: "c1", Divergent: flag, ChangeOffset: &offset, ParentCommitIds: []string{"p"}, ParentChangeIds: []string{"q"}, ParentDescriptions: []string{text}, AnyWorkingCopy: flag, Bookmarks: []string{name, text}, Description: text}
 		if got := ParseDivergence(jsonLines(de)); len(got) != 1 || !reflect.DeepEqual(got[0], de) {
 			t.Fatalf("divergence: %+v", got)
 		}

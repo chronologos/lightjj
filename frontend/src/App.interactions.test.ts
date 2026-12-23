@@ -27,10 +27,10 @@ vi.stubGlobal('fetch', async () => new Response(null, { status: 204 }))
 
 import App from './App.svelte'
 import {
-  resetMockApi, calls, triggerNavigate, triggerStale,
+  resetMockApi, calls, triggerNavigate, triggerStale, triggerPollFail,
   setFixtures, defaultFixtures, mkRevision, setLogHandler, setEvologHandler, setMutationError, setApiDelay, setApiHandler, mkInfo, mkFileChange,
 } from './testutil/mock-api'
-import { multiRevset, idRevset, type LogEntry } from './lib/api'
+import { multiRevset, idRevset, type LogEntry, type PullRequest } from './lib/api'
 import { waitFor, waitForFrame } from './testutil/wait-for'
 import { EditorView } from '@codemirror/view'
 import { ApiError } from './lib/api-error'
@@ -47,9 +47,10 @@ const press = (key: string) => fireEvent.keyDown(document.body, { key })
 const qs = (sel: string) => document.querySelector(sel)
 const selectedEntry = () => qs('.graph-row.node-row.selected')?.getAttribute('data-entry')
 // Squash's question to jj on entering with several checks (commit ids, in log
-// order): what the diff of them takes in besides them. Matched whole, so a mock
-// answers no other question; multiRevset's own text is pinned in api.test.ts.
-const gapQuery = (...ids: string[]) => `${multiRevset(ids)} ~ (${ids.map(idRevset).join('|')})`
+// order): what lies between them. Matched whole, so a mock answers no other
+// question. ownFiles: the revset it reads their own files by.
+const ownFiles = (...ids: string[]) => ids.map(idRevset).join('|')
+const gapQuery = (...ids: string[]) => `connected(${ownFiles(...ids)}) ~ (${ownFiles(...ids)})`
 
 async function mountApp() {
   const r = render(App)
@@ -238,6 +239,30 @@ describe('App.svelte interactions', () => {
     await waitFor(() => qs('.ft-root') === null)
   })
 
+  // The tree's revision often didn't change the file. History used to pin the
+  // newest row then, without a word; and it never saw a later operation, since
+  // App's own refreshes hold while an overlay is open.
+  it("H in the file tree pins the version the tree showed, and the open history refreshes", async () => {
+    const [wc, mid, trunk] = defaultFixtures().revisions
+    let rows = [mid, trunk]
+    setApiHandler('fileHistory', async () => rows)
+    setApiHandler('fileHistoryAt', async () => [trunk])
+    await mountApp()
+    await waitFor(() => qs('.detail-change-id') !== null)
+    await press('F')
+    await waitFor(() => qs('.ft-row .ft-name')?.textContent === 'README.md')
+    await press('j')
+    await waitFor(() => qs('.ft-root')!.textContent!.includes('History'))
+    await press('H')
+    await waitFor(() => qs('.fh-pinned')?.getAttribute('data-idx') === '1')
+    expect(calls.filter(c => c.method === 'fileHistoryAt').map(c => c.args)).toEqual([['README.md', 'kwc']])
+
+    rows = [wc, mid, trunk]
+    triggerStale('op-outside')
+    await waitFor(() => document.querySelectorAll('.fh-row').length === 3)
+    await waitFor(() => qs('.fh-pinned')?.getAttribute('data-idx') === '2')
+  })
+
   it('RevisionHeader "Files" button opens the file-tree overlay', async () => {
     await mountApp()
     await waitFor(() => qs('.browse-files-btn') !== null)
@@ -374,6 +399,46 @@ describe('App.svelte interactions', () => {
     const badge = qs('.graph-row[data-entry="1"] .pr-badge') as HTMLAnchorElement
     expect(badge.getAttribute('href')).toBe('https://github.com/o/r/pull/2')
     expect(badge.title).toContain('PR #2 by bob')
+  })
+
+  it('a PR kept through a failed listing says so on its badge and on the PRs chip', async () => {
+    const f = defaultFixtures()
+    f.revisions[1].bookmarks = [{ name: 'me/a' }]
+    setFixtures({ revisions: f.revisions, pullRequests: [
+      { forge: 'github', bookmark: 'me/a', url: 'https://github.com/o/r/pull/1', number: 1, is_draft: false, mine: true, stale: true },
+    ] })
+    await mountApp()
+    await waitFor(() => qs('.pr-badge') !== null)
+    expect((qs('.pr-badge') as HTMLElement).title).toContain('PR #1 (may be out of date)')
+    const chip = [...document.querySelectorAll<HTMLElement>('.preset-chip')].find(c => c.textContent?.startsWith('PRs'))
+    expect(chip?.title).toContain('may be out of date')
+  })
+
+  // The remotes name another repository now, and gh can't list it: the badges
+  // are the old one's. Any other failure (a proxy's 502 among them) says nothing.
+  it('drops the PR badges only when the server knows no listing for the repository', async () => {
+    const f = defaultFixtures()
+    f.revisions[1].bookmarks = [{ name: 'me/a' }]
+    setFixtures({ revisions: f.revisions, pullRequests: [
+      { forge: 'github', bookmark: 'me/a', url: 'https://github.com/o/r/pull/1', number: 1, is_draft: false, mine: true },
+    ] })
+    await mountApp()
+    await waitFor(() => qs('.pr-badge') !== null)
+    const listings = () => calls.filter(c => c.method === 'pullRequests').length
+    // A push from the git modal asks for the listing again.
+    async function pushAndList(e: ApiError) {
+      setApiHandler('pullRequests', async () => { throw e })
+      const n = listings()
+      await press('g')
+      await waitFor(() => qs('.modal[aria-label="Git operations"]') !== null)
+      await fireEvent.keyDown(qs('.modal[aria-label="Git operations"]')!, { key: 'c' })
+      await waitFor(() => listings() > n)
+      await new Promise(r => setTimeout(r, 20))
+    }
+    await pushAndList(new ApiError('Bad Gateway', 502))
+    expect(qs('.pr-badge')).not.toBeNull()
+    await pushAndList(new ApiError('listing o/moved pull requests failed: exit code 1', 502, 'no_pr_list'))
+    expect(qs('.pr-badge')).toBeNull()
   })
 
   it('agent navigate can apply a revset before selecting a change', async () => {
@@ -1314,6 +1379,178 @@ describe('App write targets', () => {
     await waitFor(() => qs('.divergence-panel') === null)
   })
 
+  // Any rewrite of a copy renumbers them in jj: the old numbers must not stand
+  // unannounced. The panel looks after each operation, warns if what it shows
+  // changed (the graph then keeps its rows too), and otherwise lets the graph
+  // refresh as always.
+  describe('an outside operation while the divergence panel is open', () => {
+    const copy = (commit_id: string, change_offset: number, parent = 'ktrunk') => ({
+      change_id: 'cmid', commit_id, change_offset, divergent: true, parent_commit_ids: [parent], parent_change_ids: ['ctrunk'],
+      wc_reachable: false, bookmarks: [], description: commit_id, empty: false, is_working_copy: false,
+    })
+    const child = { ...copy('kchild', 0, 'kold'), change_id: 'cchild', change_offset: null, divergent: false, parent_change_ids: ['cmid'] }
+    // The graph and the panel's data, as the server would answer from now on.
+    function serve(copies: [string, number][], extra: unknown[] = [], wc = 'kwc') {
+      const f = defaultFixtures()
+      f.revisions[0].commit.commit_id = wc
+      setFixtures({ revisions: [f.revisions[0],
+        ...copies.map(([commit_id, change_offset]) => copies.length > 1
+          ? mkRevision({ change_id: 'cmid', commit_id, change_offset, divergent: true })
+          : mkRevision({ change_id: 'cmid', commit_id })),
+        f.revisions[2]] })
+      setApiHandler('divergence', async () => copies.length > 1 ? [...copies.map(c => copy(...c)), ...extra] : [])
+    }
+    const texts = (sel: string) => [...document.querySelectorAll(sel)].map(el => el.textContent?.trim())
+    const warning = () => qs('.divergence-panel .out-of-date')
+    const count = (method: string) => calls.filter(c => c.method === method).length
+    async function openPanel(extra: unknown[] = []) {
+      serve([['kold', 1], ['kother', 0]], extra)
+      render(App)
+      await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 4)
+      await fireEvent.click(row(1).querySelector('.alert-badge-click')!)
+      await waitFor(() => document.querySelectorAll('.version-col').length === 2)
+      expect(warning()).toBeNull()
+    }
+
+    it('says that the numbers may be wrong, moves nothing, and Reload brings the new ones', async () => {
+      await openPanel()
+      const logs = count('log')
+      serve([['knew', 0], ['kother', 1]]) // a snapshot of an edited file
+      triggerStale('op-snap')
+      await waitFor(() => warning() !== null)
+      await sleep(50)
+      expect([count('log'), count('divergence')]).toEqual([logs, 2]) // the second is the check
+      expect(texts('.col-idx')).toEqual(['/1', '/0'])
+
+      await fireEvent.click(warning()!.querySelector('button')!)
+      await waitFor(() => texts('.col-idx').join() === '/0,/1')
+      await waitFor(() => warning() === null)
+      expect(texts('.div-offset')).toEqual(['/0', '/1'])
+      expect(texts('.version-cell .cell-commit-id')).toEqual(['knew', 'kother'])
+
+      // The next one is announced again.
+      serve([['knew2', 1], ['kother', 0]])
+      triggerStale('op-snap-2')
+      await waitFor(() => warning() !== null)
+    })
+
+    it('says nothing when the operation changed neither copy, and refreshes the graph', async () => {
+      await openPanel()
+      serve([['kold', 1], ['kother', 0]], [], 'kwcb') // the working copy, elsewhere, was edited
+      triggerStale('op-snap')
+      await waitFor(() => texts('.graph-row .commit-id')[0] === 'kwcb')
+      await sleep(50)
+      expect(warning()).toBeNull()
+      expect(texts('.col-idx')).toEqual(['/1', '/0'])
+      expect(count('divergence')).toBe(2)
+
+      // The next one, which does renumber them, is announced.
+      serve([['knew', 0], ['kother', 1]], [], 'kwcb')
+      triggerStale('op-snap-2')
+      await waitFor(() => warning() !== null)
+      expect(texts('.div-offset')).toEqual(['/1', '/0'])
+    })
+
+    it('warns when its check fails, and the graph keeps its rows', async () => {
+      await openPanel()
+      const logs = count('log')
+      setApiHandler('divergence', async () => { throw new Error('jj failed') })
+      triggerStale('op-snap')
+      await waitFor(() => warning() !== null)
+      await sleep(50)
+      expect(count('log')).toBe(logs)
+    })
+
+    // Reload would only fail again, and no old number is left in the graph.
+    it('says nothing about a graph that is empty because its load failed', async () => {
+      await openPanel()
+      setLogHandler(async () => { throw new Error('bad revset') })
+      triggerStale('op-1')
+      await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 0)
+      triggerStale('op-2')
+      await waitFor(() => count('divergence') === 3)
+      await sleep(5300) // past the panel's patience with a graph that stays behind
+      expect(warning()).toBeNull()
+    }, 10_000)
+
+    it('refreshes a graph that fell behind before the panel opened', async () => {
+      serve([['kold', 1], ['kother', 0]])
+      render(App)
+      await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 4)
+      await fireEvent.contextMenu(row(1))
+      await waitFor(() => qs('.ctx-menu') !== null)
+      serve([['knew', 0], ['kother', 1]])
+      triggerStale('op-snap') // held back: the menu is open
+      await sleep(20)
+      expect(texts('.div-offset')).toEqual(['/1', '/0'])
+      const item = [...document.querySelectorAll<HTMLElement>('.ctx-item')].find(b => b.textContent?.includes('Resolve divergence'))!
+      await fireEvent.click(item)
+      await waitFor(() => document.querySelectorAll('.version-col').length === 2)
+      expect(texts('.col-idx')).toEqual(['/0', '/1'])
+      await waitFor(() => texts('.div-offset').join() === '/0,/1')
+      expect(warning()).toBeNull()
+    })
+
+    it('when the panel cannot load: Try again loads it', async () => {
+      serve([['kold', 1], ['kother', 0]])
+      setApiHandler('divergence', async () => { throw new Error('jj failed') })
+      render(App)
+      await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 4)
+      await fireEvent.click(row(1).querySelector('.alert-badge-click')!)
+      await waitFor(() => qs('.divergence-panel .error-message')?.textContent === 'jj failed')
+      serve([['kold', 1], ['kother', 0]])
+      await fireEvent.click(qs('.divergence-panel .retry')!)
+      await waitFor(() => document.querySelectorAll('.version-col').length === 2)
+      expect(qs('.divergence-panel .error-message')).toBeNull()
+      expect(document.activeElement).toBe(qs('.divergence-panel')) // Escape still closes it
+    })
+
+    it('with a Keep confirm open: the confirm stays as it was, and Reload drops it', async () => {
+      await openPanel([child])
+      await fireEvent.click(document.querySelectorAll('.keep-btn')[1])
+      await waitFor(() => qs('.confirm-overlay') !== null)
+      serve([['knew', 0], ['kother', 1]], [{ ...child, parent_commit_ids: ['knew'] }])
+      triggerStale('op-snap')
+      await waitFor(() => warning() !== null)
+      expect(texts('.confirm-id')).toEqual(['kchild'])
+      expect(texts('.version-cell .cell-commit-id').slice(0, 1)).toEqual(['kold'])
+      await fireEvent.click(warning()!.querySelector('button')!)
+      await waitFor(() => texts('.version-cell .cell-commit-id')[0] === 'knew')
+      expect(qs('.confirm-overlay')).toBeNull()
+      expect(writes()).toEqual([])
+    })
+
+    it('with a Keep running: refused by the server, the panel closes and the graph is refreshed', async () => {
+      await openPanel()
+      let refuse!: () => void
+      setApiHandler('abandon', () => new Promise((_, reject) => {
+        refuse = () => reject(new ApiError('a revision changed', 409, 'revision_changed'))
+      }))
+      await fireEvent.click(document.querySelectorAll('.keep-btn')[1])
+      await waitFor(() => refuse !== undefined)
+      serve([['knew', 0], ['kother', 1]])
+      triggerStale('op-snap')
+      await sleep(20)
+      expect(warning()).toBeNull()
+      refuse()
+      await waitFor(() => qs('.divergence-panel') === null)
+      await waitFor(() => texts('.div-offset').join() === '/0,/1')
+      expect(qs('.message-text')?.textContent).toContain('this divergence changed')
+    })
+
+    it('when one copy is left: Reload says that nothing is left to resolve', async () => {
+      await openPanel()
+      serve([['kother', 0]])
+      triggerStale('op-abandon')
+      await waitFor(() => warning() !== null)
+      await fireEvent.click(warning()!.querySelector('button')!)
+      await waitFor(() => qs('.divergence-panel .error-message')?.textContent?.includes('already resolved') === true)
+      await waitFor(() => warning() === null)
+      expect(texts('.div-offset')).toEqual([])
+      expect(document.querySelectorAll('.graph-row.node-row')).toHaveLength(3)
+    })
+  })
+
   it('with an inline mode beneath, Escape closes the divergence panel first, then the mode', async () => {
     await mountDivergent()
     await sleep(120)
@@ -1467,7 +1704,7 @@ describe('App write targets', () => {
   it('squashing part of a commit with a rename moves both halves of the rename', async () => {
     const f = defaultFixtures()
     setFixtures({
-      files: { ...f.files, kmid: [mkFileChange({ path: 'new.ts', type: 'R' }), mkFileChange({ path: 'c.ts' })] },
+      files: { ...f.files, kmid: [mkFileChange({ path: 'new.ts', type: 'R', renamed_from: ['old.ts'] }), mkFileChange({ path: 'c.ts' })] },
       diffs: { ...f.diffs, kmid: 'diff --git a/old.ts b/new.ts\nrename from old.ts\nrename to new.ts\ndiff --git a/c.ts b/c.ts\n--- a/c.ts\n+++ b/c.ts\n@@ -1 +1 @@\n-a\n+b\n' },
     })
     await mountApp()
@@ -1481,6 +1718,165 @@ describe('App write targets', () => {
     await press('Enter')
     await waitFor(() => writes().length === 1)
     expect(writes()[0].args[2]).toMatchObject({ files: ['old.ts', 'new.ts'] })
+  })
+
+  // Checked together: one revision edits old.ts, the next renames it. The diff
+  // of the two shows only the rename, and old.ts went along though unticked.
+  // What jj then does is in squash-files.jj.test.ts.
+  it('squash leaves an unticked file where it is, though a ticked one was renamed from it', async () => {
+    const trunk = defaultFixtures().revisions[2]
+    const a = mkRevision({ change_id: 'ca', commit_id: 'ka', description: 'edits', parent_ids: ['ktrunk'] })
+    const b = mkRevision({ change_id: 'cb', commit_id: 'kb', description: 'renames', parent_ids: ['ka'] })
+    const wc = mkRevision({ change_id: 'cwc', commit_id: 'kwc', is_working_copy: true, parent_ids: ['kb'] })
+    const log = [wc, b, a, trunk]
+    const own = [mkFileChange({ path: 'new.ts', type: 'R', renamed_from: ['old.ts'] }), mkFileChange({ path: 'old.ts' }), mkFileChange({ path: 'a.ts' })]
+    setFixtures({
+      revisions: log, files: { [multiRevset(['kb', 'ka'])]: own, [ownFiles('kb', 'ka')]: own },
+      diffs: { [multiRevset(['kb', 'ka'])]: 'diff --git a/old.ts b/new.ts\nrename from old.ts\nrename to new.ts\n' },
+    })
+    setLogHandler(async revset => revset === gapQuery('kb', 'ka') ? [] : log)
+    render(App)
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 4)
+    for (const i of [1, 2]) {
+      await fireEvent.click(row(i))
+      await waitFor(() => selectedEntry() === String(i))
+      await press(' ')
+    }
+    await sleep(120)
+    await press('S')
+    await waitFor(() => qs('.statusbar.squash-active') !== null)
+    const rows = [...document.querySelectorAll('.file-select-row')]
+    expect(rows.map(r => r.querySelector('.file-select-path')!.textContent)).toEqual(['old.ts → new.ts', 'old.ts', 'a.ts'])
+    await fireEvent.click(rows[1])
+    await press('Enter')
+    await waitFor(() => writes().length === 1)
+    expect(writes()[0].args[2]).toMatchObject({ files: ['new.ts', 'a.ts'] })
+  })
+
+  // A merge deletes a file that only one parent has: squashed into a revision
+  // without it, the deletion has nothing to act on, and the file is back above.
+  describe('squash that drops a deletion', () => {
+    const FROM_B = 'diff --git a/f.ts b/f.ts\nnew file mode 100644\n--- /dev/null\n+++ b/f.ts\n@@ -0,0 +1 @@\n+f\n'
+    async function squashMerge(into: number, gone = ['f.ts']) {
+      const trunk = defaultFixtures().revisions[2]
+      const a = mkRevision({ change_id: 'ca', commit_id: 'ka', description: 'side a', parent_ids: ['ktrunk'] })
+      const b = mkRevision({ change_id: 'cb', commit_id: 'kb', description: 'side b', parent_ids: ['ktrunk'] })
+      const merge = mkRevision({ change_id: 'cm', commit_id: 'km', description: 'merge', parent_ids: ['ka', 'kb'] })
+      const top = mkRevision({ change_id: 'ctop', commit_id: 'ktop', is_working_copy: true, parent_ids: ['km'] })
+      const top2 = mkRevision({ change_id: 'ctop', commit_id: 'ktop2', is_working_copy: true, parent_ids: ['ka', 'kb'] })
+      const trunk2 = { ...trunk, commit: { ...trunk.commit, commit_id: 'ktrunk2' } }
+      setFixtures({ revisions: [top, merge, b, a, trunk], files: { km: [...gone.map(path => mkFileChange({ path, type: 'D' })), mkFileChange({ path: 'm.ts' })] } })
+      setLogHandler(async () => calls.some(c => c.method === 'undo') || !writes().length ? [top, merge, b, a, trunk] : [top2, b, a, trunk2])
+      render(App)
+      await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 5)
+      await fireEvent.click(row(1))
+      await waitFor(() => selectedEntry() === '1')
+      await sleep(120)
+      await press('S')
+      await waitFor(() => qs('.statusbar.squash-active') !== null)
+      await fireEvent.click(row(into))
+      await waitFor(() => selectedEntry() === String(into))
+    }
+    const asked = () => calls.filter(c => c.method === 'diffRange').map(c => c.args)
+    const text = () => qs('.message-text')?.textContent ?? ''
+
+    it('says that the file is back', async () => {
+      setApiHandler('diffRange', async () => ({ diff: FROM_B }))
+      await squashMerge(4)
+      await press('Enter')
+      await waitFor(() => qs('.message-bar.kind-warning') !== null)
+      expect(text()).toContain("Squashed cm into ctrunk, but f.ts is back in the revisions above: ctrunk doesn't have it")
+      expect(asked()).toEqual([['ktop', 'ktop2', ['f.ts']], ['ktrunk2', 'ktop2', ['f.ts']], ['ktrunk', 'ktop2', ['f.ts']]])
+    })
+
+    it('says nothing when it is not', async () => {
+      setApiHandler('diffRange', async () => ({ diff: '' }))
+      await squashMerge(4)
+      await press('Enter')
+      await waitFor(() => asked().length === 1)
+      await sleep(50)
+      expect(text()).toBe('Squashed cm into ctrunk')
+    })
+
+    it('asks nothing when the deletion is unticked', async () => {
+      await squashMerge(4)
+      await fireEvent.click([...document.querySelectorAll('.file-select-row')].find(r => r.textContent?.includes('f.ts'))!)
+      await press('Enter')
+      await waitFor(() => text() === 'Squashed cm into ctrunk')
+      await sleep(50)
+      expect(asked()).toEqual([])
+    })
+
+    // Another source on another branch adds it, say.
+    it('says nothing when the destination has the file afterwards', async () => {
+      setApiHandler('diffRange', async (from) => ({ diff: from === 'ktrunk2' ? '' : FROM_B }))
+      await squashMerge(4)
+      await press('Enter')
+      await waitFor(() => asked().length === 3)
+      await sleep(50)
+      expect(text()).toBe('Squashed cm into ctrunk')
+    })
+
+    // The destination had it, and a revision in between adds it again.
+    it('says so when a revision that stayed adds the file again', async () => {
+      setApiHandler('diffRange', async (from) => ({ diff: from === 'ktrunk' ? '' : FROM_B }))
+      await squashMerge(4)
+      await press('Enter')
+      await waitFor(() => qs('.message-bar.kind-warning') !== null)
+      expect(text()).toContain('but f.ts is back in the revisions above: a revision that stayed adds it. u undoes')
+    })
+
+    it('says "at least" when it did not ask about every file', async () => {
+      const gone = Array.from({ length: 60 }, (_, i) => `f${i + 10}.ts`)
+      setApiHandler('diffRange', async (_from, _to, files) => ({ diff: (files as string[]).map(f => FROM_B.replaceAll('f.ts', f)).join('') }))
+      await squashMerge(4, gone)
+      await press('Enter')
+      await waitFor(() => qs('.message-bar.kind-warning') !== null)
+      expect(text()).toContain("but f10.ts and at least 49 more are back in the revisions above: ctrunk doesn't have them")
+    })
+
+    // jj names every deletion of a partial squash as a path that matches nothing.
+    it('leaves out jj\'s warning about a deletion that moved', async () => {
+      setApiHandler('diffRange', async () => ({ diff: '' }))
+      setApiHandler('squash', async () => ({ output: '', warnings: 'Warning: No matching entries for paths: f.ts\nRebased 1 descendant commits.' }))
+      await squashMerge(4)
+      await fireEvent.click([...document.querySelectorAll('.file-select-row')].find(r => r.textContent?.includes('m.ts'))!)
+      await press('Enter')
+      await waitFor(() => asked().length === 1)
+      await sleep(50)
+      expect(text()).toBe('Squashed cm into ctrunk')
+      expect(qs('.message-bar.kind-warning')).toBeNull()
+    })
+
+    // A success message clears itself, so the bar being empty says nothing about
+    // what ran since; `u` would undo that instead.
+    it('says nothing once another operation has run', async () => {
+      const answers: ((v: unknown) => void)[] = []
+      setApiHandler('diffRange', () => new Promise(r => { answers.push(r) }))
+      await squashMerge(4)
+      await press('Enter')
+      await waitFor(() => answers.length === 1)
+      triggerStale('op-later')
+      answers[0]({ diff: FROM_B })
+      await waitFor(() => answers.length === 3)
+      answers.slice(1).forEach(answer => answer({ diff: FROM_B }))
+      await sleep(50)
+      expect(text()).not.toContain('is back')
+    })
+
+    it('says nothing once the squash is undone', async () => {
+      let answer!: (v: unknown) => void
+      setApiHandler('diffRange', () => new Promise(r => { answer = r }))
+      await squashMerge(4)
+      await press('Enter')
+      await waitFor(() => asked().length === 1)
+      await press('u')
+      await waitFor(() => calls.some(c => c.method === 'undo'))
+      await sleep(50)
+      answer({ diff: FROM_B })
+      await sleep(50)
+      expect(text()).not.toContain('is back')
+    })
   })
 
   // jj squash's destination is the parent. The cursor used to start on the row
@@ -1524,7 +1920,7 @@ describe('App write targets', () => {
     expect(writes()).toEqual([])
   })
 
-  // Checks with a revision between them: the diff fills the gap (connected()),
+  // Checks with a revision between them: the diff fills the gap (multiRevset),
   // so the file list offered the middle revision's files "to move", but squash
   // sends only the checked revisions, and those files stayed.
   it('squash refuses checked revisions with an unchecked one between them', async () => {
@@ -1534,7 +1930,8 @@ describe('App write targets', () => {
     const top = mkRevision({ change_id: 'ctop', commit_id: 'ktop', description: 'top', parent_ids: ['kmid'] })
     const wc = mkRevision({ change_id: 'cwc', commit_id: 'kwc', is_working_copy: true, parent_ids: ['ktop'] })
     setFixtures({ revisions: [wc, top, mid, low, trunk] })
-    setLogHandler(async revset => revset === gapQuery('ktop', 'kmid', 'klow') ? [] : [wc, top, mid, low, trunk])
+    setLogHandler(async revset => revset === gapQuery('ktop', 'klow') ? [mid]
+      : revset === gapQuery('ktop', 'kmid', 'klow') ? [] : [wc, top, mid, low, trunk])
     render(App)
     await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 5)
     await fireEvent.click(row(1))
@@ -1560,7 +1957,7 @@ describe('App write targets', () => {
   })
 
   // The same with the revision between hidden by the revset: no row shows it,
-  // but the diff (connected()) still fills it in, so its files were listed "to
+  // but the diff still fills it in, so its files were listed "to
   // move" and stayed. jj is asked what lies between.
   it('squash refuses checked revisions with one between them that the revset hides', async () => {
     const trunk = defaultFixtures().revisions[2]
@@ -1590,8 +1987,86 @@ describe('App write targets', () => {
     await waitFor(() => qs('.message-bar.kind-warning') !== null)
     expect(qs('.message-text')?.textContent).toContain('between the checked ones that the revset hides')
     expect(qs('.statusbar.squash-active')).toBeNull()
-    expect(gapQueries).toEqual([`${multiRevset(['klow', 'ktop'])} ~ (change_id(ktop)|change_id(klow))`])
+    expect(gapQueries).toEqual(['connected(change_id(ktop)|change_id(klow)) ~ (change_id(ktop)|change_id(klow))'])
     expect(writes()).toEqual([])
+  })
+
+  // A merge checked with one of its parents. jj squashes both and leaves the
+  // other parent alone, though the diff takes it in: the list offers the files
+  // of the two checked, not the diff's.
+  it('squash moves a merge and one of its parents, and offers only their files', async () => {
+    const trunk = defaultFixtures().revisions[2]
+    const a = mkRevision({ change_id: 'ca', commit_id: 'ka', description: 'side a', parent_ids: ['ktrunk'] })
+    const b = mkRevision({ change_id: 'cb', commit_id: 'kb', description: 'side b', parent_ids: ['ktrunk'] })
+    const merge = mkRevision({ change_id: 'cm', commit_id: 'km', description: 'merge', parent_ids: ['ka', 'kb'] })
+    const wc = mkRevision({ change_id: 'cwc', commit_id: 'kwc', is_working_copy: true, parent_ids: ['km'] })
+    const log = [wc, merge, b, a, trunk]
+    const range = multiRevset(['ka', 'km'])
+    const [fa, fb, fm] = ['a.ts', 'b.ts', 'm.ts'].map(path => mkFileChange({ path }))
+    setFixtures({ revisions: log, files: { [range]: [fm, fb, fa], [ownFiles('km', 'ka')]: [fm, fa] } })
+    setLogHandler(async revset => revset === gapQuery('km', 'ka') ? [] : log)
+    setApiHandler('rangeCommitIds', async revset => revset === range ? ['km', 'kb', 'ka'] : [])
+    render(App)
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 5)
+    for (const i of [1, 3]) {
+      await fireEvent.click(row(i))
+      await waitFor(() => selectedEntry() === String(i))
+      await press(' ')
+    }
+    // What the diff takes in is marked and counted.
+    await waitFor(() => qs('.graph-row.node-row.implied')?.getAttribute('data-entry') === '2')
+    expect(qs('.diff-panel .panel-title')?.textContent?.replace(/\s+/g, ' ')).toContain('2 checked revisions and 1 other')
+    await sleep(120)
+    await press('S')
+    await waitFor(() => qs('.statusbar.squash-active') !== null)
+    const rows = [...document.querySelectorAll('.file-select-row')]
+    expect(rows.map(r => ['a.ts', 'b.ts', 'm.ts'].find(p => r.textContent?.includes(p)))).toEqual(['m.ts', 'a.ts'])
+    await press('Enter')
+    await waitFor(() => writes().length === 1)
+    expect(writes()[0].args.slice(0, 2)).toEqual([['cm', 'ca'], 'ctrunk'])
+    expect(writes()[0].args[2]).toMatchObject({ files: undefined, expect: { cm: 'km', ca: 'ka' } })
+  })
+
+  // The marks are jj's answer, not a walk of the log's rows: here 'far' is below
+  // the checked ones, but only through a commit the log hides, so a walk took it
+  // for a part of the diff that the merge brings in.
+  it("marks what jj says the checked revisions' diff takes in", async () => {
+    const far = mkRevision({ change_id: 'cfar', commit_id: 'kfar', description: 'far', immutable: true })
+    const a = mkRevision({ change_id: 'ca', commit_id: 'ka', description: 'side a', parent_ids: ['khidden'] })
+    const merge = mkRevision({ change_id: 'cm', commit_id: 'km', description: 'merge', is_working_copy: true, parent_ids: ['ka', 'kfar'] })
+    setFixtures({ revisions: [merge, a, far] })
+    setApiHandler('rangeCommitIds', async () => ['km', 'ka'])
+    render(App)
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 3)
+    for (const i of [0, 1]) {
+      await fireEvent.click(row(i))
+      await waitFor(() => selectedEntry() === String(i))
+      await press(' ')
+    }
+    await waitFor(() => calls.some(c => c.method === 'rangeCommitIds'))
+    await sleep(50)
+    expect(qs('.graph-row.implied')).toBeNull()
+  })
+
+  it('squash with several checks says why it does not open while an operation runs', async () => {
+    const f = defaultFixtures()
+    setLogHandler(async revset => revset === gapQuery('kwc', 'kmid') ? [] : f.revisions)
+    await mountApp()
+    for (const i of [0, 1]) {
+      await fireEvent.click(row(i))
+      await waitFor(() => selectedEntry() === String(i))
+      await press(' ')
+    }
+    await sleep(120)
+    const undo = Promise.withResolvers<object>()
+    setApiHandler('undo', () => undo.promise)
+    await press('u')
+    await waitFor(() => calls.some(c => c.method === 'undo'))
+    await press('S')
+    await waitFor(() => qs('.message-bar.kind-warning') !== null)
+    expect(qs('.message-text')?.textContent).toContain('Operation in progress')
+    expect(qs('.statusbar.squash-active')).toBeNull()
+    undo.resolve({ output: '' })
   })
 
   it("squash's check of what lies between is dropped once the checks change", async () => {
@@ -1711,6 +2186,34 @@ describe('App write targets', () => {
     await waitFor(() => qs('.message-text')?.textContent?.includes('a hidden commit (rewritten or abandoned)') === true)
     expect(qs('.message-text')?.textContent).not.toContain('changed underneath')
     expect(qs('.statusbar.squash-active')?.textContent).toContain('1/2')
+  })
+
+  // Some files of a revision and its child, where jj would leave what is above
+  // on the old copies (checkSquashSplit, expect.go): the refusal says to press e
+  // and squash again, so the mode, its files and that key have to be there.
+  it('a squash refused as squash_splits_history goes through with e and Enter', async () => {
+    const f = defaultFixtures()
+    setFixtures({ files: { ...f.files, kmid: [mkFileChange({ path: 'a.ts' }), mkFileChange({ path: 'b.ts' })] } })
+    setMutationError('squash', new ApiError('Nothing was squashed: this would empty llllllll but only part of a revision below it', 409, 'squash_splits_history'))
+    await mountApp()
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await sleep(120)
+    await press('S')
+    await waitFor(() => qs('.statusbar.squash-active') !== null)
+    await fireEvent.click(document.querySelectorAll('.file-select-row')[0])
+    await waitFor(() => qs('.statusbar')?.textContent?.includes('1/2') === true)
+    await press('Enter')
+    await waitFor(() => qs('.message-text')?.textContent?.includes('Nothing was squashed') === true)
+    expect(qs('.statusbar.squash-active')?.textContent).toContain('1/2')
+    setMutationError('squash', null)
+    await press('e')
+    await press('Enter')
+    await waitFor(() => calls.filter(c => c.method === 'squash').length === 2)
+    const [refused, again] = calls.filter(c => c.method === 'squash').map(c => c.args)
+    expect(refused[2]).toMatchObject({ files: ['b.ts'], keepEmptied: undefined })
+    expect(again).toEqual([refused[0], refused[1], { ...(refused[2] as object), keepEmptied: true }])
+    await waitFor(() => qs('.statusbar.squash-active') === null)
   })
 
   // jj split --message sets the first commit's description: the one that keeps
@@ -3253,6 +3756,54 @@ describe('App Create PR affordance', () => {
     const labels = [...document.querySelectorAll('.palette-label')].map(l => l.textContent)
     expect(labels.some(l => l?.includes('Create PR for feat'))).toBe(offered)
   })
+
+  // origin is the user's fork, upstream the repository PRs go to.
+  const fork = { githubRepo: 'acme/widget', remotes: ['origin', 'upstream'], remoteRepos: { origin: 'me/widget' } }
+  const bobs: PullRequest = { forge: 'github', bookmark: 'feat', url: 'https://github.com/acme/widget/pull/20', number: 20, is_draft: false, mine: false, author: 'bob' }
+  const mine: PullRequest = { ...bobs, url: 'https://github.com/acme/widget/pull/5', number: 5, mine: true, author: 'me' }
+  const featOn = (...on: string[]) => {
+    const [wc, ...rest] = defaultFixtures().revisions
+    return [{ ...wc, bookmarks: [{ name: 'feat' }], remote_bookmarks: on.map(remote => ({ name: 'feat', remote })) } as LogEntry, ...rest]
+  }
+  const menuItem = (text: string) =>
+    [...document.querySelectorAll('.ctx-item')].find(b => b.textContent?.includes(text)) as HTMLElement | undefined
+
+  it.each([
+    [['origin'], 'https://github.com/me/widget/pull/new/feat'],
+    [['origin', 'upstream'], 'https://github.com/acme/widget/compare/feat?expand=1'],
+  ])('a branch on %j opens %s', async (on, url) => {
+    setFixtures({ ...fork, revisions: featOn(...on) })
+    const open = vi.spyOn(window, 'open').mockReturnValue(null)
+    try {
+      await mountApp()
+      await waitFor(() => qs('.bookmark-badge') !== null)
+      await waitFor(() => calls.some(c => c.method === 'remotes'))
+      await new Promise(r => setTimeout(r, 30))
+      await fireEvent.contextMenu(qs('.bookmark-badge')!)
+      await waitFor(() => menuItem('Create PR') !== undefined)
+      await fireEvent.click(menuItem('Create PR')!)
+      expect(open).toHaveBeenCalledWith(url, '_blank', 'noopener')
+    } finally {
+      open.mockRestore()
+    }
+  })
+
+  it('a colleague\'s PR from a same-named branch never takes your PR\'s badge', async () => {
+    setFixtures({ ...fork, revisions: featOn('origin', 'upstream'), pullRequests: [mine, bobs] })
+    await mountApp()
+    await waitFor(() => qs('.pr-badge') !== null)
+    expect(qs('.pr-badge .pr-number')!.textContent).toBe('#5')
+  })
+
+  it('a colleague\'s PR from upstream leaves Create PR on the same-named branch in your fork', async () => {
+    setFixtures({ ...fork, revisions: featOn('origin'), pullRequests: [bobs] })
+    await mountApp()
+    await waitFor(() => qs('.pr-badge') !== null)
+    await new Promise(r => setTimeout(r, 30))
+    await fireEvent.contextMenu(qs('.pr-badge')!)
+    await waitFor(() => menuItem('Create PR') !== undefined)
+    expect(menuItem('Open PR #20 by bob')).toBeDefined()
+  })
 })
 
 // One Escape closes exactly the topmost layer, wherever focus is. A layer's
@@ -3751,6 +4302,39 @@ describe('merge view over SSH', () => {
     '',
   ].join('\n')
 
+  // The palette opens over the merge view, where the graph rebase works on is hidden.
+  it('Cmd+K Rebase, then keeping the unsaved merge result, starts no rebase', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    try {
+      setApiHandler('conflicts', async () => [
+        { commit_id: 'kmid', change_id: 'cmid', description: 'feature work', files: [{ path: 'a.go', sides: 2 }] },
+      ])
+      setApiHandler('fileShow', async () => ({ content: conflict }))
+      await mountApp()
+      const rebaseFromPalette = async () => {
+        await fireEvent.keyDown(document.body, { key: 'k', metaKey: true })
+        await waitFor(() => qs('.palette-input') !== null)
+        await fireEvent.input(qs('.palette-input')!, { target: { value: 'Rebase revision' } })
+        await fireEvent.keyDown(qs('.palette-input')!, { key: 'Enter' })
+        await waitFor(() => qs('.palette-input') === null)
+      }
+      await press('3')
+      await waitFor(() => qs('.cq-item') !== null)
+      await fireEvent.click(qs('.cq-item')!)
+      await waitFor(() => qs('.merge-btn-ours') !== null)
+      await fireEvent.click(qs('.merge-btn-ours')!)
+      await rebaseFromPalette()
+      expect(confirmSpy).toHaveBeenCalledTimes(1)
+      expect(qs('.merge-panel')).not.toBeNull()
+      expect(qs('.mode-badge')).toBeNull()
+      // Agreeing to discard goes to the graph and starts it there.
+      confirmSpy.mockReturnValue(true)
+      await rebaseFromPalette()
+      await waitFor(() => qs('.mode-badge') !== null)
+      expect(qs('.merge-panel')).toBeNull()
+    } finally { confirmSpy.mockRestore() }
+  })
+
   it('a resolve that moved @ keeps its notice, and the saved text is not held as unsaved', async () => {
     const f = defaultFixtures()
     const [, mid, trunk] = f.revisions
@@ -3814,6 +4398,20 @@ describe('App message bar: notice order', () => {
     await press('t')
     await waitFor(() => barText().startsWith(shows), { timeout: 3000 })
   }
+
+  // A lock gone since the poll that reported it, or one the server found none
+  // of, must not read as deleted.
+  it.each([
+    [true, 'Deleted the git lockfile'],
+    [false, 'No git lockfile found — it may already be gone'],
+  ])('Delete git lockfile with removed: %s says so', async (removed, text) => {
+    setApiHandler('unlockRepo', async () => ({ output: '', removed }))
+    await mountApp()
+    triggerPollFail("Could not acquire lock for index file: '/r/.git/worktrees/ws/index.lock'")
+    await waitFor(() => barText().startsWith('Auto-refresh failing'))
+    await fireEvent.click([...document.querySelectorAll('.message-bar button')].find(b => b.textContent === 'Delete git lockfile')!)
+    await waitFor(() => barText() === text)
+  })
 
   it('stale working copy > read-only config > stale immutable; a config syntax error above all three', async () => {
     setApiHandler('staleImmutable', async () => [{
@@ -3906,5 +4504,97 @@ describe('Git modal: push current change', () => {
     await fireEvent.keyDown(modal()!, { key: 'c' })
     await new Promise(r => setTimeout(r, 20))
     expect(pushes()).toEqual([])
+  })
+})
+
+// Update all workspaces sends one update-stale per workspace, one after another
+// (seconds each over SSH). A tab switch meanwhile moves the active tab: every
+// one of them still goes to the tab it was started in, not to the new one.
+describe('App Update all workspaces across a tab change', () => {
+  it('sends every update-stale to the tab it started in', async () => {
+    setFixtures({ workspaces: { current: 'default', workspaces: [
+      { name: 'default', change_id: 'cwc', commit_id: 'kwc', path: '/r' },
+      { name: 'ws2', change_id: 'c2', commit_id: 'k2', path: '/r-ws2' },
+    ] } })
+    let land!: () => void
+    setApiHandler('workspaceUpdateStale', () => new Promise(r => { land = () => r({ output: '' }) }))
+    await mountApp()
+    await fireEvent.keyDown(document.body, { key: 'k', metaKey: true })
+    await waitFor(() => qs('.palette-input') !== null)
+    const input = qs('.palette-input') as HTMLInputElement
+    input.value = 'Update all workspaces'
+    await fireEvent.input(input)
+    await waitFor(() => qs('.palette-item')?.textContent?.includes('Update all workspaces') === true)
+    await fireEvent.keyDown(input, { key: 'Enter' })
+    await waitFor(() => land !== undefined)
+    setActiveBase('/tab/1')
+    try {
+      land()
+      await waitFor(() => calls.some(c => c.method === 'updateStaleWorkspace'))
+    } finally {
+      setActiveBase('/tab/0')
+    }
+    expect(calls.find(c => c.method === 'updateStaleWorkspace')).toMatchObject({ args: ['ws2'], base: '/tab/0' })
+  })
+})
+
+// Hunk review with a partly accepted file reads the parent's version of it,
+// then splits: a tab switch during the read must not send the split to the tab
+// opened meanwhile.
+describe('App hunk review across a tab change', () => {
+  it('sends the split to the tab it started in', async () => {
+    const f = defaultFixtures()
+    setFixtures({
+      diffs: { ...f.diffs, kwc: 'diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n@@ -10,1 +10,1 @@\n-c\n+d\n' },
+      files: { ...f.files, kwc: [mkFileChange({ path: 'x.ts' })] },
+    })
+    let land!: () => void
+    const left = ['a', '2', '3', '4', '5', '6', '7', '8', '9', 'c', ''].join('\n')
+    setApiHandler('fileShow', () => new Promise(r => { land = () => r({ content: left }) }))
+    await mountApp()
+    await waitFor(() => qs('.diff-file') !== null)
+    await press('v')
+    await press(' ') // reject the first hunk: x.ts is now partly accepted
+    await press('Enter')
+    await waitFor(() => land !== undefined)
+    setActiveBase('/tab/1')
+    try {
+      land()
+      await waitFor(() => calls.some(c => c.method === 'splitHunks'))
+    } finally {
+      setActiveBase('/tab/0')
+    }
+    expect(calls.find(c => c.method === 'splitHunks')?.base).toBe('/tab/0')
+  })
+})
+
+// ◀ Ours / Theirs ▶ reads the file, then writes the side picked. Leaving the
+// diff panel during the read (Branches here; a tab switch in AppShell.test)
+// unmounts it: the resolution still lands, on the revision clicked, and says so.
+describe('App Ours/Theirs when the diff panel goes during the read', () => {
+  const conflict = ['<<<<<<<', '+++++++ s1', 'OURS', '------- base', 'BASE', '+++++++ s2', 'THEIRS', '>>>>>>>'].join('\n')
+
+  it('resolves the revision clicked and says so after a switch to Branches', async () => {
+    const f = defaultFixtures()
+    setFixtures({
+      diffs: { ...f.diffs, kmid: 'diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -1 +1 @@\n-a\n+b\n' },
+      files: { ...f.files, kmid: [mkFileChange({ path: 'x.ts', conflict: true, conflict_sides: 2 })] },
+    })
+    let land: (() => void) | undefined
+    setApiHandler('fileShow', () => new Promise(r => { land = () => r({ content: conflict }) }))
+    await mountApp()
+    await press('j')
+    await waitFor(() => selectedEntry() === '1')
+    const theirs = () => [...document.querySelectorAll('.resolve-quick')].find(b => b.textContent?.trim() === 'Theirs ▶') as HTMLElement | undefined
+    await waitFor(() => theirs() !== undefined)
+    await fireEvent.click(theirs()!)
+    await waitFor(() => land !== undefined)
+    await press('2')
+    await waitFor(() => qs('.diff-file') === null)
+    land!()
+    await waitFor(() => calls.some(c => c.method === 'mergeResolve'))
+    expect(calls.find(c => c.method === 'mergeResolve')?.args.slice(0, 3)).toEqual(['cmid', 'x.ts', 'THEIRS'])
+    await waitFor(() => qs('.message-bar.kind-success') !== null)
+    expect(qs('.message-bar.kind-success')?.textContent).toContain('Resolved x.ts')
   })
 })

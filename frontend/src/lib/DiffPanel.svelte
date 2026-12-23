@@ -2,7 +2,7 @@
   import { tick, untrack, onDestroy } from 'svelte'
   import type { Snippet } from 'svelte'
   import { SvelteSet, SvelteMap } from 'svelte/reactivity'
-  import { api, diffTargetKey, imageBaseRevision, FILE_TYPE_LABELS, type FileChange, type DiffTarget, type DiffSide } from './api'
+  import { api, diffTargetKey, imageBaseRevision, MAX_RANGE_IDS, FILE_TYPE_LABELS, type FileChange, type DiffTarget, type DiffSide } from './api'
   import { parseDiffContent, fileChangesOf, firstChangedLine, hunkIndexForLine, type DiffFile, type DiffLine } from './diff-parser'
   import { showsSplit } from './split-view'
   import { expandGaps, type ExpandedDiff } from './context-expand'
@@ -27,6 +27,7 @@
   import FileComparePicker from './FileComparePicker.svelte'
   import FileSelectionPanel from './FileSelectionPanel.svelte'
   import type { ContextMenuItem, ContextMenuHandler } from './ContextMenu.svelte'
+  import type { Message } from './MessageBar.svelte'
   import AnnotationBubble from './AnnotationBubble.svelte'
   import { createAnnotationStore, exportMarkdown, exportJSON, isReviewedMarker } from './annotations.svelte'
   import { FILE_LEVEL, type Annotation, type AnnotationSeverity } from './api'
@@ -63,6 +64,13 @@
     /** When truthy, shows the file-selection panel (checkbox list). The string
      *  value drives title/count labels. `false` = normal diff view. */
     fileSelectionMode: 'squash' | 'split' | false
+    /** What that panel lists, when it isn't changedFiles: squash moves the checked
+     *  revisions' own files, and the diff of several can take in others. */
+    selectionFiles?: FileChange[]
+    /** Revisions a multi-check diff takes in besides the checked ones. */
+    pulledInCount?: number
+    /** jj couldn't say how many: the count is of the checked ones alone. */
+    pulledInFailed?: boolean
     selectedFiles: SvelteSet<string>
     ontogglefile: (path: string) => void
     /** Hunk-level review state. When non-null the diff IS the selection UI:
@@ -87,6 +95,11 @@
      *  outside since it was shown (409 revision_changed): App reports it and
      *  reloads the log. Unset, the panel's error banner shows it. */
     onrevisionchanged?: (e: unknown) => void
+    /** Where a file action reports once this panel is destroyed while it was
+     *  out (a tab switch, a view change): its banner went with the panel. App's
+     *  setMessage, which hands on to the shell when App is gone too. Read once,
+     *  at mount. Unset: such an outcome isn't shown. */
+    onleftbehind?: (m: Message) => void
     /** Singleton context-menu dispatcher — items built here (component owns
      *  domain data), rendered by App's single <ContextMenu>. */
     oncontextmenu?: ContextMenuHandler
@@ -103,10 +116,10 @@
   }
 
   let {
-    diffContent, changedFiles, diffTarget,
+    diffContent, changedFiles, diffTarget, selectionFiles, pulledInCount = 0, pulledInFailed = false,
     diffLoading, diffPending = false, diffContentKey, splitView = $bindable(false), vis, header,
     fileSelectionMode, selectedFiles, ontogglefile, hunkReview = null,
-    onfilesaved, onjjmutation, onrevisionchanged, oncontextmenu, onopenfile, onfilehistory, onopendoc,
+    onfilesaved, onjjmutation, onrevisionchanged, onleftbehind, oncontextmenu, onopenfile, onfilehistory, onopendoc,
     covered = false,
   }: Props = $props()
 
@@ -254,7 +267,12 @@
   // refreshPreviews/reset). Deps are getter-closures so the factory's
   // post-await guards always read the LIVE props.
   const unsaved = useUnsaved()
+  let gone = false
+  onDestroy(() => { gone = true })
+  const leftBehind = untrack(() => onleftbehind)
   const fileActions = createFileActions({
+    isGone: () => gone,
+    leftBehind: m => leftBehind?.(m),
     confirmDiscard: () => unsaved?.confirmDiscard('selection') ?? true,
     getDiffTarget: () => diffTarget,
     getMutationLock: () => onjjmutation,
@@ -357,9 +375,11 @@
           action: async () => {
             try {
               const hits = await api.symbol(symName, symLang)
+              // Gone (a tab switch): the path is this repo's, and api.* the new tab's.
+              if (gone) return
               if (hits.length > 0) { await api.openFile(hits[0].file, hits[0].line); return }
             } catch { /* fall through — the peek card has its own error surface */ }
-            symbolHover.enter(symEl, symLang)
+            if (!gone) symbolHover.enter(symEl, symLang)
           },
         },
       )
@@ -824,8 +844,8 @@
   let fileStatsMap = $derived(new Map(listedFiles.map(f => [f.path, f])))
 
   // Rename destination → source (issue #44), from the parser's `rename from`
-  // header — the file list (FileChange) only carries the destination path.
-  // Display-only: file-tab tooltip + FileSelectionPanel's `old →` prefix.
+  // header: the diff shown can hold other renames than changedFiles' revisions
+  // do one by one (FileChange.renamed_from). Display-only: file-tab tooltip.
   // Empty until the diff loads (diff and file-list load independently).
   let renameSources = $derived.by(() => {
     const m = new Map<string, string>()
@@ -909,7 +929,7 @@
   let conflictLoadedFor = ''
   $effect(() => {
     const paths = conflictedPaths
-    // `jj file show -r 'connected(a|b)' path` is undefined — gate on single.
+    // `jj file show` of several revisions is undefined — gate on single.
     if (paths.length === 0 || diffTarget?.kind !== 'single') {
       conflictFetch.reset()
       conflictLoadedFor = ''
@@ -1855,7 +1875,12 @@
     <div class="panel-header">
       <span class="panel-title">
         Changes in
-        <span class="header-change-id">{diffTarget.commitIds.length === 1 ? diffTarget.commitIds[0].slice(0, 12) : `${diffTarget.commitIds.length} revisions`}</span>
+        <span class="header-change-id">{diffTarget.commitIds.length === 1 ? diffTarget.commitIds[0].slice(0, 12) : `${diffTarget.commitIds.length} checked revisions`}</span>
+        {#if pulledInCount > 0}
+          <span title="Marked ◌ in the graph: those between the checked ones, and what a checked merge brings in">and {pulledInCount}{pulledInCount + diffTarget.commitIds.length >= MAX_RANGE_IDS ? '+' : ''} other{pulledInCount === 1 ? '' : 's'}</span>
+        {:else if pulledInFailed}
+          <span title="jj couldn't be asked which other revisions this diff takes in: those between the checked ones, and what a checked merge brings in">and maybe others</span>
+        {/if}
       </span>
     </div>
   {:else}
@@ -1864,7 +1889,7 @@
     </div>
   {/if}
   {#if fileSelectionMode}
-    <FileSelectionPanel mode={fileSelectionMode} files={changedFiles} selected={selectedFiles} ontoggle={ontogglefile} {oncontextmenu} {renameSources} />
+    <FileSelectionPanel mode={fileSelectionMode} files={selectionFiles ?? changedFiles} selected={selectedFiles} ontoggle={ontogglefile} {oncontextmenu} />
   {/if}
   {#if diffTarget && listedFiles.length > 0 && !fileSelectionMode}
     <div class="file-list-bar">

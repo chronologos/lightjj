@@ -65,7 +65,9 @@ func FuzzGraphRoundTrip(f *testing.F) {
 		}
 		text, email, bookmark, workspace = valid(text), valid(email), valid(bookmark), valid(workspace)
 		bit := func(i uint) bool { return flags&(1<<i) != 0 }
+		offset := int(flags)
 		rec := logRecord{
+			ChangeOffset:   &offset,
 			ChangeShortest: "k", CommitShortest: "c", ChangeId: "kkkkkkkk", CommitId: "cccccccc",
 			Divergent: bit(0), Empty: bit(1), Mine: bit(2), Hidden: bit(3), Immutable: bit(4), Conflict: bit(5), CurrentWorkingCopy: bit(6),
 			AuthorEmail: email, Timestamp: text, Description: text,
@@ -85,7 +87,8 @@ func FuzzGraphRoundTrip(f *testing.F) {
 			t.Fatalf("%d rows", len(rows))
 		}
 		want := jj.Commit{
-			ChangeId: "kkkkkkkk", CommitId: "cccccccc", ChangePrefix: 1, CommitPrefix: 1,
+			ChangeOffset: &offset,
+			ChangeId:     "kkkkkkkk", CommitId: "cccccccc", ChangePrefix: 1, CommitPrefix: 1,
 			IsWorkingCopy: bit(6), Hidden: bit(3) || strings.ContainsRune(gutter, '◌'), Immutable: bit(4), Conflicted: bit(5),
 			Divergent: bit(0), Empty: bit(1), Mine: bit(2), AuthorEmail: email, Timestamp: text,
 			WorkingCopies: []string{workspace}, ParentIds: []string{"p1", "p2"},

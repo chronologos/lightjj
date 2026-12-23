@@ -14,6 +14,7 @@ type DivergenceEntry struct {
 	ChangeId        string   `json:"change_id"`
 	CommitId        string   `json:"commit_id"`
 	Divergent       bool     `json:"divergent"`
+	ChangeOffset    *int     `json:"change_offset"` // jj's /N for this copy (Commit.ChangeOffset); null when not divergent
 	ParentCommitIds []string `json:"parent_commit_ids"`
 	ParentChangeIds []string `json:"parent_change_ids"`
 	WCReachable     bool     `json:"wc_reachable"`     // contained_in("::working_copies()") — see doc for tautology guard
@@ -53,6 +54,7 @@ type DivergenceEntry struct {
 const divergenceTemplate = `'{"change_id":' ++ json(change_id.short()) ++ ` +
 	`',"commit_id":' ++ json(stringify(commit_id)) ++ ` +
 	`',"divergent":' ++ json(divergent) ++ ` +
+	`',"change_offset":' ++ if(divergent, json(change_offset), "null") ++ ` +
 	`',"parent_commit_ids":[' ++ parents.map(|p| json(stringify(p.commit_id()))).join(",") ++ ` +
 	`'],"parent_change_ids":[' ++ parents.map(|p| json(p.change_id().short())).join(",") ++ ` +
 	`'],"parent_descriptions":[' ++ parents.map(|p| json(p.description().first_line())).join(",") ++ ` +
@@ -85,9 +87,9 @@ func Divergence() CommandArgs {
 }
 
 // ParseDivergence parses Divergence() output. Order is jj's index emission
-// order — DO NOT sort. This is what /N offsets map to (GlobalCommitPosition
-// descending per lib/src/index.rs:217), not committer_ts, not commit_id.
-// DivergencePanel was sorting by commit_id and mislabeling /0 vs /1.
+// order — DO NOT sort: the panel's columns follow it, so they read in ascending
+// /N. The number itself is change_offset, not the position: the revset leaves
+// out immutable and hidden copies, which jj counts too.
 // Lines that don't decode, or carry no ids, are skipped.
 func ParseDivergence(output string) []DivergenceEntry {
 	entries := []DivergenceEntry{}

@@ -166,6 +166,48 @@ func TestParsers_HostileCommit(t *testing.T) {
 	})
 }
 
+// Which renames FilesTemplate reports: those that delete their source. A merge
+// that edits a file one parent had renamed is a rename to jj too, from a path
+// that is already gone; naming it made a split of that merge fail (jj finds no
+// such file), and there is nothing of it to move.
+func TestFilesTemplate_RenamedFrom(t *testing.T) {
+	dir, run := hostileJJ(t)
+	write := func(name, s string) { require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(s), 0o644)) }
+	text := strings.Repeat("a line of the file\n", 20)
+	rename := func(from, to string) { require.NoError(t, os.Rename(filepath.Join(dir, from), filepath.Join(dir, to))) }
+	commit := func() string {
+		run("status") // snapshots
+		_, id := idsOf(run, "@")
+		return id
+	}
+	old := "old\nname.txt"
+	write(old, text)
+	base := commit()
+	run("new", base)
+	rename(old, "new.txt")
+	renames := commit()
+	run("new", base)
+	write("side.txt", text+"side\n")
+	side := commit()
+	run("new", side, renames)
+	write("new.txt", text+"more\n")
+	edits := commit()
+	run("new", side, renames)
+	rename("side.txt", "moved.txt")
+	moves := commit()
+
+	from := func(rev string) map[string][]string {
+		got := map[string][]string{}
+		for _, f := range jj.ParseFilesTemplate(run(jj.FilesTemplate(rev)...)) {
+			got[f.Path] = f.RenamedFrom
+		}
+		return got
+	}
+	assert.Equal(t, map[string][]string{"new.txt": {old}}, from(renames))
+	assert.Equal(t, map[string][]string{"new.txt": nil}, from(edits))
+	assert.Equal(t, map[string][]string{"moved.txt": {"side.txt"}}, from(moves))
+}
+
 // A merge whose one conflicted file has a newline in its path, described with
 // hostile text.
 func TestParsers_HostileConflict(t *testing.T) {

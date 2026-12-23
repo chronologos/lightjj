@@ -47,9 +47,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { api } from './api'
 import { bindTab, setActiveBase } from './tab-scope'
-import { classify, buildKeepPlan, bookmarksOffAbandoned, carriedOff, type KeepPlan, type NonEmptyDescendantsChoice } from './divergence'
+import { classify, buildKeepPlan, bookmarksOffAbandoned, carriedOff, comparedFiles, computeRefinedKind, type KeepPlan, type RefinedKind, type NonEmptyDescendantsChoice } from './divergence'
 import { executeKeepPlan, KeepStopped, changedOutside } from './divergence-actions'
 import { apiErrorCode } from './api-error'
+import { parseDiffContent } from './diff-parser'
 
 declare const process: { env: Record<string, string | undefined> }
 const BIN = process.env.LIGHTJJ_BIN
@@ -907,4 +908,91 @@ async function checkKeep(s: Scenario, k: KeepRun) {
 
 describe.skipIf(!BIN)(`Keep on real jj (${JJ_VERSION})`, () => {
   scenarios.forEach((s, i) => test.concurrent(s.name, () => runKeep(s, i), 120_000))
+})
+
+// ---- Which copies the panel calls alike ----
+// Its verdict (comparedFiles → api.diffRange → computeRefinedKind) rests on what
+// jj's file lists hold: a rename's old name, and which deletions a merge's lacks.
+
+/** path → content, or null to delete it. */
+type Files = Record<string, string | null>
+interface Copies {
+  name: string
+  /** Each copy of x: what it does to its parents' files. On "base" unless said;
+   *  "trunk" is a commit on base that edits t.txt, "side" one that renames old.txt
+   *  to side.txt, "edits" one that edits old.txt. */
+  copies: { on?: string[]; files: Files }[]
+  kind: RefinedKind
+  /** The files shown for the first two copies. */
+  shown: string[]
+}
+
+const text = Array.from({ length: 20 }, (_, i) => `line ${i}\n`).join('')
+const renamed: Files = { 'old.txt': null, 'new.txt': text }
+const kept: Files = { 'new.txt': text }
+const trunkCopy = { on: ['trunk'] }
+
+const comparisons: Copies[] = [
+  { name: 'one renames a file, the other keeps it and adds the new one', copies: [{ files: renamed }, { files: kept }], kind: 'edit-conflict', shown: ['old.txt'] },
+  { name: 'the same, on different parents', copies: [{ files: renamed }, { ...trunkCopy, files: kept }], kind: 'rebase-edit', shown: ['old.txt'] },
+  { name: 'the same, the other way round', copies: [{ ...trunkCopy, files: kept }, { files: renamed }], kind: 'rebase-edit', shown: ['old.txt'] },
+  { name: 'both rename it alike', copies: [{ files: renamed }, { files: renamed }], kind: 'metadata-only', shown: [] },
+  { name: 'both rename it alike, on different parents', copies: [{ files: renamed }, { ...trunkCopy, files: renamed }], kind: 'pure-rebase', shown: [] },
+  { name: 'each renames it to another name, on different parents', copies: [{ files: renamed }, { ...trunkCopy, files: { 'old.txt': null, 'other.txt': text } }], kind: 'rebase-edit', shown: ['other.txt'] },
+  { name: 'one renames it, the other copies and edits it, on different parents', copies: [{ files: renamed }, { ...trunkCopy, files: { ...kept, 'old.txt': text + 'more\n' } }], kind: 'rebase-edit', shown: ['old.txt'] },
+  { name: 'both copy it, on different parents', copies: [{ files: kept }, { ...trunkCopy, files: kept }], kind: 'pure-rebase', shown: [] },
+  { name: 'one of three renames it', copies: [{ files: kept }, { files: renamed }, { files: kept }], kind: 'edit-conflict', shown: ['old.txt'] },
+  { name: 'nothing changed, on different parents', copies: [{ files: {} }, { ...trunkCopy, files: {} }], kind: 'pure-rebase', shown: [] },
+  // The merge's own list has "f.txt" alone: jj takes the deletion of old.txt for
+  // side.txt's rename, which its other parent made.
+  { name: 'a merge deletes a file that a parent renamed, the other copy keeps it', copies: [
+    { on: ['edits', 'side'], files: { 'old.txt': null, 'f.txt': 'f\n' } }, { ...trunkCopy, files: { 'f.txt': 'f\n' } }], kind: 'unknown', shown: [] },
+]
+
+async function runCompare(s: Copies, i: number) {
+  const home = join(tmpRoot, `compare-${i}`)
+  const r = new Repo(join(home, 'repo'))
+  mkdirSync(r.dir, { recursive: true })
+  const write = async (files: Files) => {
+    for (const [f, c] of Object.entries(files)) c === null ? rmSync(join(r.dir, f), { force: true }) : r.put(f, c)
+    await r.jj('status') // snapshot
+  }
+  await r.jj('git', 'init', '--colocate')
+  await r.jj('describe', '-m', 'base')
+  await write({ 'old.txt': text, 't.txt': 't\n' })
+  const base = await r.one('@')
+  for (const [name, files] of [['trunk', { 't.txt': 'trunk\n' }], ['side', { 'old.txt': null, 'side.txt': text }], ['edits', { 'old.txt': 'edited\n' + text }]] as const) {
+    await r.jj('new', pin(base), '-m', name)
+    await write(files)
+  }
+  const names = s.copies.map((_, n) => `x ${n}`)
+  await r.jj('new', pin(base), '-m', 'x')
+  await r.jj('new', pin(base), '-m', 'elsewhere')
+  await diverge(r, desc('x'), names)
+  for (const [n, c] of s.copies.entries()) {
+    if (c.on) await r.jj('rebase', '--keep-divergent', '-r', desc(names[n]), ...c.on.flatMap(p => ['-d', desc(p)]))
+    await r.jj('edit', desc(names[n]))
+    await write(c.files)
+  }
+  await r.jj('new', pin(base))
+
+  const server = await serve(r.dir, home)
+  try {
+    const tab = bindTab(api, server.url + '/tab/0')
+    const groups = classify(await tab.divergence())
+    expect(groups.map(g => g.versions[0].length)).toEqual([names.length])
+    const [group] = groups
+    const [from, to] = [0, 1].map(n => group.versions[0].find(v => v.description === names[n])!.commit_id)
+    const { union, limit, incomplete } = comparedFiles(group, await Promise.all(group.versions.flat().map(v => tab.files(v.commit_id))))
+    const diff = limit?.length === 0 ? '' : (await tab.diffRange(from, to, limit)).diff
+    const shown = parseDiffContent(diff).map(f => f.filePath)
+    expect(shown).toEqual(s.shown)
+    expect(computeRefinedKind(group, diff === '' && incomplete ? 'unknown' : shown, union)).toBe(s.kind)
+  } finally {
+    server.proc.kill()
+  }
+}
+
+describe.skipIf(!BIN)(`The panel's comparison on real jj (${JJ_VERSION})`, () => {
+  comparisons.forEach((s, i) => test.concurrent(s.name, () => runCompare(s, i), 120_000))
 })

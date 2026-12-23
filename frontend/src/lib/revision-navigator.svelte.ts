@@ -21,7 +21,17 @@ class Meta {
   constructor(readonly target: DiffTarget, readonly files: FileChange[], readonly description: string) {}
 }
 
+class Range {
+  constructor(readonly target: DiffTarget, readonly commitIds: readonly string[]) {}
+}
+
+/** How long the checks must rest before jj is asked what else their diff takes in.
+ *  The answer is for marks and a count only, and over SSH each question queues
+ *  with the diff and file list of the next check. */
+export const RANGE_REST_MS = 250
+
 const NO_FILES: FileChange[] = []
+const NO_IDS: ReadonlySet<string> = new Set()
 
 /** Same revision, possibly at a different commit (snapshot, describe): content for
  *  `a` may stay on screen while `b` loads. Keyed on change_id, not commit_id — a
@@ -48,6 +58,12 @@ export interface RevisionNavigator {
   readonly diffLoading: boolean
   readonly files: FileChange[]
   readonly description: string
+  /** commit_ids the displayed multi-check diff takes in besides the checked
+   *  ones: those between them, and what a checked merge brings in. Empty until
+   *  jj has answered for exactly this target. */
+  readonly pulledIn: ReadonlySet<string>
+  /** jj couldn't say what `pulledIn` is for the displayed target. */
+  readonly pulledInFailed: boolean
   /** `files` is exactly the displayed target's list and its diff has settled — the
    *  only state from which a mode may snapshot the file list. */
   readonly ready: boolean
@@ -73,8 +89,9 @@ export interface RevisionNavigator {
    * rapid uncached j/k coalesces to wherever the cursor is WHEN it expires.
    */
   navigateDeferred(getCommit: () => Commit | null, abort: () => boolean): void
-  /** Drop a pending navigate* schedule. In-flight loads are left alone: they
-   *  belong to the displayed target. */
+  /** Drop a pending navigate* schedule, and the question for `pulledIn` if it
+   *  isn't out yet. In-flight loads are left alone: they belong to the displayed
+   *  target. */
   cancelSchedule(): void
   /** Show nothing (empty log, nothing selected). */
   reset(): void
@@ -109,9 +126,23 @@ export function createRevisionNavigator(opts: {
     null, undefined, { keepValueOnError: true },
   )
 
+  // Apart from meta, so that a slow or failed answer holds up neither the file
+  // list nor `ready`: only the marks and the header's count are missing then.
+  const range = createLoader<Range | null, [DiffTarget & { kind: 'multi' }]>(
+    async t => new Range(t, await api.rangeCommitIds(t.revset)), null,
+  )
+
+  let rangeTimer: ReturnType<typeof setTimeout> | undefined
+  let rangeFailed = $state.raw<DiffTarget | undefined>(undefined) // identity, as `failed`
+
   const targetKey = $derived(target && diffTargetKey(target))
   const contentShown = $derived(!!target && !!diff.value && sameSubject(diff.value.target, target))
   const diffContentKey = $derived(diff.value ? diffTargetKey(diff.value.target) : '')
+  const pulledIn = $derived.by(() => {
+    if (target?.kind !== 'multi' || !range.value || diffTargetKey(range.value.target) !== targetKey) return NO_IDS
+    const checked = new Set(target.commitIds)
+    return new Set(range.value.commitIds.filter(id => !checked.has(id)))
+  })
   const diffFailed = $derived(!!target && failed === target)
 
   // Scheduling. While a schedule is pending, the displayed target is about to be
@@ -136,6 +167,11 @@ export function createRevisionNavigator(opts: {
     holdSpinner = pending
   }
 
+  function cancelSchedule(): void {
+    endSchedule()
+    clearTimeout(rangeTimer)
+  }
+
   function singleTarget(c: Commit): Extract<DiffTarget, { kind: 'single' }> {
     return {
       kind: 'single',
@@ -150,8 +186,11 @@ export function createRevisionNavigator(opts: {
   }
 
   async function show(t: DiffTarget): Promise<void> {
-    endSchedule()
+    cancelSchedule()
     target = t
+    if (t.kind === 'multi' && t.commitIds.length > 1) {
+      rangeTimer = setTimeout(async () => { if (!await range.load(t) && target === t) rangeFailed = t }, RANGE_REST_MS)
+    }
     // Both fire now; the loaders drop superseded results. Meta usually lands first
     // (header + file list render while the spinner covers the diff).
     const [applied] = await Promise.all([diff.load(t), meta.load(t)])
@@ -162,7 +201,7 @@ export function createRevisionNavigator(opts: {
   }
 
   function applyCacheHit(commit: Commit, hit: CacheHit): void {
-    endSchedule()
+    cancelSchedule()
     const t = singleTarget(commit)
     target = t
     diff.set(new Content(t, hit.diff))
@@ -185,6 +224,8 @@ export function createRevisionNavigator(opts: {
     get description() {
       return meta.value && target?.kind === 'single' && sameSubject(meta.value.target, target) ? meta.value.description : ''
     },
+    get pulledIn() { return pulledIn },
+    get pulledInFailed() { return !!target && rangeFailed === target },
     get ready() {
       return !!targetKey && !!meta.value && diffTargetKey(meta.value.target) === targetKey
         && (diffContentKey === targetKey || diffFailed)
@@ -210,12 +251,13 @@ export function createRevisionNavigator(opts: {
         if (commit && !abort()) void show(singleTarget(commit))
       }, 50)
     },
-    cancelSchedule: endSchedule,
+    cancelSchedule,
     reset() {
-      endSchedule()
+      cancelSchedule()
       target = undefined
       diff.reset()
       meta.reset()
+      range.reset()
     },
     setDescription(commitId, text) {
       const m = meta.value

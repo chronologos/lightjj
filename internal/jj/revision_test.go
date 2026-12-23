@@ -73,7 +73,7 @@ var builderTakesNoRevision = []string{
 	"BookmarkTrack", "BookmarkUntrack", "CommitWorkingCopy", "ConfigGet", "ConfigListAliases",
 	"ConfigRevsetAliases", "ConflictList", "CurrentOpId", "DebugSnapshot", "Divergence", "FileLog",
 	"GitFetch", "GitRemoteList", "IdIdentities", "IndexChangedPaths", "LogGraph", "OpAt", "OpLog", "OpRestore",
-	"OpRevert", "OpShow", "PollOpId", "RemoteBookmarkTargets", "StaleImmutable", "TagList", "Undo", "Version",
+	"OpRevert", "OpShow", "PollOpId", "RemoteBookmarkTargets", "RunAlias", "StaleImmutable", "TagList", "Undo", "Version",
 	"WorkspaceForget", "WorkspaceList", "WorkspaceRename", "WorkspaceUpdateStale", "WorkspaceUpdateStaleAt",
 }
 
@@ -108,6 +108,7 @@ func TestBuilders_PinRevisionIds(t *testing.T) {
 		"BookmarkMove":           {BookmarkMove(chg, "b"), []string{pc}},
 		"BookmarkAdvance":        {BookmarkAdvance(chg, "b"), []string{pc}},
 		"Squash":                 {Squash(FromIDs([]string{chg}), cmt, nil, false, false, ""), []string{pc, pm}},
+		"SquashLeavesOldCopies":  {SquashLeavesOldCopies(revs, cmt, []string{"f"}, false), []string{pm, pc, pm}},
 		"DiffRange":              {DiffRange(cmt, chg, nil), []string{pm, pc}},
 		"Rebase":                 {Rebase(FromIDs([]string{chg}), []string{cmt, chg}, "-r", "-d", RebaseOptions{}), []string{pc, pm, pc}},
 		"Evolog":                 {Evolog(chg), []string{pc}},
@@ -118,6 +119,7 @@ func TestBuilders_PinRevisionIds(t *testing.T) {
 		"WorkspaceAdd":           {WorkspaceAdd("dir", "ws", cmt), []string{pm}},
 		"FilesTemplate":          {FilesTemplate(cmt), []string{pm}},
 		"RevisionMeta":           {RevisionMeta(cmt), []string{pm}},
+		"FileLogAt":              {FileLogAt("f", cmt), []string{pm}},
 		"FileList":               {FileList(cmt), []string{pm}},
 		"ResolveCommitId":        {ResolveCommitId(chg), []string{pc}},
 		"SnapshotIdentity":       {SnapshotIdentity(cmt), []string{pm}},

@@ -416,6 +416,33 @@ describe('createOpSync — markFresh (optimistic writes)', () => {
   })
 })
 
+describe('createOpSync — stale (for display)', () => {
+  it('is true from an op-id change until a run that started at it applied, gated or not', async () => {
+    const h = tracked(makeHarness())
+    expect(h.sync.stale).toBe(true) // never loaded
+    await h.settle()
+    await h.resolveRun(0, true)
+    expect(h.sync.stale).toBe(false)
+
+    h.setGate(true)
+    h.setOpId('op1')
+    await h.settle()
+    expect(h.run).toHaveBeenCalledTimes(1) // held back, and says so
+    expect(h.sync.stale).toBe(true)
+
+    void h.sync.refresh()
+    h.setOpId('op2') // lands mid-run
+    await h.resolveRun(1, true)
+    expect(h.sync.stale).toBe(true)
+    void h.sync.refresh()
+    await h.resolveRun(2, false) // a failed run leaves the old value
+    expect(h.sync.stale).toBe(true)
+    void h.sync.refresh()
+    await h.resolveRun(3, true)
+    expect(h.sync.stale).toBe(false)
+  })
+})
+
 describe('createOpSync — teardown', () => {
   it('destroying the root cancels a pending deferred refresh', async () => {
     const h = makeHarness()
@@ -423,5 +450,17 @@ describe('createOpSync — teardown', () => {
     h.destroy() // before the macrotask timer fires
     await macrotask()
     expect(h.run).not.toHaveBeenCalled()
+  })
+})
+
+describe('createOpSync — after its component is destroyed', () => {
+  // A destroyed component's late code (an operation that finished after a tab
+  // switch) can still call refresh(); api.* addresses the new tab by then.
+  it('refresh() runs nothing and resolves false', async () => {
+    const h = makeHarness({ startFresh: true })
+    h.destroy()
+    const applied = h.sync.refresh()
+    expect(h.run).not.toHaveBeenCalled()
+    expect(await applied).toBe(false)
   })
 })

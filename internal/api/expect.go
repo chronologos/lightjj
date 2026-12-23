@@ -14,6 +14,7 @@ import (
 	"sync"
 
 	"github.com/chronologos/lightjj/internal/jj"
+	"github.com/chronologos/lightjj/internal/runner"
 )
 
 // Write preconditions. The UI captures content at one moment and writes it at a
@@ -52,6 +53,9 @@ const (
 	// A path a mutation names matches no file in the trees jj looked at
 	// (runMutation): jj only warns, and exits 0.
 	codePathsUnmatched = "paths_unmatched"
+	// A squash of some files that jj would leave half done, with everything
+	// above on the old copies (checkSquashSplit).
+	codeSquashSplits = "squash_splits_history"
 )
 
 // expectIdRe admits change/commit ids only — never revset syntax.
@@ -88,18 +92,24 @@ func (s *Server) checkExpect(ctx context.Context, w http.ResponseWriter, r *http
 	if len(expected) == 0 {
 		return nil, true
 	}
-	// Snapshot first: a dirty working copy is a change the client hasn't seen.
-	if _, err := s.Runner.Run(ctx, jj.DebugSnapshot()); err != nil {
-		s.writeError(w, http.StatusInternalServerError, err.Error())
+	// One jj call per batch that fits a command line (one, below ~210 entries);
+	// the first that doesn't hold decides. Snapshot first: a dirty working copy is
+	// a change the client hasn't seen. A command of its own, not one the look takes
+	// itself: jj loads the repository before it scans the working copy, so that
+	// look would miss an operation landing during the scan.
+	batches := jj.BatchExpectations(expected, jj.ExpectRevsetBudget)
+	out, snapErr, err := runner.RunAfter(ctx, s.Runner, jj.DebugSnapshot(), jj.ExpectedIdentities(batches[0]))
+	if snapErr != nil {
+		s.writeError(w, http.StatusInternalServerError, snapErr.Error())
 		return nil, false
 	}
-	// One jj call per batch that fits a command line (one, below ~210 entries);
-	// the first that doesn't hold decides.
-	held := true
-	for _, batch := range jj.BatchExpectations(expected, jj.ExpectRevsetBudget) {
-		if held = s.expectationsHold(ctx, batch); !held {
+	held := err == nil && expectationsHold(batches[0], out)
+	for _, batch := range batches[1:] {
+		if !held {
 			break
 		}
+		out, err = s.Runner.Run(ctx, jj.ExpectedIdentities(batch))
+		held = err == nil && expectationsHold(batch, out)
 	}
 	if !held {
 		s.refreshOpId() // the snapshot may have advanced it; the header tells the client to reload
@@ -158,6 +168,58 @@ func (s *Server) checkHidden(ctx context.Context, w http.ResponseWriter, revs []
 	return false
 }
 
+// checkSquashSplit refuses the squash of some files that jj gets wrong
+// (jj.SquashLeavesOldCopies says which, and why): 409 squash_splits_history, nothing
+// changed, and the way that works. jj would move the files and exit 0, but
+// leave what is above on the old copies: two changes divergent, and in a
+// straight line the moved files gone from @. Refused rather than done in two
+// commands (keep the emptied revisions, then abandon them): the second can
+// fail, or meet another process's change, and one undo would take back half.
+//
+// It takes two sources and a file selection, and --keep-emptied avoids it, so
+// any other squash costs no look. A single source written as anything but an id
+// may be a revset of several. Snapshots as checkHidden does, unless checkExpect
+// has. A revision that doesn't name one commit goes on to the command, which
+// refuses it with runMutation's code; any other failure is an error, since the
+// squash could be the one to refuse. On failure it has written the response.
+func (s *Server) checkSquashSplit(ctx context.Context, w http.ResponseWriter, req squashRequest, expected []jj.Expectation) bool {
+	oneSource := len(req.Revisions) == 1 && (jj.IsChangeId(req.Revisions[0]) || jj.IsCommitId(req.Revisions[0]))
+	if len(req.Files) == 0 || req.KeepEmptied || oneSource {
+		return true
+	}
+	out, err := s.Runner.Run(ctx, jj.SquashLeavesOldCopies(jj.FromIDs(req.Revisions), req.Destination, req.Files, len(expected) == 0))
+	if err != nil {
+		if jj.NotOneRevision(err.Error()) {
+			return true
+		}
+		s.writeError(w, http.StatusInternalServerError, err.Error())
+		return false
+	}
+	emptied := jj.ParseIdentities(string(out))
+	if len(emptied) == 0 {
+		return true
+	}
+	names := make([]string, len(emptied))
+	for i, id := range emptied {
+		names[i] = shortID(id.ChangeId)
+	}
+	list := strings.Join(names[:min(3, len(names))], ", ")
+	below := "it"
+	if len(names) > 1 {
+		below = "them"
+	}
+	if n := len(names) - 3; n > 0 {
+		list += fmt.Sprintf(" and %d more", n)
+	}
+	s.refreshOpId() // a snapshot, checkExpect's or its own, may have advanced it
+	// "every": keep_emptied also keeps those that aren't named, emptied where
+	// that does no harm.
+	s.writeConflict(w, codeSquashSplits, fmt.Sprintf(
+		"Nothing was squashed: this would empty %s but only part of a revision below %s, and jj can then leave everything above on the old copies. To do it, keep emptied revisions (e, or keep_emptied in the API), squash again, then abandon every squashed revision left empty",
+		list, below))
+	return false
+}
+
 // checkRemoteTarget is checkHidden for a command that lands the local bookmark
 // on the remote bookmark name@remote's target (track, set-to-remote:
 // bookmarkRemoteTargetMutation), in one look that also says whether the remote
@@ -200,14 +262,11 @@ func (s *Server) checkRemoteTarget(ctx context.Context, w http.ResponseWriter, n
 	return false
 }
 
-// expectationsHold runs one ExpectedIdentities call: every rev still resolves
-// to its commit, visible, and each expected commit id came back whole (the log
-// showed it so; commit_id() matches a prefix).
-func (s *Server) expectationsHold(ctx context.Context, expected []jj.Expectation) bool {
-	out, err := s.Runner.Run(ctx, jj.ExpectedIdentities(expected))
-	if err != nil {
-		return false
-	}
+// expectationsHold reads what one ExpectedIdentities call printed (jj fails the
+// call unless every rev still resolves to its commit): every commit is visible,
+// and each expected commit id came back whole (the log showed it so;
+// commit_id() matches a prefix).
+func expectationsHold(expected []jj.Expectation, out []byte) bool {
 	seen := map[string]bool{}
 	for _, id := range jj.ParseIdentities(string(out)) {
 		if id.Hidden {

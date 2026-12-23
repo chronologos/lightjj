@@ -154,3 +154,35 @@ func TestIdIdentities_OnRealJJ(t *testing.T) {
 	run("describe", "-r", chg, "-m", "target v4", "--at-op", before)
 	assert.Equal(t, []string{chg, chg}, changes(resolve(chg[:8])))
 }
+
+// The revision a file's history pins when it is opened from one that didn't
+// touch the file: the one whose content that revision shows, never a later one.
+func TestFileLogAt_NewestRevisionAtOrBefore(t *testing.T) {
+	dir := t.TempDir()
+	run := jjIn(t, dir)
+	run("git", "init")
+	commit := func(name, file string) string {
+		require.NoError(t, os.WriteFile(dir+"/"+file, []byte(name+"\n"), 0o644))
+		run("describe", "-m", name)
+		_, id := idsOf(run, "@")
+		run("new")
+		return id
+	}
+	first := commit("first", "f")
+	other := commit("other", "g")
+	second := commit("second", "f")
+
+	rows := func(rev string) []string {
+		var ids []string
+		for _, id := range []string{first, other, second} {
+			if strings.Contains(run(jj.FileLogAt("f", rev)...), `"commit_id":"`+id+`"`) {
+				ids = append(ids, id)
+			}
+		}
+		return ids
+	}
+	assert.Equal(t, []string{first}, rows(other), "a revision that left the file alone")
+	assert.Equal(t, []string{second}, rows(second), "one that changed it is its own answer")
+	assert.Equal(t, []string{second}, rows("@"))
+	assert.Empty(t, rows("root()"), "the file wasn't there yet")
+}

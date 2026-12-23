@@ -186,6 +186,51 @@ func (r *SSHRunner) Run(ctx context.Context, args []string) ([]byte, error) {
 	return r.local.Run(ctx, r.wrapArgs(args))
 }
 
+// firstDone is what runAfterScript prints between its two commands.
+const firstDone = "lightjj-first-done\n"
+
+// runAfterScript runs jj with the args first and, if that succeeds, prints
+// firstDone and sets the argv of jj with args. first runs inside the script, so
+// it gets the user's LC_ALL back here, as the trampoline does for the command it
+// execs (remoteCommand), and its stdout is dropped; in a subshell, so nothing it
+// takes to set its argv reaches the second. A first that fails ends the script
+// with its exit status and stderr.
+func (r *SSHRunner) runAfterScript(first, args []string) string {
+	return "( " + r.jjScript(first) + " && " +
+		`if [ -z "$lightjj_lc_set" ]; then "$@"; else LC_ALL=$lightjj_lc "$@"; fi >/dev/null ) && ` +
+		"echo " + strings.TrimSuffix(firstDone, "\n") + " && " + r.jjScript(args)
+}
+
+// runAfter is RunAfter in one round trip. The two are still two processes, the
+// second started once the first has ended, as with two calls to Run. Which one
+// failed is told by firstDone, also when the connection drops between them.
+func (r *SSHRunner) runAfter(ctx context.Context, first, args []string) (out []byte, firstErr, err error) {
+	if err := r.checkShell(ctx); err != nil {
+		return nil, err, nil
+	}
+	out, err = r.local.Run(ctx, r.sshArgv(r.runAfterScript(first, args)))
+	if err != nil {
+		var exit *exitError
+		if !errors.As(err, &exit) {
+			return nil, err, nil
+		}
+		_, second, ok := bytes.Cut(exit.stdout, []byte(firstDone))
+		if !ok {
+			return nil, err, nil
+		}
+		if exit.output == strings.TrimSpace(string(exit.stdout)) { // no stderr
+			exit.output = strings.TrimSpace(string(second)) // without firstDone
+		}
+		return nil, nil, err
+	}
+	// Run trims the newline that ends firstDone when args prints nothing.
+	_, out, ok := bytes.Cut(append(out, '\n'), []byte(firstDone))
+	if !ok {
+		return nil, fmt.Errorf("ssh %s: the remote didn't run %s", r.Host, strings.Join(first, " ")), nil
+	}
+	return bytes.TrimRight(out, "\n"), nil, nil
+}
+
 func (r *SSHRunner) ReadBytes(ctx context.Context, args []string) ([]byte, error) {
 	if err := r.checkShell(ctx); err != nil {
 		return nil, err

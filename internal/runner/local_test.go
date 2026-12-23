@@ -154,6 +154,16 @@ func TestLocalRunner_RunRaw_PreservesErrorFormatting(t *testing.T) {
 	assert.Contains(t, err.Error(), "exit code 4: nope")
 }
 
+func TestCommandMissing(t *testing.T) {
+	r := NewLocalRunner(t.TempDir())
+	_, err := r.RunRaw(context.Background(), []string{"lightjj-no-such-program", "pr", "list"})
+	require.Error(t, err)
+	assert.True(t, CommandMissing(err), err)
+	assert.False(t, CommandMissing(&exitError{code: 1, output: "HTTP 502: Bad Gateway"}))
+	assert.False(t, CommandMissing(&exitError{code: 255, output: "ssh: connect to host"}))
+	assert.False(t, CommandMissing(nil))
+}
+
 func TestLocalRunner_RunRaw_HonorsRepoDir(t *testing.T) {
 	// gh infers owner/repo from cwd. If RunRaw doesn't propagate RepoDir
 	// to cmd.Dir, gh runs wherever lightjj was started and returns PRs
@@ -479,10 +489,11 @@ func TestCheckFile_RefusesALinkAsTheFile(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(src, "plain"), []byte("p"), 0o644))
 	require.NoError(t, os.Symlink(filepath.Join("..", "docs", "a"), filepath.Join(src, "link")))
 
-	err = checkFile(filepath.Join(src, "link"), src, src)
+	_, err = checkFile(filepath.Join(src, "link"), src, src)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "cannot write to a link")
-	assert.NoError(t, checkFile(filepath.Join(src, "plain"), src, src))
+	_, err = checkFile(filepath.Join(src, "plain"), src, src)
+	assert.NoError(t, err)
 }
 
 func TestCheckLocalName_POSIX(t *testing.T) {
@@ -563,7 +574,7 @@ func TestLocalRunner_WriteFile_RefusesStoresByAnyName(t *testing.T) {
 				require.Error(t, r.WriteFile(context.Background(), p, []byte("pwned")))
 				// On Windows WriteFile refuses a name ending in a period
 				// first; the store check behind that must refuse it too.
-				err := checkWriteTarget(dir, filepath.Join(dir, p))
+				_, err := checkWriteTarget(dir, filepath.Join(dir, p))
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), "cannot write to a repository's")
 				_, statErr := os.Stat(filepath.Join(dir, store, "probe"))
@@ -587,7 +598,7 @@ func TestLocalRunner_WriteFile_RefusesStoresByAnyName(t *testing.T) {
 				require.Error(t, r.WriteFile(context.Background(), p, []byte("gitdir: /x\n")))
 				// On Windows WriteFile refuses a name ending in a period
 				// first; the store check behind that must refuse it too.
-				err := checkWriteTarget(dir, filepath.Join(dir, p))
+				_, err := checkWriteTarget(dir, filepath.Join(dir, p))
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), "cannot write to a repository's")
 				_, statErr := os.Lstat(filepath.Join(dir, "plain", store))
@@ -664,7 +675,8 @@ func TestLocalRunner_WriteFile_LandsInTheDirectoryItChecked(t *testing.T) {
 			assert.Error(t, r.WriteFile(context.Background(), p, []byte("x")), p)
 			// On Windows WriteFile refuses the name itself first; the checks
 			// behind that must refuse the path too.
-			assert.Error(t, checkWriteTarget(dir, filepath.Join(dir, p)), p)
+			_, err := checkWriteTarget(dir, filepath.Join(dir, p))
+			assert.Error(t, err, p)
 			for _, at := range c.never {
 				_, statErr := os.Lstat(filepath.Join(dir, filepath.FromSlash(at)))
 				assert.True(t, os.IsNotExist(statErr), "nothing may be written at %s", at)
@@ -687,4 +699,180 @@ func TestLocalRunner_WriteFile_ReportsAFileItCouldNotRemove(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "cannot write to a repository's .git")
 	assert.Contains(t, err.Error(), "file is held open")
+}
+
+func TestLocalRunner_WriteFile_ARefusedSaveLeavesOtherFilesAlone(t *testing.T) {
+	// A refused save removes the empty file it made, and nothing else: not a
+	// file or a link that another program has put there meanwhile.
+	rename := func(content string) func(t *testing.T, dir, target string) {
+		return func(t *testing.T, dir, target string) {
+			tmp := filepath.Join(dir, "tmp")
+			require.NoError(t, os.WriteFile(tmp, []byte(content), 0o644))
+			require.NoError(t, os.Rename(tmp, target))
+		}
+	}
+	for _, c := range []struct {
+		name string
+		put  func(t *testing.T, dir, target string)
+		want string
+	}{
+		{"a file", rename("theirs"), "theirs"},
+		{"an empty file", rename(""), ""},
+		{"a link", func(t *testing.T, dir, target string) {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "linked"), []byte("theirs"), 0o644))
+			require.NoError(t, os.Remove(target)) // the link may get the freed inode
+			require.NoError(t, os.Symlink(filepath.Join(dir, "linked"), target))
+		}, "theirs"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			mkdirs(t, dir, "plain")
+			target := filepath.Join(dir, "plain", ".git") // refused whatever it is
+			create := createEmpty
+			createEmpty = func(path string) (os.FileInfo, error) {
+				made, err := create(path)
+				c.put(t, dir, target)
+				return made, err
+			}
+			t.Cleanup(func() { createEmpty = create })
+
+			r := &LocalRunner{RepoDir: dir}
+			require.Error(t, r.WriteFile(context.Background(), filepath.Join("plain", ".git"), []byte("gitdir: /x\n")))
+			got, err := os.ReadFile(target)
+			require.NoError(t, err, "the other program's entry stays")
+			assert.Equal(t, c.want, string(got))
+		})
+	}
+}
+
+// beforeOpen runs change before each of the next opens WriteFile makes for the
+// content, after its checks; change gets the open's number, from 1.
+func beforeOpen(t *testing.T, change func(n int)) *int {
+	t.Helper()
+	n := 0
+	openFile = func(name string, flag int, perm os.FileMode) (*os.File, error) {
+		n++
+		change(n)
+		return os.OpenFile(name, flag, perm)
+	}
+	t.Cleanup(func() { openFile = os.OpenFile })
+	return &n
+}
+
+func TestLocalRunner_WriteFile_WritesOnlyTheFileItChecked(t *testing.T) {
+	// The path may name another entry by the time the write opens it. The
+	// save then goes to a file that passed the checks, or nowhere.
+	const old = "old, and longer than the new content"
+	setup := func(t *testing.T) (r *LocalRunner, src, other string) {
+		dir := t.TempDir()
+		mkdirs(t, dir, "src", "docs")
+		src, other = filepath.Join(dir, "src"), filepath.Join(dir, "docs", "a.go")
+		require.NoError(t, os.WriteFile(filepath.Join(src, "a.go"), []byte(old), 0o644))
+		require.NoError(t, os.WriteFile(other, []byte("other"), 0o644))
+		return &LocalRunner{RepoDir: dir}, src, other
+	}
+	contents := func(t *testing.T, path string) string {
+		t.Helper()
+		got, err := os.ReadFile(path)
+		require.NoError(t, err)
+		return string(got)
+	}
+	save := func(r *LocalRunner, name string) error {
+		return r.WriteFile(context.Background(), filepath.Join("src", name), []byte("new"))
+	}
+
+	t.Run("a link in the file's place", func(t *testing.T) {
+		for _, name := range []string{"a.go", "added.go"} {
+			r, src, other := setup(t)
+			beforeOpen(t, func(n int) {
+				if n == 1 {
+					require.NoError(t, os.Remove(filepath.Join(src, name)))
+					require.NoError(t, os.Symlink(other, filepath.Join(src, name)))
+				}
+			})
+			assert.ErrorContains(t, save(r, name), "symlink", name)
+			assert.Equal(t, "other", contents(t, other), name)
+		}
+	})
+
+	t.Run("a link in the directory's place", func(t *testing.T) {
+		r, src, other := setup(t)
+		// Only while the file is opened, so the checks see the directory.
+		openFile = func(name string, flag int, perm os.FileMode) (*os.File, error) {
+			require.NoError(t, os.Rename(src, src+".moved"))
+			require.NoError(t, os.Symlink(filepath.Dir(other), src))
+			f, err := os.OpenFile(name, flag, perm)
+			require.NoError(t, os.Remove(src))
+			require.NoError(t, os.Rename(src+".moved", src))
+			return f, err
+		}
+		t.Cleanup(func() { openFile = os.OpenFile })
+		assert.ErrorIs(t, save(r, "a.go"), errReplaced)
+		assert.Equal(t, "other", contents(t, other))
+		assert.Equal(t, old, contents(t, filepath.Join(src, "a.go")))
+	})
+
+	t.Run("a new file each time", func(t *testing.T) {
+		r, src, _ := setup(t)
+		replace := func(int) {
+			tmp := filepath.Join(src, "tmp")
+			require.NoError(t, os.WriteFile(tmp, []byte("theirs"), 0o644))
+			require.NoError(t, os.Rename(tmp, filepath.Join(src, "a.go")))
+		}
+		n := beforeOpen(t, replace)
+		assert.ErrorIs(t, save(r, "a.go"), errReplaced)
+		assert.Equal(t, 2, *n, "checked again once, not for as long as it takes")
+		assert.Equal(t, "theirs", contents(t, filepath.Join(src, "a.go")))
+	})
+
+	t.Run("a new file, as an editor saves", func(t *testing.T) {
+		r, src, _ := setup(t)
+		beforeOpen(t, func(n int) {
+			if n == 1 {
+				tmp := filepath.Join(src, "tmp")
+				require.NoError(t, os.WriteFile(tmp, []byte("theirs"), 0o644))
+				require.NoError(t, os.Rename(tmp, filepath.Join(src, "a.go")))
+			}
+		})
+		require.NoError(t, save(r, "a.go"))
+		assert.Equal(t, "new", contents(t, filepath.Join(src, "a.go")))
+	})
+
+	t.Run("no file", func(t *testing.T) {
+		r, src, _ := setup(t)
+		beforeOpen(t, func(n int) {
+			if n == 1 {
+				require.NoError(t, os.Remove(filepath.Join(src, "a.go")))
+			}
+		})
+		require.NoError(t, save(r, "a.go"))
+		assert.Equal(t, "new", contents(t, filepath.Join(src, "a.go")))
+	})
+}
+
+func TestLocalRunner_WriteFile_KeepsTheFile(t *testing.T) {
+	// A save replaces what the file holds, not the file: its mode and its
+	// other hard links stay, and the content lands byte for byte.
+	dir := t.TempDir()
+	p, linked := filepath.Join(dir, "run.sh"), filepath.Join(dir, "linked.sh")
+	require.NoError(t, os.WriteFile(p, []byte("a much longer old content"), 0o644))
+	require.NoError(t, os.Chmod(p, 0o750))
+	require.NoError(t, os.Link(p, linked))
+	r := &LocalRunner{RepoDir: dir}
+
+	content := "one\r\ntwo\nthree\rno end"
+	require.NoError(t, r.WriteFile(context.Background(), "run.sh", []byte(content)))
+	got, err := os.ReadFile(linked)
+	require.NoError(t, err)
+	assert.Equal(t, content, string(got))
+	if runtime.GOOS != "windows" { // Windows keeps only a read-only flag
+		fi, err := os.Stat(p)
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o750), fi.Mode().Perm())
+	}
+
+	require.NoError(t, r.WriteFile(context.Background(), "run.sh", nil))
+	fi, err := os.Stat(p)
+	require.NoError(t, err)
+	assert.Zero(t, fi.Size())
 }

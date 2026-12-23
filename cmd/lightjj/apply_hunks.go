@@ -98,7 +98,7 @@ func applyHunkSpec(specPath, leftDir, rightDir string) error {
 		switch f.Action {
 		case "write":
 			// $right/path exists (jj materialized the current tree) —
-			// openForRewrite truncates the inode, preserving its mode bits.
+			// runner.OpenForRewrite truncates the inode, preserving its mode bits.
 			// It refuses a symlink there: a link has one hunk (its target
 			// text), so no partial selection writes one, and that refusal is
 			// the guard, not a path real specs take.
@@ -110,9 +110,9 @@ func applyHunkSpec(specPath, leftDir, rightDir string) error {
 			if err := os.MkdirAll(filepath.Dir(right), 0755); err != nil {
 				return fmt.Errorf("mkdir for %s: %w", f.Path, err)
 			}
-			df, _, err := openForRewrite(right, 0644)
+			df, _, err := runner.OpenForRewrite(right, 0644)
 			if err == nil {
-				err = writeAndClose(df, []byte(f.Content))
+				err = runner.WriteAndClose(df, []byte(f.Content))
 			}
 			if err != nil {
 				return fmt.Errorf("write %s: %w", f.Path, err)
@@ -246,7 +246,7 @@ func copyPreserve(src, dst string) error {
 	// its mode, so it's set to $left's below; if not (D+none — restoring, or
 	// the link just removed), it's created with fi.Mode(). Either way a link
 	// that appeared there since is refused, not written through.
-	df, existed, err := openForRewrite(dst, fi.Mode())
+	df, existed, err := runner.OpenForRewrite(dst, fi.Mode())
 	if err != nil {
 		return err
 	}

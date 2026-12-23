@@ -1,13 +1,13 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { createRevisionNavigator } from './revision-navigator.svelte'
-import { api, fetchRevisionMeta, type FileChange, type LogEntry } from './api'
+import { createRevisionNavigator, RANGE_REST_MS } from './revision-navigator.svelte'
+import { api, fetchRevisionMeta, multiRevset, type FileChange, type LogEntry } from './api'
 
 vi.mock('./api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./api')>()
   return {
     ...actual,
     fetchRevisionMeta: vi.fn(),
-    api: { ...actual.api, diff: vi.fn(), files: vi.fn(), description: vi.fn() },
+    api: { ...actual.api, diff: vi.fn(), files: vi.fn(), description: vi.fn(), rangeCommitIds: vi.fn() },
   }
 })
 
@@ -22,9 +22,10 @@ function mkCommit(commitId: string, changeId = `change-${commitId}`): LogEntry['
   }
 }
 const file = (path: string): FileChange => ({ type: 'M', path, additions: 1, deletions: 0, conflict: false, conflict_sides: 0 })
-const multi = (...ids: string[]) => ({ kind: 'multi' as const, revset: `connected(${ids.join('|')})`, commitIds: ids })
+const multi = (...ids: string[]) => ({ kind: 'multi' as const, revset: multiRevset(ids), commitIds: ids })
 const noAbort = () => false
 const flush = () => new Promise(r => setTimeout(r, 0))
+const rested = () => new Promise(r => setTimeout(r, RANGE_REST_MS + 20))
 
 type Nav = ReturnType<typeof createRevisionNavigator>
 const mk = (onError = vi.fn()): Nav => createRevisionNavigator({ onError })
@@ -48,6 +49,7 @@ beforeEach(() => {
   mockApi.diff.mockReset().mockImplementation((async (id: string) => ({ diff: `${id}-diff` })) as never)
   mockApi.files.mockReset().mockImplementation((async (id: string) => [file(`${id}.go`)]) as never)
   mockApi.description.mockReset().mockImplementation((async (id: string) => ({ description: `${id}-desc` })) as never)
+  mockApi.rangeCommitIds.mockReset().mockResolvedValue([])
 })
 afterEach(() => vi.useRealTimers())
 
@@ -250,6 +252,62 @@ describe('loadMulti', () => {
     await nav.loadDiffAndFiles(mkCommit('A'))
     void nav.loadMulti({ kind: 'multi', revset: 'A', commitIds: ['A'] })
     expect(nav.diffPending).toBe(false)
+  })
+})
+
+describe('pulledIn', () => {
+  it('is what jj says the checked revisions\' diff takes in besides them, once it has said so', async () => {
+    const answers: Record<string, (ids: string[]) => void> = {}
+    mockApi.rangeCommitIds.mockImplementation(revset => new Promise(res => { answers[revset] = res }))
+    const nav = mk()
+    const ab = multi('A', 'B'), abc = multi('A', 'B', 'C')
+    await nav.loadMulti(ab)
+    // The file list doesn't wait for it.
+    expect([nav.ready, nav.pulledIn.size]).toEqual([true, 0])
+    await rested()
+    answers[ab.revset](['B', 'X', 'A'])
+    await flush()
+    expect([...nav.pulledIn]).toEqual(['X'])
+    // Another check: the answer for the old set says nothing about the new one.
+    await nav.loadMulti(abc)
+    expect(nav.pulledIn.size).toBe(0)
+    await rested()
+    answers[abc.revset](['C', 'Y', 'B', 'X', 'A'])
+    await flush()
+    expect([...nav.pulledIn]).toEqual(['Y', 'X'])
+    await nav.loadDiffAndFiles(mkCommit('A'))
+    expect(nav.pulledIn.size).toBe(0)
+  })
+
+  it('a failed answer leaves the diff and the file list alone', async () => {
+    mockApi.rangeCommitIds.mockRejectedValue(new Error('down'))
+    const onError = vi.fn()
+    const nav = mk(onError)
+    await nav.loadMulti(multi('A', 'B'))
+    expect(nav.pulledInFailed).toBe(false)
+    await rested()
+    expect([nav.ready, nav.pulledIn.size, onError.mock.calls.length]).toEqual([true, 0, 0])
+    // Said of that target only.
+    expect(nav.pulledInFailed).toBe(true)
+    await nav.loadMulti(multi('A', 'C'))
+    expect(nav.pulledInFailed).toBe(false)
+    nav.reset()
+  })
+
+  it('is asked once the checks have rested, and not after they are gone', async () => {
+    const nav = mk()
+    await nav.loadMulti(multi('A', 'B'))
+    await nav.loadMulti(multi('A', 'B', 'C'))
+    await nav.loadMulti(multi('A', 'B', 'C', 'D'))
+    expect(mockApi.rangeCommitIds).not.toHaveBeenCalled()
+    await rested()
+    expect(mockApi.rangeCommitIds.mock.calls).toEqual([[multi('A', 'B', 'C', 'D').revset]])
+    for (const leave of [() => nav.loadDiffAndFiles(mkCommit('A')), () => nav.cancelSchedule(), () => nav.reset()]) {
+      await nav.loadMulti(multi('A', 'E'))
+      await leave()
+      await rested()
+    }
+    expect(mockApi.rangeCommitIds).toHaveBeenCalledTimes(1)
   })
 })
 

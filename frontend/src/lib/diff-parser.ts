@@ -300,7 +300,7 @@ export function newSideAddedLines(hunks: readonly DiffHunk[]): Set<number> {
 
 /** The file list of a parsed diff: status from its git header, counts from its
  *  hunks, as jj's own stats count them (a binary or mode-only change has none).
- *  For a diff of several revisions at once (`jj diff -r 'connected(…)'`), whose
+ *  For a diff of several revisions at once (multiRevset, api.ts), whose
  *  per-commit file list (/api/files) sums each revision's own changes: a file
  *  added in one and deleted in a later one isn't in the combined diff, one
  *  added and then edited is an addition. Conflict state comes from `known`,
@@ -333,15 +333,16 @@ function fileStatus(f: DiffFile): string {
   return 'M'
 }
 
-/** Add the source path of every renamed file in `paths`. jj filesets match ONE
- *  path, so moving/splitting only a rename's destination tears it: the add moves,
- *  the delete of the source stays behind. Sources that are themselves a file in
- *  the diff keep their own selection state. */
-export function withRenameSources(paths: readonly string[], files: readonly DiffFile[]): string[] {
-  const own = new Set(files.map(f => f.filePath))
-  const byPath = new Map(files.map(f => [f.filePath, f.sourcePath]))
-  return paths.flatMap(p => {
-    const src = byPath.get(p)
-    return src && src !== p && !own.has(src) ? [src, p] : [p]
-  })
+/** `paths` and the old name of every renamed file among them, for a command that
+ *  takes some of `files`' files. jj filesets match ONE path, so moving/splitting
+ *  only a rename's destination tears it: the add moves, the delete of the source
+ *  stays behind. A source that has a row of its own in the list keeps that row's
+ *  selection: with several revisions, one can edit the file another renames, and
+ *  unticked it must stay. `files` is the list the user chose from, each revision's
+ *  own changes: a diff of several revisions at once shows other renames than they
+ *  hold (it skips the steps between, and what a merge does to a file only an
+ *  unchecked parent has). */
+export function withRenameSources(paths: readonly string[], files: readonly FileChange[]): string[] {
+  const byPath = new Map(files.map(f => [f.path, f]))
+  return [...new Set(paths.flatMap(p => [...(byPath.get(p)?.renamed_from ?? []).filter(src => !byPath.has(src)), p]))]
 }

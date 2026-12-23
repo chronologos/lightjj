@@ -1196,7 +1196,7 @@ describe('DiffPanel', () => {
     // multiA adds g.txt and mf.txt; multiB deletes g.txt and appends to mf.txt.
     // /api/files sums each revision's own changes (what squash moves); the
     // diff shown is the combined one (jj 0.40/0.48 output below).
-    const multi: DiffTarget = { kind: 'multi', revset: 'connected(co-A|co-B)', commitIds: ['co-A', 'co-B'] }
+    const multi: DiffTarget = { kind: 'multi', revset: 'roots(co-A|co-B)-..heads(co-A|co-B)', commitIds: ['co-A', 'co-B'] }
     const perCommit = [mkFile('g.txt', { type: 'D', additions: 1, deletions: 1 }), mkFile('mf.txt', { additions: 2 })]
     const combined = 'diff --git a/mf.txt b/mf.txt\nnew file mode 100644\nindex 0000000000..b5692e52ea\n--- /dev/null\n+++ b/mf.txt\n@@ -0,0 +1,2 @@\n+m1\n+m2\n'
     const tabs = (c: HTMLElement) => [...c.querySelectorAll('.file-tab')].map(t => t.textContent!.replace(/\s+/g, ' ').trim())
@@ -1215,6 +1215,19 @@ describe('DiffPanel', () => {
       const { container } = render(DiffPanel, { props: props({ diffTarget: multi, changedFiles: perCommit, diffContent: '', diffContentKey: 'co-Z' }) })
       await settle()
       expect(tabs(container)).toEqual([])
+    })
+
+    it('the header counts the revisions the diff takes in besides the checked ones', async () => {
+      const title = (c: HTMLElement) => c.querySelector('.panel-title')!.textContent!.replace(/\s+/g, ' ').trim()
+      const base = { diffTarget: multi, changedFiles: perCommit, diffContent: combined }
+      const { container, rerender } = render(DiffPanel, { props: props(base) })
+      expect(title(container)).toBe('Changes in 2 checked revisions')
+      await rerender(props({ ...base, pulledInCount: 1 }))
+      expect(title(container)).toBe('Changes in 2 checked revisions and 1 other')
+      await rerender(props({ ...base, pulledInCount: 998 })) // jj was asked for 1000 at most
+      expect(title(container)).toBe('Changes in 2 checked revisions and 998+ others')
+      await rerender(props({ ...base, pulledInCount: 0, pulledInFailed: true }))
+      expect(title(container)).toBe('Changes in 2 checked revisions and maybe others')
     })
 
     it('a single revision keeps its own file list', async () => {
