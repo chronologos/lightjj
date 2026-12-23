@@ -523,10 +523,12 @@
    *  collapsed file still counts: its composer is hidden with it, not moved. */
   function canHostInline(path: string, line: number, side: DiffSide): boolean {
     if (fileShowsSplit(path)) return false
+    const shown = renderFiles.find(f => f.filePath === path)
+    if (!shown) return false
     if (line === FILE_LEVEL) return true
     if (fileActions.previewContents.has(path)) return false
-    const file = expandedByPath.get(path)?.file ?? renderFiles.find(f => f.filePath === path)
-    return !!file && hunkIndexForLine(file.hunks, line, side) >= 0
+    const file = expandedByPath.get(path)?.file ?? shown
+    return hunkIndexForLine(file.hunks, line, side) >= 0
   }
   // Inline composer (full-width row below the line) wherever the view can show it;
   // popup fallback (split, rendered preview, line no longer in the diff).
@@ -925,7 +927,24 @@
   let conflictFiles = $derived(conflictOnlyFiles.flatMap(f => conflictFetch.value.get(f.path)?.file ?? []))
   const isConflictOnly = (path: string) => conflictFiles.some(f => f.filePath === path)
   // Everything that renders, in order. Same array as parsedDiff in the common case.
-  let renderFiles = $derived(conflictFiles.length > 0 ? [...parsedDiff, ...conflictFiles] : parsedDiff)
+  // An open file editor keeps its file here when a refresh finds the file no longer
+  // in the diff (removed or squashed away in a terminal), or the editor would go with
+  // its row, text and all. It stays after the file it came after: moved in the DOM,
+  // it would lose the focus.
+  let rendered: DiffFile[] = []
+  let renderFiles = $derived.by(() => {
+    const files = conflictFiles.length > 0 ? [...parsedDiff, ...conflictFiles] : parsedDiff
+    const gone = [...fileActions.editingFiles].filter(p => !files.some(f => f.filePath === p))
+    if (gone.length === 0) return rendered = files
+    const out = [...files]
+    const at = (p: string, list: DiffFile[]) => list.findIndex(f => f.filePath === p)
+    for (const p of gone.sort((a, b) => at(a, rendered) - at(b, rendered))) {
+      let i = at(p, rendered) - 1
+      while (i >= 0 && at(rendered[i].filePath, out) < 0) i--
+      out.splice(i < 0 ? 0 : at(rendered[i].filePath, out) + 1, 0, { header: '', filePath: p, isBinary: false, hunks: [] })
+    }
+    return rendered = out
+  })
   // Intersect with current diff so a file marked-reviewed-then-removed
   // doesn't push N > M (annotations persist per changeId across rewrites).
   let reviewedCount = $derived(renderFiles.filter(f => annotations.isReviewed(f.filePath)).length)
@@ -2066,7 +2085,7 @@
             onsave={fileActions.saveMerge} oncancel={fileActions.closeMerge} />
         {/await}
       {/key}
-    {:else if diffPending || (diffLoading && parsedDiff.length === 0)}
+    {:else if diffPending || (diffLoading && renderFiles.length === 0)}
       <!-- Spinner when: (a) diffPending (target set sync, content in flight —
            progressive render path; header+file-list already visible above),
            or (b) initial load (no prior content). For refreshes where neither
@@ -2081,7 +2100,7 @@
         <span class="empty-hint">Select a revision to view changes</span>
         <span class="empty-subhint">Use <kbd>j</kbd>/<kbd>k</kbd> to navigate, <kbd>Enter</kbd> to select</span>
       </div>
-    {:else if parsedDiff.length === 0 && changedFiles.length === 0 && conflictOnlyFiles.length === 0}
+    {:else if renderFiles.length === 0 && changedFiles.length === 0 && conflictOnlyFiles.length === 0}
       <div class="empty-state">
         <span class="empty-hint">No changes in this revision</span>
       </div>

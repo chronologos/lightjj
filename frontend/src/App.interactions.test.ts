@@ -1644,12 +1644,10 @@ describe('App write targets', () => {
     const f = defaultFixtures()
     setFixtures({ revisions: [f.revisions[0], f.revisions[2]] })
     land!()
-    await waitFor(() => editor() === null)
-    setFixtures(f)
-    triggerStale('op-back')
-    await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 3)
-    await fireEvent.click(row(1))
-    await waitFor(() => editor()?.value === 'DRAFT and more')
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 2)
+    await sleep(30)
+    expect(editor()?.value).toBe('DRAFT and more')
+    expect(label()).toBe('Description for cmid')
     await save()
     await waitFor(() => writes().length === 2)
     expect(writes()[1]).toMatchObject({ method: 'describe', args: ['cmid', 'DRAFT and more', 'kmid', {}] })
@@ -1700,14 +1698,29 @@ describe('App write targets', () => {
         mkRevision({ change_id: 'cmid', commit_id: 'kmid2', divergent: true }),
         mkRevision({ change_id: 'cmid', commit_id: 'kmid3', divergent: true }), f.revisions[2]] })
     }],
-  ])('a draft whose revision was %s is hidden, never re-bound to @', async (_, change) => {
+  ])('a draft whose revision was %s stays open and bound to it, never re-bound to @', async (_, change) => {
     await draftOnCmid()
     change()
     triggerStale('op-gone')
-    await waitFor(() => selectedEntry() === '0')
-    await waitFor(() => qs('.message-text')?.textContent?.includes('Description draft for cmid is hidden') === true)
-    expect(editor()).toBeNull()
+    await waitFor(() => qs('.message-text')?.textContent?.startsWith('cmid is no longer in view') === true)
+    await sleep(60)
+    expect([editor()?.value, label()]).toEqual(['DRAFT', 'Description for cmid'])
     expect(writes()).toEqual([])
+    await save()
+    await waitFor(() => writes().length === 1)
+    expect(writes()[0]).toMatchObject({ method: 'describe', args: ['cmid', 'DRAFT', 'kmid', {}] })
+  })
+
+  it('a draft left for another row is hidden, with its text, when its revision goes', async () => {
+    await draftOnCmid()
+    await fireEvent.click(row(0))
+    await waitFor(() => editor() === null)
+    const f = defaultFixtures()
+    setFixtures({ revisions: [f.revisions[0], f.revisions[2]] })
+    triggerStale('op-gone')
+    await waitFor(() => qs('.message-text')?.textContent?.includes('Description draft for cmid is hidden') === true)
+    expect(selectedEntry()).toBe('0')
+    expect(editor()).toBeNull()
   })
 
   it('a dirty draft survives navigation and still saves to its own revision', async () => {
@@ -3427,7 +3440,7 @@ describe('App unsaved edits', () => {
     const f = defaultFixtures()
     setFixtures({ revisions: [mkRevision({ change_id: 'cnew', commit_id: 'knew', is_working_copy: true }), f.revisions[1], f.revisions[2]] })
     triggerStale('op-vanish')
-    await waitFor(() => qs('.message-text')?.textContent?.includes('your unsaved edits are kept') === true)
+    await waitFor(() => qs('.message-text')?.textContent === 'cwc is no longer in view — its editor stays open until you save or cancel')
     expect(cm()).toBe(el)
     expect(text()).toBe('MINE')
     expect(confirmSpy).not.toHaveBeenCalled() // nobody asked for this; nothing to agree to
@@ -4624,6 +4637,23 @@ describe('App Escape closes one layer', () => {
     await waitFor(() => qs('.welcome-modal') !== null)
     await blurThenEscape()
     await waitFor(() => qs('.welcome-modal') === null)
+  })
+
+  it('dismissing About raises an older tutorialVersion, never lowers a newer one', async () => {
+    const dismissAbout = async () => {
+      await runPaletteCommand('About lightjj')
+      await waitFor(() => qs('.welcome-backdrop') !== null)
+      await fireEvent.click(qs('.welcome-backdrop')!)
+      await waitFor(() => qs('.welcome-backdrop') === null)
+    }
+    await mountApp()
+    config.tutorialVersion = '999.0.0'
+    await dismissAbout()
+    expect(config.tutorialVersion).toBe('999.0.0')
+
+    config.tutorialVersion = '0.0.1'
+    await dismissAbout()
+    expect(config.tutorialVersion).toBe(APP_VERSION)
   })
 
   it('Escape closes a context menu that has lost focus, and nothing beneath it', async () => {

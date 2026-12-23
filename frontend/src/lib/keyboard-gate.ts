@@ -74,6 +74,55 @@ export function isChord(
   return !typedSymbol
 }
 
+/** Is `t` somewhere that takes keys as input? No single-key binding runs there. */
+export function isInInput(t: Element): boolean {
+  return t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || (t as HTMLElement).isContentEditable || !!t.closest('.cm-editor')
+}
+/** The same, for text: not a checkbox, a slider and the like. */
+export function isTextField(t: Element | null): boolean {
+  return !!t && isInInput(t) && !(t instanceof HTMLInputElement && /^(checkbox|radio|range|button|submit|color|file)$/.test(t.type))
+}
+
+/** How soon after a letter typed in a text field a key still belongs to it. Longer
+ *  than the gap between two letters of steady typing, shorter than the pause before
+ *  a deliberate shortcut. */
+export const STRAY_KEY_MS = 1000
+const NOT_A_KEY = new Set(['Shift', 'Control', 'Alt', 'AltGraph', 'Meta', 'CapsLock', 'Dead', 'Process', 'Unidentified'])
+
+/** The last line of defence for typing: when a text field goes while someone types
+ *  in it, whatever took it, the letters typed on must not run as shortcuts (`n`, `u`
+ *  and `p` make a revision, undo and push). No reload should take a field away (App's
+ *  idInEdit); this is for the way that nobody thought of.
+ *
+ *  A key that types goes nowhere when it arrives outside every text field within
+ *  STRAY_KEY_MS of the last one typed inside one, and so does the next: a pause ends
+ *  it. So does anything a person leaves a field by: Escape, Tab, an arrow, a chord,
+ *  Enter in a one-line field, a press of the mouse.
+ *
+ *  Installed once, by AppShell: it has to outlive the App of a tab. */
+export function guardStrayKeys(): () => void {
+  let typedAt = -Infinity
+  const keydown = (e: KeyboardEvent) => {
+    if (NOT_A_KEY.has(e.key) || e.isComposing) return
+    const target = e.target instanceof Element ? e.target : null
+    const inField = isTextField(target)
+    const types = !isChord(e) && ([...e.key].length === 1 || e.key === 'Backspace' || e.key === 'Delete' || e.key === 'Enter')
+    if (!types || (inField && e.key === 'Enter' && target!.tagName === 'INPUT')) { typedAt = -Infinity; return }
+    const stray = !inField && e.timeStamp - typedAt < STRAY_KEY_MS
+    if (inField || stray) typedAt = e.timeStamp
+    if (!stray) return
+    e.preventDefault()
+    e.stopImmediatePropagation()
+  }
+  const pointerdown = () => { typedAt = -Infinity }
+  window.addEventListener('keydown', keydown, true)
+  window.addEventListener('pointerdown', pointerdown, true)
+  return () => {
+    window.removeEventListener('keydown', keydown, true)
+    window.removeEventListener('pointerdown', pointerdown, true)
+  }
+}
+
 export interface GateCtx {
   key: string
   /** isChord(e) — Ctrl/⌘, or Alt/AltGraph that didn't type a symbol. */

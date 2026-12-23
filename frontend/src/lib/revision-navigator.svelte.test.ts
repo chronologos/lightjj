@@ -28,7 +28,14 @@ const flush = () => new Promise(r => setTimeout(r, 0))
 const rested = () => new Promise(r => setTimeout(r, RANGE_REST_MS + 20))
 
 type Nav = ReturnType<typeof createRevisionNavigator>
-const mk = (onError = vi.fn()): Nav => createRevisionNavigator({ onError })
+const made: Nav[] = []
+function mk(onError = vi.fn()): Nav {
+  const nav = createRevisionNavigator({ onError })
+  made.push(nav)
+  return nav
+}
+// What a test leaves scheduled must not fire into the next one.
+afterEach(() => { for (const nav of made.splice(0)) nav.cancelSchedule() })
 const shownId = (nav: Nav) => nav.loadedTarget?.kind === 'single' ? nav.loadedTarget.commitId : undefined
 
 /** api.diff / fetchRevisionMeta under manual control, per id. */

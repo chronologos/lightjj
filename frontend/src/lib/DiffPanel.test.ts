@@ -1434,7 +1434,7 @@ describe('DiffPanel', () => {
       await settle()
       confirmSpy.mockRestore()
       if (agree) {
-        expect(container.querySelector('.merge-panel')).not.toBeNull()
+        await vi.waitFor(() => expect(container.querySelector('.merge-panel')).not.toBeNull()) // its import is lazy
         await cancelMerge(container)
         await vi.waitFor(() => expect(container.querySelector('.merge-panel')).toBeNull())
         await settle()

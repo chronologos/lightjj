@@ -1,6 +1,6 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { readdirSync, readFileSync } from 'node:fs'
-import { routeKeydown, isChord, type GateCtx, type GateHandlers } from './keyboard-gate'
+import { routeKeydown, isChord, guardStrayKeys, STRAY_KEY_MS, type GateCtx, type GateHandlers } from './keyboard-gate'
 
 // Spy-handler harness: each handler records its name when called. `handled`
 // maps handler-name → return value so tests can model "X doesn't handle,
@@ -322,5 +322,80 @@ describe('no re-spelled chord checks', () => {
     expect(sources).toContain('App.svelte')
     const offenders = sources.filter(f => isRespelled(readFileSync(`src/${f}`, 'utf8')))
     expect(offenders).toEqual([])
+  })
+})
+
+describe('guardStrayKeys', () => {
+  let now = 0, off: () => void
+  const ran = vi.fn()
+  const shortcut = (e: Event) => ran((e as KeyboardEvent).key)
+  beforeEach(() => {
+    now = 1e6
+    ran.mockClear()
+    document.body.innerHTML = '<textarea></textarea><input id="line"><input id="check" type="checkbox"><div class="cm-editor"><div id="code"></div></div><button></button>'
+    off = guardStrayKeys()
+    window.addEventListener('keydown', shortcut)
+  })
+  afterEach(() => { off(); window.removeEventListener('keydown', shortcut); document.body.innerHTML = '' })
+  /** A key at `on` (the page itself when null), `after` ms after the last. True: it went through. */
+  function key(k: string, on: string | null, after = 80, mods: KeyboardEventInit = {}) {
+    now += after
+    const e = new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...mods })
+    Object.defineProperty(e, 'timeStamp', { value: now })
+    ran.mockClear()
+    ;(on ? document.querySelector(on)! : document.body).dispatchEvent(e)
+    expect(e.defaultPrevented).toBe(ran.mock.calls.length === 0)
+    return ran.mock.calls.length === 1
+  }
+
+  it.each(['textarea', '#line', '#code'])('letters typed on after %s went do nothing, until a pause', at => {
+    expect(key('a', at)).toBe(true)
+    for (const k of ['n', 'u', 'P', ' ', 'Enter', 'Backspace', 'p']) expect(key(k, null, STRAY_KEY_MS - 1)).toBe(false)
+    expect(key('n', null, STRAY_KEY_MS)).toBe(true)
+    expect(key('u', null)).toBe(true)
+  })
+
+  it('a button that has the focus by then is not pressed', () => {
+    key('a', 'textarea')
+    expect(key(' ', 'button')).toBe(false)
+  })
+
+  it('holding Shift for a capital is part of typing', () => {
+    key('a', 'textarea')
+    expect(key('Shift', null)).toBe(true)
+    expect(key('N', null)).toBe(false)
+  })
+
+  it.each<[string, KeyboardEventInit?]>([['Escape'], ['Tab'], ['ArrowDown'], ['Enter', { ctrlKey: true }], ['k', { metaKey: true }]])(
+    'a field left by %s is left: the next key is a shortcut', (k, mods) => {
+      key('a', 'textarea')
+      expect(key(k, 'textarea', 80, mods)).toBe(true)
+      expect(key('n', null)).toBe(true)
+    })
+
+  it('Enter submits a one-line field, and is a letter like any other in a longer one', () => {
+    key('a', '#line'); key('Enter', '#line')
+    expect(key('n', null)).toBe(true)
+    key('a', 'textarea'); key('Enter', 'textarea')
+    expect(key('n', null)).toBe(false)
+  })
+
+  it('so is one left by a press of the mouse', () => {
+    key('a', 'textarea')
+    document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }))
+    expect(key('n', null)).toBe(true)
+  })
+
+  it('Escape and chords get through right after the field went', () => {
+    key('a', 'textarea')
+    expect(key('Escape', null)).toBe(true)
+    key('a', 'textarea')
+    expect(key('k', null, 80, { ctrlKey: true })).toBe(true)
+  })
+
+  it('a checkbox and a shortcut are no typing', () => {
+    expect(key(' ', '#check')).toBe(true)
+    expect(key('j', null)).toBe(true)
+    expect(key('j', null)).toBe(true)
   })
 })
