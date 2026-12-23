@@ -429,6 +429,101 @@ describe('an editor that is held stops being in use', () => {
     expect([said(), cursor(), s.field()]).toEqual([null, '0', null])
   })
 
+  /** A jump waits for an idle editor, and `open` starts something that acts on the
+   *  cursor's row while a reload is out. The reload lands beneath it. */
+  async function landsBeneath(open: () => Promise<unknown>) {
+    await jumpWaits()
+    leave()
+    const land = hold()
+    const before = logs()
+    triggerStale('op-more')
+    await waitFor(() => logs() > before)
+    await open()
+    await sleep(50)
+    land(withIt)
+    await sleep(80)
+  }
+  const pick = async (mode: string) => { await press(mode); await sleep(30); await press('j'); await sleep(0) }
+  const taken = () => waitFor(() => cursor() === '0' && s.field() === null && said() === null)
+
+  it('but not under a squash, whose destination the cursor is', async () => {
+    await landsBeneath(() => pick('S'))
+    expect([cursor(), s.field() !== null]).toEqual(['3', true])
+    await press('Enter')
+    await waitFor(() => calls.some(c => c.method === 'squash'))
+    expect(calls.find(c => c.method === 'squash')!.args[1]).toBe('ctrunk')
+    await waitFor(() => cursor() === '0') // the jump, now that the squash is done
+  })
+
+  it('nor under a rebase', async () => {
+    await landsBeneath(() => press('R'))
+    expect([cursor(), s.field() !== null]).toEqual(['1', true])
+    await press('Escape')
+    await taken()
+  })
+
+  it.each(['g', 'b', 'B'])("nor under a dialog (%s), which acts on the cursor's change", async key => {
+    await landsBeneath(() => press(key))
+    expect([cursor(), said()?.startsWith('The cursor goes to cfar')]).toEqual(['1', true])
+    await press('Escape', document.activeElement!)
+    await taken()
+  })
+
+  it('nor when its editor is cancelled beside a squash', async () => {
+    await jumpWaits()
+    leave()
+    await pick('S')
+    await s.close()
+    await waitFor(() => s.field() === null)
+    await sleep(30)
+    expect(cursor()).toBe('3')
+    await press('Escape')
+    await taken()
+  })
+
+  it('nor when its save is done under a dialog', async () => {
+    let saved!: () => void
+    setApiHandler('fileWrite', () => new Promise(r => { saved = () => r({ output: '' }) }))
+    await jumpWaits()
+    await s.type('TYPED')
+    await fireEvent.click(button('[data-file-path="x.ts"]', 'Save')!)
+    await waitFor(() => saved !== undefined)
+    leave()
+    await press('g')
+    expect(qs('.modal')).not.toBeNull()
+    saved()
+    await waitFor(() => s.field() === null)
+    await sleep(80)
+    expect(cursor()).toBe('1')
+    await press('Escape', document.activeElement!)
+    await taken()
+  })
+
+  it('nor once a squash has ended, if the user asked for another list before it', async () => {
+    await jumpWaits()
+    leave()
+    const land = hold()
+    const before = logs()
+    await submit('mine()')
+    leave()
+    await waitFor(() => logs() > before)
+    await press('S')
+    land(withIt)
+    await sleep(80)
+    await press('Escape')
+    await sleep(80)
+    expect([said(), cursor()]).toEqual([null, '1'])
+  })
+
+  it('a dialog that nothing landed beneath leaves the editor open', async () => {
+    await jumpWaits()
+    leave()
+    await press('g')
+    await press('Escape', document.activeElement!)
+    await sleep(50)
+    expect([cursor(), s.field() !== null, said()?.startsWith('The cursor goes to cfar')]).toEqual(['1', true, true])
+  })
+
   it('but not once the user has asked for another list', async () => {
     await jumpWaits()
     // A reload is on its way when the filter is submitted, and is answered first.

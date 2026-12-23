@@ -307,7 +307,9 @@ the cursor, so no key acts on another revision than the panel shows. `held` is s
 loader applies the rows (the `landed` callback), since the render that takes them would
 already unmount the editor. An editor still open but no longer in use (nothing typed, the
 focus elsewhere) goes with the next reload, which then takes the jump that waited, unless the
-user has submitted another filter. Asking for another list or revision with an editor open lets go
+user has submitted another filter. Beneath a mode or a dialog, neither the reload nor the
+editor's closing moves the cursor (`cursorInUse`), which is a squash's destination and what
+"Push current change" pushes: that waits until the mode or the dialog has ended (`held.due`). Asking for another list or revision with an editor open lets go
 of it, after the question about unsaved text, until something is typed in it again.
 
 **Critical implementation rule: the effect reads its staleness inputs RAW**

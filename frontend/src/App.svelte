@@ -300,8 +300,10 @@
   // load landed. That load changed the rows but left the cursor, the diff and the
   // header on it; `then` is the revision a jump asked for meanwhile, selected once
   // the editor closes. `row` is its last row, for when the list has it no longer.
-  // `note` is what was said of it, null once nothing had to be.
-  interface Held { row: LogEntry; then: string | null; note: string | null }
+  // `note` is what was said of it, null once nothing had to be. `due`: the editor
+  // is out of use, but a mode or a dialog acts on the cursor's row (cursorInUse),
+  // so the cursor stays until that has ended.
+  interface Held { row: LogEntry; then: string | null; note: string | null; due?: boolean }
   let held = $state.raw<Held | null>(null)
   const unsaved = createUnsaved({ onRelease: () => queueMicrotask(releaseHeld) })
   provideUnsaved(unsaved)
@@ -1676,9 +1678,14 @@
       ? loadedTarget.changeId : null
   }
 
+  /** A mode takes the cursor's row as its destination, and a dialog acts on it
+   *  ("Push current change"): a held editor may not move it beneath them. */
+  const cursorInUse = () => inlineMode || anyModalOpen
+
   /** The held editor has closed: the diff panel goes where the list wants it. */
   function releaseHeld() {
     if (!held || destroyed || idInEdit()) return
+    if (cursorInUse()) { held = { ...held, due: true }; return }
     const moves = held.then !== null || heldIsGone
     const { then } = held
     letGoOfHeld()
@@ -1695,6 +1702,7 @@
   }
   // The description editor isn't in `unsaved` for as long as it is mounted.
   $effect(() => { if (!descEditVisible) untrack(releaseHeld) })
+  $effect(() => { if (!cursorInUse()) untrack(() => { if (held?.due) releaseHeld() }) })
 
   /** The cursor stays on its revision while the list has it, else (or on a
    *  reset) it goes to the working copy. */
@@ -1742,8 +1750,10 @@
       const id = idInEdit()
       const row = id === null ? null : rowOf(id) ?? (held && effectiveId(held.row.commit) === id ? held.row : null)
       if (row) { held = { then: null, note: null, ...held, row }; return }
-      // Not in use any more (nothing typed, no focus), so this load may close it: the
-      // jump that waited goes ahead, unless the user has asked for another list since.
+      // Not in use any more (nothing typed, no focus), so this load may close it, or
+      // the end of the mode or dialog above it: the jump that waited goes ahead,
+      // unless the user has asked for another list since.
+      if (held && cursorInUse()) { held = { ...held, then: resetRequested ? null : held.then, due: true }; return }
       if (held?.then && !resetRequested && !pendingSelect) pendingSelect = { ref: held.then, widen: false }
       letGoOfHeld()
     })
