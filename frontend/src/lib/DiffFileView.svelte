@@ -891,7 +891,7 @@
     {#key `${imageBeforeSrc}|${imageAfterSrc}`}
       <ImageDiff path={filePath} beforeSrc={imageBeforeSrc} afterSrc={imageAfterSrc} baseNote={imageBaseNote} changeType={fileStats?.type} split={splitView} />
     {/key}
-  {:else if file.isBinary && !isCollapsed}
+  {:else if file.isBinary && !isCollapsed && !editing}
     <div class="binary-placeholder placeholder-text">Binary file — not diffable</div>
   {:else if !isCollapsed && bodyDeferred && previewContent === undefined && !editing}
     <!-- Deferred body: estimated-height stand-in until DiffPanel mounts this
@@ -935,6 +935,7 @@
            there is no row pairing to keep (the editor shows the whole file). -->
       <div class="split-view split-editing">
         <div class="split-col split-left">
+          {#if file.hunks.length === 0}<div class="placeholder-text">No longer changed in this revision</div>{/if}
           {#each splitLines as sl, si}
             {#if sl.left?.line.type === 'header'}
               {#if !isExpanded}<div class="diff-hunk-header" data-hunk={sl.left.hunkIdx}>{sl.left.line.content}</div>{/if}

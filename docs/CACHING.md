@@ -294,6 +294,20 @@ so. Kept, it would swap the rows or move the cursor whenever the connection came
 under whatever is being typed by then. An eye in the Branches panel has moved by then,
 so the list still follows the next one (`unansweredRevset`).
 
+**A reload that does get its answer never takes an editor away**, however late it is and
+whoever asked for it: a filter, a preset, a jump, an eye here or in another window, an
+agent, an operation in a terminal. The answer isn't withheld, so the list and its filter
+agree. But if an editor in the diff panel is in use when it arrives (App's `idInEdit`: it
+holds typed text, or the focus), the cursor, the diff and the header stay on the edited
+revision (`held`), and what the list wants of them waits until the editor closes
+(`releaseHeld`): a jump's target is selected then; otherwise the cursor stays, or goes to
+the working copy if the revision is no longer in the list. Until then the message bar says
+that a jump waits, or that the revision is out of view, and in the latter case no row has
+the cursor, so no key acts on another revision than the panel shows. `held` is set before the
+loader applies the rows (the `landed` callback), since the render that takes them would
+already unmount the editor. Asking for another list or revision with an editor open lets go
+of it, after the question about unsaved text, until something is typed in it again.
+
 **Critical implementation rule: the effect reads its staleness inputs RAW**
 (`opId()`, `reflectsOpId`, the completion `epoch`) — never through a memoized
 boolean `$derived`. A derived that recomputes true→true does not advance its

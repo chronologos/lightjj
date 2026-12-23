@@ -20,6 +20,7 @@ const shell = vi.hoisted(() => ({
   activeBase: [] as string[],
   keepUnsaved: false, // the user answers "keep my unsaved work" to every leave prompt
   opened: null as TabInfo | null, // POST /tabs's answer
+  opening: undefined as Promise<void> | undefined, // held until this resolves
   closed: [] as string[], // DELETE /tabs's ids
   prefetched: [] as string[], // prefetchRevision's commit ids
 }))
@@ -63,7 +64,7 @@ vi.mock('./lib/api', async (orig) => {
     onTabsChanged: (cb: () => void) => { shell.tabsChanged = cb; return () => { shell.tabsChanged = null } },
     onRestartRefused: (cb: (partway: boolean) => void) => { shell.restartRefused = cb; return () => { shell.restartRefused = null } },
     setActiveTab: (id: string) => { shell.activeBase.push(id) },
-    openTab: async () => shell.opened!,
+    openTab: async () => { await shell.opening; return shell.opened! },
     closeTab: async (id: string) => { shell.closed.push(id) },
     workspacesForTab: async () => ws,
     workspaceUpdateStaleForTab: async () => ok,
@@ -141,6 +142,42 @@ describe('AppShell message bar', () => {
     expect(qs('.message-bar.kind-warning')).not.toBeNull()
     await fireEvent.click(qs('.message-bar .dismiss')!)
     expect(qs('.message-bar')).toBeNull()
+  })
+})
+
+describe('AppShell while someone types', () => {
+  const tab = (id: string, path: string): TabInfo =>
+    ({ id, kind: 'local', name: path.slice(1), path, repoRoot: path, wsName: 'default' })
+  const active = () => qs('.tab.active')?.getAttribute('title')?.split(' — ')[0]
+  const editor = () => qs('.desc-editor textarea') as HTMLTextAreaElement | null
+  const edit = async () => {
+    await waitFor(() => qs('.graph-row.node-row') !== null)
+    await fireEvent.keyDown(document.body, { key: 'e' })
+    await waitFor(() => editor() !== null)
+  }
+
+  it.each([true, false])('a repo that took a while to open is not switched to, while typing: %s', async typing => {
+    let answer!: () => void
+    shell.opening = new Promise(r => { answer = r })
+    onTestFinished(() => { shell.opening = undefined })
+    shell.tabs = [tab('0', '/a')]
+    render(AppShell)
+    await waitFor(() => active() === '/a')
+    shell.opened = tab('1', '/b')
+    await fireEvent.click(qs('.tab-new')!)
+    await waitFor(() => qs('.tab-path-input') !== null)
+    const input = qs('.tab-path-input') as HTMLInputElement
+    await fireEvent.input(input, { target: { value: '/b' } })
+    await fireEvent.keyDown(input, { key: 'Enter' })
+    if (typing) await edit()
+    const field = editor()
+    shell.tabs = [tab('0', '/a'), tab('1', '/b')]
+    answer()
+    await waitFor(() => qs('.tab[title^="/b"]') !== null)
+    await new Promise(r => setTimeout(r, 50))
+    expect(active()).toBe(typing ? '/a' : '/b')
+    expect(editor()).toBe(field)
+    expect(qs('.message-text')?.textContent ?? null).toBe(typing ? 'Opened /b in a tab of its own: switch to it once you are done typing' : null)
   })
 })
 

@@ -14,6 +14,7 @@
   import { planRecoverAll, recoverAllMessage } from './lib/workspace-recovery'
   import { parseUrlIntent, stripUrlIntent } from './lib/url-intent'
   import { aliasRunIn } from './lib/alias-runs.svelte'
+  import { isTextField } from './lib/keyboard-gate'
 
 
   let tabs: TabInfo[] = $state([])
@@ -397,7 +398,11 @@
       // An entry with this id elsewhere is from an earlier server run (a restart
       // not yet noticed; only the launch tab's id comes back): the answer wins.
       if (!tabs.some(t => t.id === tab.id && tabWhere(t) === tabWhere(tab))) tabs = [...tabs.filter(t => t.id !== tab.id), tab]
-      switchTab(tab.id)
+      // The tab may have taken a while to open. The switch would unmount whatever
+      // the user has begun to type in since.
+      if (tab.id !== activeTabId && isTextField(document.activeElement)) {
+        setShellMessage({ kind: 'warning', text: `Opened ${tab.path} in a tab of its own: switch to it once you are done typing` })
+      } else switchTab(tab.id)
       // Refetch for enrichment: POST /tabs returns the bare Tab (no wsName —
       // that's resolved off-path); a follow-up GET fills it so grouping/labels
       // settle without waiting for the next stale-edge.

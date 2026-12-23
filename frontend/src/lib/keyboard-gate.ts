@@ -74,6 +74,15 @@ export function isChord(
   return !typedSymbol
 }
 
+/** Is `t` somewhere that takes keys as input? No single-key binding runs there. */
+export function isInInput(t: Element): boolean {
+  return t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || (t as HTMLElement).isContentEditable || !!t.closest('.cm-editor')
+}
+/** The same, for text: not a checkbox, a slider and the like. */
+export function isTextField(t: Element | null): boolean {
+  return !!t && isInInput(t) && !(t instanceof HTMLInputElement && /^(checkbox|radio|range|button|submit|color|file)$/.test(t.type))
+}
+
 export interface GateCtx {
   key: string
   /** isChord(e) — Ctrl/⌘, or Alt/AltGraph that didn't type a symbol. */
