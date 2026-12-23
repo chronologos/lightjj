@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -90,9 +91,12 @@ func (g *onceGate) wrap(next http.Handler) http.Handler {
 			return
 		}
 		// The content is part of the key, so an id used for something else as well
-		// can't be given the wrong answer.
-		sum := sha256.Sum256(body)
-		run, first := g.join(id+" "+r.Method+" "+r.URL.RequestURI()+" "+string(sum[:]), r)
+		// can't be given the wrong answer. Hashed whole: an address can be long too,
+		// and the key is kept for as long as the request is remembered.
+		sum := sha256.New()
+		_, _ = fmt.Fprintf(sum, "%q %q %q ", id, r.Method, r.URL.RequestURI())
+		_, _ = sum.Write(body)
+		run, first := g.join(string(sum.Sum(nil)), r)
 		if !first {
 			run.repeat(w, r)
 			return
@@ -154,6 +158,7 @@ type onceRun struct {
 
 	mu      sync.Mutex
 	clients int
+	left    int           // how often the last of them has gone
 	changed chan struct{} // closed, and replaced, whenever anything below changes
 	status  int           // 0 until the headers are written
 	header  http.Header
@@ -173,6 +178,10 @@ func (o *onceRun) attend(ctx context.Context, wait time.Duration) {
 		o.mu.Lock()
 		o.clients--
 		alone := o.clients == 0 && !o.ended
+		if alone {
+			o.left++
+		}
+		left := o.left
 		o.mu.Unlock()
 		if !alone {
 			return
@@ -180,7 +189,7 @@ func (o *onceRun) attend(ctx context.Context, wait time.Duration) {
 		time.AfterFunc(wait, func() {
 			o.mu.Lock()
 			defer o.mu.Unlock()
-			if o.clients == 0 {
+			if o.clients == 0 && o.left == left { // or a copy came and went since: its own wait runs
 				o.cancel()
 			}
 		})

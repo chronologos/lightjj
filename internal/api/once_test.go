@@ -159,19 +159,43 @@ func TestOnce_WhichRequestsAreCopies(t *testing.T) {
 			assert.Equal(t, c.runs, ran.Load())
 		})
 	}
-	t.Run("a read is served each time", func(t *testing.T) {
-		var ran atomic.Int32
-		tm, _ := onceServer(t, func(http.ResponseWriter, *http.Request) { ran.Add(1) })
-		for range 2 {
-			onceCall(tm.Handler(), "GET", act, "p1", "")
-		}
-		assert.EqualValues(t, 2, ran.Load())
-	})
+	for _, method := range []string{"GET", "HEAD"} {
+		t.Run("a "+method+" is served each time", func(t *testing.T) {
+			var ran atomic.Int32
+			tm, _ := onceServer(t, func(http.ResponseWriter, *http.Request) { ran.Add(1) })
+			for range 2 {
+				onceCall(tm.Handler(), method, act, "p1", "")
+			}
+			assert.EqualValues(t, 2, ran.Load())
+		})
+	}
 	t.Run("an id too long is refused", func(t *testing.T) {
 		tm, _ := onceServer(t, func(http.ResponseWriter, *http.Request) { t.Error("it ran") })
 		assert.Equal(t, http.StatusBadRequest, onceCall(tm.Handler(), "POST", act, strings.Repeat("x", requestIDMax+1), "").Code)
 	})
+	// The gate reads the body before any route's own limit applies.
+	t.Run("a body too long is refused", func(t *testing.T) {
+		tm, _ := onceServer(t, func(http.ResponseWriter, *http.Request) { t.Error("it ran") })
+		r := httptest.NewRequest("POST", act, io.LimitReader(zeros{}, fileContentBodyLimit+1))
+		r.Header.Set(RequestHeader, "p1")
+		w := httptest.NewRecorder()
+		tm.Handler().ServeHTTP(w, r)
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+		assert.Empty(t, tm.once.runs)
+	})
+	t.Run("a long address isn't kept", func(t *testing.T) {
+		tm, _ := onceServer(t, func(http.ResponseWriter, *http.Request) {})
+		onceCall(tm.Handler(), "POST", act+"?x="+strings.Repeat("y", 100_000), "p1", "")
+		for key := range tm.once.runs {
+			assert.Less(t, len(key), 100)
+		}
+		assert.Len(t, tm.once.runs, 1)
+	})
 }
+
+type zeros struct{}
+
+func (zeros) Read(b []byte) (int, error) { clear(b); return len(b), nil }
 
 // The connection breaks while the request itself is on its way: that copy
 // doesn't run, and isn't the one that counts.
@@ -293,6 +317,59 @@ func TestOnce_CopyOutlastsWriteTimeout(t *testing.T) {
 	assert.Equal(t, "done", body)
 }
 
+// A stream runs for longer than that too: it takes the deadline off its own
+// connection (Server.stream), which it reaches through the gate's writer.
+func TestOnce_StreamOutlastsWriteTimeout(t *testing.T) {
+	tm, _ := newTestTab(t)
+	tm.tabs[LaunchTabID].srv.Mux.HandleFunc("/api/act", func(w http.ResponseWriter, _ *http.Request) {
+		assert.NoError(t, http.NewResponseController(w).SetWriteDeadline(time.Time{}))
+		_, _ = io.WriteString(w, "one ")
+		w.(http.Flusher).Flush()
+		time.Sleep(300 * time.Millisecond)
+		_, _ = io.WriteString(w, "two")
+	})
+	ts := httptest.NewUnstartedServer(Gzip(tm.Handler()))
+	ts.Config.WriteTimeout = 100 * time.Millisecond
+	ts.Start()
+	t.Cleanup(ts.Close)
+	_, body := readRaw(t, sendRaw(t, ts, "press-1", `{}`))
+	assert.Equal(t, "one two", body)
+}
+
+// A copy whose client leaves stops waiting; the operation goes on for the others.
+func TestOnce_CopyLeaves(t *testing.T) {
+	started, release := make(chan struct{}, 9), make(chan struct{})
+	tm, ts := onceServer(t, func(w http.ResponseWriter, r *http.Request) {
+		started <- struct{}{}
+		hold(r, release)
+		_, _ = io.WriteString(w, "done")
+	})
+	first := sendRaw(t, ts, "press-1", `{}`)
+	<-started
+	ctx, leave := context.WithCancel(t.Context())
+	left := make(chan struct{})
+	go func() {
+		defer close(left)
+		r := httptest.NewRequest("POST", "/tab/0/api/act", strings.NewReader(`{}`)).WithContext(ctx)
+		r.Header.Set(RequestHeader, "press-1")
+		tm.Handler().ServeHTTP(httptest.NewRecorder(), r)
+	}()
+	select {
+	case <-left:
+		t.Fatal("it didn't wait")
+	case <-time.After(50 * time.Millisecond):
+	}
+	leave()
+	select {
+	case <-left:
+	case <-time.After(idleFireWait):
+		t.Error("still waiting for nobody")
+	}
+	close(release)
+	_, body := readRaw(t, first)
+	assert.Equal(t, "done", body)
+}
+
 // The handler's context ends with the last client that waits, not with the first
 // connection, and only once a copy has had time to arrive.
 func TestOnce_ContextEndsWithTheLastClient(t *testing.T) {
@@ -317,6 +394,33 @@ func TestOnce_ContextEndsWithTheLastClient(t *testing.T) {
 	select {
 	case at := <-ended:
 		assert.GreaterOrEqual(t, at.Sub(left), 300*time.Millisecond)
+	case <-time.After(idleFireWait):
+		t.Fatal("never ended")
+	}
+}
+
+// A copy that comes during the wait and is lost as well starts the wait anew:
+// the next copy is on its way from then.
+func TestOnce_EachLossStartsTheWaitAnew(t *testing.T) {
+	const wait = 500 * time.Millisecond
+	started, ended := make(chan struct{}, 9), make(chan time.Time, 9)
+	tm, ts := onceServer(t, func(_ http.ResponseWriter, r *http.Request) {
+		started <- struct{}{}
+		hold(r, nil)
+		ended <- time.Now()
+	})
+	tm.once.wait = wait
+	first := sendRaw(t, ts, "press-1", `{}`)
+	<-started
+	dropConn(t, first)
+	time.Sleep(wait / 2)
+	second := sendRaw(t, ts, "press-1", `{}`)
+	time.Sleep(wait / 5)
+	left := time.Now()
+	dropConn(t, second)
+	select {
+	case at := <-ended:
+		assert.GreaterOrEqual(t, at.Sub(left), wait)
 	case <-time.After(idleFireWait):
 		t.Fatal("never ended")
 	}
@@ -445,12 +549,15 @@ func TestOnce_CopyDuringShutdown(t *testing.T) {
 // request's context (the allowed hosts, hostgate.go).
 func TestOnce_KeepsContextValues(t *testing.T) {
 	type key struct{}
+	var ctx context.Context
 	tm, _ := onceServer(t, func(w http.ResponseWriter, r *http.Request) {
-		_, _ = fmt.Fprint(w, r.Context().Value(key{}))
+		ctx = r.Context()
+		_, _ = fmt.Fprint(w, ctx.Value(key{}))
 	})
 	r := httptest.NewRequest("POST", "/tab/0/api/act", nil).WithContext(context.WithValue(t.Context(), key{}, "kept"))
 	r.Header.Set(RequestHeader, "p")
 	w := httptest.NewRecorder()
 	tm.Handler().ServeHTTP(w, r)
 	assert.Equal(t, "kept", w.Body.String())
+	assert.Error(t, ctx.Err(), "over with the request, as net/http's is")
 }
