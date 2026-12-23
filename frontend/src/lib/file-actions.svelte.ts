@@ -77,6 +77,10 @@ export interface FileActionsDeps {
   /** Ask before an action that unmounts every open editor. False = keep them.
    *  Called synchronously right before that action, never ahead of an await. */
   confirmDiscard?: () => boolean
+  /** Unsaved.opening: keeps the panel on revision `id` while `work` reads what an
+   *  editor, or a resolution, needs. A log load that moved it would call that off
+   *  without a word (stillOn). Undefined (test mounts): nothing moves it. */
+  opening?: (id: string, work: () => Promise<boolean>) => Promise<void>
   /** Restore the diff panel's scrollTop (refreshPreviews' post-write restore). */
   setScrollTop: (v: number) => void
   /** A write refused because its divergent target was rewritten outside since
@@ -237,6 +241,17 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
    *  the tab (bindTab), and after a view change the live target may be another
    *  revision. */
   const goesOn = (revId: string, opensEditor: boolean) => deps.isGone?.() ? !opensEditor : stillOn(revId)
+
+  /** Runs an action on `path` that reads before it opens an editor or writes, with
+   *  the panel kept on the revision it was asked for (deps.opening). */
+  async function onShown(path: string, action: () => Promise<void>): Promise<void> {
+    const t = deps.getDiffTarget()
+    if (t?.kind !== 'single' || !deps.opening) return action()
+    await deps.opening(t.changeId, async () => {
+      await action()
+      return editingFiles.has(path) || mergingPath === path
+    })
+  }
 
   /** A write that landed after the panel went: nothing on screen shows it. */
   function landed(text: string): void {
@@ -784,13 +799,13 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
     get editError() { return editError },
     set editError(v: string) { editError = v },
 
-    startEdit,
-    openOwnFile,
+    startEdit: path => onShown(path, () => startEdit(path)),
+    openOwnFile: (path, ...rest) => onShown(path, () => openOwnFile(path, ...rest)),
     togglePreview,
     closePreview,
-    startMerge,
+    startMerge: path => onShown(path, () => startMerge(path)),
     closeMerge,
-    quickResolve,
+    quickResolve: (path, side) => onShown(path, () => quickResolve(path, side)),
     saveMerge,
     saveFile,
     cancelEdit,

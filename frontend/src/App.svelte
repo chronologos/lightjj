@@ -759,6 +759,8 @@
   /** Every view change goes through here: asks, then tears down what it leaves. */
   function leaveView(): boolean {
     if (!unsaved.confirmDiscard('view')) return false
+    // An open editor says when it goes; one still on its way has nothing to say it with.
+    queueMicrotask(releaseHeld)
     if (activeView === 'doc') closeDocSession()
     // A click on a view tab already closes the filter bar's help popover
     // (click-outside); a keyboard switch (2/3, palette) does the same, so the
@@ -1665,13 +1667,16 @@
     alsoSay(unread ? unread.over : message, `${what} got no answer, so the list stays as it was`)
   }
   /** The revision whose editor in the diff panel is in use: it holds unsaved text,
-   *  or the focus. No log load may move the panel off it, whoever asked for the
-   *  load and however late it lands: the editor would go, and the letters typed on
-   *  would run as shortcuts. The one exception is what the user agreed to: asking
-   *  for another list or revision with an editor open lets go of it (unsaved.ts's
-   *  `discarded`, DescEdit.focus) until they type in it again. */
+   *  or the focus, or is still on its way (unsaved.opening). No log load may move
+   *  the panel off it, whoever asked for the load and however late it lands: the
+   *  editor would go, or never come, and the letters typed on would run as
+   *  shortcuts. The one exception is what the user agreed to: asking for another
+   *  list or revision with an editor open lets go of it (unsaved.ts's `discarded`
+   *  and `opening`, DescEdit.focus) until they type in it again. */
   function idInEdit(): string | null {
     if (activeView !== 'log') return null // the diff panel, and its editors, are unmounted
+    const shown = shownRevision()
+    if (shown && unsaved.isOpening(effectiveId(shown.commit))) return effectiveId(shown.commit)
     const at = document.activeElement
     if (descEditVisible && (descEditVisible.focus || at?.closest('.desc-editor'))) return descEditVisible.targetId
     return loadedTarget?.kind === 'single' && (unsaved.any('selection') || at?.closest('.diff-panel .cm-editor, .annotation-bubble'))
@@ -2652,7 +2657,10 @@
   // with the commit it was read from: only the kind changes.
   async function openDescEditor(kind: DescEdit['kind']) {
     const row = shownRevision()
-    if (!row) return
+    if (row) await unsaved.opening(effectiveId(row.commit), () => openDescEditorOn(row, kind))
+  }
+  /** Resolves with whether it opened. */
+  async function openDescEditorOn(row: LogEntry, kind: DescEdit['kind']): Promise<boolean> {
     const targetId = effectiveId(row.commit)
     const keepDraft = () => {
       if (descEdit?.targetId !== targetId || !descEditDirty()) return false
@@ -2661,17 +2669,18 @@
       focusDescEditor()
       return true
     }
-    if (keepDraft()) return
+    if (keepDraft()) return true
     const prefill = await fetchPrefillDescription(row)
     // j/k during fetch → bail. A tab switch too: the editor it would focus is the new App's.
     const now = shownRevision()
-    if (destroyed || !now || effectiveId(now.commit) !== targetId) return
+    if (destroyed || !now || effectiveId(now.commit) !== targetId) return false
     if (descEdit && descEdit.targetId !== targetId && descEditDirty()) {
       setMessage({ kind: 'warning', text: `Discarded unsaved description draft for ${descEdit.targetId.slice(0, 8)}`, details: descEdit.draft })
     }
-    if (keepDraft()) return // typed into the open editor during the fetch
+    if (keepDraft()) return true // typed into the open editor during the fetch
     descEdit = { kind, targetId, prefill, draft: prefill, focus: true, baseCommitId: row.commit.commit_id }
     focusDescEditor()
+    return true
   }
 
   function focusDescEditor() {

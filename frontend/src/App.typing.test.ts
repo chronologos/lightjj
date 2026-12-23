@@ -34,7 +34,7 @@ const input = () => qs('.revset-input') as HTMLInputElement
 const said = () => qs('.message-text')?.textContent ?? null
 const logs = () => calls.filter(c => c.method === 'log').length
 const lastLog = () => calls.filter(c => c.method === 'log').at(-1)!.args[0]
-const READS = /^(log|info|diff|files|description|revision|fileShow|bookmarks|workspaces|remotes|aliases|pullRequests|staleImmutable|annotations\.|docComments\.|rangeCommitIds)/
+const READS = /^(log|info|revsetSymbols|diff|files|description|revision|fileShow|bookmarks|workspaces|remotes|aliases|pullRequests|staleImmutable|annotations\.|docComments\.|rangeCommitIds)/
 const wrote = () => calls.map(c => c.method).filter(m => !READS.test(m))
 const button = (scope: string, name: string) => [...document.querySelectorAll(`${scope} button`)].find(b => b.textContent?.trim() === name)
 
@@ -499,6 +499,69 @@ describe('an editor that is held stops being in use', () => {
     await taken()
   })
 
+  // The palette closes before what it starts has opened its field, so the jump
+  // that waited beneath it must not go ahead in between and call that off.
+  const palette = async (label?: string) => {
+    if (!label) { await fireEvent.keyDown(document.body, { key: 'k', ctrlKey: true }); await waitFor(() => qs('.palette-input') !== null); return }
+    await fireEvent.input(qs('.palette-input')!, { target: { value: label } })
+    await sleep(0)
+    await press('Enter', qs('.palette-input')!)
+  }
+  const letters = async (text: string) => { for (const key of text) { await press(key, document.activeElement!); await sleep(0) } }
+  const typing = () => document.activeElement!.matches('input, textarea')
+
+  it.each(['Edit description', 'Commit working copy', 'Focus revset filter', 'Set bookmark'])(
+    'nor before what the palette starts (%s) has its field, which keeps what is typed', async label => {
+      await landsBeneath(() => palette())
+      await palette(label)
+      await waitFor(typing)
+      const field = document.activeElement
+      await sleep(50)
+      await letters('newundopolish')
+      expect([document.activeElement === field && field!.isConnected, wrote()]).toEqual([true, []])
+    })
+
+  it.each(['Edit description', 'Commit working copy'])('nor before the editor that the palette opens (%s) has closed', async label => {
+    await landsBeneath(() => palette())
+    await palette(label)
+    const desc = SURFACES['the description']
+    await waitFor(() => desc.field() !== null)
+    await sleep(50)
+    expect(cursor()).toBe('1')
+    await desc.close()
+    await waitFor(() => cursor() === '0' && desc.field() === null)
+  })
+
+  it("nor for good, if that editor's text can't be read", async () => {
+    await landsBeneath(() => palette())
+    setApiHandler('description', () => Promise.reject(new Error('no answer')))
+    await palette('Edit description')
+    await waitFor(() => cursor() === '0' && s.field() === null)
+    expect(said()).toContain("Couldn't read the description")
+  })
+
+  it("nor before another file's editor, asked for while the first one's save was out", async () => {
+    let saved!: () => void
+    setApiHandler('fileWrite', () => new Promise(r => { saved = () => r({ output: '' }) }))
+    await jumpWaits()
+    await s.type('TYPED')
+    await fireEvent.click(button('[data-file-path="x.ts"]', 'Save')!)
+    await waitFor(() => saved !== undefined)
+    let read!: () => void
+    setApiHandler('fileShow', () => new Promise(r => { read = () => r({ content: 'other\n' }) }))
+    await fireEvent.click(button('[data-file-path="z.ts"]', 'Edit')!)
+    await waitFor(() => read !== undefined)
+    saved()
+    await waitFor(() => s.field() === null)
+    await sleep(80)
+    read()
+    await waitFor(() => s.field() !== null)
+    expect([cursor(), s.text()]).toEqual(['1', 'other\n'])
+    doc().focus()
+    await s.close()
+    await waitFor(() => cursor() === '0')
+  })
+
   it('nor once a squash has ended, if the user asked for another list before it', async () => {
     await jumpWaits()
     leave()
@@ -540,6 +603,82 @@ describe('an editor that is held stops being in use', () => {
     await waitFor(() => s.field() === null || said() === null)
     await sleep(80)
     expect([said(), cursor()]).toEqual([null, '1'])
+  })
+})
+
+// The editor has been asked for, and still reads what it opens with.
+describe('an editor on its way', () => {
+  const desc = SURFACES['the description']
+  const s = SURFACES['a file']
+  /** `e`, or Edit on a file, whose text isn't back yet. */
+  async function asked(method: 'description' | 'fileShow') {
+    let read!: () => void
+    setApiHandler(method, () => new Promise(r => { read = () => r({ description: 'its text', content: 'its text' }) }))
+    if (method === 'description') await press('e')
+    else await fireEvent.click(button('[data-file-path="x.ts"]', 'Edit')!)
+    await waitFor(() => read !== undefined)
+    return read
+  }
+
+  it.each(lands)('is not called off by a reload (%s)', async (_, list) => {
+    await mountApp()
+    const read = await asked('description')
+    const before = logs()
+    setFixtures({ revisions: list() })
+    triggerStale('op-new')
+    await waitFor(() => logs() > before)
+    await sleep(80)
+    read()
+    await waitFor(() => desc.field() !== null)
+    expect(desc.text()).toBe('its text')
+  })
+
+  it.each([['description', desc], ['fileShow', s]] as const)('is not called off by a jump that was asked for before it (%s)', async (method, surface) => {
+    await mountApp()
+    await branches()
+    const land = hold()
+    const before = logs()
+    await jump()
+    await waitFor(() => logs() > before)
+    await press('1')
+    await fireEvent.click(row(0))
+    await waitFor(() => button('[data-file-path="x.ts"]', 'Edit') !== undefined)
+    const read = await asked(method)
+    land(withIt)
+    await waitFor(() => said()?.startsWith('The cursor goes to cfar') === true)
+    read()
+    await waitFor(() => surface.field() !== null)
+    expect(cursor()).toBe('1')
+    if (method === 'fileShow') doc().focus()
+    await surface.close()
+    await waitFor(() => cursor() === '0')
+  })
+
+  it('is given up for another view, and nothing says that it stays', async () => {
+    await mountApp()
+    const read = await asked('description')
+    setFixtures({ revisions: without() })
+    triggerStale('op-gone')
+    await waitFor(() => said()?.includes('no longer in view') === true)
+    await press('2')
+    await waitFor(() => cursor() === '1')
+    expect(said()).toBeNull()
+    read()
+    await press('1')
+    await sleep(50)
+    expect(desc.field()).toBeNull()
+  })
+
+  it('is given up for another list that the user asks for meanwhile', async () => {
+    await mountApp()
+    await fireEvent.click(row(1))
+    await sleep(100) // its diff is shown
+    const read = await asked('description')
+    await submit('mine()')
+    await waitFor(() => cursor() === '0') // the working copy
+    read()
+    await sleep(50)
+    expect(desc.field()).toBeNull()
   })
 })
 

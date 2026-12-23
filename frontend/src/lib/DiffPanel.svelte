@@ -274,6 +274,7 @@
     isGone: () => gone,
     leftBehind: m => leftBehind?.(m),
     confirmDiscard: () => unsaved?.confirmDiscard('selection') ?? true,
+    opening: unsaved?.opening,
     getDiffTarget: () => diffTarget,
     getMutationLock: () => onjjmutation,
     getOnFileSaved: () => onfilesaved,
