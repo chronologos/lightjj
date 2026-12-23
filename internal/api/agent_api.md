@@ -90,7 +90,7 @@ lightjj api GET '/tab/0/api/file-show?revision=@&path=docs/DESIGN.md'
 `GET <base>/api/capabilities` returns `{api_version, jj_version, actions:
 [...]}` so you can probe for endpoint availability instead of 404-handling.
 The only root-mounted routes are `GET|POST /tabs`, `DELETE /tabs/{id}`,
-`GET|POST /api/config` (and `/api/config/raw`), and
+`GET|POST|PATCH /api/config` (`GET|POST` for `/api/config/raw`), and
 `GET|POST /api/state/recent-actions`. Over raw HTTP (curl), an
 unprefixed `/api/...` path returns a plain-text **404** (`404 page not
 found`) — if you get that, check that you didn't forget the `/tab/{N}/` prefix.
@@ -286,7 +286,7 @@ Success-response shapes by endpoint family:
   `POST /api/annotations` and `POST /api/doc-comments` echo the upserted
   object (with server-stamped fields like `createdAt`/`id`);
   `POST /api/doc-comments/batch` returns the stamped array.
-- `POST /api/config` and `POST /api/state/recent-actions` return an empty
+- `POST`/`PATCH /api/config` and `POST /api/state/recent-actions` return an empty
   200 body. `POST /api/focus` echoes the stored focus state.
 
 Errors are `{"error": "..."}` with a 4xx/5xx status everywhere.

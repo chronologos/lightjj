@@ -599,6 +599,37 @@ func TestHandleConfigSet_DuplicateKeySticks(t *testing.T) {
 // Two lightjj instances on one config.json each know only the choices it had
 // when their page loaded. A save names just the choices it changes, and the
 // others stay — the whole map or list used to be written, erasing them.
+// PATCH is the save the page uses for single choices (an older version has no
+// such route and so leaves its file alone). It must be served at both places
+// config is: without a tab prefix, where the page sends it, and under a tab.
+func TestHandleConfigSet_PatchMergesChoicesOnBothMuxes(t *testing.T) {
+	tm, _ := newTestTab(t)
+	for name, h := range map[string]http.Handler{
+		"host": tm.Mux,
+		"tab":  NewServer(testutil.NewMockRunner(t), t.TempDir()).Mux,
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := withConfigDir(t)
+			seedConfig(t, path, `{"remoteVisibility": {"/a": {"origin": {"visible": true}}}, "hiddenCommentAuthors": ["bot"]}`)
+			patch := func(origin string) int {
+				req := jsonPost("/api/config", []byte(`{"remoteVisibility": {"/b": {"origin": {"visible": true}}}, "hiddenCommentAuthors": {"al": true}}`))
+				req.Method = http.MethodPatch
+				if origin != "" {
+					req.Header.Set("Origin", origin)
+				}
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, req)
+				return w.Code
+			}
+			assert.Equal(t, http.StatusForbidden, patch("http://evil.example"))
+			require.Equal(t, http.StatusOK, patch(""))
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+			assert.JSONEq(t, `{"remoteVisibility": {"/a": {"origin": {"visible": true}}, "/b": {"origin": {"visible": true}}}, "hiddenCommentAuthors": ["bot", "al"]}`, string(data))
+		})
+	}
+}
+
 func TestHandleConfigSet_ChoicesMergeIntoTheFile(t *testing.T) {
 	const others = `"/a": {"origin": {"visible": true, "hidden": ["x"], "future": 1}, "gone": {"visible": true}}`
 	tests := []struct{ name, file, save, vis, authors string }{

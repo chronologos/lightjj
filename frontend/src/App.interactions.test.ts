@@ -5074,6 +5074,22 @@ describe('App message bar: notice order', () => {
     await fireEvent.click([...document.querySelectorAll('.message-bar button')].find(b => b.textContent === 'Dismiss')!)
     await waitFor(() => barText().startsWith('1 stale immutable commit'))
   })
+
+  it('a choice that an older lightjj on this port refuses is said not to be saved', async () => {
+    vi.stubGlobal('fetch', async (_url: string, init?: RequestInit) =>
+      init?.method === 'PATCH' ? new Response('404 page not found', { status: 404 }) : new Response(null, { status: 204 }))
+    const hidden = config.hiddenCommentAuthors
+    try {
+      await mountApp()
+      config.hiddenCommentAuthors = [...hidden, 'some bot']
+      await waitFor(() => barText().startsWith("Hidden authors and remotes aren't saved"), { timeout: 3000 })
+      await fireEvent.click([...document.querySelectorAll('.message-bar button')].find(b => b.textContent === 'Dismiss')!)
+      await waitFor(() => barText() === '')
+    } finally {
+      vi.stubGlobal('fetch', async () => new Response(null, { status: 204 }))
+      config.hiddenCommentAuthors = hidden
+    }
+  })
 })
 
 // A push that names nothing takes the bookmarks up to @, wherever @ is by then.

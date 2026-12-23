@@ -2372,6 +2372,15 @@
     action: { label: 'Dismiss', onClick: () => config.dismissReadOnly() },
   } : null)
 
+  // An older lightjj was started on this page's port, and can't save these two
+  // settings from it. Said once, like the read-only notice.
+  const configChoicesRefusedMessage: Message | null = $derived(config.choicesRefused ? {
+    kind: 'warning' as const,
+    text: "Hidden authors and remotes aren't saved — reload the page, then choose again",
+    details: 'The lightjj that is running now has no way to save them from this page. An older version was probably started at the same address. Your config file keeps the choices it had.',
+    action: { label: 'Dismiss', onClick: () => config.dismissChoicesRefused() },
+  } : null)
+
   // Persistent auto-refresh failure — poll loop hit ≥ 5 consecutive errors.
   // Ranked ABOVE staleWC: when polling itself is broken, stale-WC detection
   // is also impaired (no snapshot → no transition either way),
@@ -2417,7 +2426,7 @@
       ?? configErrorMessage
       // Below a stale working copy (which needs acting on), above the stale
       // immutable notice (which can sit there for good and would hide it).
-      ?? (workspaceStale ? staleWCMessage : configReadOnlyMessage ?? staleImmutableMessage),
+      ?? (workspaceStale ? staleWCMessage : configReadOnlyMessage ?? configChoicesRefusedMessage ?? staleImmutableMessage),
   )
 
   const handleOpUndo = (id: string) =>

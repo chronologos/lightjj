@@ -334,6 +334,9 @@ func (s *Server) routes() {
 
 	reg("GET /api/config", handleConfigGet)
 	reg("POST /api/config", handleConfigSet)
+	// The same save, by the name the page uses for one choice of a key that holds
+	// many (mergeChoices): a server too old to merge it must refuse it.
+	reg("PATCH /api/config", handleConfigSet)
 	reg("GET /api/config/raw", handleConfigGetRaw)
 	reg("POST /api/config/raw", handleConfigSetRaw)
 

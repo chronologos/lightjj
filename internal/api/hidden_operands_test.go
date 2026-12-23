@@ -46,6 +46,7 @@ var routeTakesNoOperand = map[string]string{
 	// No jj command: lightjj's own files, the editor, or the UI.
 	"POST /api/open-file":            "opens a working-copy file in the editor",
 	"POST /api/config":               "config.json",
+	"PATCH /api/config":              "config.json",
 	"POST /api/config/raw":           "config.json",
 	"POST /api/state/recent-actions": "state.json",
 	"POST /api/annotations":          "review comments",

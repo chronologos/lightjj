@@ -233,6 +233,7 @@ func NewTabManager(newTab TabFactory, resolve TabResolve) *TabManager {
 	// redundant; same backing file).
 	m.Mux.HandleFunc("GET /api/config", handleConfigGet)
 	m.Mux.HandleFunc("POST /api/config", handleConfigSet)
+	m.Mux.HandleFunc("PATCH /api/config", handleConfigSet) // see routes()
 	m.Mux.HandleFunc("GET /api/config/raw", handleConfigGetRaw)
 	m.Mux.HandleFunc("POST /api/config/raw", handleConfigSetRaw)
 	// Machine state (state.json) is host-scoped like config. Also registered

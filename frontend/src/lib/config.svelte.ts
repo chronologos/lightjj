@@ -162,11 +162,13 @@ const readError = async (res: Response) => (await readConfigError(res)).error
  *  in a read-only place — home-manager links it into the Nix store. */
 export const CONFIG_READ_ONLY = 'config_read_only'
 
-// What a failed save tells the store: a syntax error in the user's file (422),
-// or a file that can't be written at all (409 config_read_only).
+// What a save's answer tells the store: a syntax error in the user's file (422),
+// null when it was saved, a file that can't be written at all (409
+// config_read_only), or a server that has no such route (404, 405).
 interface SaveErrors {
   onError: (msg: string | null) => void
   onReadOnly: (msg: string) => void
+  onNoRoute: () => void
 }
 
 async function loadRemote(): Promise<LoadResult> {
@@ -185,19 +187,24 @@ async function loadRemote(): Promise<LoadResult> {
 // the callbacks. Other failures are silent (network blip != syntax error;
 // localStorage is the durable cache).
 // Takes a PARTIAL config (saveBody) — only the slots dirtied locally since the
-// last flush. The backend merges it (mergeAndWriteConfig), so a partial POST
+// last flush. The backend merges it (mergeAndWriteConfig), so a partial save
 // is safe and is what prevents the cross-instance lost update (see dirtySlots).
+// Whole values go by POST. The choices of the two keys that hold many go by
+// PATCH, which a server too old to merge them doesn't have: this page may still
+// be open when an older lightjj is started on its port, and by POST that one
+// would write the few choices sent here over the whole key.
 // Returns true only when the server accepted the write. Callers use the
 // false/indeterminate result to keep the affected slots dirty for retry —
 // otherwise a transient failure would silently drop those values from the
 // server config until the user changes them again.
 async function saveRemote(
+  method: 'POST' | 'PATCH',
   c: Record<string, unknown>,
-  { onError, onReadOnly }: SaveErrors,
+  { onError, onReadOnly, onNoRoute }: SaveErrors,
 ): Promise<boolean> {
   try {
     const res = await fetch('/api/config', {
-      method: 'POST',
+      method,
       headers: { 'Content-Type': 'application/json', [REQUEST_HEADER]: requestId() },
       body: JSON.stringify(c),
     })
@@ -207,6 +214,9 @@ async function saveRemote(
     } else if (res.status === 409) {
       const { error, code } = await readConfigError(res)
       if (code === CONFIG_READ_ONLY) onReadOnly(error)
+      return false
+    } else if (res.status === 404 || res.status === 405) {
+      onNoRoute()
       return false
     } else if (res.ok) {
       onError(null)
@@ -244,6 +254,11 @@ function createConfig() {
   // quiet for the rest of the session — each one would say the same thing.
   let readOnlyError = $state<string | null>(null)
   let readOnlyDismissed = false
+
+  // Set when the server has no route for saving choices: an older lightjj was
+  // started where this page's was. Shown and dismissed as readOnlyError is.
+  let choicesRefused = $state(false)
+  let choicesRefusedDismissed = false
 
   // Per-key typed assignment — the `keyof Config` cast on Object.keys() is
   // correct (iterating defaults, not the untrusted remote), but TS can't track
@@ -343,7 +358,6 @@ function createConfig() {
     // reload, goes along with the next change to its key.
     const keys = new Set([...dirtySlots].map(keyOf).filter(hasChoices))
     for (const slot of loadUnsaved()) if (here.has(slot) && keys.has(keyOf(slot))) flushed.add(slot)
-    const partial = saveBody(flushed, here)
     dirtySlots.clear()
     pendingSnap = undefined
     // Nothing locally changed (hydration / raw save / storage-sync write)
@@ -355,16 +369,21 @@ function createConfig() {
     // would let a stale 422 stomp a fresh ok's null-clear, leaving the warning
     // up after the user fixed their file.
     const gen = ++saveGen
-    const post = saveRemote(partial, {
+    const save = (method: 'POST' | 'PATCH', slots: string[]) => slots.length > 0 && saveRemote(method, saveBody(slots, here), {
       onError: msg => {
         if (gen !== saveGen) return
         lastError = msg
-        if (msg === null) readOnlyError = null // saved: the file is writable now
+        if (msg !== null) return
+        readOnlyError = null // saved: the file is writable now
+        if (method === 'PATCH') choicesRefused = false
       },
       onReadOnly: msg => {
         if (gen !== saveGen) return
         lastError = null // the file parsed: whatever syntax error it had is gone
         if (!readOnlyDismissed) readOnlyError = msg
+      },
+      onNoRoute: () => {
+        if (gen === saveGen && method === 'PATCH' && !choicesRefusedDismissed) choicesRefused = true
       },
     })
       .then(accepted => {
@@ -374,10 +393,15 @@ function createConfig() {
         // Without this, clearing dirtySlots above would make a transient
         // network failure silently drop these values from the server config
         // forever. localStorage still has them either way.
-        if (!accepted) for (const slot of flushed) dirtySlots.add(slot)
-        markUnsaved(flushed, !accepted)
+        if (!accepted) for (const slot of slots) dirtySlots.add(slot)
+        markUnsaved(slots, !accepted)
       })
-    sent = Promise.all([sent, post])
+    const isChoice = (slot: string) => hasChoices(keyOf(slot))
+    sent = Promise.all([
+      sent,
+      save('POST', [...flushed].filter(slot => !isChoice(slot))),
+      save('PATCH', [...flushed].filter(isChoice)),
+    ])
   }
   // Sends a change still waiting for its debounce, and resolves once every save
   // has its answer. ConfigModal waits for it before it reads the file: text read
@@ -528,6 +552,12 @@ function createConfig() {
     dismissReadOnly() {
       readOnlyDismissed = true
       readOnlyError = null
+    },
+
+    get choicesRefused() { return choicesRefused },
+    dismissChoicesRefused() {
+      choicesRefusedDismissed = true
+      choicesRefused = false
     },
   }
 }
