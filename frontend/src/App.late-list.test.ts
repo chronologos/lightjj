@@ -2,7 +2,7 @@
 // answered beneath it: what is acted on stays the revision that was shown, or
 // nothing is (App's cursorInUse, dialogRow).
 
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, fireEvent, cleanup } from '@testing-library/svelte'
 
 vi.mock('./lib/api', async (orig) => {
@@ -315,4 +315,117 @@ describe('r before the answer to a filter is that filter still', () => {
     await filterThenR()
     expect(cursor()).toBe('cwc')
   })
+})
+
+/** An editor was asked for as well, and its text is still being read: a field stands in
+ *  for it (TypeAhead), which holds the cursor's revision and the focus. */
+describe('with an editor on its way', () => {
+  const standIn = () => qs('.type-ahead textarea') as HTMLTextAreaElement | null
+  const field = () => qs('.desc-editor textarea') as HTMLTextAreaElement | null
+  const reads: ((fails?: boolean) => void)[] = []
+  const PULLED = WAYS.filter(w => w.name !== 'an abandon in a terminal')
+  let ask: ReturnType<typeof vi.spyOn>
+  beforeEach(() => {
+    reads.length = 0
+    ask = vi.spyOn(window, 'confirm').mockReturnValue(true) as never
+    setApiHandler('description', () => new Promise((res, no) => {
+      reads.push(fails => fails ? no(new Error('no answer')) : res({ description: 'was' }))
+    }))
+  })
+  afterEach(() => ask.mockRestore())
+
+  /** As a browser delivers them: text for the field that has the focus, else shortcuts. */
+  async function type(text: string) {
+    for (const key of text) {
+      const at = document.activeElement as HTMLTextAreaElement
+      if (!await press(key, at) || !at.matches('textarea')) continue
+      at.setRangeText(key, at.selectionStart, at.selectionEnd, 'end')
+      await fireEvent.input(at)
+    }
+  }
+  const edit = async () => {
+    const before = reads.length
+    await press('e', document.body)
+    await waitFor(() => reads.length > before && qs('.type-ahead:not(.failed) textarea') === document.activeElement)
+  }
+  const fails = async (i: number) => { reads[i](true); await waitFor(() => qs('.type-ahead.failed') !== null) }
+  const wrote = () => calls.map(c => c.method).filter(m => /^(new|undo|gitPush|gitFetch|abandon|edit|squash|rebase|describe)$/.test(m))
+  async function command(label: string) {
+    await fireEvent.keyDown(document.activeElement!, { key: 'k', ctrlKey: true })
+    await waitFor(() => qs('.palette-input') === document.activeElement)
+    await fireEvent.input(qs('.palette-input')!, { target: { value: label } })
+    await sleep(0)
+    await press('Enter', qs('.palette-input')!)
+  }
+  const gitDialog = async () => { await command('Git operations'); await waitFor(() => qs('.git-item') !== null) }
+
+  it.each(PULLED)('whose read fails twice, the text and the cursor stay until it is let go: $name', async w => {
+    await landsBeneath(w, async () => {
+      await edit()
+      await type('pun ')
+      await fails(0)
+      standIn()!.blur()
+      await edit()
+      await type('one ')
+    })
+    expect(cursor()).toBe(has(w, 'cmid') ? 'cmid' : null)
+    await fails(1)
+    await type('Rg1')
+    expect([standIn()!.value, wrote(), qs('.modal, .mode-badge')]).toEqual(['pun one Rg1', [], null])
+    expect(cursor()).toBe(has(w, 'cmid') ? 'cmid' : null)
+    await press('Escape')
+    await waitFor(() => cursor() === w.end)
+    expect(standIn()).toBeNull()
+  })
+
+  it.each(PULLED)('the Git dialog opened over it pushes its revision, and gives the focus back to it: $name', async w => {
+    await landsBeneath(w, async () => { await edit(); await type('pun '); await gitDialog() })
+    reads[0]() // beneath the dialog
+    await waitFor(() => field() !== null)
+    expect(field()).not.toBe(document.activeElement)
+    await press('c', qs('.modal')!)
+    await waitFor(() => sent('gitPush').length > 0)
+    expect(sent('gitPush').map(a => a[0])).toEqual([expect.arrayContaining(['--change', 'cmid'])])
+    await waitFor(() => qs('.modal') === null && document.activeElement === field())
+    await type('x')
+    expect(field()!.value).toContain('pun x')
+    expect(cursor()).toBe(has(w, 'cmid') ? 'cmid' : null)
+    await press('Escape')
+    await waitFor(() => cursor() === w.end)
+  })
+
+  it.each(PULLED.flatMap(w => [true, false].map(typed => ({ w, typed, name: w.name }))))(
+    'its read fails beneath the Git dialog (typed: $typed): $name', async ({ w, typed }) => {
+      await landsBeneath(w, async () => { await edit(); if (typed) await type('pun '); await gitDialog() })
+      reads[0](true)
+      await sleep(40)
+      expect(cursor()).toBe(has(w, 'cmid') ? 'cmid' : null)
+      expect(document.querySelector('.git-cmd') && [...document.querySelectorAll('.git-cmd')].some(e => e.textContent!.includes('--change cmid'))).toBe(true)
+      await press('Escape', qs('.modal')!)
+      await waitFor(() => qs('.modal') === null)
+      if (typed) {
+        await sleep(40)
+        expect([standIn()?.value, cursor()]).toEqual(['pun ', has(w, 'cmid') ? 'cmid' : null])
+        expect(document.activeElement).toBe(standIn())
+        await press('Escape')
+      }
+      await waitFor(() => cursor() === w.end)
+      expect(standIn()).toBeNull()
+      expect(wrote()).toEqual([])
+    })
+
+  it.each(PULLED.flatMap(w => [true, false].map(opens => ({ w, opens, name: w.name }))))(
+    'a squash started beside it goes where it pointed, or nowhere (the editor opens: $opens): $name', async ({ w, opens: ok }) => {
+      await landsBeneath(w, async () => { await edit(); await command('Squash'); await waitFor(() => qs('.mode-badge') !== null) })
+      const at = has(w, 'ctrunk') ? 'ctrunk' : null
+      expect(cursor()).toBe(at)
+      reads[0](!ok)
+      await sleep(40)
+      expect(cursor()).toBe(at)
+      ;(document.activeElement as HTMLElement | null)?.blur()
+      await press('Enter', document.body)
+      await sleep(40)
+      expect(sent('squash').map(a => a.slice(0, 2))).toEqual(at ? [[['cmid'], 'ctrunk']] : [])
+      if (!at) expect(said()).toBe(NO_DEST)
+    })
 })
