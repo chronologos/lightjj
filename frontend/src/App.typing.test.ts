@@ -370,6 +370,84 @@ describe('what the user asks for with an editor open', () => {
   })
 })
 
+describe('an editor that is held stops being in use', () => {
+  const s = SURFACES['a file']
+  /** A file editor with nothing typed in it, held on cwc while a jump to cfar waits. */
+  async function jumpWaits() {
+    await mountApp()
+    await branches()
+    const land = hold()
+    const before = logs()
+    await jump()
+    await waitFor(() => logs() > before)
+    await press('1')
+    await fireEvent.click(row(0))
+    await s.open()
+    land(withIt)
+    await waitFor(() => said()?.startsWith('The cursor goes to cfar') === true)
+  }
+  const leave = () => (document.activeElement as HTMLElement).blur()
+
+  it('another view hides the draft of a revision that is gone, and says so', async () => {
+    const s = SURFACES['the description']
+    await mountApp()
+    await s.open()
+    await waitFor(() => s.field() !== null)
+    await s.type('TYPED')
+    setFixtures({ revisions: without() })
+    triggerStale('op-gone')
+    await waitFor(() => said()?.includes('no longer in view') === true)
+    leave()
+    await press('2')
+    await waitFor(() => s.field() === null)
+    await sleep(30)
+    expect(said()).toContain('Description draft for cwc is hidden')
+    await fireEvent.click(qs('[aria-label^="Show details"]')!)
+    expect(qs('.message-details')?.textContent).toContain('TYPED')
+  })
+
+  it('the next load closes it, and its message goes too', async () => {
+    await mountApp()
+    await s.open()
+    setFixtures({ revisions: without() })
+    triggerStale('op-gone')
+    await waitFor(() => said()?.includes('no longer in view') === true)
+    leave()
+    triggerStale('op-more')
+    await waitFor(() => s.field() === null)
+    await sleep(30)
+    expect([said(), cursor()]).toEqual([null, '1'])
+  })
+
+  it('the next load takes the jump that waited', async () => {
+    await jumpWaits()
+    leave()
+    const before = logs()
+    triggerStale('op-more')
+    await waitFor(() => logs() > before)
+    await sleep(80)
+    expect([said(), cursor(), s.field()]).toEqual([null, '0', null])
+  })
+
+  it('but not once the user has asked for another list', async () => {
+    await jumpWaits()
+    // A reload is on its way when the filter is submitted, and is answered first.
+    const late = hold()
+    const before = logs()
+    triggerStale('op-more')
+    await waitFor(() => logs() > before)
+    const land = hold()
+    await submit('mine()')
+    await waitFor(() => logs() > before + 1)
+    late(withIt)
+    await sleep(20)
+    land(withIt)
+    await waitFor(() => s.field() === null || said() === null)
+    await sleep(80)
+    expect([said(), cursor()]).toEqual([null, '1'])
+  })
+})
+
 // The revision stays; what the editor is open on leaves its diff.
 describe('the file leaves the diff', () => {
   const REST: [string, string, string[]][] = [

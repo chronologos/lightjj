@@ -1682,6 +1682,7 @@
     const moves = held.then !== null || heldIsGone
     const { then } = held
     letGoOfHeld()
+    noteHiddenDraft() // a view switch hides the description editor, with its text, without asking
     if (!moves) return
     if (then !== null && rowOf(then)) selectedId = then
     reconcileCursor(false)
@@ -1736,11 +1737,15 @@
     let focused: Element | null = null
     const ok = await log.load(filter || undefined, () => {
       focused = document.activeElement
-      if (destroyed) return
+      if (destroyed || run !== logRunGen) return // superseded: for the load after it to decide
       // Before the rows change: the render that takes them must find the editor held.
       const id = idInEdit()
       const row = id === null ? null : rowOf(id) ?? (held && effectiveId(held.row.commit) === id ? held.row : null)
-      held = row && { then: null, note: null, ...held, row }
+      if (row) { held = { then: null, note: null, ...held, row }; return }
+      // Not in use any more (nothing typed, no focus), so this load may close it: the
+      // jump that waited goes ahead, unless the user has asked for another list since.
+      if (held?.then && !resetRequested && !pendingSelect) pendingSelect = { ref: held.then, widen: false }
+      letGoOfHeld()
     })
     // A tab switch remounted App while the log was out: this instance's deriveds
     // are dead, its diff and evolog are gone, and the focus now belongs to the

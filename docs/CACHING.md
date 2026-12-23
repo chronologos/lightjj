@@ -305,7 +305,9 @@ the working copy if the revision is no longer in the list. Until then the messag
 that a jump waits, or that the revision is out of view, and in the latter case no row has
 the cursor, so no key acts on another revision than the panel shows. `held` is set before the
 loader applies the rows (the `landed` callback), since the render that takes them would
-already unmount the editor. Asking for another list or revision with an editor open lets go
+already unmount the editor. An editor still open but no longer in use (nothing typed, the
+focus elsewhere) goes with the next reload, which then takes the jump that waited, unless the
+user has submitted another filter. Asking for another list or revision with an editor open lets go
 of it, after the question about unsaved text, until something is typed in it again.
 
 **Critical implementation rule: the effect reads its staleness inputs RAW**
