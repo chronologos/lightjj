@@ -197,8 +197,14 @@ jobs:
             echo "EOF"
           } >> $GITHUB_OUTPUT
 
-      - uses: softprops/action-gh-release@v2
+      # Pinned by commit: this third-party action runs with write access, and its
+      # v3 tag moves with each release. Dependabot updates the commit and the
+      # version after it; keep the version last on the line.
+      - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
+          # A file below that isn't in dist/ fails this step before anything is
+          # created on GitHub. The default only warns and publishes without it.
+          fail_on_unmatched_files: true
           tag_name: v${{ needs.check-version.outputs.version }}
           name: v${{ needs.check-version.outputs.version }}
           body: |
