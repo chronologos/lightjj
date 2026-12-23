@@ -148,6 +148,15 @@ describe('BookmarkModal', () => {
       expect(names()).toEqual(['close', 'far', 'offlog'])
     })
 
+    it('last-used times that land late leave the rows where they are', async () => {
+      mockBookmarks.mockResolvedValue([makeBookmark({ name: 'alpha' }), makeBookmark({ name: 'beta' })])
+      await renderSettled(defaultProps())
+      expect(names()).toEqual(['alpha', 'beta'])
+      config.recentActions = { 'bookmark-modal': { beta: Date.now() } }
+      await tick()
+      expect(names()).toEqual(['alpha', 'beta'])
+    })
+
     it('entries older than the recent window do not outrank nearby bookmarks', async () => {
       mockBookmarks.mockResolvedValue([
         makeBookmark({ name: 'stale', commit_id: 'far' }),

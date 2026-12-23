@@ -68,8 +68,9 @@
     // Conflict-first mirrors BookmarksPanel's trouble-first syncPriority — if
     // a bookmark is conflicted you opened this modal to resolve it.
     // snapshot()/destructure once: per-comparator reads would re-hit the
-    // reactive sources N·logN times.
-    const last = history.snapshot()
+    // reactive sources N·logN times. Untracked: last-used times that land late
+    // (the store reads them once, at page load) must not re-sort rows on screen.
+    const last = untrack(() => history.snapshot())
     const { byCommit, cur } = logRows
     const now = Date.now()
     const recency = (bm: Bookmark) => {
