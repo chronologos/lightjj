@@ -836,9 +836,10 @@ describe('App routable-URL initial selection', () => {
   })
 
   it.each([
-    ['ERRORS (ambiguous prefix)', new ApiError('Commit ID prefix "00ff" is ambiguous', 500), 'ambiguous'],
-    ['gets no answer', new TypeError('Failed to fetch'), "The revision list couldn't load"],
-  ])('(c) widen load %s → previous revset restored, the reason kept, no not-found overwrite', async (_, error, said) => {
+    ['ERRORS (ambiguous prefix)', new ApiError('Commit ID prefix "00ff" is ambiguous', 500), 'ambiguous', ['mine()']],
+    // The rows are still the previous revset's: nothing to load.
+    ['gets no answer', new TypeError('Failed to fetch'), "The lookup of 00ff got no answer, so the list stays as it was. The revision list couldn't load", []],
+  ])('(c) widen load %s → previous revset restored, the reason kept, no not-found overwrite', async (_, error, said, reload) => {
     const AMBIG = '00ff'
     const loc = `present(commit_id(${AMBIG})) | present(@) | present(trunk())`
     setLogHandler(async (revset) => {
@@ -846,10 +847,10 @@ describe('App routable-URL initial selection', () => {
       return defaultFixtures().revisions
     })
     render(App, state({ revsetFilter: 'mine()', selectRef: AMBIG }))
-    await waitFor(() => logCalls().length === 3)
+    await waitFor(() => qs('.message-bar') !== null)
     await waitFor(() => rows() === 3)
     await settle()
-    expect(logRevsets()).toEqual(['mine()', loc, 'mine()'])
+    expect(logRevsets()).toEqual(['mine()', loc, ...reload])
     expect(revsetInput()).toBe('mine()')
     expect(qs('.message-bar.kind-error')?.textContent).toContain(said)
     expect(qs('.message-bar.kind-warning')).toBeNull()
@@ -1029,6 +1030,166 @@ describe('App while the connection is down', () => {
     await waitFor(() => qs('.message-bar') === null)
   })
 
+  it('what is said after a failed load outlives the next good one', async () => {
+    await mountApp()
+    setLogHandler(lost)
+    await press('r')
+    await waitFor(() => text() === UNREAD)
+    await press('u')
+    await waitFor(() => text()?.endsWith(UNREAD) === true && text() !== UNREAD)
+    const undone = text()!.slice(0, -`. ${UNREAD}`.length)
+    setLogHandler(null)
+    triggerSSEState(false)
+    triggerSSEState(true)
+    await waitFor(() => text()?.includes(UNREAD) === false)
+    expect(text()).toBe(undone)
+  })
+
+  // What was asked of the list with a load that got no answer. Kept for the next
+  // good one, it swapped the rows or moved the cursor under what was being typed by
+  // then: the editor went, and the letters after it ran as shortcuts.
+  describe('what got no answer is given up', () => {
+    afterEach(() => { config.remoteVisibility = {} })
+    const far = () => mkRevision({ change_id: 'cfar', commit_id: 'kfar' })
+    const ref = { remote: '', commit_id: 'kfar', description: '', author_name: '', author_email: '', commit_ts: 0, mine: true, tracked: false, ahead: 0, behind: 0 }
+    const input = () => qs('.revset-input') as HTMLInputElement
+    const lastLog = () => calls.filter(c => c.method === 'log').at(-1)!.args[0]
+    const EYES = '(builtin_log()) | ancestors(remote_bookmarks(remote=exact:"origin"), 2)'
+    const JUMP = 'ancestors(bookmarks(exact:"far"), 20) | @'
+    const kept = (what: string) => `${what} got no answer, so the list stays as it was`
+    async function submit(revset: string) {
+      await fireEvent.input(input(), { target: { value: revset } })
+      await fireEvent.keyDown(input(), { key: 'Enter' })
+    }
+    async function branches() {
+      await press('2')
+      await waitFor(() => qs('.bp-row .bp-name') !== null)
+    }
+    const eye = () => fireEvent.click(qs('.bp-eye')!)
+    const jump = () => fireEvent.click(qs('.bp-row')!)
+    /** A log for each filter: `applied` keeps its rows, with the jump's target now among them. */
+    const answers = (applied: string | undefined) => setLogHandler(async revset =>
+      revset === applied ? [...defaultFixtures().revisions, far()] : [far()])
+    function back() {
+      triggerSSEState(false)
+      triggerSSEState(true)
+    }
+
+    it.each<{ name: string; first?: () => Promise<unknown>; ask: () => unknown; applied?: string; what?: string; draft: string }>([
+      { name: 'a typed filter', ask: () => submit('none()'), draft: 'none()' },
+      { name: 'a preset', ask: () => fireEvent.click([...document.querySelectorAll('.preset-chip')].find(c => c.textContent === 'WIP')!), draft: 'trunk()..@' },
+      { name: 'a cleared filter', first: () => submit('mine()'), ask: () => fireEvent.keyDown(input(), { key: 'Escape' }), applied: 'mine()', draft: '' },
+      { name: 'a jump', first: branches, ask: jump, what: 'The jump', draft: JUMP },
+      { name: 'a jump under its own filter', first: async () => { await submit(JUMP); await branches() }, ask: jump, applied: JUMP, what: 'The jump', draft: JUMP },
+      { name: "an agent's filter", ask: () => triggerNavigate({ revset: 'none()', change_id: 'cfar' }), what: 'The jump', draft: 'none()' },
+      { name: "a remote's eye", first: branches, ask: eye, draft: EYES },
+      { name: "a remote's eye in another window", ask: () => { config.remoteVisibility = { '/test/repo': { origin: { visible: true } } } }, draft: EYES },
+    ])('$name', async ({ first, ask, applied, what = 'The new filter', draft }) => {
+      setFixtures({ info: mkInfo({ log_revset: 'builtin_log()' }), bookmarks: [
+        { name: 'far', conflict: false, synced: false, commit_id: 'kfar', local: ref, remotes: [{ ...ref, remote: 'origin' }] }] })
+      await mountApp()
+      await waitFor(() => calls.some(c => c.method === 'info'))
+      await sleep(0)
+      await first?.()
+      await waitFor(() => lastLog() === applied)
+      await sleep(20)
+      setLogHandler(lost)
+      await ask()
+      await waitFor(() => text() === `${kept(what)}. ${UNREAD}`)
+      expect(input().value).toBe(draft) // Enter asks again
+      await press('1')
+      await fireEvent.click(qs('.graph-row.node-row[data-entry="1"]')!)
+      await waitFor(() => selectedEntry() === '1')
+      await press('e')
+      await waitFor(() => editor() !== null)
+      await fireEvent.input(editor()!, { target: { value: 'TYPED' } })
+      answers(applied)
+      back()
+      await waitFor(() => shown() !== 3)
+      await sleep(20)
+      expect([lastLog(), shown(), selectedEntry(), editor()?.value]).toEqual([applied, 4, '1', 'TYPED'])
+      expect([text(), input().value]).toEqual([kept(what), draft])
+    })
+
+    it('Enter asks for the filter again', async () => {
+      await mountApp()
+      setLogHandler(lost)
+      await submit('none()')
+      await waitFor(() => text() === `${kept('The new filter')}. ${UNREAD}`)
+      answers(undefined)
+      await fireEvent.keyDown(input(), { key: 'Enter' })
+      await waitFor(() => shown() === 1)
+      expect([lastLog(), qs('.message-bar')]).toEqual(['none()', null])
+    })
+
+    it('an operation pressed while the filter was out is still reported', async () => {
+      await mountApp()
+      const drop: (() => void)[] = []
+      setLogHandler(() => new Promise((_, no) => { drop.push(() => no(new TypeError('Failed to fetch'))) }))
+      await submit('none()')
+      await waitFor(() => drop.length === 1)
+      input().blur()
+      await press('u')
+      await waitFor(() => drop.length === 2)
+      const undone = text()
+      expect(undone).toBeTruthy()
+      drop[1]()
+      await waitFor(() => text()?.includes(UNREAD) === true)
+      expect(text()).toBe(`${undone}. ${kept('The new filter')}. ${UNREAD}`)
+    })
+
+    // No rows are kept, so none can be swapped: the filter waits for the connection.
+    it('a filter asked for over an empty list loads by itself', async () => {
+      await mountApp()
+      setLogHandler(async () => [])
+      await submit('none()')
+      await waitFor(() => shown() === 0)
+      setLogHandler(lost)
+      await submit('mine()')
+      await waitFor(() => text() === UNREAD)
+      setLogHandler(null)
+      back()
+      await waitFor(() => shown() === 3)
+      expect([lastLog(), qs('.message-bar')]).toEqual(['mine()', null])
+    })
+
+    // The eye itself has moved: the list follows the next one, wherever it is pressed.
+    it.each<[string, () => unknown]>([
+      ['here', eye],
+      ['in another window', () => { config.remoteVisibility = { '/test/repo': { origin: { visible: false, shown: ['far'] } } } }],
+    ])('the list still follows the eyes, pressed %s', async (where, next) => {
+      setFixtures({ info: mkInfo({ log_revset: 'builtin_log()' }), bookmarks: [
+        { name: 'far', conflict: false, synced: false, commit_id: 'kfar', local: ref, remotes: [{ ...ref, remote: 'origin' }] }] })
+      await mountApp()
+      await branches()
+      setLogHandler(lost)
+      await eye()
+      await waitFor(() => text() === `${kept('The new filter')}. ${UNREAD}`)
+      answers(undefined)
+      const before = logs()
+      await next()
+      await waitFor(() => logs() > before)
+      const now = where === 'here' ? '' : '(builtin_log()) | ancestors(remote_bookmarks(exact:"far", exact:"origin"), 2)'
+      expect([lastLog() ?? '', input().value]).toEqual([now, now])
+    })
+
+    it('a cleared input no longer follows the eyes', async () => {
+      setFixtures({ info: mkInfo({ log_revset: 'builtin_log()' }), bookmarks: [
+        { name: 'far', conflict: false, synced: false, commit_id: 'kfar', local: ref, remotes: [{ ...ref, remote: 'origin' }] }] })
+      await mountApp()
+      await branches()
+      setLogHandler(lost)
+      await eye()
+      await waitFor(() => text() === `${kept('The new filter')}. ${UNREAD}`)
+      await fireEvent.keyDown(input(), { key: 'Escape' })
+      expect(input().value).toBe('')
+      const before = logs()
+      await eye()
+      await sleep(30)
+      expect(logs()).toBe(before)
+    })
+  })
+
   it('the operation log and the bookmarks keep their rows', async () => {
     setApiHandler('oplog', async () => [{ id: 'op1', description: 'an op', time: 'now', is_current: true }])
     setFixtures({ bookmarks: [{ name: 'feat', conflict: false, synced: false, commit_id: 'kmid',
@@ -1060,6 +1221,49 @@ describe('App while the connection is down', () => {
     expect(versions()).toEqual(['v-cwc'])
     await fireEvent.click(qs('.graph-row.node-row[data-entry="1"]')!)
     await waitFor(() => versions().length === 0)
+  })
+
+  it('the evolution log alone failed: it loads again, and what was said of it goes', async () => {
+    setEvologHandler(lost)
+    await mountApp()
+    await press('5')
+    await waitFor(() => text() === "The evolution log couldn't load: Failed to fetch")
+    setEvologHandler(async id => [{ commit_id: `v-${id}`, time: '', op: '', predecessor_ids: [] } as never])
+    const before = logs()
+    triggerSSEState(false)
+    triggerSSEState(true)
+    await waitFor(() => qs('.entry-id')?.textContent === 'v-cwc')
+    await waitFor(() => qs('.message-bar') === null)
+    expect(logs()).toBe(before)
+  })
+
+  it('the evolution log is asked for once when the revision list failed too', async () => {
+    const asked = vi.fn(lost)
+    setEvologHandler(asked)
+    await mountApp()
+    await press('5')
+    setLogHandler(lost)
+    await press('r')
+    await waitFor(() => text()?.includes(UNREAD) === true)
+    const before = asked.mock.calls.length
+    setLogHandler(null)
+    triggerSSEState(false)
+    triggerSSEState(true)
+    await waitFor(() => asked.mock.calls.length > before)
+    await sleep(20)
+    expect(asked.mock.calls.length).toBe(before + 1)
+  })
+
+  it('an evolution log that loads leaves what was said of the diff', async () => {
+    await mountApp()
+    setApiHandler('diff', lost)
+    await fireEvent.click(qs('.graph-row.node-row[data-entry="1"]')!)
+    await waitFor(() => text() === "The diff couldn't load: Failed to fetch")
+    setEvologHandler(async id => [{ commit_id: `v-${id}`, time: '', op: '', predecessor_ids: [] } as never])
+    await press('5')
+    await waitFor(() => qs('.entry-id')?.textContent === 'v-cmid')
+    await sleep(20)
+    expect(text()).toBe("The diff couldn't load: Failed to fetch")
   })
 })
 

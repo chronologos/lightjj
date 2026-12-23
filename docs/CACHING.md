@@ -233,7 +233,8 @@ other identity granularity). Every op-id change refreshes the log, and `loadLog`
 chains the evolog **after** cursor reconciliation so it always follows the
 post-refresh selection; an op-sync run thunk would read the pre-reconciliation
 selection and stamp the wrong load as fresh. Its loads are all explicit:
-toggle-open, the 50ms selection-follow debounce, and the loadLog chain.
+toggle-open, the 50ms selection-follow debounce, the loadLog chain, and one more
+try once the event stream is back, when it alone had failed.
 
 Per sync, the staleness comparison is
 `!hasApplied || (currentOpId !== null && currentOpId !== reflectsOpId)`:
@@ -286,6 +287,12 @@ The graph's side of that is `logSync.stale`: the same comparison, for display on
 api-error.ts; `keepValueOnError`): the rows, the diff and an open editor stay, and
 the failure is added to the message about the operation before it, not put in its
 place (App's `showLoadError`). Once the list has loaded, that addition goes again.
+Nothing is left over for the next load that succeeds, either: a new filter, a jump or
+a lookup that got no answer is given up (`keepRowsFilter`), so `revsetFilter` goes back
+to the filter of the rows, the input keeps the new text for Enter, and the message says
+so. Kept, it would swap the rows or move the cursor whenever the connection came back,
+under whatever is being typed by then. An eye in the Branches panel has moved by then,
+so the list still follows the next one (`unansweredRevset`).
 
 **Critical implementation rule: the effect reads its staleness inputs RAW**
 (`opId()`, `reflectsOpId`, the completion `epoch`) — never through a memoized

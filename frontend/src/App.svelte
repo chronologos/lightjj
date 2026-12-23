@@ -146,9 +146,13 @@
   // input's text. A background refresh must not submit a half-typed expression.
   let revsetFilter: string = $state(init?.revsetFilter ?? '')
   let revsetDraft: string = $state(init?.revsetFilter ?? '')
+  // The last filter asked for, when it got no answer: the rows, and so
+  // revsetFilter, are still the previous one's (keepRowsFilter).
+  let unansweredRevset: string | null = null
   function setRevset(revset: string) {
     revsetFilter = revset
     revsetDraft = revset
+    unansweredRevset = null
   }
   // 0 = nothing to restore: a fresh mount's diff panel is already at the top,
   // and a forced late setScrollTop(0) would clobber a selectPath file scroll.
@@ -257,9 +261,13 @@
    *  (a closed tab's reads fail as it goes), so it isn't news for the shell. An
    *  operation's outcome goes through showError/setMessage. */
   const showReadError = (e: unknown) => { if (!destroyed) showError(e) }
-  /** The message says that a loader got no answer; `over` is the one it was added
-   *  to. setMessage clears it. */
-  let unread: { over: Message | null } | null = null
+  /** The message says that a loader of `what` got no answer; `over` is the one it
+   *  was added to. setMessage clears it. */
+  let unread: { what: string; over: Message | null } | null = null
+  /** Adds `text` to `over`, whose news the page can't get again, or says it alone. */
+  const alsoSay = (over: Message | null, text: string) => setMessage(over
+    ? { ...over, kind: over.kind === 'success' ? 'warning' : over.kind, text: `${over.text.replace(/\.$/, '')}. ${text}` }
+    : { kind: 'error', text })
   /** showReadError for a loader of `what`. A loader runs by itself, so a lost
    *  connection (noAnswer) is added to what an operation has just said ("may have
    *  completed") instead of replacing it: that is news the page can't get again. */
@@ -268,10 +276,8 @@
     const over = unread ? unread.over : message
     const text = apiErrorCode(e) === 'server_restarted' ? `lightjj restarted, so ${what} couldn't load: try again`
       : `${what[0].toUpperCase()}${what.slice(1)} couldn't load: ${errorMessage(e).text}`
-    setMessage(over
-      ? { ...over, kind: over.kind === 'success' ? 'warning' : over.kind, text: `${over.text.replace(/\.$/, '')}. ${text}` }
-      : { kind: 'error', text })
-    unread = { over }
+    alsoSay(over, text)
+    unread = { what, over }
   }
 
   // --- Data loaders ---
@@ -283,7 +289,7 @@
   // render moved, not what moved while the request was out.
   const log = createLoader(async (revset: string | undefined, landed: { focus: Element | null }) => {
     try { return await api.log(revset) } finally { landed.focus = document.activeElement }
-  }, [] as LogEntry[], showLoadError('the revision list'), { keepValueOnError: noAnswer })
+  }, [] as LogEntry[], e => { keepRowsFilter(); showLoadError('the revision list')(e) }, { keepValueOnError: noAnswer })
   // The displayed diff/files/description live in revision-navigator.svelte.ts.
   const nav = createRevisionNavigator({ onError: showLoadError('the diff'), onSettled: prefetchNeighbour })
   // True while loadLog left the diff on a revision that is no longer in the graph
@@ -312,9 +318,10 @@
   const oplog = createLoader(() => api.oplog(50), [] as OpEntry[], undefined, { keepValueOnError: noAnswer })
   // Value carries the id it was fetched for: the panel renders and restores
   // against what's LOADED, never the cursor (which is ahead during the fetch).
+  const EVOLOG = 'the evolution log'
   const evolog = createLoader(
     async (id: string) => ({ id, entries: await api.evolog(id) }),
-    { id: '', entries: [] as EvologEntry[] }, showLoadError('the evolution log'),
+    { id: '', entries: [] as EvologEntry[] }, showLoadError(EVOLOG),
     { keepValueOnError: (e, id): boolean => noAnswer(e) && id === evolog.value.id })
   const bookmarksPanel = createLoader(() => api.bookmarks(), [] as Bookmark[], undefined, { keepValueOnError: noAnswer })
 
@@ -397,7 +404,8 @@
   $effect(() => {
     const vr = visibilityRevset
     untrack(() => {
-      const { nextPrev, apply } = syncVisibility(vr, prevVisibilityRevset, revsetFilter)
+      const { nextPrev, apply } = syncVisibility(vr, prevVisibilityRevset,
+        unansweredRevset === prevVisibilityRevset ? unansweredRevset! : revsetFilter)
       prevVisibilityRevset = nextPrev
       if (apply === null || apply === revsetFilter) return
       // Nobody here asked for this, so nothing may be lost to it: with unsaved
@@ -410,14 +418,15 @@
 
   // An eye in the Branches panel. While the log shows the eyes' view, the eye
   // changes it as a submit would: asking first, and before the eye moves, so
-  // a kept edit leaves both the eye and the log as they were.
+  // a kept edit leaves both the eye and the log as they were. An eye whose view
+  // got no answer has moved, so the next one still brings the log along.
   async function onVisibilityChange(vis: RemoteVisibility) {
     // loadInfo() may have failed at mount (SSH slow-start); retry once
     // here so toggles work after recovery instead of silently dropping.
     if (!repoPath) await loadInfo()
     if (!repoPath) return  // still failed — drop rather than write under '' key
     const next = buildVisibilityRevset(vis, visibilityBase)
-    const follow = revsetFilter === visibilityRevset && next !== revsetFilter
+    const follow = unansweredRevset === visibilityRevset || (revsetFilter === visibilityRevset && next !== revsetFilter)
     if (follow && !mayChangeRevset()) return
     config.remoteVisibility = { ...config.remoteVisibility, [repoPath]: vis }
     if (follow) void submitRevset(next)
@@ -1584,8 +1593,9 @@
   // op-id change refreshes the log, whose loadLog chains the evolog AFTER cursor
   // reconciliation (so it always follows the post-refresh selection — an op-sync
   // run thunk would read the PRE-reconciliation selection and stamp the wrong
-  // load as fresh). Its three explicit load sites: toggleEvolog (open),
-  // selectRevision's 50ms debounce (cursor follow), loadLog's chain (log refresh).
+  // load as fresh). Its explicit load sites: toggleEvolog (open), selectRevision's
+  // 50ms debounce (cursor follow), loadLog's chain (log refresh), and one more try
+  // after an outage (below loadEvolog).
   // Slow mirrors — throttled. TWO of these are genuinely expensive and must
   // never run unthrottled on the op-id-change path: the PR fetch (a `gh`
   // network call, possibly rate-limited) and the stale-immutable check (a
@@ -1618,6 +1628,25 @@
   // unlike revsetFilter (the input's live text, incl. unsubmitted/rejected
   // revsets). null until the first load applies. Reported via /api/focus.
   let appliedRevset = $state<string | null>(null)
+  /** The log got no answer, so its rows stay. What was asked with it is given up:
+   *  a new filter (typed, a preset, an eye, an agent's), a revision to select (a
+   *  jump, `?change=`). Kept, it would wait for the next load that succeeds, and
+   *  swap the rows or move the cursor under whatever the user is typing by then.
+   *  The input keeps the new filter's text, so Enter asks again. */
+  function keepRowsFilter() {
+    if (destroyed || revisions.length === 0 || appliedRevset === null) return
+    const p = pendingSelect
+    pendingSelect = null
+    const what = p?.restoreRevset !== undefined ? `The lookup of ${p.ref}`
+      : p ? 'The jump' : revsetFilter !== appliedRevset ? 'The new filter' : null
+    if (!what) return
+    if (revsetFilter !== appliedRevset) {
+      if (p && holdsOurLocator(p) && revsetDraft === revsetFilter) revsetDraft = appliedRevset // nobody typed it
+      else unansweredRevset = revsetFilter
+      revsetFilter = appliedRevset
+    }
+    alsoSay(unread ? unread.over : message, `${what} got no answer, so the list stays as it was`)
+  }
   async function loadLog(): Promise<boolean> {
     const resetRequested = pendingResetSelection
     pendingResetSelection = false
@@ -1656,7 +1685,7 @@
       if (errored && pendingSelect?.restoreRevset !== undefined) {
         const p = pendingSelect
         pendingSelect = null
-        unread = null // the lookup is given up: the reload below must not clear why
+        unread = null // the reload below must not clear why
         restorePreWidenRevset(p)
       } else if (errored && revisions.length === 0 && !diffFrozen && !unsaved.any('selection')) {
         nav.reset() // a rejected revset blanks the graph; don't keep its old diff
@@ -1730,12 +1759,22 @@
     // panel-open / userRefresh call their refresh() explicitly). The EVOLOG is
     // chained, after reconciliation: it follows the selection, which the lines
     // above may have just moved — an op-sync can't know that.
-    if (evologOpen && selectedIndex >= 0 && revisions[selectedIndex]) {
-      void evolog.load(effectiveId(revisions[selectedIndex].commit))
-    }
+    if (evologOpen) void loadEvolog()
 
     return true
   }
+
+  /** The selected revision's evolution log. */
+  async function loadEvolog() {
+    const entry = revisions[selectedIndex]
+    if (entry && await evolog.load(effectiveId(entry.commit)) && !destroyed && unread?.what === EVOLOG) setMessage(unread.over)
+  }
+  // It has no op-sync (above), so nothing else tries it again once the event
+  // stream is back. When the log failed too, the log's reload loads it.
+  $effect(() => {
+    void reconnects
+    untrack(() => { if (evologOpen && evolog.error && !log.error) void loadEvolog() })
+  })
 
   // Move cursor without loading diff/files — used in squash mode where
   // the diff is intentionally frozen on the source revision
@@ -1820,9 +1859,8 @@
     if (evologOpen) {
       clearTimeout(evologDebounceTimer)
       evologDebounceTimer = setTimeout(() => {
-        // Re-read at fire time so rapid j/k coalesces to wherever the cursor ends up.
-        const current = revisions[selectedIndex]
-        if (current) void evolog.load(effectiveId(current.commit))
+        // Reads the cursor at fire time, so rapid j/k coalesces to wherever it ends up.
+        void loadEvolog()
       }, 50)
     }
 
@@ -3582,7 +3620,7 @@
   async function toggleEvolog() {
     evologOpen = !evologOpen
     // Always load on open: the selection may have moved while the panel was closed.
-    if (evologOpen && selectedRevision) await evolog.load(effectiveId(selectedRevision.commit))
+    if (evologOpen) await loadEvolog()
   }
 
   async function startDescriptionEdit() {
@@ -3660,7 +3698,7 @@
   // by itself on the next op-id. An Escape that leaves the input (one Escape,
   // one layer) must not also reload.
   function clearRevsetFilter() {
-    if (revsetFilter === '') { revsetDraft = ''; return }
+    if (revsetFilter === '') { setRevset(''); return }
     userRevsetSubmit('')
   }
 
