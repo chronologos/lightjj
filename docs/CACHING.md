@@ -250,6 +250,10 @@ Per sync, the staleness comparison is
   persistently failing fetch doesn't retry-loop, and the deferred re-check
   (a macrotask later, or when the throttle window ends) can skip the
   duplicate when a post-mutation flow already called `refresh()` explicitly.
+- **`failed`** (non-reactive) with **`reconnects`** — the exception: when the
+  event stream comes back after a loss, a run that failed is tried once more. The
+  operation whose reload was lost may be the last one for hours, so waiting for
+  the next op-id would leave the list as it was before it.
 
 The auto-refresh `$effect` is suppressed by the gate
 (`loading || mutating || otherModalOpen || inlineMode`, or the divergence panel
@@ -276,7 +280,12 @@ part of the shared gate (`holdsGraph()`):
   landed after 5 seconds) → the same warning, until a later check settles it.
 
 The graph's side of that is `logSync.stale`: the same comparison, for display only
-(a graph whose load failed is empty, so it shows nothing old).
+(a graph emptied by a rejected revset shows nothing old).
+
+**A reload that gets no answer changes nothing on screen** (`noAnswer`,
+api-error.ts; `keepValueOnError`): the rows, the diff and an open editor stay, and
+the failure is added to the message about the operation before it, not put in its
+place (App's `showLoadError`). Once the list has loaded, that addition goes again.
 
 **Critical implementation rule: the effect reads its staleness inputs RAW**
 (`opId()`, `reflectsOpId`, the completion `epoch`) — never through a memoized

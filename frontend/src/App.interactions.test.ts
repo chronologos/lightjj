@@ -27,7 +27,7 @@ vi.stubGlobal('fetch', async () => new Response(null, { status: 204 }))
 
 import App from './App.svelte'
 import {
-  resetMockApi, calls, triggerNavigate, triggerStale, triggerPollFail,
+  resetMockApi, calls, triggerNavigate, triggerStale, triggerPollFail, triggerSSEState,
   setFixtures, defaultFixtures, mkRevision, setLogHandler, setEvologHandler, setMutationError, setApiDelay, setApiHandler, mkInfo, mkFileChange,
 } from './testutil/mock-api'
 import { multiRevset, idRevset, type LogEntry, type PullRequest } from './lib/api'
@@ -491,7 +491,7 @@ describe('App.svelte interactions', () => {
 
   it('agent navigate with an invalid revset surfaces jj\'s error and does not select the change', async () => {
     setLogHandler(async (revset) => {
-      if (revset === 'bad((') throw new Error('Failed to parse revset: bad((')
+      if (revset === 'bad((') throw new ApiError('Failed to parse revset: bad((', 500)
       return defaultFixtures().revisions
     })
     await mountApp()
@@ -835,11 +835,14 @@ describe('App routable-URL initial selection', () => {
     expect(qs('.message-bar.kind-warning')).toBeNull()
   })
 
-  it('(c) widen load ERRORS (ambiguous prefix) → previous revset restored, jj error kept, no not-found overwrite', async () => {
+  it.each([
+    ['ERRORS (ambiguous prefix)', new ApiError('Commit ID prefix "00ff" is ambiguous', 500), 'ambiguous'],
+    ['gets no answer', new TypeError('Failed to fetch'), "The revision list couldn't load"],
+  ])('(c) widen load %s → previous revset restored, the reason kept, no not-found overwrite', async (_, error, said) => {
     const AMBIG = '00ff'
     const loc = `present(commit_id(${AMBIG})) | present(@) | present(trunk())`
     setLogHandler(async (revset) => {
-      if (revset === loc) throw new Error(`Commit ID prefix "${AMBIG}" is ambiguous`)
+      if (revset === loc) throw error
       return defaultFixtures().revisions
     })
     render(App, state({ revsetFilter: 'mine()', selectRef: AMBIG }))
@@ -848,7 +851,7 @@ describe('App routable-URL initial selection', () => {
     await settle()
     expect(logRevsets()).toEqual(['mine()', loc, 'mine()'])
     expect(revsetInput()).toBe('mine()')
-    expect(qs('.message-bar.kind-error')?.textContent).toContain('ambiguous')
+    expect(qs('.message-bar.kind-error')?.textContent).toContain(said)
     expect(qs('.message-bar.kind-warning')).toBeNull()
     expect(selectedEntry()).toBe('0') // fell back to @
   })
@@ -888,7 +891,7 @@ describe('App routable-URL initial selection', () => {
 
   it('(f) an armed slot that outlives an ERRORED first load never widens over the user\'s next revset', async () => {
     setLogHandler(async (revset) => {
-      if (revset === 'bad(') throw new Error('syntax error')
+      if (revset === 'bad(') throw new ApiError('syntax error', 500)
       return defaultFixtures().revisions // no zzzz anywhere
     })
     render(App, state({ revsetFilter: 'bad(', selectRef: 'zzzz' }))
@@ -943,6 +946,120 @@ describe('App routable-URL initial selection', () => {
     await waitFor(() => qs('.message-bar.kind-warning') !== null)
     expect(qs('.message-bar.kind-warning')?.textContent).toContain('?revset=')
     expect(logCalls()).toHaveLength(1)
+  })
+})
+
+// ── The connection to lightjj is lost ───────────────────────────────────────
+// The reload after an operation gets no answer either. It emptied the graph, took
+// an open description editor with it, and replaced what was said of the operation.
+describe('App while the connection is down', () => {
+  const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
+  const MAYBE = 'No answer — the operation may have completed (check the log)'
+  const UNREAD = "The revision list couldn't load: Failed to fetch"
+  const shown = () => document.querySelectorAll('.graph-row.node-row').length
+  const text = () => qs('.message-text')?.textContent
+  const logs = () => calls.filter(c => c.method === 'log').length
+  const lost = async () => { throw new TypeError('Failed to fetch') }
+  const editor = () => qs('.desc-editor textarea') as HTMLTextAreaElement | null
+  /** Its text, typed on cmid (row 1), sent and lost. */
+  async function describeLost() {
+    await mountApp()
+    await fireEvent.click(qs('.graph-row.node-row[data-entry="1"]')!)
+    await waitFor(() => selectedEntry() === '1')
+    await press('e')
+    await waitFor(() => editor() !== null)
+    editor()!.value = 'TYPED'
+    await fireEvent.input(editor()!)
+    setMutationError('describe', answerCut('No answer', 0))
+    setLogHandler(lost)
+    await fireEvent.keyDown(editor()!, { key: 'Enter', metaKey: true })
+  }
+
+  it('keeps the list, the editor and what was said of the save; once back, reloads the list', async () => {
+    await describeLost()
+    await waitFor(() => text() === `${MAYBE}. ${UNREAD}`)
+    expect(qs('.message-bar')!.className).toContain('kind-warning')
+    expect([shown(), editor()?.value, selectedEntry()]).toEqual([3, 'TYPED', '1'])
+    // Failing again doesn't say it twice.
+    triggerSSEState(false)
+    triggerSSEState(true)
+    await waitFor(() => logs() === 3)
+    await sleep(20)
+    expect(text()).toBe(`${MAYBE}. ${UNREAD}`)
+    setLogHandler(async () => [...defaultFixtures().revisions, mkRevision({ change_id: 'cnew', commit_id: 'knew' })])
+    triggerSSEState(false)
+    triggerSSEState(true)
+    await waitFor(() => shown() === 4)
+    expect([text(), editor()?.value]).toEqual([MAYBE, 'TYPED'])
+    // Nothing failed since: nothing to try again.
+    triggerSSEState(false)
+    triggerSSEState(true)
+    await sleep(20)
+    expect(logs()).toBe(4)
+  })
+
+  it('a reload refused after a restart keeps them too, and says so', async () => {
+    await describeLost()
+    await waitFor(() => text() === `${MAYBE}. ${UNREAD}`)
+    setLogHandler(async () => { throw new ApiError("lightjj restarted, so this didn't run: try again", 409, 'server_restarted') })
+    triggerStale('op-1')
+    await waitFor(() => text() === `${MAYBE}. lightjj restarted, so the revision list couldn't load: try again`)
+    expect([shown(), editor()?.value]).toEqual([3, 'TYPED'])
+  })
+
+  it('an operation that was answered is still reported', async () => {
+    await mountApp()
+    setLogHandler(lost)
+    await press('u')
+    await waitFor(() => text()?.includes(UNREAD) === true)
+    expect(text()).not.toBe(UNREAD)
+    expect(qs('.message-bar')!.className).toContain('kind-warning')
+    expect(shown()).toBe(3)
+  })
+
+  it('a refresh says that it failed, and nothing more once the list is back', async () => {
+    await mountApp()
+    setLogHandler(lost)
+    await press('r')
+    await waitFor(() => text() === UNREAD)
+    expect(shown()).toBe(3)
+    setLogHandler(null)
+    triggerSSEState(false)
+    triggerSSEState(true)
+    await waitFor(() => qs('.message-bar') === null)
+  })
+
+  it('the operation log and the bookmarks keep their rows', async () => {
+    setApiHandler('oplog', async () => [{ id: 'op1', description: 'an op', time: 'now', is_current: true }])
+    setFixtures({ bookmarks: [{ name: 'feat', conflict: false, synced: false, commit_id: 'kmid',
+      local: { remote: '', commit_id: 'kmid', description: '', author_name: '', author_email: '', commit_ts: 0, mine: true, tracked: false, ahead: 0, behind: 0 } }] })
+    await mountApp()
+    await press('4')
+    await waitFor(() => document.querySelectorAll('.oplog-entry').length === 1)
+    setApiHandler('oplog', lost)
+    triggerStale('op-1')
+    await waitFor(() => qs('.oplog-panel [role=alert]') !== null)
+    expect(document.querySelectorAll('.oplog-entry')).toHaveLength(1)
+    await press('2')
+    await waitFor(() => document.querySelectorAll('.bp-row').length === 1)
+    setApiHandler('bookmarks', lost)
+    triggerStale('op-2')
+    await waitFor(() => qs('.bp-list [role=alert]') !== null)
+    expect(document.querySelectorAll('.bp-row')).toHaveLength(1)
+  })
+
+  it("the evolution log keeps a revision's versions, never another's", async () => {
+    setEvologHandler(async id => [{ commit_id: `v-${id}`, time: '', op: '', predecessor_ids: [] } as never])
+    await mountApp()
+    await press('5')
+    const versions = () => [...document.querySelectorAll('.entry-id')].map(e => e.textContent)
+    await waitFor(() => versions().join() === 'v-cwc')
+    setEvologHandler(lost)
+    triggerStale('op-1')
+    await waitFor(() => text() === "The evolution log couldn't load: Failed to fetch")
+    expect(versions()).toEqual(['v-cwc'])
+    await fireEvent.click(qs('.graph-row.node-row[data-entry="1"]')!)
+    await waitFor(() => versions().length === 0)
   })
 })
 
@@ -1254,6 +1371,21 @@ describe('App write targets', () => {
     expect(writes().every(w => w.method === 'commit')).toBe(true)
   })
 
+  it.each([['content_changed', 'content_changed'], ['revision_changed', 'revision_changed']])(
+    'a describe after an unanswered one, refused (%s): it may have been saved; not said of other text', async (_, code) => {
+      await draftOnCmid()
+      setMutationError('describe', answerCut('No answer', 0))
+      await save()
+      await waitFor(() => qs('.message-text')?.textContent?.startsWith('No answer') === true)
+      setMutationError('describe', new ApiError('REFUSED', 409, code))
+      await save()
+      await waitFor(() => qs('.message-text')?.textContent?.startsWith('It may have been saved already — ') === true)
+      await type('DRAFT and more')
+      await save()
+      await waitFor(() => writes().length === 3)
+      await waitFor(() => /^(Not saved|Cancelled) — /.test(qs('.message-text')?.textContent ?? ''))
+    })
+
   // The commit closed the editor whatever had been typed since.
   it('text typed while a commit runs stays, as a new description of the committed change', async () => {
     await mountApp()
@@ -1536,13 +1668,24 @@ describe('App write targets', () => {
     // Reload would only fail again, and no old number is left in the graph.
     it('says nothing about a graph that is empty because its load failed', async () => {
       await openPanel()
-      setLogHandler(async () => { throw new Error('bad revset') })
+      setLogHandler(async () => { throw new ApiError('bad revset', 500) })
       triggerStale('op-1')
       await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 0)
       triggerStale('op-2')
       await waitFor(() => count('divergence') === 3)
       await sleep(5300) // past the panel's patience with a graph that stays behind
       expect(warning()).toBeNull()
+    }, 10_000)
+
+    // The rows stay when no answer came, so an old number may be among them.
+    it('warns when the graph keeps its rows because the reload got no answer', async () => {
+      await openPanel()
+      setLogHandler(async () => { throw new TypeError('Failed to fetch') })
+      triggerStale('op-1')
+      await waitFor(() => qs('.message-text')?.textContent?.includes("The revision list couldn't load") === true)
+      expect(warning()).toBeNull()
+      await sleep(5300)
+      expect(warning()).not.toBeNull()
     }, 10_000)
 
     it('refreshes a graph that fell behind before the panel opened', async () => {

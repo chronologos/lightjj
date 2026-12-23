@@ -37,6 +37,12 @@ export interface OpSyncOptions {
   /** Minimum interval between AUTO refreshes. Explicit refresh() bypasses and stamps it. */
   throttleMs?: number
   /**
+   * How often the connection to lightjj has come back. A run that failed is tried
+   * again when this changes: no operation need follow an outage, so waiting for the
+   * next op-id would leave the page as it was before.
+   */
+  reconnects?: () => number
+  /**
    * Treat creation as a completed fetch: no auto-refresh until the first op-id change,
    * and the throttle window starts at creation. For expensive scans that must never run
    * at mount (e.g. the stale-immutable check — a divergent()&immutable() revset scan
@@ -87,6 +93,11 @@ export function createOpSync(o: OpSyncOptions): OpSync {
   // per op-id, so a persistently failing fetch doesn't retry-loop. `undefined` =
   // never attempted — distinct from "attempted while the op-id was still null".
   let attempted: string | null | undefined = undefined
+  // Did the last STARTED run fail, and `reconnects` when it started. Plain: written
+  // before the epoch bump, or with `attempted`.
+  let failed = false
+  let attemptedConnection = 0
+  let runs = 0
   // Throttle timestamp. Plain: changes never need to re-fire the effect.
   let lastRun = 0
   let inFlight = false
@@ -111,8 +122,10 @@ export function createOpSync(o: OpSyncOptions): OpSync {
     // op-id read must not become that caller's reactive dependency.
     const op = untrack(o.opId)
     attempted = op
+    attemptedConnection = untrack(() => o.reconnects?.() ?? 0)
     lastRun = Date.now()
     inFlight = true
+    const run = ++runs
     let applied = false
     try {
       applied = await o.run()
@@ -129,6 +142,7 @@ export function createOpSync(o: OpSyncOptions): OpSync {
         reflectsOpId = op
         hasApplied = true
       }
+      if (run === runs) failed = !applied // superseded: the later run decides
       epoch++
     }
     return applied
@@ -145,11 +159,12 @@ export function createOpSync(o: OpSyncOptions): OpSync {
    * must be waited for: dropping it left a resource stale until the next op-id.
    */
   function attemptDelay(op: string | null, reflects: string | null): number | null {
-    if (!isStale(op, reflects)) return null
+    const retry = failed && (o.reconnects?.() ?? 0) !== attemptedConnection
+    if (!retry && !isStale(op, reflects)) return null
     if (o.enabled && !o.enabled()) return null
     if (o.gate && o.gate()) return null
     if (inFlight) return null // completion bumps epoch → the effect re-enters
-    if (attempted === op) return null // one auto attempt per (op-id, never-attempted)
+    if (!retry && attempted === op) return null // one auto attempt per (op-id, never-attempted)
     return o.throttleMs ? Math.max(0, lastRun + o.throttleMs - Date.now()) : 0
   }
 
@@ -182,6 +197,7 @@ export function createOpSync(o: OpSyncOptions): OpSync {
     markFresh() {
       reflectsOpId = untrack(o.opId)
       hasApplied = true
+      failed = false
       attempted = reflectsOpId
       lastRun = Date.now()
     },

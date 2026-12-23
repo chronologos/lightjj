@@ -166,7 +166,7 @@ describe('run token', () => {
     const off = [onTabsChanged(changed), onRestartRefused(refused)]
     vi.stubGlobal('fetch', vi.fn(async () =>
       json({ error: "lightjj restarted, so this didn't run: try again", code: 'server_restarted' }, 409)))
-    await expect(api.log()).rejects.toThrow("lightjj restarted, so the page couldn't reload: try again")
+    await expect(api.log()).rejects.toThrow("lightjj restarted, so this didn't run: try again")
     await api.setFocus({ change_id: 'x' })
     expect([changed.mock.calls.length, refused.mock.calls.length]).toEqual([2, 0])
     await expect(api.newRevision(['@'])).rejects.toMatchObject({ code: 'server_restarted' })

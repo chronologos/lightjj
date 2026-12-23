@@ -163,6 +163,22 @@ describe('createLoader', () => {
     expect(loader.error).toBe('boom')
   })
 
+  it('keepValueOnError as a function: decides per error and arguments', async () => {
+    let answer: () => number = () => 42
+    const keep = vi.fn((e: unknown, id: string) => e instanceof TypeError && id === 'a')
+    const loader = createLoader(async (_id: string) => answer(), 0, undefined, { keepValueOnError: keep })
+    await loader.load('a')
+    answer = () => { throw new TypeError('Failed to fetch') }
+    await loader.load('a')
+    expect([loader.value, loader.error]).toEqual([42, 'Failed to fetch'])
+    await loader.load('b')
+    expect(loader.value).toBe(0)
+    loader.set(42)
+    answer = () => { throw new Error('rejected') }
+    await loader.load('a')
+    expect(loader.value).toBe(0)
+  })
+
   it('clears error on subsequent successful load', async () => {
     let shouldThrow = true
     const loader = createLoader(async () => {

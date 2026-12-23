@@ -9,8 +9,9 @@ export const DIFF_LOAD_DEBOUNCE_MS = 50
 export interface Loader<T, A extends unknown[]> {
   /**
    * Current loaded value. Starts at `initial`; on error resets to `initial` unless
-   * `keepValueOnError` was set (server-state mirrors keep showing their last good
-   * value through transient fetch failures).
+   * `keepValueOnError` says to keep it (server-state mirrors keep showing their last
+   * good value through transient fetch failures). A mirror whose failure can also be
+   * an answer (a rejected revset) decides per error: `noAnswer` (api-error.ts).
    */
   readonly value: T
   /** True while a load is in flight and is still the latest generation. */
@@ -32,7 +33,7 @@ export function createLoader<T, A extends unknown[]>(
   fetch: (...args: A) => Promise<T>,
   initial: T,
   onError?: (e: unknown) => void,
-  opts?: { keepValueOnError?: boolean },
+  opts?: { keepValueOnError?: boolean | ((e: unknown, ...args: A) => boolean) },
 ): Loader<T, A> {
   // Raw, not deep: a loaded value is a server snapshot that is only ever replaced
   // (load/set), never edited in place. A deep $state would wrap it in a proxy, so
@@ -71,7 +72,8 @@ export function createLoader<T, A extends unknown[]>(
     } catch (e) {
       if (gen !== generation) return false
       clearTimeout(loadingTimer)
-      if (!opts?.keepValueOnError) value = initial
+      const keep = opts?.keepValueOnError
+      if (!(typeof keep === 'function' ? keep(e, ...args) : keep)) value = initial
       error = e instanceof Error ? e.message : String(e)
       onError?.(e)
       return false

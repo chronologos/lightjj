@@ -260,6 +260,13 @@ export function triggerPollFail(err: string | null): void {
   _pollFailCb?.(err)
 }
 
+let _sseCb: ((connected: boolean) => void) | null = null
+/** Fire the handler App registered via `onSSEState(cb)`: the event stream was
+ *  lost, or is back. */
+export function triggerSSEState(connected: boolean): void {
+  _sseCb?.(connected)
+}
+
 const _staleCbs = new Set<(opId: string) => void>()
 /** Fire the op-id staleness handlers registered via `onStale(cb)` (App's, and an
  *  open file history's) — simulates an external operation observed via SSE/header. */
@@ -277,7 +284,7 @@ export const netStubs = {
   onStaleWC: noopSub,
   onTabsChanged: noopSub,
   onPollFail: (cb: (err: string | null) => void) => { _pollFailCb = cb; return () => { _pollFailCb = null } },
-  onSSEState: noopSub,
+  onSSEState: (cb: (connected: boolean) => void) => { _sseCb = cb; return () => { _sseCb = null } },
   onNavigate: (cb: (p: NavigatePayload) => void) => { _navCb = cb; return () => { _navCb = null } },
   clearAllCaches: () => {},
   getCached: () => undefined,

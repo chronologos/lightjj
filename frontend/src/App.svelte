@@ -86,7 +86,7 @@
   import { clearDiffCaches, parseDiffSettled } from './lib/diff-cache'
   import { withRenameSources } from './lib/diff-parser'
   import { planReturnCheck, afterSquash, returnedFiles, withoutMovedDeletions, type ReturnCheck } from './lib/squash-returned'
-  import { ANSWER_CUT, operationAnswer, apiErrorCode, StreamError } from './lib/api-error'
+  import { ANSWER_CUT, noAnswer, operationAnswer, apiErrorCode, StreamError } from './lib/api-error'
   import { bindTab, getActiveBase } from './lib/tab-scope'
   import { aliasRunIn, trackAliasRun } from './lib/alias-runs.svelte'
   import { notUtf8Message } from './lib/eol'
@@ -191,7 +191,9 @@
   // Cleared by that refusal: the next save overwrites (FileEditor's rule).
   interface DescEdit { kind: 'describe' | 'commit'; targetId: string; prefill: string; draft: string; focus: boolean; hiddenNoted?: boolean; baseCommitId?: string
     /** The text of a commit sent from here whose answer was lost (settleCommit). */
-    unanswered?: string }
+    unanswered?: string
+    /** The same of a describe. */
+    unansweredSave?: string }
   let descEdit = $state<DescEdit | null>(null)
   const descEditDirty = () => descEdit !== null && descEdit.draft !== descEdit.prefill
 
@@ -228,6 +230,7 @@
       return
     }
     clearTimeout(messageClearTimer)
+    unread = null
     message = m
     messageExpanded = false
     if (m?.kind === 'success') {
@@ -250,10 +253,26 @@
     setMessage(msg)
   }
   const dismissMessage = () => setMessage(null)
-  /** A read's failure (the loaders'): once this App is gone, nobody is looking
-   *  at what it read (a closed tab's reads fail as it goes), so it isn't news
-   *  for the shell. An operation's outcome goes through showError/setMessage. */
+  /** A read's failure: once this App is gone, nobody is looking at what it read
+   *  (a closed tab's reads fail as it goes), so it isn't news for the shell. An
+   *  operation's outcome goes through showError/setMessage. */
   const showReadError = (e: unknown) => { if (!destroyed) showError(e) }
+  /** The message says that a loader got no answer; `over` is the one it was added
+   *  to. setMessage clears it. */
+  let unread: { over: Message | null } | null = null
+  /** showReadError for a loader of `what`. A loader runs by itself, so a lost
+   *  connection (noAnswer) is added to what an operation has just said ("may have
+   *  completed") instead of replacing it: that is news the page can't get again. */
+  const showLoadError = (what: string) => (e: unknown) => {
+    if (destroyed || !noAnswer(e)) return showReadError(e)
+    const over = unread ? unread.over : message
+    const text = apiErrorCode(e) === 'server_restarted' ? `lightjj restarted, so ${what} couldn't load: try again`
+      : `${what[0].toUpperCase()}${what.slice(1)} couldn't load: ${errorMessage(e).text}`
+    setMessage(over
+      ? { ...over, kind: over.kind === 'success' ? 'warning' : over.kind, text: `${over.text.replace(/\.$/, '')}. ${text}` }
+      : { kind: 'error', text })
+    unread = { over }
+  }
 
   // --- Data loaders ---
   // Each loader owns its value, loading flag, and race-condition-safe generation
@@ -264,9 +283,9 @@
   // render moved, not what moved while the request was out.
   const log = createLoader(async (revset: string | undefined, landed: { focus: Element | null }) => {
     try { return await api.log(revset) } finally { landed.focus = document.activeElement }
-  }, [] as LogEntry[], showReadError)
+  }, [] as LogEntry[], showLoadError('the revision list'), { keepValueOnError: noAnswer })
   // The displayed diff/files/description live in revision-navigator.svelte.ts.
-  const nav = createRevisionNavigator({ onError: showReadError, onSettled: prefetchNeighbour })
+  const nav = createRevisionNavigator({ onError: showLoadError('the diff'), onSettled: prefetchNeighbour })
   // True while loadLog left the diff on a revision that is no longer in the graph
   // because its editors hold unsaved text; released when the last one closes.
   let heldByEdits = false
@@ -290,13 +309,14 @@
   export const confirmLeaveTab = () => unsaved.confirmDiscard('tab')
   const { singleTarget } = nav
   const commentVis = createCommentVisibility()
-  const oplog = createLoader(() => api.oplog(50), [] as OpEntry[])
+  const oplog = createLoader(() => api.oplog(50), [] as OpEntry[], undefined, { keepValueOnError: noAnswer })
   // Value carries the id it was fetched for: the panel renders and restores
   // against what's LOADED, never the cursor (which is ahead during the fetch).
   const evolog = createLoader(
     async (id: string) => ({ id, entries: await api.evolog(id) }),
-    { id: '', entries: [] as EvologEntry[] }, showReadError)
-  const bookmarksPanel = createLoader(() => api.bookmarks(), [] as Bookmark[])
+    { id: '', entries: [] as EvologEntry[] }, showLoadError('the evolution log'),
+    { keepValueOnError: (e, id): boolean => noAnswer(e) && id === evolog.value.id })
+  const bookmarksPanel = createLoader(() => api.bookmarks(), [] as Bookmark[], undefined, { keepValueOnError: noAnswer })
 
   // config.remoteVisibility is keyed by repo_path so tab A's toggles don't
   // bleed into tab B. repoPath arrives via loadInfo() — until then the slice
@@ -1530,6 +1550,9 @@
   // as the baseline), which is why the mount-time explicit refresh()es below
   // don't double-fetch when the first response's op-id header lands.
   let currentOpId = $state<string | null>(null)
+  // How often the event stream has come back after a loss: the op-syncs then try
+  // again what failed meanwhile.
+  let reconnects = $state(0)
 
   // Today's suppression gate. Each sync reads it only while its resource is
   // stale (dependency hygiene: when fresh, the only effect deps are op-ids).
@@ -1540,8 +1563,8 @@
   const opSyncGate = () => loading || mutating || otherModalOpen || !!inlineMode ||
     (divergenceOpen && divergencePanelRef?.holdsGraph() !== false)
 
-  const opSync = (opts: Omit<OpSyncOptions, 'opId' | 'gate'>) =>
-    createOpSync({ opId: () => currentOpId, gate: opSyncGate, ...opts })
+  const opSync = (opts: Omit<OpSyncOptions, 'opId' | 'gate' | 'reconnects'>) =>
+    createOpSync({ opId: () => currentOpId, gate: opSyncGate, reconnects: () => reconnects, ...opts })
 
   // Deferred-intent flag: userRefresh(true)/handleRevsetSubmit set it, the next
   // log run consumes it. Same pattern as pendingSelect — refresh() takes
@@ -1607,7 +1630,10 @@
     // are dead, its diff and evolog are gone, and the focus now belongs to the
     // new instance. Nothing below is ours to do.
     if (destroyed) return false
-    if (ok) appliedRevset = filter
+    if (ok) {
+      appliedRevset = filter
+      if (unread) setMessage(unread.over) // the list is back
+    }
     // Only focus the reload's own re-render moved onto an empty input: from the
     // response to here only microtasks run (among them the apply and its
     // render), never a user event, so the user can't be the cause. Focus that moved while the request was out
@@ -1630,6 +1656,7 @@
       if (errored && pendingSelect?.restoreRevset !== undefined) {
         const p = pendingSelect
         pendingSelect = null
+        unread = null // the lookup is given up: the reload below must not clear why
         restorePreWidenRevset(p)
       } else if (errored && revisions.length === 0 && !diffFrozen && !unsaved.any('selection')) {
         nav.reset() // a rejected revset blanks the graph; don't keep its old diff
@@ -2439,11 +2466,14 @@
     }
   }
 
+  const MAYBE_SAVED = 'It may have been saved already'
   async function handleDescribe() {
     if (!descEdit) return
     const edit = descEdit
     const { targetId, draft, baseCommitId } = edit
     const cid = selectedRevision?.commit.commit_id
+    // This text was sent before, and no answer came: a refusal is only this press's.
+    const maybeSaved = draft === edit.unansweredSave || draft === edit.unanswered
     return withMutation(async () => {
       try {
         const result = await api.describe(targetId, draft, baseCommitId, operandsExpect([targetId]))
@@ -2454,7 +2484,9 @@
         if (cid) nav.setDescription(cid, draft)
         await descEditSaved('describe', edit, draft)
       } catch (e) {
-        if (!descriptionChangedOutside(e, targetId, 'Not saved')) showChangedUnderneathError(e)
+        if (apiErrorCode(e) === ANSWER_CUT) edit.unansweredSave = draft
+        if (descriptionChangedOutside(e, targetId, maybeSaved ? MAYBE_SAVED : 'Not saved')) return
+        showChangedUnderneathError(e, maybeSaved ? { text: `${MAYBE_SAVED} — the revision changed underneath. Review it again.` } : {})
       }
     })
   }
@@ -4214,7 +4246,10 @@
 
   let sseConnected = $state(true)
   let pageTitle = $state('lightjj')
-  $effect(() => onSSEState((c) => { sseConnected = c }))
+  $effect(() => onSSEState((c) => {
+    if (c && !untrack(() => sseConnected)) reconnects++
+    sseConnected = c
+  }))
   $effect(() => {
     document.title = sseConnected ? pageTitle : `⚠ ${pageTitle} — disconnected`
   })
@@ -4745,7 +4780,7 @@
               onabandon={id => runDivergenceResolution(() => abandonMutable(id))}
               onclose={() => divergence.cancel()}
               opId={currentOpId}
-              graphStale={logSync.stale && !log.error /* a failed load leaves no rows */}
+              graphStale={logSync.stale && (!log.error || revisions.length > 0) /* a rejected revset leaves no rows */}
               onreload={() => { divergenceReloads++; void logSync.refresh() }}
             />
           {/key}

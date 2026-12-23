@@ -49,15 +49,19 @@ describe('OplogPanel', () => {
     expect(rows[1].classList.contains('oplog-current')).toBe(false)
   })
 
-  it('shows inline error instead of entries when error is set', () => {
-    const entries = [makeEntry('abc123')] // would normally render
+  it('shows the error when there are no entries', () => {
+    const { container } = render(OplogPanel, { props: defaultProps({ error: 'connection refused' }) })
+    expect(container.querySelector('.error-state')?.textContent).toContain('connection refused')
+    expect(container.textContent).not.toContain('No operations')
+  })
+
+  // App's loader keeps the list when a reload got no answer.
+  it('keeps the entries it has under the error of a reload', () => {
     const { container } = render(OplogPanel, {
-      props: defaultProps({ entries, error: 'connection refused' }),
+      props: defaultProps({ entries: [makeEntry('abc123')], error: 'Failed to fetch' }),
     })
-    expect(container.querySelector('.error-state')).toBeInTheDocument()
-    expect(container.textContent).toContain('connection refused')
-    // Entries should be hidden while error is shown
-    expect(container.querySelectorAll('.oplog-entry')).toHaveLength(0)
+    expect(container.querySelectorAll('.oplog-entry')).toHaveLength(1)
+    expect(container.querySelector('[role=alert]')?.textContent).toContain('may be out of date: Failed to fetch')
   })
 
   it('error state includes retry button that calls onrefresh', async () => {
@@ -74,7 +78,7 @@ describe('OplogPanel', () => {
   it('clearing error reveals entries again', async () => {
     const entries = [makeEntry('abc')]
     const { container, rerender } = render(OplogPanel, {
-      props: defaultProps({ entries, error: 'boom' }),
+      props: defaultProps({ error: 'boom' }),
     })
     expect(container.querySelectorAll('.oplog-entry')).toHaveLength(0)
 

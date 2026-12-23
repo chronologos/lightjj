@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { createFileActions, type FileActionsDeps, type JJMutationLock } from './file-actions.svelte'
-import { ApiError } from './api-error'
+import { ApiError, answerCut } from './api-error'
 import type { Message } from './MessageBar.svelte'
 import { api, type DiffTarget, type FileChange } from './api'
 
@@ -839,6 +839,23 @@ describe('saveFile', () => {
     await fa.saveFile('a.go', 'mine')
     expect(mockApi.fileWrite).toHaveBeenLastCalledWith('a.go', 'mine', { expectChangeId: 'ch-A', baseCommitId: 'co-A' })
   })
+
+  it.each([['content_changed', 'Save again to overwrite'], ['wc_moved', 'jj edit back']])(
+    'a Save after an unanswered one, refused (%s) → it may have been saved; not said of other text', async (code, then) => {
+      liveTarget = target('co-A', 'ch-A', { isWorkingCopy: true })
+      const fa = createFileActions(deps)
+      await fa.startEdit('a.go')
+      mockApi.fileWrite.mockRejectedValueOnce(answerCut('No answer', 0))
+      await fa.saveFile('a.go', 'mine')
+      const refusal = new ApiError('REFUSED', 409, code)
+      mockApi.fileWrite.mockRejectedValueOnce(refusal)
+      await fa.saveFile('a.go', 'mine')
+      expect(fa.editError).toContain('It may have been saved already — REFUSED')
+      expect(fa.editError).toContain(then)
+      mockApi.fileWrite.mockRejectedValueOnce(refusal)
+      await fa.saveFile('a.go', 'mine and more')
+      expect(fa.editError).toContain('Not saved — REFUSED')
+    })
 
   it('blocked by another mutation → nothing written, editor kept', async () => {
     liveTarget = target('co-A', 'ch-A', { isWorkingCopy: true })

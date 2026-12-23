@@ -771,10 +771,7 @@ async function send<T>(full: string, init: RequestInit | undefined, action: numb
       // should surface the HTTP status, not a JSON parse error.
       const data = await res.json().catch(() => null) as { error?: string; code?: string } | null
       if (res.status === 409) restartRefused(data?.code, isRead, action, opts)
-      // The server's text says that "this" didn't run. Said of a reload, after a
-      // save whose answer was lost, it would read as the save.
-      const error = isRead && data?.code === 'server_restarted' ? "lightjj restarted, so the page couldn't reload: try again" : data?.error
-      throw new ApiError(error || `HTTP ${res.status}: ${res.statusText}`, res.status, data?.code)
+      throw new ApiError(data?.error || `HTTP ${res.status}: ${res.statusText}`, res.status, data?.code)
     }
     wrote(isRead, action, opts)
     // DELETE handlers may return 200 with empty body (e.g., /api/annotations).

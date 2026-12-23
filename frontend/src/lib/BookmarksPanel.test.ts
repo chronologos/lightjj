@@ -577,6 +577,13 @@ describe('BookmarksPanel — empty/loading/error', () => {
     expect(document.querySelector('.bp-empty')).toBeNull()
   })
 
+  // App's loader keeps the list when a reload got no answer.
+  it('keeps the rows it has under the error of a reload', () => {
+    render(BookmarksPanel, { props: props({ bookmarks: [mkBm({ local: mkLocal() })], error: 'Failed to fetch' }) })
+    expect(rowNames()).toEqual(['feat'])
+    expect(document.querySelector('[role=alert]')?.textContent).toContain('may be out of date: Failed to fetch')
+  })
+
   it('shows error', () => {
     render(BookmarksPanel, { props: props({ error: 'boom' }) })
     expect(document.querySelector('.bp-error')?.textContent).toBe('boom')

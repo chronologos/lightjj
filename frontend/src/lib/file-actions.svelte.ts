@@ -162,7 +162,8 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
   let editFileContents = $state(new Map<string, string>())
   // What each open editor's buffer was derived from — the write precondition for
   // its Save. `overwrite` is armed after the user has been told the file changed.
-  const editBases = new Map<string, { changeId?: string; commitId: string; copy?: string; overwrite?: boolean }>()
+  // `unanswered`: what a Save sent whose answer was lost.
+  const editBases = new Map<string, { changeId?: string; commitId: string; copy?: string; overwrite?: boolean; unanswered?: string }>()
   const editBusy = new SvelteSet<string>() // concurrency guard + loading indicator
   let editError = $state('') // last error message (shown in the edit-error banner)
 
@@ -717,16 +718,19 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
       // Gone: the editor went with the panel, its text with it, so there is no
       // "save again" or "your text is still here" to say.
       if (deps.isGone?.()) return failed(what('Save', path), e)
+      // The same text was sent before, and no answer came: this refuses only the new press.
+      const notDone = base?.unanswered === content ? 'It may have been saved already' : 'Not saved'
       switch (apiErrorCode(e)) {
         case ANSWER_CUT:
+          if (base) base.unanswered = content
           failed('Save', e, 'Your text is still here; save again to make sure.')
           break
         case 'content_changed':
           if (base) base.overwrite = true
-          report(`Not saved — ${msg}. Save again to overwrite it (the other version stays in jj evolog).`)
+          report(`${notDone} — ${msg}. Save again to overwrite it (the other version stays in jj evolog).`)
           break
         case 'wc_moved':
-          report(`Not saved — ${msg}. Your text is still here; jj edit back to it to save.`)
+          report(`${notDone} — ${msg}. Your text is still here; jj edit back to it to save.`)
           break
         default:
           report(`Save failed: ${msg}`)

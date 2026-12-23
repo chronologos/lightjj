@@ -52,4 +52,12 @@ export class StreamError extends ApiError {
   }
 }
 
+/** A read that failed without lightjj saying anything about what was asked for:
+ *  the connection was lost, the wait ended, the answer was cut short, or it was
+ *  refused because of a restart, a closed tab or a gateway in between. What the
+ *  page already shows is then as good as it was, so it stays (keepValueOnError);
+ *  a real answer, such as a revset jj rejects, replaces it. */
+export const noAnswer = (e: unknown): boolean => !(e instanceof ApiError)
+  || e.status >= 502 || e.code === 'server_restarted' || e.code === 'tab_not_open'
+
 export const apiErrorCode = (e: unknown): string | undefined => e instanceof ApiError ? e.code : undefined
