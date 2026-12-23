@@ -41,6 +41,9 @@
     rows="3"
     oninput={(e) => { editor.typed = e.currentTarget.value }}
     onkeydown={(e) => {
+      // It would lead into the filter, and what is typed next with it. Once `failed`,
+      // this is a field like any other, which Tab leaves.
+      if (e.key === 'Tab' && !failed) e.preventDefault()
       if (e.key !== 'Escape') return
       e.preventDefault() // handled: nothing beneath may close too
       oncalloff()

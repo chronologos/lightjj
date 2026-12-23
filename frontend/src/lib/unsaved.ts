@@ -39,8 +39,8 @@ export interface OnItsWay {
   readonly label: string
   /** What was typed so far. */
   typed: string
-  /** Just asked for, so its stand-in takes the focus. One that only comes back to
-   *  the front, when an editor asked for after it is done, leaves it where it is. */
+  /** Its stand-in takes the focus: just asked for, or back in front because the one
+   *  that had the focus failed. Else one that comes back to the front leaves it. */
   asked: boolean
 }
 /** What a mounted editor lets the text typed ahead of it do. */
@@ -66,7 +66,8 @@ export interface Unsaved {
    *  may type already. A confirmed confirmDiscard ends that (they went elsewhere),
    *  and so does callOff: `wanted` is false from then on, and nothing may open.
    *  Without `editor`, no editor is expected (Ours, Doc): nothing takes the keys.
-   *  When it doesn't open, text typed for it stays in the stand-in. */
+   *  When it doesn't open, text typed for it stays in the stand-in, and the next try
+   *  for the same editor goes on with it. */
   opening(id: string, work: (wanted: () => boolean) => Promise<boolean>, editor?: { key: string; label: string }): Promise<void>
   /** The editor `key` is on the page: it takes the focus, unless the user is in
    *  another text field or something `covers` it, then the text typed in its
@@ -150,7 +151,9 @@ export function createUnsaved(opts: {
     async opening(id, work, editor) {
       const o: Opening = { id, failed: false }
       if (editor) {
-        const e = o.editor = { ...editor, typed: '', asked: true }
+        const kept = [...openings].find((k) => k.failed && k.editor!.key === editor.key)
+        const e = o.editor = { ...editor, typed: kept?.editor!.typed ?? '', asked: true }
+        if (kept) { openings.delete(kept); sources.delete(kept.source!) }
         o.source = { label: () => e.label, lostOn: 'selection', dirty: () => e.typed !== '' }
         sources.set(o.source, { discarded: false })
       }
@@ -168,7 +171,13 @@ export function createUnsaved(opts: {
       } finally {
         if (openings.has(o) && !(opened && editor)) {
           if (o.editor?.typed) { o.failed = true; tell() }
-          else end(o)
+          else {
+            const typing = o === front() && document.activeElement?.closest('.type-ahead')
+            openings.delete(o)
+            // Typing goes on in the text kept for another editor, not as shortcuts beside it.
+            if (typing && front()) front()!.editor!.asked = true
+            end(o)
+          }
         }
         if (!opened) opts.onRelease?.() // an open one says so itself, when it closes
       }
@@ -198,6 +207,8 @@ export function createUnsaved(opts: {
 export const textareaArrival = (el: HTMLTextAreaElement): Arrival => ({
   focus: () => el.focus(),
   insert(text: string) {
+    // The browser's own way to type it, which undo takes back; it needs the focus.
+    if (document.activeElement === el && document.execCommand?.('insertText', false, text)) return
     el.setRangeText(text, el.selectionStart, el.selectionEnd, 'end')
     el.dispatchEvent(new Event('input', { bubbles: true }))
   },

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { createUnsaved, type Leave } from './unsaved'
+import { createUnsaved, textareaArrival, type Leave } from './unsaved'
 
 const src = (label: string, lostOn: Leave, dirty = true) => ({ label: () => label, lostOn, dirty: () => dirty })
 afterEach(() => vi.restoreAllMocks())
@@ -188,6 +188,23 @@ describe('createUnsaved', () => {
       expect(onItsWay.mock.lastCall).toEqual([expect.objectContaining({ typed: 'text' }), true])
     })
 
+    it('asked for again, it goes on with the text kept from a try that failed, also when it fails too', async () => {
+      const { u, onItsWay, now } = setup()
+      const a = asked(u)
+      now().typed = 'text'
+      await a.end(false)
+      const b = asked(u)
+      const again = now()
+      expect(onItsWay.mock.lastCall).toEqual([expect.objectContaining({ typed: 'text', asked: true }), false])
+      await b.end(false)
+      expect(onItsWay.mock.lastCall).toEqual([again, true])
+      expect(now()).toBe(again) // the same stand-in, which has the focus
+      const c = answer(true)
+      expect(u.confirmDiscard('selection')).toBe(true)
+      expect(c).toHaveBeenCalledExactlyOnceWith('Discard unsaved changes to a.txt?')
+      expect(now()).toBeNull()
+    })
+
     it('of two, the one asked for last has the keys and the focus', async () => {
       const { u, now } = setup()
       const a = asked(u), b = asked(u, { key: 'file:b', label: 'b.txt' })
@@ -213,5 +230,26 @@ describe('createUnsaved', () => {
       expect([a.wanted(), now()]).toEqual([false, null])
       await a.end(false)
     })
+  })
+
+  it('text for a text field goes in as typed, which undo takes back, or without the browser\'s help', () => {
+    const el = document.body.appendChild(document.createElement('textarea'))
+    el.value = 'was'
+    const typed = vi.fn(() => true)
+    Object.assign(document, { execCommand: typed }) // jsdom has none
+    try {
+      const at = textareaArrival(el)
+      at.insert(' a') // under a dialog, without the focus
+      expect([el.value, typed.mock.calls.length]).toEqual(['was a', 0])
+      at.focus()
+      at.insert(' b')
+      expect(typed).toHaveBeenCalledExactlyOnceWith('insertText', false, ' b')
+      typed.mockReturnValue(false)
+      at.insert(' c')
+      expect(el.value).toBe('was a c')
+    } finally {
+      delete (document as Partial<Document>).execCommand
+      el.remove()
+    }
   })
 })
