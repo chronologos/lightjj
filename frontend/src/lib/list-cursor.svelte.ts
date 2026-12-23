@@ -18,7 +18,7 @@
 // Must be created during component init (it registers a $effect for bounds
 // clamping). In unit tests, wrap creation in $effect.root.
 
-import { untrack } from 'svelte'
+import { tick, untrack } from 'svelte'
 import { scrollIdxIntoView } from './scroll-into-view'
 import { isChord } from './keyboard-gate'
 
@@ -27,8 +27,10 @@ export interface ListCursorOptions {
   count: () => number
   /** What names row i, for a list that can change while it is open: the cursor then
    *  stays on the row it was put on, or on none (-1) once that one has gone, so that
-   *  Enter never takes another row than the highlighted one. Direct index writes put
-   *  it too: write the query first, then the index. Default: the cursor is a position. */
+   *  Enter never takes another row than the highlighted one. Direct index writes and
+   *  toFirst() put it too: write the query first. Only for a list whose rows change
+   *  under the user's eyes: one that is read anew at each opening would keep the row of
+   *  the last one. Default: the cursor is a position. */
   key?: (index: number) => string | undefined
   /** Starting cursor. 0 (default) = first row selected; -1 = nothing selected
    *  until the first nav key lands on row 0 (Oplog/Evolog pattern). */
@@ -86,6 +88,9 @@ export interface ListCursor {
   /** Move the cursor to row i, clamped to bounds. No-op on an empty list or
    *  when already there (onMove is only called for actual moves). */
   moveTo(i: number): void
+  /** To the first row, and scroll there once the list is drawn: for a filter that was
+   *  typed in or cleared (write the query first), or another list in this one's place. */
+  toFirst(): void
   /** Scroll the current row into view (data-idx query on `container`). */
   scrollIntoView(): void
   /** Delegated mousemove handler — attach to the rows container. */
@@ -115,7 +120,10 @@ export function createListCursor(opts: ListCursorOptions): ListCursor {
       const keys = Array.from({ length: len }, (_, i) => opts.key!(i))
       untrack(() => {
         if (at === undefined) at = keys[index]
-        else if (keys[index] !== at) index = keys.indexOf(at)
+        else if (keys[index] !== at) {
+          index = keys.indexOf(at)
+          scrollIntoView()
+        }
       })
       return
     }
@@ -134,6 +142,11 @@ export function createListCursor(opts: ListCursorOptions): ListCursor {
     put(next)
     opts.onMove?.(next)
     scrollIntoView()
+  }
+
+  function toFirst() {
+    put(0)
+    void tick().then(scrollIntoView)
   }
 
   function moveBy(delta: number) {
@@ -205,6 +218,7 @@ export function createListCursor(opts: ListCursorOptions): ListCursor {
     handleKey,
     moveBy,
     moveTo,
+    toFirst,
     scrollIntoView,
     onRowsMouseMove,
     onRowsMouseLeave,

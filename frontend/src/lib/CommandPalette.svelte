@@ -82,7 +82,7 @@
       }
     },
     onEscape: () => {
-      if (submenuLabel) { submenuLabel = null; query = ''; cursor.index = 0 }
+      if (submenuLabel) { submenuLabel = null; query = ''; cursor.toFirst() }
       else close()
     },
     hoverMovesCursor: true,
@@ -109,7 +109,7 @@
       cmd.action?.()  // optional side-effect (e.g. kick a lazy load)
       submenuLabel = cmd.label
       query = ''
-      cursor.index = 0
+      cursor.toFirst()
       inputEl?.focus()
       return
     }
@@ -135,7 +135,7 @@
   <div class="palette" class:palette-wide={isCheatsheet} role="dialog" aria-modal="true" aria-label="Command palette">
     <div class="palette-input-wrap">
       {#if submenu}
-        <button class="palette-crumb" onclick={() => { submenuLabel = null; query = ''; cursor.index = 0; inputEl?.focus() }} title="Back (Esc)">
+        <button class="palette-crumb" onclick={() => { submenuLabel = null; query = ''; cursor.toFirst(); inputEl?.focus() }} title="Back (Esc)">
           {submenu.label} ›
         </button>
       {:else}
@@ -148,7 +148,7 @@
         type="text"
         placeholder={isCheatsheet ? 'Filter commands...' : 'Type a command...'}
         onkeydown={handleKeydown}
-        oninput={() => { cursor.index = 0 }}
+        oninput={() => cursor.toFirst()}
       />
       <kbd class="palette-esc">esc</kbd>
     </div>

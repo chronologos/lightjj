@@ -91,7 +91,6 @@
   // domain semantics (confirm-gate disarm, tiered Escape, filter focus) on top.
   const cursor = createListCursor({
     count: () => filtered.length,
-    key: i => filtered[i]?.name, // the bookmarks land, and are sorted again, while it is open
     container: () => modalEl,
     inputFocused: () => inputFocused,
     onLeaveInput: () => modalEl?.focus(),
@@ -103,7 +102,7 @@
     onEscape: (e) => {
       e.stopPropagation()
       if (armed) { disarm(); return }
-      if (query) { query = ''; modalEl?.focus(); return }
+      if (query) { query = ''; cursor.toFirst(); modalEl?.focus(); return }
       close()
     },
     onSlash: (e) => {
@@ -139,6 +138,7 @@
       // Snapshot nearby-sort inputs (untracked — see logRows comment).
       const byCommit = new Map(untrack(() => logOrder).map((id, i) => [id, i]))
       logRows = { byCommit, cur: byCommit.get(untrack(() => currentCommitId) ?? '') }
+      bms.reset() // else Enter takes one of the last opening's, unseen behind "Loading..."
       bms.load()
       // {#if open} hasn't mounted yet on this tick — modalEl is undefined.
       // tick() resolves after DOM flush. Same pattern as ContextMenu/AnnotationBubble.
@@ -255,7 +255,7 @@
       placeholder="Filter..."
       tabindex={inputCollapsed ? -1 : 0}
       aria-hidden={inputCollapsed}
-      oninput={() => { cursor.index = 0; disarm() }}
+      oninput={() => { cursor.toFirst(); disarm() }}
       onfocus={() => { inputFocused = true }}
       onblur={() => { inputFocused = false }}
     />

@@ -133,7 +133,6 @@
   // single-char hotkeys layer on top in handleKeydown.
   const cursor = createListCursor({
     count: () => filtered.length,
-    key: i => filtered[i] && [filtered[i].title, filtered[i].scope, filtered[i].bookmark].join('/'), // the bookmarks land while it is open
     container: () => modalEl,
     inputFocused: () => inputFocused,
     onLeaveInput: () => modalEl?.focus(),
@@ -143,7 +142,7 @@
     },
     onEscape: (e) => {
       e.stopPropagation()
-      if (query) { query = ''; modalEl?.focus(); return }
+      if (query) { query = ''; cursor.toFirst(); modalEl?.focus(); return }
       close()
     },
     onSlash: (e) => {
@@ -180,7 +179,7 @@
     if (remotes.length <= 1) return
     const i = remotes.indexOf(selectedRemote)
     remoteOverride = remotes[(i + delta + remotes.length) % remotes.length]
-    cursor.index = 0
+    cursor.toFirst()
   }
 
   function handleKeydown(e: KeyboardEvent) {
@@ -237,7 +236,7 @@
           <button
             class="git-remote-pill"
             class:active={r === selectedRemote}
-            onclick={() => { remoteOverride = r; cursor.index = 0 }}
+            onclick={() => { remoteOverride = r; cursor.toFirst() }}
           >{r}</button>
         {/each}
         <span class="git-remotes-hint">h/l</span>
@@ -252,7 +251,7 @@
       placeholder="Filter..."
       tabindex={inputCollapsed ? -1 : 0}
       aria-hidden={inputCollapsed}
-      oninput={() => { cursor.index = 0 }}
+      oninput={() => cursor.toFirst()}
       onfocus={() => { inputFocused = true }}
       onblur={() => { inputFocused = false }}
     />

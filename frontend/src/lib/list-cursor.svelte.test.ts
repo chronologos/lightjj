@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { flushSync } from 'svelte'
+import { flushSync, tick } from 'svelte'
 import { createListCursor, type ListCursorOptions, type ListCursor } from './list-cursor.svelte'
 
 // Runes need a reactive scope outside components — same pattern as
@@ -383,6 +383,31 @@ describe('createListCursor — scroll integration', () => {
     // Clamped move → no scroll
     c.handleKey(key('j'))
     expect(scrolled).toEqual([1, 2])
+  })
+
+  it('toFirst scrolls to the first row of the list as it is drawn then', async () => {
+    const { container, rows } = mkRows(3)
+    const scrolled = recordScrolls(rows)
+    const c = mkCursor({ container: () => container })
+    c.index = 2
+    c.toFirst()
+    expect(c.index).toBe(0)
+    expect(scrolled).toEqual([])
+    await tick()
+    expect(scrolled).toEqual([0])
+  })
+
+  it('a cursor that follows its row (key) keeps it in view', () => {
+    const { container, rows } = mkRows(3)
+    const scrolled = recordScrolls(rows)
+    let items = $state.raw(['a', 'b'])
+    withRoot(() => createListCursor({ count: () => items.length, key: i => items[i], container: () => container }))
+    items = ['b', 'c']
+    flushSync()
+    expect(scrolled).toEqual([])
+    items = ['b', 'c', 'a']
+    flushSync()
+    expect(scrolled).toEqual([2])
   })
 
   it('hover never scrolls', () => {

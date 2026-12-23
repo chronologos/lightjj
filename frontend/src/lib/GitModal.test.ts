@@ -387,19 +387,16 @@ describe('GitModal', () => {
     })
   })
 
-  it('bookmarks that land while it is open leave the highlight on its row', async () => {
-    let land!: (b: Bookmark[]) => void
-    mockBookmarks.mockReturnValue(new Promise(res => { land = res }))
+  it('Escape in the filter goes back to the first row, also after the arrow keys', async () => {
+    mockBookmarks.mockResolvedValue([localBm('one'), localBm('two')])
     mockRemotes.mockResolvedValue({ remotes: ['origin'] })
-    const props = defaultProps()
-    const { container } = render(GitModal, { props })
-    await waitForCmds(container)
-    for (let i = 0; i < 9; i++) await fireEvent.keyDown(container.querySelector('.modal')!, { key: 'j' }) // to the last one
-    const active = () => container.querySelector('.git-item-active')?.textContent
-    const before = active()
-    expect(before).toContain('--tracked')
-    land([localBm('one'), localBm('two')])
+    const { container } = render(GitModal, { props: defaultProps() })
     await waitFor(() => expect(container.textContent).toContain('two'))
-    expect(active()).toContain('--tracked')
+    const active = () => container.querySelector('.git-item-active')?.textContent
+    await fireEvent.input(container.querySelector('.modal-input')!, { target: { value: 'push' } })
+    await fireEvent.keyDown(container.querySelector('.modal')!, { key: 'ArrowDown' })
+    expect(active()).toContain('Push')
+    await fireEvent.keyDown(container.querySelector('.modal')!, { key: 'Escape' })
+    expect(active()).toContain('Fetch')
   })
 })

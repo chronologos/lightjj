@@ -334,8 +334,10 @@ check whose revision has been abandoned by then is sent all the same, and refuse
 rest that is read only when an action runs is remembered at the opening as well: where `@`
 was, for a push of the bookmarks up to it (`wcOnOpen`) and "Add as parent of @", and what
 the diff or the evolog showed, for their menus (`menuOver`). The highlight in the palette
-and the dialogs follows its item, not its place (`key` in `createListCursor`). After an
-await, nothing selects a revision again: the cursor stays on a slid one by its identity.
+follows its command, not its place (`key` in `createListCursor`), since a list that lands
+changes the commands. The Git and bookmark dialogs read theirs at each opening, behind
+"Loading...", so there it is a place, and starts at the first entry. After an await,
+nothing selects a revision again: the cursor stays on a slid one by its identity.
 
 **Critical implementation rule: the effect reads its staleness inputs RAW**
 (`opId()`, `reflectsOpId`, the completion `epoch`) — never through a memoized
