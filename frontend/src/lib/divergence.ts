@@ -246,11 +246,13 @@ export interface ComparedFiles {
   /** Every path a version changed, under a rename's old name too: without it, a
    *  copy that still has the renamed file looks like one that doesn't. */
   union: Set<string>
-  /** The paths to limit the diff to; undefined for all. Copies on one parent
-   *  differ only in what they changed, so there is nothing to leave out, and jj's
-   *  lists needn't be trusted. On different parents trunk's changes are left out. */
-  limit: string[] | undefined
-  /** `limit` may lack a file that a version changed, so finding no difference
+  /** Per level, root first: the paths to limit its diff to; undefined for all.
+   *  Copies on one parent differ only in what they changed, so there is nothing to
+   *  leave out, and jj's lists needn't be trusted. On different parents trunk's
+   *  changes are left out: a level has those of the files that only levels above
+   *  it changed, so it is limited to what it and the levels below it changed. */
+  limits: (string[] | undefined)[]
+  /** `limits` may lack a file that a version changed, so finding no difference
    *  proves nothing: a version that isn't empty has an empty list (cut short),
    *  or is a merge, whose list jj leaves deletions out of (of a file that a
    *  parent renamed; jj 0.40 through 0.48). An empty merge changed nothing. */
@@ -258,13 +260,51 @@ export interface ComparedFiles {
 }
 
 export function comparedFiles(group: DivergenceGroup, lists: readonly FileChange[][]): ComparedFiles {
-  const union = new Set(lists.flat().flatMap(f => [f.path, ...f.renamed_from ?? []]))
-  if (group.kind === 'same-parent') return { union, limit: undefined, incomplete: false }
+  const union = new Set<string>()
+  let read = 0 // lists taken so far
+  const limits = group.versions.map(level => {
+    const files = lists.slice(read, read += level.length).flat()
+    for (const p of files.flatMap(f => [f.path, ...f.renamed_from ?? []])) union.add(p)
+    return group.kind === 'same-parent' ? undefined : [...union]
+  })
+  if (group.kind === 'same-parent') return { union, limits, incomplete: false }
   return {
     union,
-    limit: [...union],
+    limits,
     incomplete: group.versions.flat().some((v, i) => !v.empty && (v.parent_commit_ids.length > 1 || lists[i].length === 0)),
   }
+}
+
+/** The difference between two copies at one level of the group. */
+export interface LevelDiff {
+  level: number // index into changeIds
+  diff: string  // never ''
+}
+
+/** How columns `from` and `to` differ: at the top, or, where the tops are alike,
+ *  at each level below that differs, root first. [] = alike at every level.
+ *
+ *  Alike tops say nothing about the levels below: a file that one lower copy
+ *  adds and its top deletes is in no top, and goes with the copy that is
+ *  dropped. Only then do the lower levels cost a request each, side by side.
+ *  Columns that aren't aligned have no levels to pair, so only their tops count. */
+export async function compareCopies(
+  group: DivergenceGroup, from: number, to: number, limits: ComparedFiles['limits'],
+  diffRange: (from: string, to: string, files?: string[]) => Promise<{ diff: string }>,
+): Promise<LevelDiff[]> {
+  const compare = async (level: number): Promise<LevelDiff> => {
+    const files = limits[level]
+    // No files is no difference, not no limit: that would show trunk's changes.
+    if (files?.length === 0) return { level, diff: '' }
+    const at = group.versions[level]
+    return { level, diff: (await diffRange(at[from].commit_id, at[to].commit_id, files)).diff }
+  }
+  const top = group.versions.length - 1
+  const atTop = await compare(top)
+  if (atTop.diff !== '') return [atTop]
+  if (!group.alignable) return []
+  const below = await Promise.all(Array.from({ length: top }, (_, level) => compare(level)))
+  return below.filter(l => l.diff !== '')
 }
 
 // After the panel fetches diffRange(v0, v1) and the per-version fileUnion,
@@ -302,10 +342,11 @@ export type RefinedKind =
 
 /** Compute RefinedKind from structural classification + diff state.
  *
- *  `treeDelta` is the files that differ between the two copies compared, or
- *  why there is no such list. Only a list that arrived, for files known to be
- *  all (ComparedFiles.incomplete), can say "nothing differs"; a missing one
- *  passed as [] would recommend dropping a copy that nobody compared.
+ *  `treeDelta` is the files that differ between the two copies compared, at the
+ *  levels compareCopies returned, or why there is no such list. Only a list that
+ *  arrived, for files known to be all (ComparedFiles.incomplete), can say
+ *  "nothing differs"; a missing one passed as [] would recommend dropping a copy
+ *  that nobody compared.
  *
  *  The fileUnion-subtraction step (refineRebaseKind above) is what prevents
  *  trunk churn from being miscounted as edit-drift: a diff-parent group with
