@@ -30,7 +30,7 @@
 
   interface Props {
     open: boolean
-    /** What "Push current change" pushes: the selected row's effectiveId (its
+    /** What "Push current change" pushes: the effectiveId of the row selected when it opened (its
      *  change id, or its commit id when divergent), null for none or a hidden row
      *  (pushing one revives it as a divergent copy). Sent bare; the server pins it. */
     currentRevisionId: string | null

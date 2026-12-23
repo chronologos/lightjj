@@ -20,6 +20,7 @@
 
   interface Props {
     open: boolean
+    /** The row selected when it opened: where move and advance go. */
     currentCommitId: string | null
     filterBookmark: string
     /** commit_ids of the loaded log in display order — powers the "nearby" sort tier */

@@ -582,7 +582,7 @@ describe('an editor that is held stops being in use', () => {
     await sleep(80)
     await press('Escape')
     await sleep(80)
-    expect([said(), cursor()]).toEqual([null, '1'])
+    expect([said(), cursor()]).toEqual([null, '2']) // where the squash had it
   })
 
   it('a dialog that nothing landed beneath leaves the editor open', async () => {

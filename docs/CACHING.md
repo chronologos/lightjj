@@ -309,9 +309,17 @@ the rows (the `landed` callback), since the render that takes them would already
 the editor. An editor still open but no longer in use (nothing typed, the focus elsewhere)
 goes with the next reload, which then takes the jump that waited, unless the user has
 submitted another filter; a reload without an answer changes nothing, so it doesn't let go
-of one either. Beneath a mode or a dialog, neither the reload nor the editor's closing
-moves the cursor (`cursorInUse`), which is a squash's destination and what "Push
-current change" pushes: that waits until the mode or the dialog has ended (`held.due`).
+of one either.
+
+**Nor does one that lands beneath a mode or a dialog move the cursor** (`cursorInUse`),
+with or without an editor, and nor does the editor's closing: the cursor's row is a
+squash's or a rebase's destination, and what "Abandon selected revision" in the palette
+abandons. What the list wants of the cursor waits until the mode or the dialog has ended
+(`held.due`). If the row has left the list, no row has the cursor until the user picks
+one, and Enter in a rebase or squash says so (`pickedDestination`). The Git and bookmark
+dialogs also keep the row they opened on (`dialogRow`), since they name its bookmarks.
+A new filter's move of the cursor to the working copy is spent by the load that lands
+(`pendingResetSelection`), so an `r` in between doesn't lose it.
 The palette closes before the editor it was used for has opened, so that one counts as in
 use from the press on: a jump that went ahead in between would call it off. Asking for
 another list or revision with an editor open lets go of it, after the question about

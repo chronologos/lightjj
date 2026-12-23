@@ -299,14 +299,15 @@
   }, [] as LogEntry[], e => { keepRowsFilter(); showLoadError('the revision list')(e) }, { keepValueOnError: noAnswer })
   // The displayed diff/files/description live in revision-navigator.svelte.ts.
   const nav = createRevisionNavigator({ onError: showLoadError('the diff'), onSettled: prefetchNeighbour })
-  // The revision whose editor in the diff panel was in use (idInEdit) when a log
-  // load landed. That load changed the rows but left the cursor, the diff and the
-  // header on it; `then` is the revision a jump asked for meanwhile, selected once
-  // the editor closes. `row` is its last row, for when the list has it no longer.
-  // `note` is what was said of it, null once nothing had to be. `due`: the editor
-  // is out of use, but a mode or a dialog acts on the cursor's row (cursorInUse),
-  // so the cursor stays until that has ended.
-  interface Held { row: LogEntry; then: string | null; note: string | null; due?: boolean }
+  // A log load landed while the cursor had to stay: an editor in the diff panel was
+  // in use (idInEdit), or a mode or a dialog acted on the cursor's row (cursorInUse).
+  // That load changed the rows but left the cursor, the diff and the header; `then`
+  // is the revision a jump asked for meanwhile, selected once the editor closes and
+  // the mode or dialog ends. `row` is the last row of the revision that the header
+  // names, for when the list has it no longer. `note` is what was said
+  // of the editor, null once nothing had to be. `due`: no editor is in use, so it
+  // ends with the mode or dialog.
+  interface Held { row: LogEntry; then: string | null; note: string | null; due: boolean }
   let held = $state.raw<Held | null>(null)
   // The editor that was asked for and isn't there yet; TypeAhead has the keys for it.
   let onItsWay = $state.raw<{ editor: OnItsWay; failed: boolean } | null>(null)
@@ -528,7 +529,10 @@
   let bookmarkModalOpen: boolean = $state(false)
   let bookmarkModalFilter: string = $state('')
   let bookmarkInputOpen: boolean = $state(false)
-  let bookmarkInputTarget: string | null = null
+  // The cursor's row when the Git or a bookmark dialog opened, which is what the
+  // dialog acts on: the list may load without it, or give it other bookmarks,
+  // before the user picks (openModal).
+  let dialogRow = $state.raw<LogEntry | null>(null)
   // `/` in rebase/squash mode → type a destination (off-revset bookmark or
   // change_id) instead of j/k cursor. Submit calls executeRebase/Squash
   // directly with the typed value; no state survives close. A modal like
@@ -989,16 +993,17 @@
   // (j/k bounds, mode destination targeting, RevisionGraph prop, slide) keep
   // reading a number under the same name. Falls back to the working-copy row
   // when the id isn't in the current list (external abandon, narrower revset);
-  // -1 when the list is empty or has no working copy either, and for a held
-  // revision that is gone (below). loadLog's
+  // -1 when the list is empty or has no working copy either, and while the cursor
+  // is held on a revision that is gone (below). loadLog's
   // reconciliation rewrites selectedId on fallback so the two stay consistent.
   let selectedIndex = $derived.by(() => {
     if (selectedId !== null) {
       const id = selectedId
       const idx = revisions.findIndex(r => effectiveId(r.commit) === id)
       if (idx >= 0) return idx
-      // No row for the cursor, rather than @'s: the diff panel shows a revision
-      // that is gone, and a key must not act on another one than it shows.
+      // No row for the cursor, rather than @'s: a key must not act on another
+      // revision than the diff panel shows, nor a squash or rebase go to one that
+      // the user didn't pick.
       if (held) return -1
     }
     return workingCopyIndex
@@ -1020,9 +1025,10 @@
   // the description editor is part of the header, and goes with it.
   let headerRevision: LogEntry | null = $derived.by(() => {
     const t = loadedTarget
-    const row = !diffFrozen ? (held ? rowOf(effectiveId(held.row.commit)) : selectedRevision)
-      : t?.kind === 'single' ? revisions.find(r => r.commit.commit_id === t.commitId) : null
-    return row ?? held?.row ?? null
+    if (!diffFrozen) return held ? rowOf(effectiveId(held.row.commit)) ?? held.row : selectedRevision
+    if (t?.kind !== 'single') return null
+    return revisions.find(r => r.commit.commit_id === t.commitId)
+      ?? (held && effectiveId(held.row.commit) === t.changeId ? held.row : null)
   })
   const rowOf = (id: string) => revisions.find(r => effectiveId(r.commit) === id)
   /** The cursor's revision, which the list may have no longer. */
@@ -1693,8 +1699,9 @@
       ? loadedTarget.changeId : null
   }
 
-  /** A mode takes the cursor's row as its destination, and a dialog acts on it
-   *  ("Push current change"): a held editor may not move it beneath them. */
+  /** A mode takes the cursor's row as its destination, and a dialog or the palette
+   *  acts on it ("Push current change", "Abandon selected revision"): no log load,
+   *  however late it lands, and no editor that closes may move it beneath them. */
   const cursorInUse = () => inlineMode || anyModalOpen
 
   // A dialog, a menu or the palette gives the focus back to the text field it was
@@ -1713,11 +1720,12 @@
     if (field && !untrack(() => inlineMode) && (!at || at === document.body)) field.focus()
   })
 
-  /** The held editor has closed: the diff panel goes where the list wants it. */
+  /** Nothing holds the cursor any more (the editor has closed, the mode or dialog
+   *  has ended): it goes where the list wants it, and the diff with it. */
   function releaseHeld() {
     if (!held || destroyed || idInEdit()) return
     if (cursorInUse()) { dropHeldNote(); held = { ...held, note: null, due: true }; return }
-    const moves = held.then !== null || heldIsGone
+    const moves = held.then !== null || heldIsGone || selectedIndex < 0
     const { then } = held
     letGoOfHeld()
     noteHiddenDraft() // a view switch hides the description editor, with its text, without asking
@@ -1780,24 +1788,26 @@
   }
 
   async function loadLog(): Promise<boolean> {
-    const resetRequested = pendingResetSelection
-    pendingResetSelection = false
     const run = ++logRunGen
 
     const filter = revsetFilter
+    let resetRequested = false
     let focused: Element | null = null
     const ok = await log.load(filter || undefined, rowsStay => {
       focused = document.activeElement
       if (destroyed || run !== logRunGen) return // superseded: for the load after it to decide
+      // Taken only now, so that `r` before a new filter's answer doesn't lose it.
+      resetRequested = pendingResetSelection
+      pendingResetSelection = false
       // Before the rows change: the render that takes them must find the editor held.
       const id = idInEdit()
       const row = id === null ? null : rowOf(id) ?? (held && effectiveId(held.row.commit) === id ? held.row : null)
-      if (row) { held = { then: null, note: null, ...held, row }; return }
+      if (row) { held = { then: null, note: null, ...held, row, due: false }; return }
       if (rowsStay) return // a held editor stays too, and may be typed in before the next load
-      // Not in use any more (nothing typed, no focus), so this load may close it, or
-      // the end of the mode or dialog above it: the jump that waited goes ahead,
-      // unless the user has asked for another list since.
-      if (held && cursorInUse()) { held = { ...held, then: resetRequested ? null : held.then, due: true }; return }
+      const at = held?.row ?? headerRevision ?? selectedRevision
+      if (at && cursorInUse()) { held = { then: null, note: null, ...held, row: rowOf(effectiveId(at.commit)) ?? at, due: true }; return }
+      // Not in use any more (nothing typed, no focus), so this load may close it: the
+      // jump that waited goes ahead, unless the user has asked for another list since.
       if (held?.then && !resetRequested && !pendingSelect) pendingSelect = { ref: held.then, widen: false }
       letGoOfHeld()
     })
@@ -1843,34 +1853,38 @@
     // (which handleRevsetSubmit requested via pendingResetSelection); a
     // widen/restore resubmit makes THIS load stale — stop here, the reload
     // reconciles (handleRevsetSubmit already reset the diff/checks).
-    const editing = held && !diffFrozen ? held : null
     const pend = consumePendingSelect()
     if (pend.status === 'resubmitted') return true
-    if (editing) {
-      // Its editor is in use: the cursor and the diff stay, a jump waits.
-      const id = effectiveId(editing.row.commit)
-      const then = pend.status === 'hit' ? selectedId : resetRequested ? null : editing.then
-      selectedId = id
-      const waits = then !== null && then !== id ? rowOf(then) : undefined
-      const note = waits ? `The cursor goes to ${waits.commit.change_id.slice(0, 8)} once you save or cancel your edit of ${id.slice(0, 8)}`
+    if (held) {
+      // The cursor and the diff stay, a jump waits. (In a frozen mode the cursor is on
+      // the destination, and `held.row` is the source.)
+      const id = effectiveId(held.row.commit)
+      const then = pend.hit ?? (resetRequested ? null : held.then)
+      if (!diffFrozen) selectedId = id
+      const waits = then !== null && then !== selectedId ? rowOf(then) : undefined
+      // Nothing new is said beneath a mode or a dialog: it is what the cursor waits for.
+      const note = (held.due || diffFrozen) && held.note === null ? null
+        : waits ? `The cursor goes to ${waits.commit.change_id.slice(0, 8)} once you save or cancel your edit of ${id.slice(0, 8)}`
         : heldIsGone ? `${id.slice(0, 8)} is no longer in view — its editor stays open until you save or cancel` : null
-      if (note !== editing.note) {
-        if (editing.note && message?.text === editing.note) setMessage(null)
+      if (note !== held.note) {
+        if (held.note && message?.text === held.note) setMessage(null)
         if (note) setMessage({ kind: 'warning', text: note })
       }
-      held = { ...editing, then: waits ? then : null, note }
+      held = { ...held, then: waits ? then : null, note }
+    } else if (pend.hit) {
+      selectedId = pend.hit
     } else {
       // Identity reconciliation: if the selected revision still exists, the
       // cursor stays on it (selectedIndex re-derives its possibly-shifted
       // position). If it disappeared (external abandon, narrower revset) — or a
       // reset was requested — fall back to the working copy.
-      reconcileCursor(resetRequested && pend.status !== 'hit')
+      reconcileCursor(resetRequested)
     }
     if (!held || descEdit?.targetId !== effectiveId(held.row.commit)) noteHiddenDraft()
     // `?path=`: scroll the finally-selected revision's diff to the file, via the
     // agent-navigate pendingNavScroll machinery (waits for that diff to be the
     // loadedTarget; identity-checked, so a j/k away drops it).
-    if (pend.path && selectedId !== null && !editing) pendingNavScroll = { changeId: selectedId, path: pend.path }
+    if (pend.path && selectedId !== null && !held) pendingNavScroll = { changeId: selectedId, path: pend.path }
     if (checkedRevisions.size > 0) {
       const validIds = new Set(revisions.map(r => effectiveId(r.commit)))
       for (const id of [...checkedRevisions]) {
@@ -1878,7 +1892,7 @@
       }
     }
     lastCheckedIndex = -1
-    if (!editing || !heldIsGone) followCursor()
+    if (!heldIsGone) followCursor()
     // Oplog/bookmarks panels are NOT chained here — their op-syncs notice the
     // same op-id change that triggered this load and refresh themselves (and
     // panel-open / userRefresh call their refresh() explicitly). The EVOLOG is
@@ -2093,25 +2107,22 @@
   }
 
   /** loadLog's reconciliation step for the slot (applied loads only).
-   *  `status`: 'hit' = selectedId was set (suppress resetSelection);
+   *  `hit`: the effectiveId to select (suppress resetSelection). `status`:
    *  'resubmitted' = a widen/restore reload was kicked, so the caller stops
-   *  post-processing this now-stale load; 'none' otherwise. `path`: a `?path=`
+   *  post-processing this now-stale load; 'done' otherwise. `path`: a `?path=`
    *  scroll to arm against whatever revision the caller's reconciliation
    *  finally selects (the hit, or @ for `?path=` alone). */
-  function consumePendingSelect(): { status: 'hit' | 'resubmitted' | 'none'; path?: string } {
+  function consumePendingSelect(): { status: 'done' | 'resubmitted'; hit?: string; path?: string } {
     const p = pendingSelect
     pendingSelect = null
-    if (!p) return { status: 'none' }
-    if (!p.ref) return { status: 'none', path: p.path } // `?path=` alone
+    if (!p) return { status: 'done' }
+    if (!p.ref) return { status: 'done', path: p.path } // `?path=` alone
     const idx = findRevisionIndexByRef(revisions, p.ref)
-    if (idx >= 0) {
-      selectedId = effectiveId(revisions[idx].commit)
-      return { status: 'hit', path: p.path }
-    }
+    if (idx >= 0) return { status: 'done', hit: effectiveId(revisions[idx].commit), path: p.path }
     if (p.widen) {
       if (!isRevisionIdLike(p.ref)) {
         setMessage({ kind: 'warning', text: `"${p.ref}" is not a change/commit id — use ?revset= for bookmarks or revset expressions` })
-        return { status: 'none' }
+        return { status: 'done' }
       }
       // Spend the one widen: keep the slot, swap in the locator, reload. The
       // reload's own (applied) reconciliation lands in the `spent` branch.
@@ -2126,12 +2137,12 @@
       // filter is no longer our locator, this applied load is something else
       // (the locator load never landed) — "also tried" would be false, so end
       // silently.
-      if (!holdsOurLocator(p)) return { status: 'none' }
+      if (!holdsOurLocator(p)) return { status: 'done' }
       restorePreWidenRevset(p)
       setMessage({ kind: 'warning', text: `Revision ${p.ref} not found (also tried ${locatorRevset(p.ref)})` })
       return { status: 'resubmitted' }
     }
-    return { status: 'none' } // plain (jumpToBookmark) miss — silent, as before
+    return { status: 'done' } // plain (jumpToBookmark) miss — silent, as before
   }
 
   // Right-click on a RevisionGraph bookmark badge. The component emits only the
@@ -2843,8 +2854,8 @@
   }
 
   function handleBookmarkSet(name: string) {
-    const target = bookmarkInputTarget
-    if (!target) return
+    if (!dialogRow) return
+    const target = effectiveId(dialogRow.commit)
     runMutation(
       () => api.bookmarkSet(target, name, operandsExpect([target])),
       `Set bookmark ${name}`,
@@ -2862,8 +2873,9 @@
     if (op.action === 'push' || op.action === 'push-delete') {
       return handleGitOp('push', bookmarkPushFlags(op.bookmark, op.remote!))
     }
-    if ((op.action === 'move' || op.action === 'advance') && !selectedRevision) return
-    const changeId = selectedRevision ? effectiveId(selectedRevision.commit) : ''
+    // Only the dialog moves a bookmark to a revision.
+    if ((op.action === 'move' || op.action === 'advance') && !dialogRow) return
+    const changeId = dialogRow ? effectiveId(dialogRow.commit) : ''
     const actions: Record<Exclude<BookmarkOp['action'], 'push' | 'push-delete'>, () => Promise<MutationResult>> = {
       move: () => api.bookmarkMove(op.bookmark, changeId, operandsExpect([changeId])),
       advance: () => api.bookmarkAdvance(op.bookmark, changeId, operandsExpect([changeId])),
@@ -3038,6 +3050,13 @@
     return named
   }
 
+  /** The row a rebase or squash goes to when no destination was typed. None once
+   *  the list has loaded without it: the user picks another. */
+  function pickedDestination(): LogEntry['commit'] | null {
+    if (!selectedRevision) setMessage({ kind: 'warning', text: "The destination isn't in the list any more — pick another, or press / to type one" })
+    return selectedRevision?.commit ?? null
+  }
+
   // typedDest: from DestinationInput (`/` in rebase mode) — bookmark name,
   // change_id, or revset. Overrides the j/k cursor; lets you target commits
   // not in the current revset (the freshly-synced-upstream-main case). A
@@ -3047,11 +3066,12 @@
   async function executeRebase(typedDest?: string, destLabel?: string) {
     if (rebase.sources.length === 0) return
     if (refuseWhileMutating()) return
-    if (!typedDest && !selectedRevision) return
-    const destination = typedDest ?? effectiveId(selectedRevision!.commit)
+    const destCommit = typedDest ? null : pickedDestination()
+    if (!typedDest && !destCommit) return
+    const destination = typedDest ?? effectiveId(destCommit!)
     // A destination picked on a row is bound to it as the sources are; a typed
     // one is resolved by jj as typed.
-    const expect = typedDest ? rebaseExpect : { ...rebaseExpect, ...commitIdOperandsExpect([selectedRevision!.commit]) }
+    const expect = typedDest ? rebaseExpect : { ...rebaseExpect, ...commitIdOperandsExpect([destCommit!]) }
     const tabApi = bindTab(api) // a typed destination makes this two requests
     const ontoSource = typedDest
       ? await typedDestIsSource(tabApi, typedDest, rebase)
@@ -3270,7 +3290,10 @@
       const row = revisions.find(r => effectiveId(r.commit) === id)
       if (row) squashExpect[id] = row.commit.commit_id
     }
-    squash.enter(revs)
+    // In the list's order, not the checkbox clicks': a combined description joins
+    // the sources' in it.
+    const at = (id: string) => revisions.findIndex(r => effectiveId(r.commit) === id)
+    squash.enter([...revs].sort((a, b) => at(a) - at(b)))
     // The cursor starts on the parent of the lowest source, jj squash's own
     // destination. Not the row under it: that is the parent only in a straight
     // line, and under a branch it is a sibling, another branch's commit or the
@@ -3286,8 +3309,8 @@
   async function executeSquash(typedDest?: string, destLabel?: string) {
     if (squash.sources.length === 0) return
     if (refuseWhileMutating()) return
-    if (!typedDest && !selectedRevision) return
-    const destCommit = typedDest ? undefined : selectedRevision!.commit
+    const destCommit = typedDest ? null : pickedDestination()
+    if (!typedDest && !destCommit) return
     const destination = typedDest ?? effectiveId(destCommit!)
     const sent = squashExpect // names this mode once the answer is in
     // A destination picked on a row is bound to it when it goes by commit_id
@@ -3323,12 +3346,7 @@
         const returnCheck = destCommit && planReturnCheck(revisions, squash.sources, destCommit,
           files ?? withRenameSources(squashFiles.map(f => f.path), squashFiles), squashFiles)
         const { sources, keepEmptied, ignoreImmutable, descMode } = squash
-        // Order sources by graph position so multi-source "combine" composes a
-        // DETERMINISTIC description — `sources` arrives in checkbox-click order,
-        // which would otherwise make the combined message depend on click order.
-        const orderedSources = [...sources].sort((a, b) =>
-          revisions.findIndex(r => effectiveId(r.commit) === a) - revisions.findIndex(r => effectiveId(r.commit) === b))
-        const result = withoutMovedDeletions(operationAnswer(await tabApi.squash(orderedSources, destination, {
+        const result = withoutMovedDeletions(operationAnswer(await tabApi.squash(sources, destination, {
           files,
           expect,
           keepEmptied: keepEmptied || undefined,
@@ -3453,6 +3471,7 @@
   // the server checks it: it refuses rather than apply a spec for content the
   // user never saw.
   let splitExpect: Expect = {}
+  let splitParents: string[] = []
 
   /** For a mutation sent with the commits its mode was opened on (splitExpect,
    *  squashExpect, rebaseExpect) or the rows it was invoked on (runMutation,
@@ -3495,6 +3514,7 @@
       fileSel.init(changedFiles)
     }
     splitExpect = { [effectiveId(selectedRevision.commit)]: selectedRevision.commit.commit_id }
+    splitParents = selectedRevision.commit.parent_ids ?? []
     split.enter(effectiveId(selectedRevision.commit), asReview)
   }
   const enterReviewMode = () => enterSplitMode(true)
@@ -3546,11 +3566,6 @@
     }
 
     const revision = split.revision
-    // Look up the source commit by split.revision (frozen at mode entry).
-    // selectedRevision tracks the CURSOR, which mouse clicks can move during
-    // split mode (diffFrozen → selectRevisionCursorOnly) — reading its
-    // parent_ids or description here would use the wrong commit's data.
-    const sourceEntry = revisions.find(r => effectiveId(r.commit) === revision)
     const sourceDesc = fullDescription
     const typeOf = (path: string) => normalizeFileType(
       changedFiles.find(f => f.path === path)?.type ?? 'M'
@@ -3585,7 +3600,9 @@
     // a DIFFERENT tree → applyHunks aligns hunks computed against an N-line
     // auto-merge onto a K-line parent → silently corrupt output. Block it.
     // File-level (no-partials fallback above) still works for merges.
-    const parents = sourceEntry?.commit.parent_ids ?? []
+    // The parents are those of entry (splitExpect): the cursor may be elsewhere,
+    // and the list may have the source no longer.
+    const parents = splitParents
     if (parents.length > 1) {
       setMessage({ kind: 'warning',
         text: "Per-hunk review on merge commits isn't supported. Use a/n to toggle whole files." })
@@ -3737,14 +3754,11 @@
   type ModalName = 'git' | 'bookmark' | 'bookmarkInput'
   function openModal(name: ModalName) {
     closeAllModals()
+    dialogRow = selectedRevision
     switch (name) {
       case 'git': gitModalOpen = true; break
       case 'bookmark': bookmarkModalOpen = true; break
-      case 'bookmarkInput':
-        // Captured now: a log load already in flight may still move the cursor.
-        bookmarkInputTarget = selectedRevision ? effectiveId(selectedRevision.commit) : null
-        bookmarkInputOpen = true
-        break
+      case 'bookmarkInput': bookmarkInputOpen = true; break
     }
   }
 
@@ -5108,8 +5122,8 @@
 
   <GitModal
     bind:open={gitModalOpen}
-    currentRevisionId={selectedRevision && !selectedRevision.commit.hidden ? effectiveId(selectedRevision.commit) : null}
-    currentBookmarks={selectedRevision?.bookmarks?.map(b => b.name) ?? []}
+    currentRevisionId={dialogRow && !dialogRow.commit.hidden ? effectiveId(dialogRow.commit) : null}
+    currentBookmarks={dialogRow?.bookmarks?.map(b => b.name) ?? []}
     onexecute={handleGitOp}
   />
 
@@ -5126,7 +5140,7 @@
 
   <BookmarkModal
     bind:open={bookmarkModalOpen}
-    currentCommitId={selectedRevision?.commit.commit_id ?? null}
+    currentCommitId={dialogRow?.commit.commit_id ?? null}
     filterBookmark={bookmarkModalFilter}
     logOrder={revisions.map((r) => r.commit.commit_id)}
     onexecute={handleBookmarkOp}
