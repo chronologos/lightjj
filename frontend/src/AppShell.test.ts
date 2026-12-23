@@ -179,6 +179,16 @@ describe('AppShell while someone types', () => {
     expect(editor()).toBe(field)
     expect(qs('.message-text')?.textContent ?? null).toBe(typing ? 'Opened /b in a tab of its own: switch to it once you are done typing' : null)
   })
+
+  it('letters typed on after a field went run nothing', async () => {
+    shell.tabs = [tab('0', '/a')]
+    render(AppShell)
+    await edit()
+    await fireEvent.keyDown(editor()!, { key: 'a' })
+    for (const key of ['n', 'u']) await fireEvent.keyDown(document.body, { key })
+    await new Promise(r => setTimeout(r, 30))
+    expect(calls.filter(c => c.method === 'newRevision' || c.method === 'undo')).toEqual([])
+  })
 })
 
 describe('AppShell after the server renumbers its tabs', () => {

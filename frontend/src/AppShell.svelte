@@ -14,7 +14,7 @@
   import { planRecoverAll, recoverAllMessage } from './lib/workspace-recovery'
   import { parseUrlIntent, stripUrlIntent } from './lib/url-intent'
   import { aliasRunIn } from './lib/alias-runs.svelte'
-  import { isTextField } from './lib/keyboard-gate'
+  import { guardStrayKeys, isTextField } from './lib/keyboard-gate'
 
 
   let tabs: TabInfo[] = $state([])
@@ -128,6 +128,7 @@
     actionRefused = partway || actionRefused === 'partway' ? 'partway' : 'didntRun'
   }))
   $effect(trackUserInput)
+  $effect(guardStrayKeys)
 
   // A server list can disagree with the last one about where a workspace is. A
   // lightjj restarted on the same address gives every tab but the launch tab a new
