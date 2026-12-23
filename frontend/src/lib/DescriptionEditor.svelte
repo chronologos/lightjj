@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import type { LogEntry } from './api'
+  import { EDITOR_KEY, textareaArrival, useUnsaved } from './unsaved'
 
   interface Props {
     revision: LogEntry
@@ -18,7 +19,12 @@
   let { revision, draft, onsave, oncancel, ondraftchange, commitMode = false, focusOnMount = false }: Props = $props()
 
   let textareaEl: HTMLTextAreaElement | undefined = $state()
-  onMount(() => { if (focusOnMount) textareaEl?.focus() })
+  const unsaved = useUnsaved()
+  onMount(() => {
+    const arrival = textareaArrival(textareaEl!)
+    if (!unsaved?.arrived(EDITOR_KEY.description, arrival) && focusOnMount) textareaEl?.focus()
+    return () => unsaved?.left(arrival)
+  })
 </script>
 
 <div class="desc-editor">

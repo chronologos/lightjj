@@ -1048,3 +1048,10 @@ describe('MergePanel — headers', () => {
     expect(container.querySelector('.merge-header-theirs')?.textContent).toContain('Theirs (side #2)')
   })
 })
+
+it('the result pane has the keys again after a click on one of its line numbers', () => {
+  const { container } = render(MergePanel, { props: props() })
+  const view = EditorView.findFromDOM(container.querySelector('[contenteditable="true"]') as HTMLElement)!
+  view.scrollDOM.focus()
+  expect(document.activeElement).toBe(view.contentDOM)
+})

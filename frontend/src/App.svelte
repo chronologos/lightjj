@@ -90,7 +90,8 @@
   import { bindTab, getActiveBase } from './lib/tab-scope'
   import { aliasRunIn, trackAliasRun } from './lib/alias-runs.svelte'
   import { notUtf8Message } from './lib/eol'
-  import { createUnsaved, provideUnsaved, type UnsavedHandle } from './lib/unsaved'
+  import { createUnsaved, EDITOR_KEY, provideUnsaved, type OnItsWay, type UnsavedHandle } from './lib/unsaved'
+  import TypeAhead from './lib/TypeAhead.svelte'
   import { hunkKey, fileSelectionState, planHunkSpec, resolvePlan, normalizeFileType } from './lib/hunk-apply'
   import type { PaletteCommand } from './lib/CommandPalette.svelte'
   import StatusBar from './lib/StatusBar.svelte'
@@ -111,7 +112,7 @@
   import { executeKeepPlan, KeepStopped, keepStoppedText, changedOutside, splitIdentity, squashDivergent, abandonMutable, type DivergenceActionResult } from './lib/divergence-actions'
   import { createRebaseMode, createSquashMode, createSplitMode, createMegamergeMode, createDivergenceMode, createFileSelection, targetModeLabel, type ModeKind } from './lib/modes.svelte'
   import { planRecoverAll, recoverAllMessage } from './lib/workspace-recovery'
-  import { routeKeydown, isChord, isInInput, type ActiveView } from './lib/keyboard-gate'
+  import { routeKeydown, isChord, isInInput, isTextField, type ActiveView } from './lib/keyboard-gate'
   import { computeSlide, type SlideDir } from './lib/slide'
   import { createLoader } from './lib/loader.svelte'
   import { createOpSync, type OpSyncOptions } from './lib/op-sync.svelte'
@@ -291,8 +292,10 @@
   // names for backward-compatible reads throughout the component + templates.
   // `landed` runs when the response is back, just before the loader applies it:
   // what loadLog needs to know of the page from before the reload's own render.
-  const log = createLoader(async (revset: string | undefined, landed: () => void) => {
-    try { return await api.log(revset) } finally { landed() }
+  // `rowsStay`: there is no answer, so nothing on the page changes.
+  const log = createLoader(async (revset: string | undefined, landed: (rowsStay: boolean) => void) => {
+    let rowsStay = false
+    try { return await api.log(revset) } catch (e) { rowsStay = noAnswer(e); throw e } finally { landed(rowsStay) }
   }, [] as LogEntry[], e => { keepRowsFilter(); showLoadError('the revision list')(e) }, { keepValueOnError: noAnswer })
   // The displayed diff/files/description live in revision-navigator.svelte.ts.
   const nav = createRevisionNavigator({ onError: showLoadError('the diff'), onSettled: prefetchNeighbour })
@@ -305,7 +308,14 @@
   // so the cursor stays until that has ended.
   interface Held { row: LogEntry; then: string | null; note: string | null; due?: boolean }
   let held = $state.raw<Held | null>(null)
-  const unsaved = createUnsaved({ onRelease: () => queueMicrotask(releaseHeld) })
+  // The editor that was asked for and isn't there yet; TypeAhead has the keys for it.
+  let onItsWay = $state.raw<{ editor: OnItsWay; failed: boolean } | null>(null)
+  let typeAheadRef: ReturnType<typeof TypeAhead> | undefined = $state()
+  const unsaved = createUnsaved({
+    onRelease: () => queueMicrotask(releaseHeld),
+    onItsWay: (editor, failed) => { onItsWay = editor && { editor, failed } },
+    covers: editor => { if (anyModalOpen) beneath = editor; return cursorInUse() },
+  })
   provideUnsaved(unsaved)
   const descUnsaved = unsaved.register({ label: () => 'the description', lostOn: 'tab', dirty: () => descEditDirty() })
   /** Every way out of the description editor (Cancel, Escape in it, Escape
@@ -1687,10 +1697,26 @@
    *  ("Push current change"): a held editor may not move it beneath them. */
   const cursorInUse = () => inlineMode || anyModalOpen
 
+  // A dialog, a menu or the palette gives the focus back to the text field it was
+  // opened over. Left on the page, the next letters would be shortcuts.
+  let beneath: { focus: () => void } | null = null
+  $effect.pre(() => {
+    if (!anyModalOpen) return
+    const at = document.activeElement
+    if (isTextField(at)) beneath = at as HTMLElement
+  })
+  $effect(() => {
+    if (anyModalOpen) return
+    const field = beneath
+    beneath = null
+    const at = document.activeElement
+    if (field && !untrack(() => inlineMode) && (!at || at === document.body)) field.focus()
+  })
+
   /** The held editor has closed: the diff panel goes where the list wants it. */
   function releaseHeld() {
     if (!held || destroyed || idInEdit()) return
-    if (cursorInUse()) { held = { ...held, due: true }; return }
+    if (cursorInUse()) { dropHeldNote(); held = { ...held, note: null, due: true }; return }
     const moves = held.then !== null || heldIsGone
     const { then } = held
     letGoOfHeld()
@@ -1702,8 +1728,20 @@
   }
   /** The user moved on from it by themselves, or it closed. */
   function letGoOfHeld() {
-    if (held?.note && message?.text === held.note) setMessage(null)
+    dropHeldNote()
     held = null
+  }
+  /** What was said of the held editor is no longer so. A failed load may have added
+   *  its own news to it (alsoSay), which stays. */
+  function dropHeldNote() {
+    const note = held?.note
+    if (!note) return
+    const rest = (m: Message | null | undefined): Message | null =>
+      !m || m.text === note ? null : m.text.startsWith(`${note}. `) ? { kind: 'error', text: m.text.slice(note.length + 2) } : m
+    if (!message?.text.startsWith(note)) return
+    const load = unread && { ...unread, over: rest(unread.over) }
+    setMessage(rest(message))
+    unread = load // still to be cleared once the list is back
   }
   // The description editor isn't in `unsaved` for as long as it is mounted.
   $effect(() => { if (!descEditVisible) untrack(releaseHeld) })
@@ -1748,13 +1786,14 @@
 
     const filter = revsetFilter
     let focused: Element | null = null
-    const ok = await log.load(filter || undefined, () => {
+    const ok = await log.load(filter || undefined, rowsStay => {
       focused = document.activeElement
       if (destroyed || run !== logRunGen) return // superseded: for the load after it to decide
       // Before the rows change: the render that takes them must find the editor held.
       const id = idInEdit()
       const row = id === null ? null : rowOf(id) ?? (held && effectiveId(held.row.commit) === id ? held.row : null)
       if (row) { held = { then: null, note: null, ...held, row }; return }
+      if (rowsStay) return // a held editor stays too, and may be typed in before the next load
       // Not in use any more (nothing typed, no focus), so this load may close it, or
       // the end of the mode or dialog above it: the jump that waited goes ahead,
       // unless the user has asked for another list since.
@@ -2656,37 +2695,31 @@
   // message, so text typed for that revision stays when either is opened over it,
   // with the commit it was read from: only the kind changes.
   async function openDescEditor(kind: DescEdit['kind']) {
+    if (divergenceOpen) divergence.cancel() // which stands where the editor goes
     const row = shownRevision()
-    if (row) await unsaved.opening(effectiveId(row.commit), () => openDescEditorOn(row, kind))
+    if (row) await unsaved.opening(effectiveId(row.commit), wanted => openDescEditorOn(row, kind, wanted),
+      { key: EDITOR_KEY.description, label: 'the description' })
   }
   /** Resolves with whether it opened. */
-  async function openDescEditorOn(row: LogEntry, kind: DescEdit['kind']): Promise<boolean> {
+  async function openDescEditorOn(row: LogEntry, kind: DescEdit['kind'], wanted: () => boolean): Promise<boolean> {
     const targetId = effectiveId(row.commit)
     const keepDraft = () => {
       if (descEdit?.targetId !== targetId || !descEditDirty()) return false
       descEdit.kind = kind
       descEdit.focus = true // navigation cleared it, and the header may have yet to mount
-      focusDescEditor()
       return true
     }
     if (keepDraft()) return true
     const prefill = await fetchPrefillDescription(row)
-    // j/k during fetch → bail. A tab switch too: the editor it would focus is the new App's.
+    // Called off during the fetch (Escape, another revision or view) → bail. A tab switch too: the editor it would focus is the new App's.
     const now = shownRevision()
-    if (destroyed || !now || effectiveId(now.commit) !== targetId) return false
+    if (destroyed || !wanted() || !now || effectiveId(now.commit) !== targetId) return false
     if (descEdit && descEdit.targetId !== targetId && descEditDirty()) {
       setMessage({ kind: 'warning', text: `Discarded unsaved description draft for ${descEdit.targetId.slice(0, 8)}`, details: descEdit.draft })
     }
     if (keepDraft()) return true // typed into the open editor during the fetch
     descEdit = { kind, targetId, prefill, draft: prefill, focus: true, baseCommitId: row.commit.commit_id }
-    focusDescEditor()
     return true
-  }
-
-  function focusDescEditor() {
-    requestAnimationFrame(() => {
-      (document.querySelector('.desc-editor textarea') as HTMLTextAreaElement | null)?.focus()
-    })
   }
 
   // `jj commit` always acts on @, so the editor always opens on @ — wherever the
@@ -2700,7 +2733,7 @@
       setMessage({ kind: 'warning', text: 'Clear checked revisions before committing' })
       return
     }
-    if (activeView !== 'log') switchToLogView()
+    if (activeView !== 'log' && !goLog()) return // unsaved work kept the other view
     const wcId = effectiveId(workingCopyEntry.commit)
     if (selectedId !== wcId && !selectByChangeId(wcId)) return
     await openDescEditor('commit').catch(showReadError)
@@ -3735,7 +3768,7 @@
   }
 
   async function startDescriptionEdit() {
-    if (activeView !== 'log') switchToLogView() // the editor lives in the diff header
+    if (activeView !== 'log' && !goLog()) return // the editor lives in the diff header
     await openDescEditor('describe').catch(showReadError)
   }
 
@@ -3887,6 +3920,13 @@
 
   function handleKeydown(e: KeyboardEvent) {
     const target = e.target as HTMLElement
+    // An editor on its way takes what is typed, also after a click beside its
+    // stand-in. Moved now, the focus gets this very key (its default comes after).
+    if (onItsWay && !onItsWay.failed && !anyModalOpen && !inlineMode && !e.defaultPrevented && !isInInput(target)
+      && [...e.key].length === 1 && !isChord(e) && !(e.key === ' ' && target.closest('button'))) {
+      typeAheadRef?.focus()
+      return
+    }
     routeKeydown(
       {
         key: e.key,
@@ -4109,6 +4149,7 @@
   // false unless its layer is rendered (DiffPanel is mounted only in the log
   // view), so a flag that outlives its markup never takes an Escape.
   function closeDiffLayer(): boolean {
+    if (unsaved.callOff()) return true
     if (descEditVisible) { cancelDescEdit(); return true }
     if (!diffPanelRef) return false
     return diffPanelRef.closeCommentComposer()
@@ -4602,6 +4643,11 @@
     {@render tabBar?.()}
 
     <div class="workspace" bind:this={workspaceEl}>
+      {#if onItsWay}
+        {#key onItsWay.editor}
+          <TypeAhead bind:this={typeAheadRef} {...onItsWay} oncalloff={() => unsaved.callOff()} />
+        {/key}
+      {/if}
       {#if activeView !== 'merge' && activeView !== 'doc'}
         <!-- Merge/doc modes hide the graph entirely — ConflictQueue + 3-pane
              MergePanel and DocView + comment-rail both need the full width.
@@ -4951,6 +4997,7 @@
             onjjmutation={withMutation}
             onrevisionchanged={(e) => showChangedUnderneathError(e)}
             onleftbehind={setMessage}
+            movesOn={held !== null && (held.then !== null || heldIsGone)}
             oncontextmenu={showContextMenu}
             onopenfile={editorConfigured ? handleOpenFile : undefined}
             onfilehistory={(p) => openFileHistory(p)}
@@ -5155,6 +5202,7 @@
   }
 
   .workspace {
+    position: relative; /* anchor for TypeAhead */
     display: flex;
     flex: 1;
     overflow: hidden;

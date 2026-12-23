@@ -298,24 +298,24 @@ so the list still follows the next one (`unansweredRevset`).
 whoever asked for it: a filter, a preset, a jump, an eye here or in another window, an
 agent, an operation in a terminal. The answer isn't withheld, so the list and its filter
 agree. But if an editor in the diff panel is in use when it arrives (App's `idInEdit`: it
-holds typed text, or the focus, or was asked for and still reads its text,
-`unsaved.opening`), the cursor, the diff and the header stay on the edited revision
-(`held`), and what the list wants of them waits until the editor closes (`releaseHeld`): a
-jump's target is selected then; otherwise the cursor stays, or goes to the working copy if
-the revision is no longer in the list. Until then the message bar says that a jump waits,
+holds typed text, or the focus, or was asked for and still reads its text, while what is
+typed goes to its stand-in, `unsaved.opening`), the cursor, the diff and the header stay on
+the edited revision (`held`), and what the list wants of them waits until the editor closes
+(`releaseHeld`): a jump's target is selected then; otherwise the cursor stays, or goes to
+the working copy if the revision is no longer in the list. Until then the message bar says that a jump waits,
 or that the revision is out of view, and in the latter case no row has the cursor, so no
 key acts on another revision than the panel shows. `held` is set before the loader applies
 the rows (the `landed` callback), since the render that takes them would already unmount
 the editor. An editor still open but no longer in use (nothing typed, the focus elsewhere)
 goes with the next reload, which then takes the jump that waited, unless the user has
-submitted another filter. Beneath a mode or a dialog, neither the reload nor the editor's
-closing moves the cursor (`cursorInUse`), which is a squash's destination and what "Push
+submitted another filter; a reload without an answer changes nothing, so it doesn't let go
+of one either. Beneath a mode or a dialog, neither the reload nor the editor's closing
+moves the cursor (`cursorInUse`), which is a squash's destination and what "Push
 current change" pushes: that waits until the mode or the dialog has ended (`held.due`).
 The palette closes before the editor it was used for has opened, so that one counts as in
-use from the press on: a jump that went ahead in between would call it off, and what the
-user types for it would run as shortcuts. Asking for another list or revision with an
-editor open lets go of it, after the question about unsaved text, until something is typed
-in it again.
+use from the press on: a jump that went ahead in between would call it off. Asking for
+another list or revision with an editor open lets go of it, after the question about
+unsaved text, until something is typed in it again.
 
 **Critical implementation rule: the effect reads its staleness inputs RAW**
 (`opId()`, `reflectsOpId`, the completion `epoch`) — never through a memoized

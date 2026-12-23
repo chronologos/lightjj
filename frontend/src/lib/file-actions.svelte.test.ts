@@ -275,6 +275,19 @@ describe('startEdit — post-await identity guards', () => {
     expect(mockApi.fileWrite).toHaveBeenCalledWith('a.go', 'by hand', { expectChangeId: 'ch-A', baseCommitId: 'co-A' })
   })
 
+  it('Merge on a file whose editor is open: that keeps its text and what it was read from', async () => {
+    liveTarget = target('co-A', 'ch-A', { isWorkingCopy: true })
+    mockApi.fileShow.mockResolvedValueOnce({ content: 'body at co-A' })
+    const fa = createFileActions(deps)
+    await fa.startEdit('a.go')
+    liveTarget = target('co-A2', 'ch-A', { isWorkingCopy: true })
+    mockApi.fileShow.mockResolvedValue({ content: 'not a conflict lightjj can split' })
+    await fa.startMerge('a.go')
+    expect(fa.editFileContents.get('a.go')).toBe('body at co-A')
+    await fa.saveFile('a.go', 'by hand')
+    expect(mockApi.fileWrite).toHaveBeenCalledWith('a.go', 'by hand', { expectChangeId: 'ch-A', baseCommitId: 'co-A' })
+  })
+
   it('blocked mutation lock (resolves undefined) → bail, editor never opens', async () => {
     lock = async () => undefined // withMutation: blocked
     const fa = createFileActions(deps)
@@ -304,6 +317,14 @@ describe('startEdit — post-await identity guards', () => {
     await fa.startEdit('README.md')
     expect(fa.previewContents.has('README.md')).toBe(false)
     expect(fa.editingFiles.has('README.md')).toBe(true)
+  })
+
+  it('a preview does not take the place of an open editor', async () => {
+    liveTarget = target('co-A', 'ch-A', { isWorkingCopy: true })
+    const fa = createFileActions(deps)
+    await fa.startEdit('README.md')
+    await fa.togglePreview('README.md')
+    expect([fa.editingFiles.has('README.md'), fa.previewContents.has('README.md')]).toEqual([true, false])
   })
 
   it('fileShow rejection → editError set, editBusy released', async () => {
@@ -758,6 +779,35 @@ describe('startMerge / saveMerge', () => {
     expect(fa.editError).toBe('Not saved — a.go changed since you opened it.')
   })
 
+  it.each([['at @', true], ['elsewhere', false]])('saveMerge, more typed during the save: the panel stays, with the new commit as its base (%s)', async (_, isWorkingCopy) => {
+    liveTarget = target('co-A', 'ch-A', { isWorkingCopy })
+    const write = isWorkingCopy ? mockApi.fileWrite : mockApi.mergeResolve
+    write.mockResolvedValueOnce({ output: '', commit_id: 'co-A2' })
+    onFileSaved = vi.fn()
+    const fa = createFileActions(deps)
+    await fa.startMerge('a.go')
+    await fa.saveMerge('one', () => false)
+    expect(fa.mergingPath).toBe('a.go')
+    expect(onFileSaved).toHaveBeenCalledTimes(1)
+    // jj resolves a conflict once: there is no saving again to a file without one.
+    expect(fa.editError).toBe(isWorkingCopy ? '' : 'Saved, without what you typed during the save. a.go has no conflict to save to any more: copy that text, then close the merge and use Edit.')
+    await fa.saveMerge('one two', () => true)
+    expect(JSON.stringify(write.mock.lastCall)).toContain('"baseCommitId":"co-A2"')
+    expect(fa.mergingPath).toBeNull()
+  })
+
+  it('saveMerge, more typed during a save that overwrites, its commit unknown: the next one is checked again', async () => {
+    liveTarget = target('co-A', 'ch-A', { isWorkingCopy: true })
+    const fa = createFileActions(deps)
+    await fa.startMerge('a.go')
+    mockApi.fileWrite.mockRejectedValueOnce(new ApiError('a.go changed since you opened it', 409, 'content_changed'))
+    await fa.saveMerge('one')
+    await fa.saveMerge('one', () => false)
+    expect(mockApi.fileWrite).toHaveBeenLastCalledWith('a.go', 'one', { expectChangeId: 'ch-A' })
+    await fa.saveMerge('one two')
+    expect(mockApi.fileWrite).toHaveBeenLastCalledWith('a.go', 'one two', { expectChangeId: 'ch-A', baseCommitId: 'co-A' })
+  })
+
   it('saveMerge write failure → panel stays open, error surfaced', async () => {
     liveTarget = target('co-A', 'ch-A', { isWorkingCopy: true })
     const fa = createFileActions(deps)
@@ -864,6 +914,20 @@ describe('saveFile', () => {
     await fa.saveFile('a.go', 'mine')
     expect(mockApi.fileWrite).not.toHaveBeenCalled()
     expect(fa.editingFiles.has('a.go')).toBe(true)
+  })
+
+  it.each([['co-A2', 'co-A2'], [undefined, 'co-A']])('more typed during the save → editor kept, and the next Save is based on what was written (%s)', async (commit_id, base) => {
+    liveTarget = target('co-A', 'ch-A', { isWorkingCopy: true })
+    onFileSaved = vi.fn()
+    const fa = createFileActions(deps)
+    await fa.startEdit('a.go')
+    mockApi.fileWrite.mockResolvedValueOnce({ output: '', commit_id } as never)
+    await fa.saveFile('a.go', 'one', () => false)
+    expect(fa.editingFiles.has('a.go')).toBe(true)
+    expect(onFileSaved).toHaveBeenCalledTimes(1)
+    await fa.saveFile('a.go', 'one two', () => true)
+    expect(mockApi.fileWrite).toHaveBeenLastCalledWith('a.go', 'one two', { expectChangeId: 'ch-A', baseCommitId: base })
+    expect(fa.editingFiles.has('a.go')).toBe(false)
   })
 
   it('navigation during fileWrite await → edit state NOT cleared, no refresh', async () => {

@@ -2,7 +2,7 @@
 // one: every way in which the list can load or change, under every editor of the diff
 // panel (App's idInEdit).
 
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach, beforeAll } from 'vitest'
 import { render, fireEvent, cleanup } from '@testing-library/svelte'
 
 vi.mock('./lib/api', async (orig) => {
@@ -38,6 +38,8 @@ const READS = /^(log|info|revsetSymbols|diff|files|description|revision|fileShow
 const wrote = () => calls.map(c => c.method).filter(m => !READS.test(m))
 const button = (scope: string, name: string) => [...document.querySelectorAll(`${scope} button`)].find(b => b.textContent?.trim() === name)
 
+const viewTab = (name: string) => [...document.querySelectorAll('.seg-btn')].find(b => b.textContent?.includes(name))!
+
 const DIFF = 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b\n'
   + 'diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -1 +1 @@\n-a\n+b\n'
   + 'diff --git a/z.ts b/z.ts\n--- a/z.ts\n+++ b/z.ts\n@@ -1 +1 @@\n-a\n+b\n'
@@ -64,7 +66,6 @@ const SURFACES: Record<string, Surface> = {
       await waitFor(() => button('[data-file-path="x.ts"]', 'Edit') !== undefined)
       await fireEvent.click(button('[data-file-path="x.ts"]', 'Edit')!)
       await waitFor(() => cm() !== null)
-      doc().focus()
     },
     field: cm, text: () => doc().state.doc.toString(), type: text => doc().dispatch({ changes: { from: 0, to: doc().state.doc.length, insert: text } }),
     close: () => fireEvent.click(button('.diff-file', 'Cancel')!),
@@ -72,15 +73,20 @@ const SURFACES: Record<string, Surface> = {
 }
 const each = Object.entries(SURFACES)
 
+/** The working copy (row 0) changes `files`. */
+function repo(files = FILES) {
+  const f = defaultFixtures()
+  return { info: mkInfo({ log_revset: 'builtin_log()' }), diffs: { ...f.diffs, kwc: DIFF }, files: { ...f.files, kwc: files }, bookmarks: [
+    { name: 'far', conflict: false, synced: false, commit_id: 'kfar', local: ref, remotes: [{ ...ref, remote: 'origin' }] }] }
+}
+
 let ask: ReturnType<typeof vi.spyOn>
 beforeEach(() => {
   resetMockApi()
   cleanup()
   config.tutorialVersion = APP_VERSION
   ask = vi.spyOn(window, 'confirm').mockReturnValue(true) as never
-  const f = defaultFixtures()
-  setFixtures({ info: mkInfo({ log_revset: 'builtin_log()' }), diffs: { ...f.diffs, kwc: DIFF }, files: { ...f.files, kwc: FILES }, bookmarks: [
-    { name: 'far', conflict: false, synced: false, commit_id: 'kfar', local: ref, remotes: [{ ...ref, remote: 'origin' }] }] })
+  setFixtures(repo())
 })
 afterEach(() => { config.remoteVisibility = {}; ask.mockRestore() })
 
@@ -477,6 +483,7 @@ describe('an editor that is held stops being in use', () => {
     await waitFor(() => s.field() === null)
     await sleep(30)
     expect(cursor()).toBe('3')
+    expect(said()).toBeNull() // there is no editor to save or cancel any more
     await press('Escape')
     await taken()
   })
@@ -649,7 +656,13 @@ describe('an editor on its way', () => {
     read()
     await waitFor(() => surface.field() !== null)
     expect(cursor()).toBe('1')
-    if (method === 'fileShow') doc().focus()
+    // It has the focus, so nothing that loads now takes it away either.
+    expect(document.activeElement).toBe(surface.field())
+    const loads = logs()
+    triggerStale('op-more')
+    await waitFor(() => logs() > loads)
+    await sleep(80)
+    expect([cursor(), surface.field() !== null]).toEqual(['1', true])
     await surface.close()
     await waitFor(() => cursor() === '0')
   })
@@ -660,7 +673,7 @@ describe('an editor on its way', () => {
     setFixtures({ revisions: without() })
     triggerStale('op-gone')
     await waitFor(() => said()?.includes('no longer in view') === true)
-    await press('2')
+    await fireEvent.click(viewTab('Branches'))
     await waitFor(() => cursor() === '1')
     expect(said()).toBeNull()
     read()
@@ -679,6 +692,513 @@ describe('an editor on its way', () => {
     read()
     await sleep(50)
     expect(desc.field()).toBeNull()
+  })
+})
+
+/** The keys as a browser delivers them: to whatever has the focus, and unless a
+ *  handler refuses, as text to the field that has it once the handlers have run. */
+async function typeKeys(text: string) {
+  for (const key of text) {
+    if (!await press(key, document.activeElement!)) continue
+    const at = document.activeElement!
+    if (at instanceof HTMLTextAreaElement || at instanceof HTMLInputElement) {
+      at.setRangeText(key, at.selectionStart!, at.selectionEnd!, 'end')
+      await fireEvent.input(at)
+    } else if (at.matches('.cm-content')) {
+      const view = EditorView.findFromDOM(at as HTMLElement)!
+      view.dispatch(view.state.replaceSelection(key))
+    }
+    await sleep(0)
+  }
+}
+const standIn = () => qs('.type-ahead textarea') as HTMLTextAreaElement | null
+const CONFLICT = ['<<<<<<<', '+++++++ s1', 'OURS', '------- base', 'BASE', '+++++++ s2', 'THEIRS', '>>>>>>>', ''].join('\n')
+/** x.ts has a conflict in the working copy. */
+function conflicted() {
+  setFixtures(repo(FILES.map(x => x.path === 'x.ts' ? { ...x, conflict: true, conflict_sides: 2 } : x)))
+  setApiHandler('fileShow', async () => ({ content: CONFLICT }))
+}
+const onFile = async (name: string) => {
+  await waitFor(() => button('[data-file-path="x.ts"]', name) !== undefined)
+  await fireEvent.click(button('[data-file-path="x.ts"]', name)!)
+}
+const fromPalette = async (label: string) => {
+  await fireEvent.keyDown(document.body, { key: 'k', ctrlKey: true })
+  await waitFor(() => qs('.palette-input') !== null)
+  await fireEvent.input(qs('.palette-input')!, { target: { value: label } })
+  await sleep(0)
+  await press('Enter', qs('.palette-input')!)
+}
+
+// Letters that would push, undo, start a new revision or a mode, and Enter-free, so
+// that every one of them is seen to be text.
+const LETTERS = 'punSRdg 12?'
+
+describe('typed for an editor before it is there', () => {
+  // CodeMirror measures once it has the focus; jsdom has no layout.
+  beforeAll(() => {
+    Range.prototype.getClientRects ??= () => [] as unknown as DOMRectList
+    Range.prototype.getBoundingClientRect ??= () => new DOMRect()
+  })
+  const desc = SURFACES['the description']
+  const file = SURFACES['a file']
+  interface Asks { reads: string; answer: object; open: () => unknown; field: () => HTMLElement | null; text: () => string; before?: () => void }
+  const ASKS: Record<string, Asks> = {
+    'e': { ...desc, reads: 'description', answer: { description: 'was' }, open: () => press('e') },
+    'the palette': { ...desc, reads: 'description', answer: { description: 'was' }, open: () => fromPalette('Edit description') },
+    'Commit': { ...desc, reads: 'description', answer: { description: 'was' }, open: () => fromPalette('Commit working copy') },
+    'Edit on a file': { ...file, reads: 'fileShow', answer: { content: 'was' }, open: () => onFile('Edit') },
+    'Merge on a file': { ...file, reads: 'fileShow', answer: { content: CONFLICT }, open: () => onFile('⧉ Merge'), before: conflicted,
+      text: () => EditorView.findFromDOM(qs('.merge-center .cm-editor, .merge-panel .cm-editor:has([contenteditable="true"])') as HTMLElement)!.state.doc.toString() },
+  }
+  const asks = Object.entries(ASKS)
+  /** Asked for, and its text not back yet. */
+  async function asked(a: Asks) {
+    a.before?.()
+    await mountApp()
+    let read!: (fails?: boolean) => void
+    setApiHandler(a.reads, () => new Promise((res, no) => { read = fails => fails ? no(new Error('no answer')) : res(a.answer) }))
+    await a.open()
+    await waitFor(() => read !== undefined)
+    await sleep(0)
+    calls.length = 0
+    return (fails?: boolean) => read(fails)
+  }
+
+  it.each(asks)('is in it once it opens, and ran nothing (%s)', async (_, a) => {
+    const read = await asked(a)
+    await typeKeys(LETTERS)
+    expect([wrote(), qs('.modal'), qs('.mode-badge'), standIn()?.value]).toEqual([[], null, null, LETTERS])
+    read()
+    await waitFor(() => standIn() === null && a.field() !== null)
+    expect(a.text().replaceAll(LETTERS, '')).not.toBe(a.text())
+    await typeKeys('pun')
+    expect(a.text()).toContain(`${LETTERS}pun`)
+    expect(wrote()).toEqual([])
+    expect(ask).not.toHaveBeenCalled()
+  })
+
+  it.each(asks)('Escape calls the editor off, and the keyboard is the page\'s again (%s)', async (_, a) => {
+    const read = await asked(a)
+    await press('Escape', document.activeElement!)
+    await waitFor(() => standIn() === null)
+    read()
+    await sleep(80)
+    expect(a.field()).toBeNull()
+    expect(ask).not.toHaveBeenCalled()
+    await press('j')
+    await waitFor(() => cursor() === '1')
+  })
+
+  it.each(asks)('a read that fails gives the keyboard back (%s)', async (_, a) => {
+    const read = await asked(a)
+    read(true)
+    await waitFor(() => standIn() === null)
+    expect(a.field()).toBeNull()
+    expect(document.body.textContent).toContain('no answer')
+    await press('j')
+    await waitFor(() => cursor() === '1')
+  })
+
+  it.each(asks)('what was typed outlives a read that fails, and goes into the editor asked for next (%s)', async (_, a) => {
+    const read = await asked(a)
+    await typeKeys('pun')
+    read(true)
+    await waitFor(() => qs('.type-ahead.failed') !== null)
+    expect(standIn()!.value).toBe('pun')
+    await typeKeys('!')
+    // Beside the box the keys are the page's again.
+    standIn()!.blur()
+    setApiHandler(a.reads, async () => a.answer)
+    await a.open()
+    await waitFor(() => a.field() !== null)
+    await waitFor(() => standIn() === null)
+    expect(a.text()).toContain('pun!')
+    expect(wrote()).toEqual([])
+  })
+
+  it('Escape asks before it drops what was typed, also pressed beside it', async () => {
+    const read = await asked(ASKS.e)
+    await typeKeys('pun')
+    ask.mockReturnValue(false)
+    await press('Escape', standIn()!)
+    expect(ask).toHaveBeenCalledExactlyOnceWith('Discard unsaved changes to the description?')
+    expect(standIn()?.value).toBe('pun')
+    ask.mockReturnValue(true)
+    standIn()!.blur()
+    await press('Escape')
+    await waitFor(() => standIn() === null)
+    read()
+    await sleep(50)
+    expect(desc.field()).toBeNull()
+  })
+
+  it.each([['another revision', () => fireEvent.click(row(1))], ['another view', () => fireEvent.click(viewTab('Branches'))]])(
+    '%s asks for it too, and then calls the editor off', async (_, leave) => {
+      const read = await asked(ASKS.e)
+      await typeKeys('pun')
+      ask.mockReturnValue(false)
+      await leave()
+      await sleep(20)
+      expect([ask.mock.calls.length, cursor(), standIn()?.value]).toEqual([1, '0', 'pun'])
+      ask.mockReturnValue(true)
+      await leave()
+      await waitFor(() => standIn() === null)
+      read()
+      await sleep(50)
+      expect(desc.field()).toBeNull()
+      expect(wrote()).toEqual([])
+    })
+
+  it('a key pressed after a click beside it is for the editor all the same', async () => {
+    const read = await asked(ASKS.e)
+    await typeKeys('a')
+    standIn()!.blur()
+    await typeKeys('pun')
+    expect([standIn()?.value, wrote()]).toEqual(['apun', []])
+    read()
+    await waitFor(() => desc.field() !== null)
+    expect(desc.text()).toContain('apun')
+  })
+
+  it('it has the focus when it opens, also after a click on something else that takes that', async () => {
+    const read = await asked(ASKS.e)
+    ;(row(0) as HTMLElement).focus()
+    expect(document.activeElement).toBe(row(0))
+    read()
+    await waitFor(() => desc.field() !== null)
+    await typeKeys('pun')
+    expect([desc.text().includes('pun'), wrote()]).toEqual([true, []])
+  })
+
+  /** Edit on x.ts, whose read is still out, then on z.ts. */
+  async function two() {
+    await mountApp()
+    const reads: ((fails?: boolean) => void)[] = []
+    setApiHandler('fileShow', (_rev, path) => new Promise((res, no) => { reads.push(fails => fails ? no(new Error('no answer')) : res({ content: path as string })) }))
+    await onFile('Edit')
+    await waitFor(() => reads.length === 1)
+    await typeKeys('for x ')
+    return reads
+  }
+  const content = (path: string) => { const el = qs(`[data-file-path="${path}"] .cm-content`) as HTMLElement | null; return el && EditorView.findFromDOM(el)!.state.doc.toString() }
+  it.each([true, false])('of two files, what is typed goes to the one asked for last (the first one failed: %s)', async fails => {
+    const reads = await two()
+    if (fails) { reads[0](true); await waitFor(() => qs('.type-ahead.failed') !== null) }
+    await fireEvent.click(button('[data-file-path="z.ts"]', 'Edit')!)
+    await waitFor(() => reads.length === 2)
+    await typeKeys('for z ')
+    reads[1]()
+    await waitFor(() => content('z.ts') !== null)
+    await sleep(30)
+    await typeKeys('more ')
+    expect([content('z.ts'), standIn()?.value]).toEqual(['for z more z.ts', 'for x '])
+    if (fails) return
+    reads[0]()
+    await waitFor(() => content('x.ts') !== null)
+    await sleep(30)
+    await typeKeys('z')
+    expect([content('x.ts'), content('z.ts'), standIn()]).toEqual(['for x x.ts', 'for z more zz.ts', null])
+  })
+
+  it('Merge on a file that only the open raw editor can take: that keeps its text, and gets what was typed', async () => {
+    conflicted()
+    setApiHandler('fileShow', async () => ({ content: 'raw\n' }))
+    await mountApp()
+    await onFile('Edit')
+    await waitFor(() => content('x.ts') !== null)
+    await typeKeys('one ')
+    ;(document.activeElement as HTMLElement).blur()
+    let read!: () => void
+    setApiHandler('fileShow', () => new Promise(r => { read = () => r({ content: 'changed outside\n' }) }))
+    triggerStale('op-new')
+    await onFile('⧉ Merge')
+    await waitFor(() => read !== undefined)
+    await typeKeys('two ')
+    read()
+    await sleep(20)
+    read() // for the raw editor
+    await waitFor(() => standIn() === null)
+    await typeKeys('three')
+    expect([content('x.ts'), wrote()]).toEqual(['one two threeraw\n', []])
+  })
+
+  it('it waits for the palette, and has the focus once that closes', async () => {
+    const read = await asked(ASKS.e)
+    await typeKeys('a')
+    await fireEvent.keyDown(document.activeElement!, { key: 'k', ctrlKey: true })
+    await waitFor(() => document.activeElement === qs('.palette-input'))
+    read()
+    await waitFor(() => desc.field() !== null)
+    await sleep(30)
+    await typeKeys('q')
+    expect((qs('.palette-input') as HTMLInputElement).value).toBe('q')
+    await press('Escape', document.activeElement!)
+    await waitFor(() => qs('.palette-input') === null)
+    await sleep(0)
+    await typeKeys('pun')
+    expect([desc.text().includes('apun'), wrote()]).toEqual([true, []])
+  })
+
+  it('Commit from the merge view, which unsaved work keeps, asks for no editor', async () => {
+    setApiHandler('conflicts', async () => [{ commit_id: 'kmid', change_id: 'cmid', description: 'x', files: [{ path: 'a.go', sides: 2 }] }])
+    setApiHandler('fileShow', async () => ({ content: CONFLICT }))
+    await mountApp()
+    await fireEvent.click(viewTab('Merge'))
+    await waitFor(() => qs('.cq-item') !== null)
+    await fireEvent.click(qs('.cq-item')!)
+    await waitFor(() => qs('.merge-btn-ours') !== null)
+    await fireEvent.click(qs('.merge-btn-ours')!)
+    ask.mockReturnValue(false)
+    await fromPalette('Commit working copy')
+    await sleep(50)
+    expect([ask.mock.calls.length, qs('.merge-panel') !== null, standIn()]).toEqual([1, true, null])
+  })
+
+  it('the focus stays in another field that the user went to', async () => {
+    const read = await asked(ASKS.e)
+    await typeKeys('a')
+    input().focus()
+    await typeKeys('mine')
+    read()
+    await waitFor(() => desc.field() !== null)
+    await sleep(50)
+    expect(document.activeElement).toBe(input())
+    expect([input().value, desc.text().includes('a')]).toEqual(['mine', true])
+  })
+
+  it('called off while @ moves for a file of another revision: says that it moved, and opens nothing', async () => {
+    const f = defaultFixtures()
+    setFixtures({ diffs: { ...f.diffs, kmid: DIFF }, files: { ...f.files, kmid: FILES } })
+    await mountApp()
+    await fireEvent.click(row(1))
+    let moved!: () => void
+    setApiHandler('edit', () => new Promise(r => { moved = () => r({ output: '' }) }))
+    await onFile('Edit')
+    await waitFor(() => moved !== undefined)
+    await press('Escape', document.activeElement!)
+    moved()
+    await waitFor(() => document.body.textContent!.includes('Working copy moved to cmid to edit x.ts'))
+    await sleep(50)
+    expect(file.field()).toBeNull()
+  })
+})
+
+describe('an open editor', () => {
+  it.each([each[0], each[2]])('has the focus back once the palette or a dialog over it closes (%s)', async (_, s) => {
+    await mountApp()
+    await s.open()
+    await waitFor(() => s.field() !== null)
+    s.field()!.focus()
+    await fireEvent.keyDown(s.field()!, { key: 'k', ctrlKey: true })
+    await waitFor(() => document.activeElement === qs('.palette-input'))
+    await press('Escape', document.activeElement!)
+    await waitFor(() => qs('.palette-input') === null)
+    await sleep(0)
+    await typeKeys('pun')
+    expect([s.text().includes('pun'), wrote()]).toEqual([true, []])
+  })
+
+  it('but not when the palette started a mode, which has the keys', async () => {
+    const s = SURFACES['a file']
+    await mountApp()
+    await s.open()
+    await fromPalette('Rebase revision')
+    await waitFor(() => qs('.mode-badge') !== null)
+    await sleep(20)
+    expect(document.activeElement).not.toBe(s.field())
+  })
+
+  it('a click on the header of its file leaves it open', async () => {
+    const s = SURFACES['a file']
+    await mountApp()
+    await s.open()
+    await s.type('TYPED')
+    await fireEvent.click(qs('[data-file-path="x.ts"] .diff-file-header')!)
+    await sleep(20)
+    expect(s.text()).toBe('TYPED')
+  })
+})
+
+describe('typed while a save is out', () => {
+  /** A write that is held; `with` its new commit. */
+  function held(method: string) {
+    const done: (() => void)[] = []
+    setApiHandler(method, () => new Promise(r => { done.push(() => r({ output: '', commit_id: `kwc${done.length + 1}` })) }))
+    return done
+  }
+  const writes = () => calls.filter(c => c.method === 'fileWrite').map(c => [c.args[1], (c.args[2] as { baseCommitId?: string }).baseCommitId])
+
+  it('stays in the file editor, unsaved, and the next save goes on from there', async () => {
+    const s = SURFACES['a file']
+    await mountApp()
+    await s.open()
+    const field = s.field()
+    await s.type('ONE')
+    const done = held('fileWrite')
+    await fireEvent.keyDown(s.field()!, { key: 's', ctrlKey: true })
+    await waitFor(() => done.length === 1)
+    await s.type('ONE TWO')
+    done[0]()
+    await waitFor(() => button('[data-file-path="x.ts"]', 'Save') !== undefined)
+    await sleep(80)
+    expect([s.field(), document.activeElement, s.text()]).toEqual([field, field, 'ONE TWO'])
+    await fireEvent.keyDown(s.field()!, { key: 's', ctrlKey: true })
+    await waitFor(() => done.length === 2)
+    done[1]()
+    await waitFor(() => s.field() === null)
+    expect(writes()).toEqual([['ONE', 'kwc'], ['ONE TWO', 'kwc2']])
+    expect(ask).not.toHaveBeenCalled()
+  })
+
+  it('stays in the merge editor of the diff panel', async () => {
+    conflicted()
+    await mountApp()
+    await onFile('⧉ Merge')
+    await waitFor(() => qs('.merge-panel [contenteditable="true"]') !== null)
+    const view = EditorView.findFromDOM(qs('.merge-panel [contenteditable="true"]') as HTMLElement)!
+    const type = (insert: string) => view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert } })
+    const save = () => fireEvent.click([...document.querySelectorAll('.merge-panel button')].find(b => b.textContent?.startsWith('Save'))!)
+    type('ONE')
+    const done = held('fileWrite')
+    await save()
+    await waitFor(() => done.length === 1)
+    type('ONE TWO')
+    done[0]()
+    await sleep(80)
+    expect([qs('.merge-panel') !== null, view.state.doc.toString()]).toEqual([true, 'ONE TWO'])
+    await save()
+    await waitFor(() => done.length === 2)
+    done[1]()
+    await waitFor(() => qs('.merge-panel') === null)
+    expect(writes()).toEqual([['ONE', 'kwc'], ['ONE TWO', 'kwc2']])
+  })
+})
+
+describe('a reload that gets no answer', () => {
+  const failed = async () => {
+    const before = logs()
+    setLogHandler(async () => { throw new Error('Failed to fetch') })
+    triggerStale('op-lost')
+    await waitFor(() => logs() > before)
+    await sleep(30)
+  }
+
+  it.each(each)('leaves %s, whose revision is gone, to be typed in', async (_, s) => {
+    await mountApp()
+    await s.open()
+    await waitFor(() => s.field() !== null)
+    const field = s.field()!
+    setFixtures({ revisions: without() })
+    triggerStale('op-gone')
+    await waitFor(() => said()?.includes('no longer in view') === true)
+    field.blur()
+    await failed()
+    expect(s.field()).toBe(field)
+    field.focus()
+    await s.type('TYPED')
+    const before = logs()
+    setLogHandler(null)
+    triggerStale('op-back')
+    await waitFor(() => logs() > before)
+    await sleep(80)
+    expect([s.field(), document.activeElement, s.text()]).toEqual([field, field, 'TYPED'])
+    expect(ask).not.toHaveBeenCalled()
+  })
+
+  it('what was said of the held editor goes when it closes, the failure stays', async () => {
+    const s = SURFACES['the description']
+    await mountApp()
+    await s.open()
+    await waitFor(() => s.field() !== null)
+    setFixtures({ revisions: without() })
+    triggerStale('op-gone')
+    await waitFor(() => said()?.includes('no longer in view') === true)
+    await failed()
+    expect(said()).toMatch(/no longer in view.*Failed to fetch/)
+    await s.close()
+    await waitFor(() => s.field() === null)
+    await sleep(30)
+    expect(said()).toContain('Failed to fetch')
+    expect(said()).not.toContain('no longer in view')
+  })
+})
+
+describe('a file action while a jump waits', () => {
+  /** x.ts has a conflict, a jump to cfar waits, and `name` is pressed: its read is out. */
+  async function pressed(name: string, path = 'x.ts') {
+    conflicted()
+    await mountApp()
+    await branches()
+    const land = hold()
+    const before = logs()
+    await jump()
+    await waitFor(() => logs() > before)
+    await press('1')
+    await fireEvent.click(row(0))
+    const find = () => button(`[data-file-path="${path}"]`, name)
+    await waitFor(() => find() !== undefined)
+    let read: ((content: string) => void) | undefined
+    setApiHandler('fileShow', () => new Promise(r => { read = content => r({ content }) }))
+    await fireEvent.click(find()!)
+    await waitFor(() => read !== undefined)
+    land(withIt)
+    await waitFor(() => said()?.startsWith('The cursor goes to cfar') === true)
+    return read!
+  }
+
+  it('Merge opens, and the jump goes ahead once it closes', async () => {
+    const read = await pressed('⧉ Merge')
+    read(CONFLICT)
+    await waitFor(() => qs('.merge-panel [contenteditable="true"]') !== null)
+    await sleep(50)
+    expect([cursor(), document.activeElement]).toEqual(['1', qs('.merge-panel [contenteditable="true"]')])
+    await fireEvent.click(button('.merge-panel', 'Cancel')!)
+    await waitFor(() => cursor() === '0')
+  })
+
+  it.each([['◀ Ours', 'OURS\n'], ['Theirs ▶', 'THEIRS\n']])('%s resolves the file, then the jump goes ahead', async (name, side) => {
+    const read = await pressed(name)
+    expect(standIn()).toBeNull() // it opens no editor, so the keys stay the page's
+    read(CONFLICT)
+    await waitFor(() => calls.some(c => c.method === 'fileWrite'))
+    expect(calls.find(c => c.method === 'fileWrite')!.args.slice(0, 2)).toEqual(['x.ts', side])
+    await waitFor(() => cursor() === '0')
+  })
+
+  it('Ours, refused, says why where the jump leaves it', async () => {
+    const read = await pressed('◀ Ours')
+    setMutationError('fileWrite', new ApiError('x.ts changed since you opened it', 409, 'content_changed'))
+    read(CONFLICT)
+    await waitFor(() => cursor() === '0')
+    await sleep(50)
+    expect(said()).toContain('x.ts changed since you opened it')
+  })
+
+  it('Doc opens the document, not the revision that the jump goes to', async () => {
+    const f = repo([...FILES, mkFileChange({ path: 'd.md' })])
+    f.diffs.kwc += 'diff --git a/d.md b/d.md\n--- a/d.md\n+++ b/d.md\n@@ -1 +1 @@\n-a\n+b\n'
+    setFixtures(f)
+    await mountApp()
+    await branches()
+    const land = hold()
+    const before = logs()
+    await jump()
+    await waitFor(() => logs() > before)
+    await press('1')
+    await fireEvent.click(row(0))
+    const doc = () => button('[data-file-path="d.md"]', 'Doc')
+    await waitFor(() => doc() !== undefined)
+    const lists: (() => void)[] = []
+    setApiHandler('files', () => new Promise(r => { lists.push(() => r(f.files.kwc)) }))
+    await fireEvent.click(doc()!)
+    await waitFor(() => lists.length > 0)
+    land(withIt)
+    await waitFor(() => rows().length === 4)
+    await sleep(50)
+    expect(cursor()).toBe('1')
+    lists.forEach(list => list())
+    await waitFor(() => [...document.querySelectorAll('.seg-btn.active')].some(b => b.textContent?.includes('d.md')))
   })
 })
 
