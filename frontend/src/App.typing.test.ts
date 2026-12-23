@@ -850,6 +850,31 @@ describe('typed for an editor before it is there', () => {
       expect(wrote()).toEqual([])
     })
 
+  it.each(asks)('letters typed after a second read that fails are text too (%s)', async (_, a) => {
+    const read = await asked(a)
+    await typeKeys('one ')
+    read(true)
+    await waitFor(() => qs('.type-ahead.failed') !== null)
+    standIn()!.blur()
+    await a.open()
+    await waitFor(() => qs('.type-ahead:not(.failed)') !== null)
+    await sleep(0)
+    expect(standIn()!.value).toBe('one ')
+    read(true)
+    await waitFor(() => qs('.type-ahead.failed') !== null)
+    await typeKeys(LETTERS)
+    expect([standIn()!.value, wrote(), qs('.modal')]).toEqual([`one ${LETTERS}`, [], null])
+  })
+
+  it('Tab stays in it: the next letters are not for the filter', async () => {
+    const read = await asked(ASKS['Edit on a file'])
+    await typeKeys('pun')
+    expect(await press('Tab', standIn()!)).toBe(false) // false: the browser doesn't move the focus
+    read(true)
+    await waitFor(() => qs('.type-ahead.failed') !== null)
+    expect(await press('Tab', standIn()!)).toBe(true)
+  })
+
   it('a key pressed after a click beside it is for the editor all the same', async () => {
     const read = await asked(ASKS.e)
     await typeKeys('a')
@@ -882,6 +907,17 @@ describe('typed for an editor before it is there', () => {
     return reads
   }
   const content = (path: string) => { const el = qs(`[data-file-path="${path}"] .cm-content`) as HTMLElement | null; return el && EditorView.findFromDOM(el)!.state.doc.toString() }
+  it('of two files that both fail, the box with the text kept for the first has the keys', async () => {
+    const reads = await two()
+    reads[0](true)
+    await waitFor(() => qs('.type-ahead.failed') !== null)
+    await fireEvent.click(button('[data-file-path="z.ts"]', 'Edit')!)
+    await waitFor(() => reads.length === 2)
+    reads[1](true)
+    await waitFor(() => qs('.type-ahead.failed') !== null)
+    await typeKeys('pun')
+    expect([standIn()!.value, wrote()]).toEqual(['for x pun', []])
+  })
   it.each([true, false])('of two files, what is typed goes to the one asked for last (the first one failed: %s)', async fails => {
     const reads = await two()
     if (fails) { reads[0](true); await waitFor(() => qs('.type-ahead.failed') !== null) }
