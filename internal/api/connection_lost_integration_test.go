@@ -165,7 +165,9 @@ func TestIntegration_ConnectionLost(t *testing.T) {
 			writeFile(t, repo, "f", "two\n") // @ has content, so new leaves it there
 			jjExec("bookmark", "create", "main", "-r", "@-")
 			jjExec("git", "remote", "add", "origin", origin)
-			git("-C", repo, "push", "-q", origin, "main:refs/heads/theirs")
+			// Fetched at the origin: with a push from the repo, git 2.56 would record
+			// origin's branch in the repo right away.
+			git("-C", origin, "fetch", "-q", repo, "main:refs/heads/theirs")
 
 			file("refuse", "")
 			frame := answerOf(t, apiPost(t, srv, tt.path, tt.body))
