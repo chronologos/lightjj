@@ -135,7 +135,7 @@ func TestAnnouncedStream(t *testing.T) {
 				out, err := io.ReadAll(iotest.OneByteReader(s))
 				assert.Equal(t, tt.want, string(out))
 				assert.Equal(t, broke, err)
-				assert.Equal(t, tt.started, s.started)
+				assert.Equal(t, tt.started, s.started.Load())
 			})
 		}
 	}
@@ -147,4 +147,35 @@ func TestAnnouncedStream(t *testing.T) {
 	n, err := s.Read(b)
 	require.NoError(t, err)
 	assert.Equal(t, "hi\n", string(b[:n]))
+}
+
+type closeFunc struct {
+	io.Reader
+	close func() error
+}
+
+func (c closeFunc) Close() error { return c.close() }
+
+// A stream whose context has ended is closed while it may still be read: the
+// race detector fails this if the two share more than they may.
+func TestAnnouncedStream_CloseDuringRead(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs sh")
+	}
+	exit255 := exec.Command("sh", "-c", "exit 255").Run()
+	pr, pw := io.Pipe()
+	s := &announcedStream{host: "example", ReadCloser: closeFunc{pr, func() error {
+		_ = pr.Close()
+		return exit255
+	}}}
+	read := make(chan struct{})
+	go func() {
+		defer close(read)
+		_, _ = io.Copy(io.Discard, s)
+	}()
+	_, err := pw.Write([]byte(startedLine)) // back once the reader has it, noted or not
+	require.NoError(t, err)
+	_ = s.Close()
+	<-read
+	assert.True(t, ConnectionLost(s.Close()))
 }

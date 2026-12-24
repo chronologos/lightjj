@@ -22,7 +22,8 @@ import (
 // the directory it is written to. The remote's side runs in a session of its
 // own and runs on when the connection breaks. As the real one does, ssh exits
 // with 255 then, and also when a signal ended the command, for which sshd sends
-// no status, and when it can't connect.
+// no status, and when it can't connect. Each command has a directory call.*,
+// which holds the file "ended" once the remote's side has ended.
 //   - cut: the connection breaks while the command runs; holds what ssh says,
 //     which is nothing when the server stopped answering.
 //   - refuse: no connection opens.
@@ -44,7 +45,8 @@ exec 3<&0
 perl -MPOSIX -e '
 	open F, "<", "$ENV{CALL}/command"; local $/; $command = <F>;
 	$pid = fork; if (!$pid) { POSIX::setsid(); exec "sh", "-c", $command }
-	waitpid $pid, 0; exit($? & 127 ? 255 : $? >> 8)' <&3 >"$CALL/out" 2>&1 &
+	waitpid $pid, 0; $s = $?; open E, ">", "$ENV{CALL}/ended";
+	exit($s & 127 ? 255 : $s >> 8)' <&3 >"$CALL/out" 2>&1 &
 remote=$!
 cat "$CALL/out" &
 relay=$!
@@ -74,7 +76,9 @@ exec "$REAL" "$@"
 `
 
 // cuttableRemote is a server in SSH mode on a test repo, through cutSSH and
-// waitingJJ, and the directory that holds their files.
+// waitingJJ, and the directory that holds their files. The test's directories
+// go only once every command on the remote has ended: jj writes to the repo
+// until then, also after what the command changes can be seen.
 func cuttableRemote(t *testing.T, aliases map[string]string) (srv *Server, jjExec func(...string) string, repo, dir string) {
 	t.Helper()
 	r, jjExec := aliasRepo(t, aliases)
@@ -85,9 +89,20 @@ func cuttableRemote(t *testing.T, aliases map[string]string) (srv *Server, jjExe
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "jj"), []byte(waitingJJ), 0o755))
 	t.Setenv("REAL", jjBin)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Cleanup(func() { remoteEnded(t, dir) })
 	srv = NewServer(runner.NewSSHRunner("host", r.RepoDir), "")
 	require.Equal(t, http.StatusOK, apiGet(t, srv, "/api/log").Code)
 	return srv, jjExec, r.RepoDir, dir
+}
+
+// remoteEnded waits until every command that cutSSH ran in dir has ended.
+func remoteEnded(t *testing.T, dir string) {
+	t.Helper()
+	assert.Eventually(t, func() bool {
+		calls, _ := filepath.Glob(filepath.Join(dir, "call.*"))
+		ended, _ := filepath.Glob(filepath.Join(dir, "call.*", "ended"))
+		return len(ended) == len(calls)
+	}, 20*time.Second, 10*time.Millisecond, "a command on the remote didn't end")
 }
 
 // answerOf is a response's JSON: a stream's last line, or all of it.
@@ -184,8 +199,8 @@ func TestIntegration_ConnectionLost(t *testing.T) {
 			require.NoError(t, os.Remove(filepath.Join(dir, "hold")))
 			assert.False(t, tt.completed(jjExec, origin), "it completed before the connection was cut: this shows nothing")
 			file("go", "")
-			assert.Eventually(t, func() bool { return tt.completed(jjExec, origin) }, 20*time.Second, 50*time.Millisecond,
-				"the command went on without the connection")
+			remoteEnded(t, dir)
+			assert.True(t, tt.completed(jjExec, origin), "the command went on without the connection")
 		})
 	}
 }

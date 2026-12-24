@@ -294,8 +294,8 @@ const startedLine = "lightjj-started\n"
 const failed255 = 254
 
 // announced has script, which sets a jj command's argv, tell a connection that
-// broke while the command ran from every other way to fail. All that ssh says
-// is 255, and that is also
+// broke while the command ran from the other ways to fail, but for one (below).
+// All that ssh says is 255, and that is also
 //
 //   - a connection that never opened: startedLine didn't come;
 //   - jj's own status for an internal error, or an alias's program's
@@ -308,6 +308,10 @@ const failed255 = 254
 // before the login. So a command whose startedLine was lost with the connection
 // counts as not started; mostly it wasn't, since a line printed to a connection
 // that sshd knows is gone ends sh (SIGPIPE).
+//
+// The one it can't tell is a signal that ends that sh too: an alias's script
+// that signals its own process group (`kill 0`, often in a trap that cleans up
+// background jobs) counts as a lost connection, though the connection is fine.
 func announced(script string) string {
 	return script + " && echo " + strings.TrimSuffix(startedLine, "\n") + " && set -- sh -c " +
 		posixQuote(fmt.Sprintf(`"$@"; s=$?; [ $s -ne 255 ] || s=%d; exit $s`, failed255)) + ` sh "$@"`
@@ -340,7 +344,8 @@ func (e *connectionLostError) Error() string {
 // ConnectionLost reports whether err, from RunForMutation or a StreamCombined
 // reader's Close, means that the SSH connection broke while the command ran:
 // the command may run on, and nobody knows how it ended. False for a
-// connection that never opened and for a command that failed by itself.
+// connection that never opened and for a command that failed by itself, unless
+// a signal to its whole process group ended it (see announced).
 func ConnectionLost(err error) bool {
 	var lost *connectionLostError
 	return errors.As(err, &lost)
@@ -351,9 +356,9 @@ func ConnectionLost(err error) bool {
 type announcedStream struct {
 	io.ReadCloser
 	host    string
-	held    []byte // read, and not returned yet
-	readErr error  // what ended the reading, once held is returned
-	started bool   // startedLine has come
+	held    []byte      // read, and not returned yet
+	readErr error       // what ended the reading, once held is returned
+	started atomic.Bool // startedLine has come; Close may run while a Read does
 }
 
 func (s *announcedStream) Read(p []byte) (int, error) {
@@ -363,7 +368,7 @@ func (s *announcedStream) Read(p []byte) (int, error) {
 	for {
 		// Until startedLine has come, an end of held that may be its beginning waits.
 		ready := len(s.held)
-		if !s.started && s.readErr == nil {
+		if !s.started.Load() && s.readErr == nil {
 			ready -= startedPrefix(s.held)
 		}
 		if ready > 0 {
@@ -374,12 +379,14 @@ func (s *announcedStream) Read(p []byte) (int, error) {
 		if s.readErr != nil {
 			return 0, s.readErr
 		}
-		if s.started {
+		if s.started.Load() {
 			return s.ReadCloser.Read(p)
 		}
 		buf := make([]byte, 4096)
 		n, err := s.ReadCloser.Read(buf)
-		s.held, s.started = cutStarted(append(s.held, buf[:n]...))
+		held, started := cutStarted(append(s.held, buf[:n]...))
+		s.held = held
+		s.started.Store(started)
 		s.readErr = err
 	}
 }
@@ -401,7 +408,7 @@ func (s *announcedStream) Close() error {
 	if !errors.As(err, &exit) {
 		return err
 	}
-	if exit.ExitCode() == 255 && s.started {
+	if exit.ExitCode() == 255 && s.started.Load() {
 		return &connectionLostError{host: s.host}
 	}
 	if exit.ExitCode() == failed255 {
