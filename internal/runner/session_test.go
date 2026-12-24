@@ -20,6 +20,20 @@ import (
 
 const ended, soon = 10 * time.Second, 10 * time.Millisecond
 
+// needs skips a test where a program is missing, as in the sandbox of the Nix build.
+// GitHub's Go jobs have them all.
+func needs(t *testing.T, programs ...string) {
+	t.Helper()
+	for _, name := range programs {
+		if _, err := exec.LookPath(name); err != nil {
+			if ci := os.Getenv("CI"); ci != "" && ci != "false" {
+				t.Fatal(err)
+			}
+			t.Skip(err)
+		}
+	}
+}
+
 // startSession runs an sh script as StreamSession does an alias, in a directory
 // of its own.
 func startSession(t *testing.T, ctx context.Context, script string) (*Session, string) {
@@ -101,6 +115,7 @@ func TestSession_ContextEndsIt(t *testing.T) {
 // has ended. What ignores it (nohup) or moved to a group of its own goes on, and so
 // does another session.
 func TestSession_Signal(t *testing.T) {
+	needs(t, "ps", "perl")
 	_, other := startSession(t, t.Context(), waiter("other"))
 	up(t, other, "other")
 	s, dir := startSession(t, t.Context(), waiter("left")+" & nohup "+waiter("nohup")+" & "+
@@ -126,6 +141,7 @@ func TestSession_Signal(t *testing.T) {
 
 // The command is reaped when nothing is left of it, and that ends the signals.
 func TestSession_Reaped(t *testing.T) {
+	needs(t, "ps")
 	s, dir := startSession(t, t.Context(), waiter("left")+" &")
 	up(t, dir, "left")
 	require.NoError(t, s.Close())
