@@ -59,7 +59,8 @@ type Server struct {
 	savedOpsMu sync.Mutex
 
 	// aliasRuns are the alias runs in progress, by id (*aliasRun; alias_run.go).
-	aliasRuns sync.Map
+	// Mounted Servers share the TabManager's.
+	aliasRuns *aliasRuns
 
 	// Watcher provides SSE auto-refresh. Nil only on --no-watch or constructor
 	// failure. Set by main.go after NewServer; routes() tolerates nil.
@@ -229,6 +230,7 @@ func NewServer(r runner.CommandRunner, repoDir string) *Server {
 		RepoDir:       repoDir,
 		DefaultRemote: "origin",
 		fileTrees:     newFileTreeCache(),
+		aliasRuns:     newAliasRuns(),
 	}
 	s.routes()
 	return s
@@ -873,16 +875,19 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, args []string, r
 	var expired func()
 	if run != nil {
 		start = func(ctx context.Context, args []string) (io.ReadCloser, error) {
-			return runner.StreamSession(ctx, s.Runner, args)
+			return s.aliasRuns.start(ctx, run, args)
 		}
 		expired = func() { _, _ = s.stopAlias(run.id) }
 	}
 	ctx, cancel := streamContext(r, expired)
 	defer cancel()
 	if run != nil {
-		run.abort = cancel
-		s.aliasRuns.Store(run.id, run)
-		defer s.aliasRuns.Delete(run.id)
+		run.srv, run.abort = s, cancel
+		if !s.aliasRuns.add(run) {
+			writeShuttingDown(w)
+			return
+		}
+		defer s.aliasRuns.done(run)
 	}
 	rc, err := start(ctx, args)
 	if err != nil {

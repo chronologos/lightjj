@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -297,6 +298,207 @@ func TestIntegrationShutdown_EndsAliases(t *testing.T) {
 			assert.False(t, alive(child))
 		})
 	}
+}
+
+// leaveBehind runs an alias that leaves a program running in the background, and
+// returns that one's pid once the alias has finished; with holds, the program holds
+// the alias's output, so that the page sees the alias go on. perl forks it, since
+// one that sh starts with & ignores Ctrl-C.
+func leaveBehind(t *testing.T, url, repo string, holds bool) (pid int) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), "POST", url+"/api/alias", strings.NewReader(`{"name":"leave"}`))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	t.Cleanup(func() { resp.Body.Close() })
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	if !holds {
+		out, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Contains(t, string(out), `"done":true`)
+		require.NotContains(t, string(out), `"error"`)
+	}
+	pid = leftPid(t, repo)
+	require.True(t, alive(pid))
+	return pid
+}
+
+// leftPid is the pid of what leaveAlias left running. It ends by itself after
+// a minute.
+func leftPid(t *testing.T, repo string) int {
+	t.Helper()
+	var pid int
+	require.Eventually(t, func() bool {
+		b, _ := os.ReadFile(filepath.Join(repo, ".jj", "left"))
+		n, err := fmt.Sscanf(string(b), "%d\n", &pid)
+		return n == 1 && err == nil && strings.HasSuffix(string(b), "\n")
+	}, 30*time.Second, 10*time.Millisecond)
+	return pid
+}
+
+// leaveAlias is an alias that runs the given lines of sh and then leaves a program
+// in the background, once that has run the given lines of perl.
+func leaveAlias(redirect, sh, perl string) string {
+	return `["util", "exec", "--", "sh", "-c", "` + sh + `exec perl -e 'exit if fork; ` + perl +
+		`open F, q(>), q(.jj/left); print F $$, $/; close F; exec qw(sleep 60)' ` + redirect + `"]`
+}
+
+// What the terminal sends to its programs, an alias's background programs get too,
+// though they aren't in lightjj's process group: they end when it is closed and on
+// Ctrl-C, but not when lightjj alone is asked to end, and not under nohup.
+func TestIntegrationShutdown_LeftByAlias(t *testing.T) {
+	const quiet = ">/dev/null 2>&1"
+	for _, tt := range []struct {
+		name, alias string
+		holds       bool
+		sig         syscall.Signal
+		ends        bool
+	}{
+		{"terminal closed", leaveAlias(quiet, "", ""), false, syscall.SIGHUP, true},
+		{"terminal closed, output held", leaveAlias("", "", ""), true, syscall.SIGHUP, true},
+		{"terminal closed, nohup", leaveAlias(quiet, "", "$SIG{HUP} = q(IGNORE); "), false, syscall.SIGHUP, false},
+		{"terminal closed, own group", leaveAlias(quiet, "", "setpgrp; "), false, syscall.SIGHUP, false},
+		{"Ctrl-C", leaveAlias(quiet, "", ""), false, syscall.SIGINT, true},
+		{"Ctrl-C, output held", leaveAlias("", "", ""), true, syscall.SIGINT, true},
+		{"kill", leaveAlias(quiet, "", ""), false, syscall.SIGTERM, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.sig == syscall.SIGHUP && signal.Ignored(syscall.SIGHUP) {
+				t.Skip("under nohup, which lightjj respects")
+			}
+			r, _ := aliasRepo(t, map[string]string{"leave": tt.alias})
+			p := startLightjjIn(t, r.RepoDir, &syscall.SysProcAttr{Setpgid: true}, nil)
+			pid := leaveBehind(t, p.url+"/tab/0", r.RepoDir, tt.holds)
+			require.NoError(t, syscall.Kill(-p.cmd.Process.Pid, tt.sig))
+			p.waitExit(t, 30*time.Second)
+			if tt.ends {
+				assert.Eventually(t, func() bool { return !alive(pid) }, 5*time.Second, 10*time.Millisecond)
+			} else {
+				assert.Never(t, func() bool { return !alive(pid) }, 500*time.Millisecond, 20*time.Millisecond)
+			}
+		})
+	}
+}
+
+// Ctrl-C also ends what an alias leaves that finishes only while lightjj waits for it.
+func TestIntegrationShutdown_LeftWhileWaiting(t *testing.T) {
+	r, _ := aliasRepo(t, map[string]string{"leave": leaveAlias(">/dev/null 2>&1", ": > .jj/up; until [ -e .jj/go ]; do sleep 0.01; done; ", "")})
+	p := startLightjj(t, r.RepoDir, nil)
+	go func() {
+		resp, err := http.Post(p.url+"/tab/0/api/alias", "application/json", strings.NewReader(`{"name":"leave"}`))
+		if assert.NoError(t, err) {
+			resp.Body.Close()
+		}
+	}()
+	require.Eventually(t, func() bool { _, err := os.Stat(filepath.Join(r.RepoDir, ".jj", "up")); return err == nil },
+		30*time.Second, 10*time.Millisecond)
+	require.NoError(t, p.cmd.Process.Signal(syscall.SIGINT))
+	require.Eventually(t, func() bool { return strings.Contains(p.out.String(), "waiting up to") }, 30*time.Second, 10*time.Millisecond)
+	require.NoError(t, os.WriteFile(filepath.Join(r.RepoDir, ".jj", "go"), nil, 0o644))
+	assert.Equal(t, 0, p.waitExit(t, 30*time.Second), p.out.String())
+	pid := leftPid(t, r.RepoDir)
+	assert.Eventually(t, func() bool { return !alive(pid) }, 5*time.Second, 10*time.Millisecond)
+}
+
+// While a closed terminal's aliases are being ended, nothing new is begun: neither
+// another write, nor an alias whose request came before.
+func TestIntegrationShutdown_NothingNewWhileEnding(t *testing.T) {
+	if signal.Ignored(syscall.SIGHUP) {
+		t.Skip("under nohup, which lightjj respects")
+	}
+	r, jjExec := aliasRepo(t, map[string]string{"wait": waitAlias, "late": `["util", "exec", "--", "sh", "-c", ": > .jj/late"]`})
+	dir := heldAliasList(t)
+	looking, release := heldPs(t)
+	p := startLightjj(t, r.RepoDir, nil)
+	startWaitingAlias(t, t.Context(), p.url+"/tab/0")
+	before := jjExec("log", "--no-graph", "-r", "all()", "-T", `commit_id ++ "\n"`)
+
+	holdList(t, dir)
+	post := func(path, body string) <-chan string {
+		code := make(chan string, 1)
+		go func() {
+			resp, err := http.Post(p.url+"/tab/0/api/"+path, "application/json", strings.NewReader(body))
+			if err != nil {
+				code <- err.Error()
+				return
+			}
+			defer resp.Body.Close()
+			b, _ := io.ReadAll(resp.Body)
+			code <- string(b)
+		}()
+		return code
+	}
+	late := post("alias", `{"name":"late"}`)
+	listHeld(t, dir)
+	require.NoError(t, p.cmd.Process.Signal(syscall.SIGHUP))
+	looking()
+	assert.Contains(t, <-post("new", `{"revisions":["@"]}`), ErrCodeShuttingDown)
+	letGoList(t, dir)
+	assert.Contains(t, <-late, ErrCodeShuttingDown)
+	release()
+	assert.Equal(t, 1, p.waitExit(t, 30*time.Second), p.out.String())
+	assert.NoFileExists(t, filepath.Join(r.RepoDir, ".jj", "late"))
+	assert.Equal(t, before, jjExec("log", "--no-graph", "-r", "all()", "-T", `commit_id ++ "\n"`))
+}
+
+// heldAliasList puts a jj on the PATH whose list of aliases, which a run is checked
+// against first, waits between holdList and letGoList.
+func heldAliasList(t *testing.T) (dir string) {
+	t.Helper()
+	jjBin, err := exec.LookPath("jj")
+	require.NoError(t, err)
+	dir = t.TempDir()
+	script := "#!/bin/sh\ncase \"$*\" in *'config list'*aliases*) [ ! -e '" + dir + "/hold' ] || { : > '" + dir + "/held'; while [ -e '" + dir + "/hold' ]; do sleep 0.01; done; } ;; esac\nexec '" + jjBin + "' \"$@\"\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "jj"), []byte(script), 0o755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return dir
+}
+
+func holdList(t *testing.T, dir string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "hold"), nil, 0o644))
+	t.Cleanup(func() { _ = os.Remove(filepath.Join(dir, "hold")) })
+}
+
+func listHeld(t *testing.T, dir string) {
+	t.Helper()
+	require.Eventually(t, func() bool { _, err := os.Stat(filepath.Join(dir, "held")); return err == nil }, 30*time.Second, 5*time.Millisecond)
+}
+
+func letGoList(t *testing.T, dir string) {
+	t.Helper()
+	require.NoError(t, os.Remove(filepath.Join(dir, "hold")))
+}
+
+// An alias whose tab is closed in the moment it starts is ended with the others.
+func TestIntegrationShutdown_AliasOfTabClosedMeanwhile(t *testing.T) {
+	r, _ := aliasRepo(t, map[string]string{"wait": waitAlias})
+	dir := heldAliasList(t)
+	tm := NewTabManager(nil, nil)
+	tm.AddTab(NewServer(r, r.RepoDir), r.RepoDir)
+	tab := tm.AddTab(NewServer(r, r.RepoDir), r.RepoDir)
+	hs := httptest.NewServer(tm.Mux)
+	t.Cleanup(hs.Close)
+
+	holdList(t, dir)
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		listHeld(t, dir)
+		req, err := http.NewRequest(http.MethodDelete, hs.URL+"/tabs/"+tab.ID, nil)
+		assert.NoError(t, err)
+		resp, err := http.DefaultClient.Do(req)
+		if assert.NoError(t, err) {
+			resp.Body.Close()
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+		}
+		letGoList(t, dir)
+	}()
+	_, child, _ := startWaitingAlias(t, t.Context(), hs.URL+"/tab/"+tab.ID)
+	<-closed
+	tm.StopAliases()
+	assert.False(t, alive(child))
 }
 
 // heldPs has the script that ends an alias wait in its first look until release is

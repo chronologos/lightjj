@@ -356,25 +356,32 @@ flags:
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	// The terminal was closed: lightjj ends at once, as it would without this,
-	// but not before its aliases, which this signal doesn't reach. Under nohup it
-	// stays ignored.
+	// but not before its aliases and what they left running, which this signal
+	// doesn't reach. Under nohup it stays ignored.
 	if !signal.Ignored(syscall.SIGHUP) {
 		hup := make(chan os.Signal, 1)
 		signal.Notify(hup, syscall.SIGHUP)
 		go func() {
 			<-hup
 			session.Remove()
-			tm.StopAliases()
+			tm.HangUp()
 			os.Exit(1)
 		}()
 	}
 	shutDown := make(chan struct{})
 	go func() {
 		defer close(shutDown)
+		// Ctrl-C reaches only lightjj too. What aliases left running gets it here;
+		// an alias still at work is waited for.
+		passOn := func() {}
 		select {
-		case <-sigCh:
+		case sig := <-sigCh:
+			if sig == syscall.SIGINT {
+				passOn = func() { tm.SignalLeft(syscall.SIGINT) }
+			}
 		case <-tm.ShutdownCh:
 		}
+		passOn()
 		session.Remove()
 		go func() {
 			<-sigCh
@@ -384,9 +391,11 @@ flags:
 				os.Exit(1)
 			}()
 			tm.StopAliases()
+			passOn()
 			os.Exit(1)
 		}()
 		tm.Drain(api.ShutdownWait)
+		passOn() // to what an alias left that ended while lightjj waited
 		tm.Shutdown()
 		ctx, cancel := context.WithTimeout(context.Background(), responsesWait)
 		defer cancel()

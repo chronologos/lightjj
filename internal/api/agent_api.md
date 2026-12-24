@@ -78,6 +78,11 @@ or a single Ctrl-C when lightjj's messages go through a pipe (`lightjj 2>&1 | te
 log`), can stop lightjj at once and leave the alias running. With an SSH remote
 lightjj exits at once and the alias keeps running there, so cancel it first.
 
+A program that a local alias leaves running in the background (`server &`) ends
+when you close that terminal, unless it was started with `nohup` or detached
+itself. Ctrl-C reaches it too, but a shell has what it starts with `&` ignore
+that. On an SSH remote it goes on.
+
 **Quote query strings.** A bare `&` backgrounds the shell command:
 
 ```sh

@@ -108,9 +108,8 @@ type TabManager struct {
 	// holds while the clock doesn't step back, since a run spends far more than a
 	// microsecond on each tab it opens.
 	next int64
-	// closed are the tabs that were closed under a running alias, which goes on
-	// (StopAliases).
-	closed []*Tab
+	// aliasRuns are the alias runs of all tabs, closed ones included (alias_run.go).
+	aliasRuns *aliasRuns
 	// run is this run's token (RunHeader). Random, not the start time: two runs
 	// must never share it, whatever the clock does.
 	run string
@@ -160,7 +159,7 @@ type TabManager struct {
 	writesMu sync.Mutex
 	writes   map[*http.Request]struct{}
 	draining bool
-	drained  chan struct{} // made by Drain; closed once writes empties
+	drained  chan struct{} // made by refuseWrites; closed once writes empties
 
 	// tabsRev numbers the state of GET /tabs. It rides on every tab's SSE `state`
 	// event, so a client learns about tabs it has no stream for. Seeded with the start
@@ -213,6 +212,7 @@ func NewTabManager(newTab TabFactory, resolve TabResolve) *TabManager {
 	m := &TabManager{
 		Mux:        http.NewServeMux(),
 		tabs:       make(map[string]*Tab),
+		aliasRuns:  newAliasRuns(),
 		writes:     make(map[*http.Request]struct{}),
 		newTab:     newTab,
 		resolve:    resolve,
@@ -295,6 +295,7 @@ func (m *TabManager) addLocked(srv *Server, path string) *Tab {
 	srv.OpenTabRoots = m.OpenTabRoots
 	srv.TabRecovered = m.tabRecovered
 	srv.onWsName = m.bumpTabs
+	srv.aliasRuns = m.aliasRuns
 	// Kick off workspace-name resolution in the background so handleList stays
 	// in-memory (a hung tab runner would otherwise wedge the whole list).
 	srv.resolveWsNameAsync()
@@ -384,8 +385,7 @@ func (m *TabManager) handleDispatch(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		done, ok := m.beginWrite(r)
 		if !ok {
-			writeJSONErrorCode(w, http.StatusServiceUnavailable, ErrCodeShuttingDown,
-				"lightjj is shutting down, so this didn't run")
+			writeShuttingDown(w)
 			return
 		}
 		defer done()
@@ -393,8 +393,13 @@ func (m *TabManager) handleDispatch(w http.ResponseWriter, r *http.Request) {
 	t.handler.ServeHTTP(w, r)
 }
 
+func writeShuttingDown(w http.ResponseWriter) {
+	writeJSONErrorCode(w, http.StatusServiceUnavailable, ErrCodeShuttingDown,
+		"lightjj is shutting down, so this didn't run")
+}
+
 // beginWrite counts r as a write in flight until done is called. It refuses
-// (ok false, nothing counted) once Drain has begun.
+// (ok false, nothing counted) after refuseWrites.
 func (m *TabManager) beginWrite(r *http.Request) (done func(), ok bool) {
 	m.writesMu.Lock()
 	defer m.writesMu.Unlock()
@@ -423,6 +428,18 @@ func (m *TabManager) runningWritesLocked() []string {
 	return out
 }
 
+// refuseWrites refuses new writes from now on. It returns the running ones, and
+// a channel that is closed when those have ended.
+func (m *TabManager) refuseWrites() (running []string, drained <-chan struct{}) {
+	m.writesMu.Lock()
+	defer m.writesMu.Unlock()
+	if !m.draining {
+		m.draining = true
+		m.drained = make(chan struct{})
+	}
+	return m.runningWritesLocked(), m.drained
+}
+
 // Drain refuses new writes and waits, up to wait, for the running ones to end,
 // so that shutting down cuts off no jj command and drops no answer: a push or
 // fetch, a rebase, a file save. Exiting under them left jj running on,
@@ -432,12 +449,7 @@ func (m *TabManager) runningWritesLocked() []string {
 // wait ran out, none when all ended; the aliases among them are ended then
 // (StopAliases). Called once, by main's shutdown.
 func (m *TabManager) Drain(wait time.Duration) []string {
-	m.writesMu.Lock()
-	m.draining = true
-	m.drained = make(chan struct{})
-	running := m.runningWritesLocked()
-	drained := m.drained
-	m.writesMu.Unlock()
+	running, drained := m.refuseWrites()
 	if len(running) == 0 {
 		return nil
 	}
@@ -709,9 +721,6 @@ func (m *TabManager) handleClose(w http.ResponseWriter, r *http.Request) {
 	}
 	if t.srv != nil {
 		t.srv.Shutdown()
-		if t.srv.runsAlias() {
-			m.closed = append(m.closed, t)
-		}
 	}
 	delete(m.tabs, id)
 	m.mu.Unlock()
