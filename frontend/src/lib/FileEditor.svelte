@@ -1,11 +1,11 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter } from '@codemirror/view'
+  import { EditorView, keymap, highlightActiveLine, highlightActiveLineGutter } from '@codemirror/view'
   import { EditorState, Compartment } from '@codemirror/state'
   import { defaultKeymap, indentWithTab } from '@codemirror/commands'
   import { foldGutter, foldEffect, unfoldAll, bracketMatching, indentUnit } from '@codemirror/language'
-  import { detectIndent, getCmLanguage, cmTheme, cmHighlight } from './cm-shared'
-  import { registerUnsaved, type Leave } from './unsaved'
+  import { cmArrival, cmKeepsKeys, detectIndent, getCmLanguage, cmTheme, cmHighlight } from './cm-shared'
+  import { EDITOR_KEY, registerUnsaved, useUnsaved, type Leave } from './unsaved'
   import { detectEol, withEol } from './eol'
 
   interface Props {
@@ -37,6 +37,15 @@
 
   const isDirty = () => !!view && !!initialDoc && !view.state.doc.eq(initialDoc)
   const unsaved = registerUnsaved({ label: () => filePath, get lostOn() { return lostOn }, dirty: isDirty })
+  const registry = useUnsaved()
+
+  /** `written` is in the file now. True when it is all there is; otherwise what was
+   *  typed since stays, unsaved against it, and the editor has to stay with it. */
+  export function saved(written: string): boolean {
+    if (!view || text() === written) return true
+    initialDoc = view.state.toText(written)
+    return false
+  }
 
   /** Cancel, asking first when there is something to lose. False = kept. */
   export function requestCancel(): boolean {
@@ -102,7 +111,7 @@
     const langCompartment = new Compartment()
 
     const extensions = [
-      lineNumbers(),
+      cmKeepsKeys,
       highlightActiveLine(),
       highlightActiveLineGutter(),
       foldGutter(),
@@ -141,10 +150,13 @@
     }
 
     view = editorView
+    // One in a dialog of its own (Settings) is none of those that the diff panel waits for.
+    const arrival = cmArrival(editorView)
+    if (lostOn === 'selection') registry?.arrived(EDITOR_KEY.file(filePath), arrival)
     getCmLanguage(filePath).then(ls => {
       if (ls && view === editorView) editorView.dispatch({ effects: langCompartment.reconfigure(ls) })
     }).catch(() => {})
-    return () => { view = undefined; editorView.destroy() }
+    return () => { registry?.left(arrival); view = undefined; editorView.destroy() }
   })
 
   export function getContent(): string {

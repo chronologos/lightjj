@@ -117,8 +117,7 @@ describe('DiffPanel', () => {
       const btn = editBtn(container)
       expect(btn).toBeDefined()
       await fireEvent.click(btn!)
-      await settle() // content is read first
-      expect(mockEdit).toHaveBeenCalledWith('ch-A', false, {})
+      await vi.waitFor(() => expect(mockEdit).toHaveBeenCalledWith('ch-A', false, {})) // content is read first
 
       // User navigates to B while edit is pending.
       await rerender(props({

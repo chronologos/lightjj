@@ -386,4 +386,130 @@ describe('GitModal', () => {
       expect(container.querySelector('.modal')).toBeNull()
     })
   })
+
+  it('Escape in the filter goes back to the first row, also after the arrow keys', async () => {
+    mockBookmarks.mockResolvedValue([localBm('one'), localBm('two')])
+    mockRemotes.mockResolvedValue({ remotes: ['origin'] })
+    const { container } = render(GitModal, { props: defaultProps() })
+    await waitFor(() => expect(container.textContent).toContain('two'))
+    const active = () => container.querySelector('.git-item-active')?.textContent
+    await fireEvent.input(container.querySelector('.modal-input')!, { target: { value: 'push' } })
+    await fireEvent.keyDown(container.querySelector('.modal')!, { key: 'ArrowDown' })
+    expect(active()).toContain('Push')
+    await fireEvent.keyDown(container.querySelector('.modal')!, { key: 'Escape' })
+    expect(active()).toContain('Fetch')
+  })
+
+  describe('before the list is there', () => {
+    const press = (c: HTMLElement, key: string) => fireEvent.keyDown(c.querySelector('.modal')!, { key })
+    const rows = (c: HTMLElement) => c.querySelectorAll('.git-item').length
+    const pending = () => new Promise<never>(() => {})
+    const KEYS = ['1', 'c', 'p', 'a', 'd', 't', 'F', 'ArrowDown', 'ArrowDown', 'Enter']
+
+    /** Opened, closed and opened again; the second list is still to come. */
+    async function openedAgain() {
+      mockBookmarks.mockResolvedValue([localBm('old')])
+      mockRemotes.mockResolvedValue({ remotes: ['upstream', 'fork'] })
+      const props = defaultProps()
+      const { container, rerender } = render(GitModal, { props })
+      await waitFor(() => expect(container.textContent).toContain('old'))
+      await rerender({ ...props, open: false })
+      let land!: (b: Bookmark[]) => void
+      let fail!: (e: Error) => void
+      mockBookmarks.mockReturnValue(new Promise((res, rej) => { land = res; fail = rej }))
+      await rerender({ ...props, open: true })
+      expect(container.querySelector('.git-empty')?.textContent).toBe('Loading...')
+      return { props, container, land, fail }
+    }
+
+    it('a digit pushes no bookmark of the last opening, and then the first of the new list', async () => {
+      const { props, container, land } = await openedAgain()
+      await press(container, '1')
+      expect(props.onexecute).not.toHaveBeenCalled()
+      land([localBm('new'), localBm('old')])
+      await waitFor(() => expect(container.textContent).toContain('new'))
+      await press(container, '1')
+      expect(props.onexecute).toHaveBeenCalledExactlyOnceWith('push', ['--bookmark', 'exact:"new"', '--remote', 'upstream'])
+    })
+
+    it('arrows and Enter take nothing, and the list lands on its first row', async () => {
+      const { props, container, land } = await openedAgain()
+      for (const key of ['ArrowDown', 'ArrowDown', 'ArrowDown', 'Enter']) await press(container, key)
+      expect(props.onexecute).not.toHaveBeenCalled()
+      land([localBm('new')])
+      await waitFor(() => expect(container.querySelector('.git-item-active')?.textContent).toContain('Fetch'))
+    })
+
+    it('p works as soon as the remotes are known, and goes to the first', async () => {
+      mockBookmarks.mockReturnValue(pending())
+      mockRemotes.mockResolvedValue({ remotes: ['upstream', 'origin'] })
+      const props = defaultProps()
+      const { container } = render(GitModal, { props })
+      await waitFor(() => expect(container.querySelector('.git-remote-pill.active')?.textContent).toBe('upstream'))
+      expect(rows(container)).toBe(0)
+      await press(container, 'p')
+      expect(props.onexecute).toHaveBeenCalledExactlyOnceWith('push', ['--remote', 'upstream'])
+    })
+
+    it('p uses the remotes of this opening, not of the last', async () => {
+      const { props, container, rerender } = await (async () => {
+        mockBookmarks.mockResolvedValue([])
+        mockRemotes.mockResolvedValue({ remotes: ['gone'] })
+        const props = defaultProps()
+        const r = render(GitModal, { props })
+        await waitFor(() => expect(rows(r.container)).toBeGreaterThan(0))
+        return { props, ...r }
+      })()
+      await rerender({ ...props, open: false })
+      let land!: (r: { remotes: string[] }) => void
+      mockRemotes.mockReturnValue(new Promise(res => { land = res }))
+      await rerender({ ...props, open: true })
+      await press(container, 'p')
+      expect(props.onexecute).not.toHaveBeenCalled()
+      land({ remotes: ['upstream'] })
+      await waitFor(() => expect(rows(container)).toBeGreaterThan(0))
+      await press(container, 'p')
+      expect(props.onexecute).toHaveBeenCalledExactlyOnceWith('push', ['--remote', 'upstream'])
+    })
+
+    it('until the remotes are known only f does something', async () => {
+      mockBookmarks.mockResolvedValue([localBm('main')])
+      mockRemotes.mockReturnValue(pending())
+      const props = defaultProps({ currentRevisionId: 'abc' })
+      const { container } = render(GitModal, { props })
+      await new Promise(res => setTimeout(res, 0))
+      expect(container.querySelector('.git-empty')?.textContent).toBe('Loading...')
+      for (const key of KEYS) await press(container, key)
+      expect(props.onexecute).not.toHaveBeenCalled()
+      await press(container, 'f')
+      expect(props.onexecute).toHaveBeenCalledExactlyOnceWith('fetch', [])
+    })
+
+    it('the remotes could not be read: says so, pushes to no guessed remote, f and Escape work', async () => {
+      mockBookmarks.mockResolvedValue([localBm('main')])
+      mockRemotes.mockRejectedValue(new Error('no answer'))
+      const props = defaultProps({ currentRevisionId: 'abc' })
+      const { container, rerender } = render(GitModal, { props })
+      await waitFor(() => expect(container.querySelector('.git-error')?.textContent).toBe('no answer'))
+      for (const key of KEYS) await press(container, key)
+      expect(props.onexecute).not.toHaveBeenCalled()
+      await press(container, 'f')
+      expect(props.onexecute).toHaveBeenCalledExactlyOnceWith('fetch', [])
+      await rerender({ ...props, open: false })
+      await rerender({ ...props, open: true })
+      await waitFor(() => expect(container.querySelector('.git-error')).toBeInTheDocument())
+      await press(container, 'Escape')
+      expect(container.querySelector('.modal')).not.toBeInTheDocument()
+    })
+
+    it('the bookmarks could not be read: says so, takes none of the last opening, p still works', async () => {
+      const { props, container, fail } = await openedAgain()
+      fail(new Error('no answer'))
+      await waitFor(() => expect(container.querySelector('.git-error')?.textContent).toBe('no answer'))
+      for (const key of ['1', 'ArrowDown', 'ArrowDown', 'Enter']) await press(container, key)
+      expect(props.onexecute).not.toHaveBeenCalled()
+      await press(container, 'p')
+      expect(props.onexecute).toHaveBeenCalledExactlyOnceWith('push', ['--remote', 'upstream'])
+    })
+  })
 })

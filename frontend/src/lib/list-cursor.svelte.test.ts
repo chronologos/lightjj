@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { flushSync } from 'svelte'
+import { flushSync, tick } from 'svelte'
 import { createListCursor, type ListCursorOptions, type ListCursor } from './list-cursor.svelte'
 
 // Runes need a reactive scope outside components — same pattern as
@@ -282,6 +282,39 @@ describe('createListCursor — bounds clamping effect', () => {
   })
 })
 
+describe('createListCursor — a list that changes while it is open (key)', () => {
+  function keyed(first: string[]) {
+    let items = $state.raw(first)
+    const c = withRoot(() => createListCursor({ count: () => items.length, key: i => items[i] }))
+    return { c, set: (next: string[]) => { items = next; flushSync() }, at: () => items[c.index] }
+  }
+
+  it('the cursor stays on its row, or on none once that has gone', () => {
+    const { c, set, at } = keyed(['a', 'b', 'c'])
+    c.moveTo(1)
+    set(['new', 'a', 'b', 'c'])
+    expect(at()).toBe('b')
+    set(['new', 'a'])
+    expect(c.index).toBe(-1)
+    c.moveBy(1)
+    expect(at()).toBe('new')
+    set([])
+    set(['a', 'new'])
+    expect(at()).toBe('new')
+  })
+
+  it('starts on the first row, and goes where it is put', () => {
+    const { c, set, at } = keyed([])
+    set(['a', 'b'])
+    expect(at()).toBe('a')
+    set(['b', 'a'])
+    expect(at()).toBe('a')
+    c.index = 0
+    set(['a', 'b'])
+    expect(at()).toBe('b')
+  })
+})
+
 describe('createListCursor — hover tracking', () => {
   it('panel mode: mousemove over [data-idx] sets hovered; off-row clears; cursor untouched', () => {
     const { container, rows } = mkRows(3)
@@ -350,6 +383,31 @@ describe('createListCursor — scroll integration', () => {
     // Clamped move → no scroll
     c.handleKey(key('j'))
     expect(scrolled).toEqual([1, 2])
+  })
+
+  it('toFirst scrolls to the first row of the list as it is drawn then', async () => {
+    const { container, rows } = mkRows(3)
+    const scrolled = recordScrolls(rows)
+    const c = mkCursor({ container: () => container })
+    c.index = 2
+    c.toFirst()
+    expect(c.index).toBe(0)
+    expect(scrolled).toEqual([])
+    await tick()
+    expect(scrolled).toEqual([0])
+  })
+
+  it('a cursor that follows its row (key) keeps it in view', () => {
+    const { container, rows } = mkRows(3)
+    const scrolled = recordScrolls(rows)
+    let items = $state.raw(['a', 'b'])
+    withRoot(() => createListCursor({ count: () => items.length, key: i => items[i], container: () => container }))
+    items = ['b', 'c']
+    flushSync()
+    expect(scrolled).toEqual([])
+    items = ['b', 'c', 'a']
+    flushSync()
+    expect(scrolled).toEqual([2])
   })
 
   it('hover never scrolls', () => {

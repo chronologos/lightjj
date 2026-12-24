@@ -18,13 +18,20 @@
 // Must be created during component init (it registers a $effect for bounds
 // clamping). In unit tests, wrap creation in $effect.root.
 
-import { untrack } from 'svelte'
+import { tick, untrack } from 'svelte'
 import { scrollIdxIntoView } from './scroll-into-view'
 import { isChord } from './keyboard-gate'
 
 export interface ListCursorOptions {
   /** Live row count — a getter so the cursor tracks filtered/derived lists. */
   count: () => number
+  /** What names row i, for a list that can change while it is open: the cursor then
+   *  stays on the row it was put on, or on none (-1) once that one has gone, so that
+   *  Enter never takes another row than the highlighted one. Direct index writes and
+   *  toFirst() put it too: write the query first. Only for a list whose rows change
+   *  under the user's eyes: one that is read anew at each opening would keep the row of
+   *  the last one. Default: the cursor is a position. */
+  key?: (index: number) => string | undefined
   /** Starting cursor. 0 (default) = first row selected; -1 = nothing selected
    *  until the first nav key lands on row 0 (Oplog/Evolog pattern). */
   initialIndex?: number
@@ -81,6 +88,9 @@ export interface ListCursor {
   /** Move the cursor to row i, clamped to bounds. No-op on an empty list or
    *  when already there (onMove is only called for actual moves). */
   moveTo(i: number): void
+  /** To the first row, and scroll there once the list is drawn: for a filter that was
+   *  typed in or cleared (write the query first), or another list in this one's place. */
+  toFirst(): void
   /** Scroll the current row into view (data-idx query on `container`). */
   scrollIntoView(): void
   /** Delegated mousemove handler — attach to the rows container. */
@@ -93,14 +103,30 @@ export function createListCursor(opts: ListCursorOptions): ListCursor {
   let index = $state(opts.initialIndex ?? 0)
   let hovered = $state(-1)
   const inputFocused = () => opts.inputFocused?.() ?? false
+  let at: string | undefined // `key` of the row the cursor was put on
+  function put(i: number) {
+    index = i
+    at = untrack(() => opts.key?.(i)) // from an effect too, which mustn't run again with the list
+  }
 
   // Bounds clamp: when the list shrinks under the cursor (filter narrowed,
   // group collapsed, entries resolved away), snap to the new last row. Tracks
   // count() only — index is untracked so cursor moves don't re-fire it. An
   // empty list leaves index alone (len > 0 gate); the next non-empty count
-  // change clamps it back into range.
+  // change clamps it back into range. With `key`, the cursor follows its row instead.
   $effect(() => {
     const len = opts.count()
+    if (opts.key) {
+      const keys = Array.from({ length: len }, (_, i) => opts.key!(i))
+      untrack(() => {
+        if (at === undefined) at = keys[index]
+        else if (keys[index] !== at) {
+          index = keys.indexOf(at)
+          scrollIntoView()
+        }
+      })
+      return
+    }
     if (len > 0 && untrack(() => index) >= len) index = len - 1
   })
 
@@ -113,9 +139,14 @@ export function createListCursor(opts: ListCursorOptions): ListCursor {
     if (len === 0) return
     const next = Math.max(0, Math.min(i, len - 1))
     if (next === index) return
-    index = next
+    put(next)
     opts.onMove?.(next)
     scrollIntoView()
+  }
+
+  function toFirst() {
+    put(0)
+    void tick().then(scrollIntoView)
   }
 
   function moveBy(delta: number) {
@@ -168,7 +199,7 @@ export function createListCursor(opts: ListCursorOptions): ListCursor {
       if (!t) return
       const i = Number(t.getAttribute('data-idx'))
       if (i !== index) {
-        index = i
+        put(i)
         opts.onHoverCursor?.()
       }
     } else {
@@ -182,11 +213,12 @@ export function createListCursor(opts: ListCursorOptions): ListCursor {
 
   return {
     get index() { return index },
-    set index(i: number) { index = i },
+    set index(i: number) { put(i) },
     get hovered() { return hovered },
     handleKey,
     moveBy,
     moveTo,
+    toFirst,
     scrollIntoView,
     onRowsMouseMove,
     onRowsMouseLeave,

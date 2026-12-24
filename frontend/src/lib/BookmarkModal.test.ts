@@ -148,6 +148,15 @@ describe('BookmarkModal', () => {
       expect(names()).toEqual(['close', 'far', 'offlog'])
     })
 
+    it('last-used times that land late leave the rows where they are', async () => {
+      mockBookmarks.mockResolvedValue([makeBookmark({ name: 'alpha' }), makeBookmark({ name: 'beta' })])
+      await renderSettled(defaultProps())
+      expect(names()).toEqual(['alpha', 'beta'])
+      config.recentActions = { 'bookmark-modal': { beta: Date.now() } }
+      await tick()
+      expect(names()).toEqual(['alpha', 'beta'])
+    })
+
     it('entries older than the recent window do not outrank nearby bookmarks', async () => {
       mockBookmarks.mockResolvedValue([
         makeBookmark({ name: 'stale', commit_id: 'far' }),
@@ -679,5 +688,45 @@ describe('BookmarkModal', () => {
       expect(input.tabIndex).toBe(-1)
       expect(input.getAttribute('aria-hidden')).toBe('true')
     })
+  })
+
+  it('opened again, it highlights the first bookmark of the new list, and Enter moves none before that', async () => {
+    mockBookmarks.mockResolvedValue([makeBookmark({ name: 'main' }), makeBookmark({ name: 'two' })])
+    const props = defaultProps()
+    const { rerender } = await renderSettled(props)
+    await rerender({ ...props, open: false })
+    let land!: (b: Bookmark[]) => void
+    mockBookmarks.mockReturnValue(new Promise(res => { land = res }))
+    await rerender({ ...props, open: true })
+    await fireEvent.keyDown(modal(), { key: 'Enter' })
+    expect(props.onexecute).not.toHaveBeenCalled()
+    land([makeBookmark({ name: 'new', conflict: true }), makeBookmark({ name: 'main' }), makeBookmark({ name: 'two' })])
+    await waitFor(() => expect(items()).toHaveLength(3))
+    await fireEvent.keyDown(modal(), { key: 'Enter' })
+    expect(props.onexecute).toHaveBeenCalledWith({ action: 'move', bookmark: 'new' })
+  })
+
+  it('opened on another row, it highlights the bookmark nearest to that one', async () => {
+    mockBookmarks.mockResolvedValue([makeBookmark({ name: 'near-a', commit_id: 'a' }), makeBookmark({ name: 'near-z', commit_id: 'z' })])
+    const props = defaultProps({ logOrder: ['a', 'b', 'y', 'z'], currentCommitId: 'b' })
+    const { rerender } = await renderSettled(props)
+    const active = () => document.querySelector('.bm-item-active')?.textContent
+    expect(active()).toContain('near-a')
+    await rerender({ ...props, open: false })
+    await rerender({ ...props, open: true, currentCommitId: 'y' })
+    await waitFor(() => expect(items()).toHaveLength(2))
+    expect(active()).toContain('near-z')
+  })
+
+  it('Escape in the filter goes back to the first bookmark, also after the arrow keys', async () => {
+    mockBookmarks.mockResolvedValue(['one', 'two', 'three'].map(name => makeBookmark({ name })))
+    await renderSettled(defaultProps())
+    const active = () => document.querySelector('.bm-item-active')?.textContent
+    await fireEvent.input(document.querySelector('.modal-input')!, { target: { value: 't' } })
+    await fireEvent.keyDown(modal(), { key: 'ArrowDown' })
+    expect(active()).toContain('three')
+    await fireEvent.keyDown(modal(), { key: 'Escape' })
+    expect(items()).toHaveLength(3)
+    expect(active()).toContain('one')
   })
 })

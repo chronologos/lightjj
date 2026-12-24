@@ -57,6 +57,41 @@ describe('saving', () => {
     await waitFor(() => onclose.mock.calls.length === 1)
   }
 
+  it('text typed during a save stays, and is saved by the next one', async () => {
+    raw = '{}'; status = 200
+    const answer = fetch
+    const texts: string[] = []
+    let land: (() => void) | undefined
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST' && url === '/api/config/raw') {
+        texts.push(init.body as string)
+        await new Promise<void>(r => { land = r })
+      }
+      return answer(url, init)
+    })
+    const onclose = vi.fn()
+    const r = render(ConfigModal, { props: { open: true, onclose, onerror: vi.fn() } })
+    await waitFor(() => r.container.querySelector('.cm-editor') !== null)
+    const view = EditorView.findFromDOM(r.container.querySelector('.cm-editor') as HTMLElement)!
+    const type = (insert: string) => view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert } })
+    const save = () => fireEvent.click([...r.container.querySelectorAll('button')].find(b => b.textContent === 'Save')!)
+    type('{"fontSize": 15}')
+    await save()
+    await waitFor(() => land !== undefined)
+    type('{"fontSize": 16}')
+    land!()
+    await waitFor(() => [...r.container.querySelectorAll('button')].some(b => b.textContent === 'Save' && !b.disabled))
+    expect(onclose).not.toHaveBeenCalled()
+    expect([view.dom.isConnected, view.state.doc.toString()]).toEqual([true, '{"fontSize": 16}'])
+    land = undefined
+    await save()
+    await waitFor(() => land !== undefined)
+    land!()
+    await waitFor(() => onclose.mock.calls.length === 1)
+    expect(texts).toEqual(['{"fontSize": 15}', '{"fontSize": 16}'])
+    expect(config.fontSize).toBe(16)
+  })
+
   it('a key deleted from the text goes back to its default at once', async () => {
     status = 200
     raw = '{ "theme": "light", "splitView": true }'

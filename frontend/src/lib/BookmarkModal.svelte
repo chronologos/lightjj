@@ -20,6 +20,7 @@
 
   interface Props {
     open: boolean
+    /** The row selected when it opened: where move and advance go. */
     currentCommitId: string | null
     filterBookmark: string
     /** commit_ids of the loaded log in display order — powers the "nearby" sort tier */
@@ -67,8 +68,9 @@
     // Conflict-first mirrors BookmarksPanel's trouble-first syncPriority — if
     // a bookmark is conflicted you opened this modal to resolve it.
     // snapshot()/destructure once: per-comparator reads would re-hit the
-    // reactive sources N·logN times.
-    const last = history.snapshot()
+    // reactive sources N·logN times. Untracked: last-used times that land late
+    // (the store reads them once, at page load) must not re-sort rows on screen.
+    const last = untrack(() => history.snapshot())
     const { byCommit, cur } = logRows
     const now = Date.now()
     const recency = (bm: Bookmark) => {
@@ -101,7 +103,7 @@
     onEscape: (e) => {
       e.stopPropagation()
       if (armed) { disarm(); return }
-      if (query) { query = ''; modalEl?.focus(); return }
+      if (query) { query = ''; cursor.toFirst(); modalEl?.focus(); return }
       close()
     },
     onSlash: (e) => {
@@ -137,6 +139,7 @@
       // Snapshot nearby-sort inputs (untracked — see logRows comment).
       const byCommit = new Map(untrack(() => logOrder).map((id, i) => [id, i]))
       logRows = { byCommit, cur: byCommit.get(untrack(() => currentCommitId) ?? '') }
+      bms.reset() // else Enter takes one of the last opening's, unseen behind "Loading..."
       bms.load()
       // {#if open} hasn't mounted yet on this tick — modalEl is undefined.
       // tick() resolves after DOM flush. Same pattern as ContextMenu/AnnotationBubble.
@@ -253,7 +256,7 @@
       placeholder="Filter..."
       tabindex={inputCollapsed ? -1 : 0}
       aria-hidden={inputCollapsed}
-      oninput={() => { cursor.index = 0; disarm() }}
+      oninput={() => { cursor.toFirst(); disarm() }}
       onfocus={() => { inputFocused = true }}
       onblur={() => { inputFocused = false }}
     />

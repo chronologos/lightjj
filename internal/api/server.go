@@ -963,6 +963,8 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, args []string, r
 			if code, text := run.failure(msg); code != "" {
 				done["code"], done["error"] = code, text
 			}
+		} else if len(revs) > 0 && jj.NotOneRevision(msg) { // a push's --change
+			done["code"], done["error"] = codeNotOneRevision, "the revision to push isn't exactly one commit: its change is divergent or gone"
 		}
 	} else {
 		// StreamCombined merges stdout+stderr (jj git push writes everything

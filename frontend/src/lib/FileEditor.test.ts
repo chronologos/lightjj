@@ -48,4 +48,30 @@ describe('FileEditor', () => {
     const out = (component as unknown as { getContent(): string }).getContent()
     expect(out).toBe('N' + (content.endsWith('d') ? '\n' : '\r\n') + content)
   })
+
+  // CodeMirror's scroller can hold the focus, and a press on the gutter gives it
+  // that: from there no key reaches the text, or its Escape.
+  it('the text has the keys again after a click on a line number', () => {
+    const { container } = render(FileEditor, { props: props() })
+    const view = EditorView.findFromDOM(container.querySelector('.cm-editor') as HTMLElement)!
+    view.focus()
+    view.scrollDOM.focus()
+    expect(document.activeElement).toBe(view.contentDOM)
+  })
+
+  it('text typed during a save is still unsaved after it', () => {
+    const { container, component } = render(FileEditor, { props: props({ content: 'a\r\nb' }) })
+    const editor = component as unknown as { saved(written: string): boolean; requestCancel(): boolean }
+    const view = EditorView.findFromDOM(container.querySelector('.cm-editor') as HTMLElement)!
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    view.dispatch({ changes: { from: 0, insert: 'X' } })
+    view.dispatch({ changes: { from: 0, insert: 'Y' } })
+    expect(editor.saved('Xa\r\nb')).toBe(false)
+    expect(editor.requestCancel()).toBe(false)
+    view.dispatch({ changes: { from: 0, to: 1 } }) // back to what was saved
+    expect(editor.saved('Xa\r\nb')).toBe(true)
+    expect(editor.requestCancel()).toBe(true)
+    expect(confirm).toHaveBeenCalledTimes(1)
+    confirm.mockRestore()
+  })
 })
