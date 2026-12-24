@@ -579,6 +579,11 @@ func streamContext(r *http.Request, expired func()) (context.Context, context.Ca
 	}
 }
 
+// codeConnectionLost is the code of an error that doesn't mean the command
+// failed: the SSH connection broke while it ran, so it may still be running, or
+// have completed (runner.ConnectionLost).
+const codeConnectionLost = "connection_lost"
+
 // runMutation executes a jj command, synchronously refreshes the op-id, and
 // writes the output as JSON. This is the standard pattern for all mutation handlers.
 // Reports whether the command succeeded; on failure the error response has
@@ -675,7 +680,11 @@ func (s *Server) runMutationPlanned(w http.ResponseWriter, r *http.Request, stdi
 			s.writeConflict(w, codeNotOneRevision, "a revision it names isn't exactly one commit: a change that is divergent or gone, or a conflicted bookmark")
 			return false
 		}
-		s.writeError(w, http.StatusInternalServerError, err.Error())
+		code := ""
+		if runner.ConnectionLost(err) {
+			code = codeConnectionLost
+		}
+		writeJSONErrorCode(w, http.StatusInternalServerError, code, err.Error())
 		return false
 	}
 	resp := map[string]string{}
@@ -933,18 +942,30 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, args []string, r
 		// in SSH mode) and the dead write; the watcher reports the new op.
 		return
 	}
-	opId := s.refreshOpId()
-
-	done := map[string]any{"done": true, "op_id": opId}
 	out := output.String()
 	err = errors.Join(closeErr, readErr)
-	if err == nil && run != nil {
-		err = run.stopped()
+	lost := runner.ConnectionLost(closeErr)
+	if run != nil && (err == nil || lost) {
+		// A cancel ends an alias over SSH in a way that ssh reports as it does a
+		// lost connection: by a signal, without a status.
+		if stopped := run.stopped(); stopped != nil {
+			err, lost = stopped, false
+		}
 	}
+	opId := s.getOpId()
+	if !lost { // else the look would wait for a connection too, and the answer for it
+		opId = s.refreshOpId()
+	}
+	done := map[string]any{"done": true, "op_id": opId}
 	if err != nil {
 		msg := out
 		if msg == "" {
 			msg = err.Error()
+		}
+		if lost {
+			// The last line is where the reader looks for why it stopped.
+			msg = strings.TrimPrefix(out+"\n"+closeErr.Error(), "\n")
+			done["code"] = codeConnectionLost
 		}
 		done["error"] = msg
 		if run != nil {

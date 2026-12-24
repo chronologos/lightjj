@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"strings"
@@ -249,7 +250,26 @@ func (r *SSHRunner) RunForMutation(ctx context.Context, args []string, stdin str
 	if err := r.checkShell(ctx); err != nil {
 		return nil, nil, err
 	}
-	return r.local.RunForMutation(ctx, r.wrapArgs(args), stdin)
+	stdout, stderr, err := r.local.RunForMutation(ctx, r.sshArgv(announced(r.jjScript(args))), stdin)
+	if err != nil {
+		var exit *exitError
+		if !errors.As(err, &exit) {
+			return nil, nil, err
+		}
+		printed, started := cutStarted(exit.stdout)
+		if exit.output == strings.TrimSpace(string(exit.stdout)) { // no stderr
+			exit.output = strings.TrimSpace(string(printed)) // without startedLine
+		}
+		exit.stdout = printed
+		if exit.code == 255 && started {
+			return nil, nil, &connectionLostError{host: r.Host}
+		}
+		exit.code = remoteStatus(exit.code)
+		return nil, nil, err
+	}
+	// Run trims the newline that ends startedLine when jj prints nothing.
+	stdout, _ = cutStarted(append(stdout, '\n'))
+	return bytes.TrimRight(stdout, "\n"), stderr, nil
 }
 
 func (r *SSHRunner) StreamCombined(ctx context.Context, args []string) (io.ReadCloser, error) {
@@ -258,7 +278,136 @@ func (r *SSHRunner) StreamCombined(ctx context.Context, args []string) (io.ReadC
 	}
 	// Merging the local ssh process's stderr→stdout also merges the remote's:
 	// ssh routes remote stderr → local stderr, remote stdout → local stdout.
-	return r.local.StreamCombined(ctx, r.wrapArgs(args))
+	rc, err := r.local.StreamCombined(ctx, r.sshArgv(announced(r.jjScript(args))))
+	if err != nil {
+		return nil, err
+	}
+	return &announcedStream{ReadCloser: rc, host: r.Host}, nil
+}
+
+// startedLine is what an announced script prints right before its command
+// starts, ahead of anything the command prints; the caller never sees it.
+const startedLine = "lightjj-started\n"
+
+// failed255 is the status an announced script ends with when its command
+// exits with 255, so that a 255 is always ssh's own.
+const failed255 = 254
+
+// announced has script, which sets a jj command's argv, tell a connection that
+// broke while the command ran from every other way to fail. All that ssh says
+// is 255, and that is also
+//
+//   - a connection that never opened: startedLine didn't come;
+//   - jj's own status for an internal error, or an alias's program's
+//     (`util exec` passes it on): it comes back as failed255;
+//   - a command that a signal ended, which sshd reports without a status: the
+//     sh that waits for the command turns it into one.
+//
+// ssh's words can't tell them apart: at LogLevel=ERROR it says nothing of a
+// server that stopped answering (ServerAliveInterval), nor of one that hung up
+// before the login. So a command whose startedLine was lost with the connection
+// counts as not started; mostly it wasn't, since a line printed to a connection
+// that sshd knows is gone ends sh (SIGPIPE).
+func announced(script string) string {
+	return script + " && echo " + strings.TrimSuffix(startedLine, "\n") + " && set -- sh -c " +
+		posixQuote(fmt.Sprintf(`"$@"; s=$?; [ $s -ne 255 ] || s=%d; exit $s`, failed255)) + ` sh "$@"`
+}
+
+// cutStarted is out without its startedLine, and whether it had one. What an
+// rc file prints on every ssh command comes before it.
+func cutStarted(out []byte) ([]byte, bool) {
+	before, after, ok := bytes.Cut(out, []byte(startedLine))
+	if !ok {
+		return out, false
+	}
+	return append(before[:len(before):len(before)], after...), true
+}
+
+// remoteStatus is the command's own status, from an announced script's.
+func remoteStatus(code int) int {
+	if code == failed255 {
+		return 255
+	}
+	return code
+}
+
+type connectionLostError struct{ host string }
+
+func (e *connectionLostError) Error() string {
+	return "SSH connection to " + e.host + " lost — the operation may still be running or have completed (check the log)"
+}
+
+// ConnectionLost reports whether err, from RunForMutation or a StreamCombined
+// reader's Close, means that the SSH connection broke while the command ran:
+// the command may run on, and nobody knows how it ended. False for a
+// connection that never opened and for a command that failed by itself.
+func ConnectionLost(err error) bool {
+	var lost *connectionLostError
+	return errors.As(err, &lost)
+}
+
+// announcedStream is the output of an announced script, without its startedLine,
+// and with a Close that knows a lost connection.
+type announcedStream struct {
+	io.ReadCloser
+	host    string
+	held    []byte // read, and not returned yet
+	readErr error  // what ended the reading, once held is returned
+	started bool   // startedLine has come
+}
+
+func (s *announcedStream) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	for {
+		// Until startedLine has come, an end of held that may be its beginning waits.
+		ready := len(s.held)
+		if !s.started && s.readErr == nil {
+			ready -= startedPrefix(s.held)
+		}
+		if ready > 0 {
+			n := copy(p, s.held[:ready])
+			s.held = s.held[n:]
+			return n, nil
+		}
+		if s.readErr != nil {
+			return 0, s.readErr
+		}
+		if s.started {
+			return s.ReadCloser.Read(p)
+		}
+		buf := make([]byte, 4096)
+		n, err := s.ReadCloser.Read(buf)
+		s.held, s.started = cutStarted(append(s.held, buf[:n]...))
+		s.readErr = err
+	}
+}
+
+// startedPrefix is how many bytes at the end of b may be the beginning of
+// startedLine.
+func startedPrefix(b []byte) int {
+	for n := min(len(b), len(startedLine)-1); n > 0; n-- {
+		if strings.HasPrefix(startedLine, string(b[len(b)-n:])) {
+			return n
+		}
+	}
+	return 0
+}
+
+func (s *announcedStream) Close() error {
+	err := s.ReadCloser.Close()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		return err
+	}
+	if exit.ExitCode() == 255 && s.started {
+		return &connectionLostError{host: s.host}
+	}
+	if exit.ExitCode() == failed255 {
+		return errors.New("exit status 255") // as exec words the command's own
+	}
+	return err
 }
 
 // rawScript sets argv, to run in the remote repo directory. gh has no -R
