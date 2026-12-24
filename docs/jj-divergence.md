@@ -62,6 +62,7 @@ Without the guard, the UI would recommend keeping whichever version the user mos
 | **Tree delta has files outside `fileUnion` → trunk noise → reclassify as pure rebase** | One-bit test poisons a multi-file delta. If trunk touched one unrelated file AND the stale version has a real edit, the real edit gets classified as "trunk noise" too. Correct: **subtract** outside-fileUnion files from the delta, then check if remainder is empty. |
 | **Limiting the diff to the paths in each copy's file list** | A renamed file is listed under its new name only. A copy that renamed `old` to `new` and one that kept `old` and added the same `new` came out identical, and on different parents with "Keep", high confidence. `comparedFiles` adds the old names (`renamed_from`), and sets no limit for copies on the same parent, where there is no trunk churn to leave out. |
 | **An empty diff over a merge's listed files = no difference** | jj leaves a deletion out of a merge's own file list when one of its parents renamed that file (0.40 through 0.48), and nothing in the list tells. For copies on different parents, a non-empty merge without a difference is "not compared". |
+| **Alike tops = alike stacks** | A file that one copy's lower change adds and its top change deletes is in neither top. The stacks came out identical, with "Keep", high confidence, and dropping that copy dropped the only visible commit with the file. When the tops are alike, `compareCopies` compares every level below them too. |
 | **"Will clear on its own" for immutable** | Never clears. Trunk ancestry is permanent. |
 
 ## Taxonomy
@@ -75,6 +76,8 @@ Without the guard, the UI would recommend keeping whichever version the user mos
 | Different | empty after subtraction | **Pure rebase** (misfiled above) | See row 3. |
 | Different | empty, but the list of files compared may lack one (`ComparedFiles.incomplete`) | **Not compared** | No — nothing is recommended. |
 | Mixed (N>2 copies) | — | **Compound** | No — group by parent, recurse into 2-way subcases. |
+
+**In a stack, "Tree Δ" is that of the tops, or, when it is empty, those of all the levels below** (`compareCopies`), so an empty one means alike at every level. A lower level is compared on the files that it and the levels below it changed: a file that only a level above changed still has trunk's edits there. A stack of n changes costs n − 1 more `jj diff` calls, side by side, when the panel opens (over SSH a round trip each), and only when its tops are alike. The panel shows the levels that differ, since the diff of the tops is empty. When the tops differ, the panel shows their diff and says that the levels below weren't compared: a file that only a lower change has isn't in that diff. It says so too when the tops are alike but the columns aren't lines of descent.
 
 **No case is "High confidence, zero content at risk" for one-click auto-resolve.** The safest thing a UI can do is show the right information and make the right action one click — not pick the side.
 
@@ -150,7 +153,7 @@ Maps the taxonomy above into a ranked `Strategy[]` — what the panel recommends
 
 - Template/parser: `internal/jj/divergence.go` — 11 fields, NO `committer.timestamp` (see §"Failed heuristics")
 - Endpoint: `GET /api/divergence` (`handlers.go`)
-- Classifier: `frontend/src/lib/divergence.ts` — `classify()` + `alignColumns()` + `comparedFiles()` + `refineRebaseKind()`
+- Classifier: `frontend/src/lib/divergence.ts` — `classify()` + `alignColumns()` + `comparedFiles()` + `compareCopies()` + `refineRebaseKind()`
 - **Strategy engine (2026-03-10):** `frontend/src/lib/divergence-strategy.ts` — `recommend()` pure function; `POST /api/metaedit-change-id` for split-identity
 - Panel: `DivergencePanel.svelte` — unified column rendering + strategy card; `{#key}` in parent makes every load, Reload included, a fresh mount
 - 45 frontend tests, 11 backend

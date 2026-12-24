@@ -1,6 +1,17 @@
 import { describe, it, expect } from 'vitest'
-import { StreamError, apiErrorCode } from './api-error'
+import { ApiError, StreamError, apiErrorCode, noAnswer } from './api-error'
 import { errorMessage } from './MessageBar.svelte'
+
+// A read that failed: did lightjj say anything about what was asked for?
+it.each<[string, unknown, boolean]>([
+  ['connection lost', new TypeError('Failed to fetch'), true],
+  ['cut short', new Error('The answer was cut short'), true],
+  ['restarted', new ApiError('x', 409, 'server_restarted'), true],
+  ['its tab is closed', new ApiError('x', 404, 'tab_not_open'), true],
+  ['a gateway in between', new ApiError('HTTP 502: Bad Gateway', 502), true],
+  ['a revset that jj rejects', new ApiError('syntax error', 500), false],
+  ['an unknown directory', new ApiError('no directory', 404), false],
+])('noAnswer: %s', (_, e, expected) => { expect(noAnswer(e)).toBe(expected) })
 
 describe('StreamError', () => {
   const text = (output: string) => new StreamError('Alias x', output).message

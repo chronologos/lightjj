@@ -128,6 +128,11 @@ Maps raw diff string → `DiffFile[]`. On A→B→A navigation, returns the same
 `DiffFile[]` reference → `DiffFileView`'s `file` prop is ref-equal → its
 `$derived` chains stay quiet.
 
+`parseDiffSettled` returns that same array unless the diff leaves a file's path
+open (`settlePaths`, diff-parser.ts). Then the answer also depends on the file
+list, and the last one is kept beside the parsed array (a WeakMap), so it goes
+with it.
+
 **Lifetime.** In normal navigation each parsed diff corresponds to ≥3 api.ts
 cache writes (diff + files + desc), so parsedDiffCache's tighter window
 (`DERIVED_CACHE_SIZE`) evicts first. Pathological sequences — heavy context
@@ -228,7 +233,8 @@ other identity granularity). Every op-id change refreshes the log, and `loadLog`
 chains the evolog **after** cursor reconciliation so it always follows the
 post-refresh selection; an op-sync run thunk would read the pre-reconciliation
 selection and stamp the wrong load as fresh. Its loads are all explicit:
-toggle-open, the 50ms selection-follow debounce, and the loadLog chain.
+toggle-open, the 50ms selection-follow debounce, the loadLog chain, and one more
+try once the event stream is back, when it alone had failed.
 
 Per sync, the staleness comparison is
 `!hasApplied || (currentOpId !== null && currentOpId !== reflectsOpId)`:
@@ -245,6 +251,10 @@ Per sync, the staleness comparison is
   persistently failing fetch doesn't retry-loop, and the deferred re-check
   (a macrotask later, or when the throttle window ends) can skip the
   duplicate when a post-mutation flow already called `refresh()` explicitly.
+- **`failed`** (non-reactive) with **`reconnects`** — the exception: when the
+  event stream comes back after a loss, a run that failed is tried once more. The
+  operation whose reload was lost may be the last one for hours, so waiting for
+  the next op-id would leave the list as it was before it.
 
 The auto-refresh `$effect` is suppressed by the gate
 (`loading || mutating || otherModalOpen || inlineMode`, or the divergence panel
@@ -271,7 +281,41 @@ part of the shared gate (`holdsGraph()`):
   landed after 5 seconds) → the same warning, until a later check settles it.
 
 The graph's side of that is `logSync.stale`: the same comparison, for display only
-(a graph whose load failed is empty, so it shows nothing old).
+(a graph emptied by a rejected revset shows nothing old).
+
+**A reload that gets no answer changes nothing on screen** (`noAnswer`,
+api-error.ts; `keepValueOnError`): the rows, the diff and an open editor stay, and
+the failure is added to the message about the operation before it, not put in its
+place (App's `showLoadError`). Once the list has loaded, that addition goes again.
+Nothing is left over for the next load that succeeds, either: a new filter, a jump or
+a lookup that got no answer is given up (`keepRowsFilter`), so `revsetFilter` goes back
+to the filter of the rows, the input keeps the new text for Enter, and the message says
+so. Kept, it would swap the rows or move the cursor whenever the connection came back,
+under whatever is being typed by then. An eye in the Branches panel has moved by then,
+so the list still follows the next one (`unansweredRevset`).
+
+**A reload that does get its answer never takes an editor away**, however late it is and
+whoever asked for it: a filter, a preset, a jump, an eye here or in another window, an
+agent, an operation in a terminal. The answer isn't withheld, so the list and its filter
+agree. But if an editor in the diff panel is in use when it arrives (App's `idInEdit`: it
+holds typed text, or the focus, or was asked for and still reads its text,
+`unsaved.opening`), the cursor, the diff and the header stay on the edited revision
+(`held`), and what the list wants of them waits until the editor closes (`releaseHeld`): a
+jump's target is selected then; otherwise the cursor stays, or goes to the working copy if
+the revision is no longer in the list. Until then the message bar says that a jump waits,
+or that the revision is out of view, and in the latter case no row has the cursor, so no
+key acts on another revision than the panel shows. `held` is set before the loader applies
+the rows (the `landed` callback), since the render that takes them would already unmount
+the editor. An editor still open but no longer in use (nothing typed, the focus elsewhere)
+goes with the next reload, which then takes the jump that waited, unless the user has
+submitted another filter. Beneath a mode or a dialog, neither the reload nor the editor's
+closing moves the cursor (`cursorInUse`), which is a squash's destination and what "Push
+current change" pushes: that waits until the mode or the dialog has ended (`held.due`).
+The palette closes before the editor it was used for has opened, so that one counts as in
+use from the press on: a jump that went ahead in between would call it off, and what the
+user types for it would run as shortcuts. Asking for another list or revision with an
+editor open lets go of it, after the question about unsaved text, until something is typed
+in it again.
 
 **Critical implementation rule: the effect reads its staleness inputs RAW**
 (`opId()`, `reflectsOpId`, the completion `epoch`) — never through a memoized

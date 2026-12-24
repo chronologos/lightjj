@@ -20,6 +20,7 @@ const shell = vi.hoisted(() => ({
   activeBase: [] as string[],
   keepUnsaved: false, // the user answers "keep my unsaved work" to every leave prompt
   opened: null as TabInfo | null, // POST /tabs's answer
+  opening: undefined as Promise<void> | undefined, // held until this resolves
   closed: [] as string[], // DELETE /tabs's ids
   prefetched: [] as string[], // prefetchRevision's commit ids
 }))
@@ -63,7 +64,7 @@ vi.mock('./lib/api', async (orig) => {
     onTabsChanged: (cb: () => void) => { shell.tabsChanged = cb; return () => { shell.tabsChanged = null } },
     onRestartRefused: (cb: (partway: boolean) => void) => { shell.restartRefused = cb; return () => { shell.restartRefused = null } },
     setActiveTab: (id: string) => { shell.activeBase.push(id) },
-    openTab: async () => shell.opened!,
+    openTab: async () => { await shell.opening; return shell.opened! },
     closeTab: async (id: string) => { shell.closed.push(id) },
     workspacesForTab: async () => ws,
     workspaceUpdateStaleForTab: async () => ok,
@@ -84,6 +85,7 @@ import { waitFor } from './testutil/wait-for'
 import { config } from './lib/config.svelte'
 import { APP_VERSION } from './lib/version'
 import { _testInternals } from './lib/api'
+import { ApiError } from './lib/api-error'
 import { trackAliasRun } from './lib/alias-runs.svelte'
 
 const qs = (sel: string) => document.querySelector(sel)
@@ -140,6 +142,52 @@ describe('AppShell message bar', () => {
     expect(qs('.message-bar.kind-warning')).not.toBeNull()
     await fireEvent.click(qs('.message-bar .dismiss')!)
     expect(qs('.message-bar')).toBeNull()
+  })
+})
+
+describe('AppShell while someone types', () => {
+  const tab = (id: string, path: string): TabInfo =>
+    ({ id, kind: 'local', name: path.slice(1), path, repoRoot: path, wsName: 'default' })
+  const active = () => qs('.tab.active')?.getAttribute('title')?.split(' — ')[0]
+  const editor = () => qs('.desc-editor textarea') as HTMLTextAreaElement | null
+  const edit = async () => {
+    await waitFor(() => qs('.graph-row.node-row') !== null)
+    await fireEvent.keyDown(document.body, { key: 'e' })
+    await waitFor(() => editor() !== null)
+  }
+
+  it.each([true, false])('a repo that took a while to open is not switched to, while typing: %s', async typing => {
+    let answer!: () => void
+    shell.opening = new Promise(r => { answer = r })
+    onTestFinished(() => { shell.opening = undefined })
+    shell.tabs = [tab('0', '/a')]
+    render(AppShell)
+    await waitFor(() => active() === '/a')
+    shell.opened = tab('1', '/b')
+    await fireEvent.click(qs('.tab-new')!)
+    await waitFor(() => qs('.tab-path-input') !== null)
+    const input = qs('.tab-path-input') as HTMLInputElement
+    await fireEvent.input(input, { target: { value: '/b' } })
+    await fireEvent.keyDown(input, { key: 'Enter' })
+    if (typing) await edit()
+    const field = editor()
+    shell.tabs = [tab('0', '/a'), tab('1', '/b')]
+    answer()
+    await waitFor(() => qs('.tab[title^="/b"]') !== null)
+    await new Promise(r => setTimeout(r, 50))
+    expect(active()).toBe(typing ? '/a' : '/b')
+    expect(editor()).toBe(field)
+    expect(qs('.message-text')?.textContent ?? null).toBe(typing ? 'Opened /b in a tab of its own: switch to it once you are done typing' : null)
+  })
+
+  it('letters typed on after a field went run nothing', async () => {
+    shell.tabs = [tab('0', '/a')]
+    render(AppShell)
+    await edit()
+    await fireEvent.keyDown(editor()!, { key: 'a' })
+    for (const key of ['n', 'u']) await fireEvent.keyDown(document.body, { key })
+    await new Promise(r => setTimeout(r, 30))
+    expect(calls.filter(c => c.method === 'newRevision' || c.method === 'undo')).toEqual([])
   })
 })
 
@@ -495,6 +543,46 @@ describe('AppShell and an operation that outlives its tab', () => {
     expect(bar()).toBeNull()
   })
 
+  // Both are refused before anything ran, because @ is another change by then.
+  it('shows a refused push in the shell', async () => {
+    const op = hold('gitPush')
+    await startOnA('gitPush', () => fireEvent.keyDown(document.body, { key: 'p' }))
+    await switchToB()
+    op.fail(new ApiError('the working copy is no longer at cwc', 409, 'wc_moved'))
+    await waitFor(() => bar() !== null)
+    expect(qs('.message-bar.kind-warning')?.textContent).toContain('In /a: Not pushed — the working copy is no longer at cwc')
+  })
+
+  // Without "your text is still here": the editor went with the App.
+  it('shows a refused commit in the shell, and offers no text that is gone', async () => {
+    const op = hold('commit')
+    await startOnA('commit', async () => {
+      await fireEvent.keyDown(document.body, { key: 'c' })
+      await waitFor(() => qs('.desc-editor textarea') !== null)
+      await fireEvent.keyDown(qs('.desc-editor textarea')!, { key: 'Enter', metaKey: true })
+    })
+    await switchToB()
+    op.fail(new ApiError('the working copy is no longer at cwc', 409, 'wc_moved'))
+    await waitFor(() => bar() !== null)
+    expect(qs('.message-bar.kind-warning .message-text')?.textContent).toBe('In /a: Not committed — the working copy is no longer at cwc.')
+  })
+
+  // The editor it was for would have opened in the tab the user left.
+  it.each(['e', 'c'])("'%s': says nothing about a description that couldn't be read", async key => {
+    await startOnA('log', () => {})
+    await waitFor(() => qs('.graph-row.node-row') !== null)
+    await settle()
+    const op = hold('description')
+    const reads = count('description')
+    await fireEvent.keyDown(document.body, { key })
+    await waitFor(() => count('description') > reads)
+    const { fail } = op // the editor's read: /b's App reads its own
+    await switchToB()
+    fail(new Error('jj said no'))
+    await settle()
+    expect(bar()).toBeNull()
+  })
+
   // The launch tab's App mounts before the page's first tab list: that list,
   // not one after a restart (which may give id 0 to another workspace), names
   // where it ran.
@@ -566,6 +654,56 @@ describe('AppShell and an operation that outlives its tab', () => {
     expect(qs('.message-bar.kind-warning')?.textContent).toContain('failed: ws2')
     await fireEvent.click(qs('.message-bar .dismiss')!)
     expect(bar()).toBeNull()
+  })
+
+  // Squash and split end their mode when they land, which takes the focus out
+  // of an empty field: in the new tab, the next letters were shortcuts then.
+  it.each([
+    ['squash', 'S', 'lands'], ['squash', 'S', 'is refused'],
+    ['split', 's', 'lands'], ['split', 's', 'is refused'],
+  ])("%s (%s) that %s leaves the focus in the new tab's field", async (method, key, how) => {
+    const f = defaultFixtures()
+    setFixtures({ files: { ...f.files, kwc: [mkFileChange({ path: 'a.ts' }), mkFileChange({ path: 'b.ts' })] } })
+    const op = hold(method)
+    await startOnA(method, async () => {
+      await waitFor(() => document.querySelectorAll('.graph-row.node-row').length > 1)
+      await settle()
+      await fireEvent.keyDown(document.body, { key })
+      await waitFor(() => document.querySelectorAll('.file-select-row').length === 2)
+      await fireEvent.click(qs('.file-select-row')!)
+      await fireEvent.keyDown(document.body, { key: 'Enter' })
+    })
+    await switchToB()
+    const field = qs('.revset-input') as HTMLInputElement
+    field.focus()
+    if (how === 'lands') op.land({ output: '' })
+    else op.fail(new ApiError('cwc changed since you opened it', 409, 'revision_changed'))
+    await waitFor(() => bar() !== null)
+    await settle()
+    expect(document.activeElement).toBe(field)
+  })
+
+  it('a merge save refused after the switch says what to do, not to save again', async () => {
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    onTestFinished(() => confirm.mockRestore())
+    setApiHandler('conflicts', async () => [
+      { commit_id: 'kmid', change_id: 'cmid', description: 'feature work', files: [{ path: 'a.go', sides: 2 }] },
+    ])
+    setApiHandler('fileShow', async () => ({ content: ['<<<<<<<', '+++++++ s1', 'OURS', '------- base', 'BASE', '+++++++ s2', 'THEIRS', '>>>>>>>'].join('\n') }))
+    const op = hold('mergeResolve')
+    await startOnA('mergeResolve', async () => {
+      await fireEvent.keyDown(document.body, { key: '3' })
+      await waitFor(() => qs('.cq-item') !== null)
+      await fireEvent.click(qs('.cq-item')!)
+      await waitFor(() => qs('.merge-btn-ours') !== null)
+      await fireEvent.click(qs('.merge-btn-ours')!)
+      await fireEvent.click(qs('.merge-panel .btn-success')!)
+    })
+    await switchToB()
+    op.fail(new ApiError('a.go changed since you opened it', 409, 'content_changed'))
+    await waitFor(() => bar() !== null)
+    expect(qs('.message-bar.kind-error')?.textContent)
+      .toContain('In /a: Not saved — a.go changed since you opened it. If it still has a conflict, open it again in the merge view.')
   })
 
   // DiffPanel reports a file action in its own banner, which went with the App.

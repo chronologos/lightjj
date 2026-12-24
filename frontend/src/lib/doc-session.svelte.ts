@@ -19,7 +19,7 @@ import { captureAnchor, refind } from './reanchor'
 import { createLoader } from './loader.svelte'
 import { createReviewMutations } from './review-mutations.svelte'
 import { fromDocComment, type PlacedReview } from './review'
-import { apiErrorCode } from './api-error'
+import { apiErrorCode, operationAnswer } from './api-error'
 import { api as sharedApi, type DocComment, type FileWriteGuard, type LogEntry } from './api'
 import { bindTab } from './tab-scope'
 import { detectEol, notUtf8Message, withEol } from './eol'
@@ -249,7 +249,7 @@ export function createDocSession(
   }
 
   async function writeAndAdvance(md: string, atVersion: number, guard: FileWriteGuard): Promise<void> {
-    const { commit_id } = await api.fileWrite(filePath, md, guard)
+    const { commit_id } = operationAnswer(await api.fileWrite(filePath, md, guard))
     // atVersion was captured alongside md at serialize() time — reading live
     // `version` here would mark a keystroke that landed during the await as
     // committed, silently dropping it on close.

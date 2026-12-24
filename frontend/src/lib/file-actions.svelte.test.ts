@@ -1,8 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { createFileActions, type FileActionsDeps, type JJMutationLock } from './file-actions.svelte'
-import { ApiError } from './api-error'
+import { ApiError, answerCut } from './api-error'
 import type { Message } from './MessageBar.svelte'
-import { api, type DiffTarget } from './api'
+import { api, type DiffTarget, type FileChange } from './api'
 
 // Mock api before importing — the factory captures api.* at module eval time.
 vi.mock('./api', async (orig) => {
@@ -11,7 +11,9 @@ vi.mock('./api', async (orig) => {
     ...actual,
     api: {
       ...actual.api,
+      diff: vi.fn(),
       edit: vi.fn(),
+      files: vi.fn(),
       fileShow: vi.fn(),
       fileWrite: vi.fn(),
       mergeResolve: vi.fn(),
@@ -31,6 +33,8 @@ function deferred<T>() {
   const p = new Promise<T>((res, rej) => { resolve = res; reject = rej })
   return { p, resolve, reject }
 }
+
+const changed = (path: string): FileChange => ({ type: 'M', path, additions: 1, deletions: 0, conflict: false, conflict_sides: 0 })
 
 const flush = () => new Promise(r => setTimeout(r, 0))
 
@@ -65,12 +69,116 @@ beforeEach(() => {
   onFileSaved = undefined
   revealFile.mockClear()
   setScrollTop.mockClear()
+  mockApi.diff.mockReset().mockResolvedValue({ diff: '' })
   mockApi.edit.mockReset().mockResolvedValue({ output: '' })
+  mockApi.files.mockReset().mockResolvedValue(['a.go', 'b.go', 'other.go', 'a.ts', 'README.md'].map(changed))
   mockApi.fileShow.mockReset().mockResolvedValue({ content: 'body' })
   mockApi.fileWrite.mockReset().mockResolvedValue({ output: '' })
   mockApi.mergeResolve.mockReset().mockResolvedValue({ output: '' })
   mockApi.resolveSide.mockReset().mockResolvedValue({ output: '' })
   mockApi.restore.mockReset().mockResolvedValue({ output: '' })
+})
+
+// A diff can hold a name the parser misreads as another file's: an editor opened
+// on it would save there.
+describe('only the revision\'s own files are opened', () => {
+  it('Edit on a file the revision does not change is refused, and @ stays', async () => {
+    const fa = createFileActions(deps)
+    await fa.startEdit('unlisted.go')
+    expect(fa.editingFiles.size).toBe(0)
+    expect(mockApi.edit).not.toHaveBeenCalled()
+    expect(fa.editError).toContain('unlisted.go')
+    expect(mockApi.files).toHaveBeenCalledWith('co-A')
+  })
+
+  it('neither ⧉ Merge nor Ours/Theirs reaches one', async () => {
+    mockApi.fileShow.mockResolvedValue({ content: conflictContent })
+    const fa = createFileActions(deps)
+    await fa.startMerge('unlisted.go')
+    expect(fa.mergingPath).toBeNull()
+    await fa.quickResolve('unlisted.go', 'ours')
+    expect(mockApi.mergeResolve).not.toHaveBeenCalled()
+    expect(fa.editError).toContain('unlisted.go')
+  })
+
+  it('Edit works when the list cannot be read', async () => {
+    mockApi.files.mockRejectedValue(new Error('down'))
+    const fa = createFileActions(deps)
+    await fa.startEdit('a.go')
+    expect(fa.editingFiles.has('a.go')).toBe(true)
+    expect(fa.editError).toBe('')
+  })
+})
+
+describe('Doc and Open in editor open only a file the target changes', () => {
+  const multi = (revset: string) => ({ kind: 'multi' as const, revset, commitIds: ['co-A', 'co-B'] })
+  const several = multi('roots(a|b)-..heads(a|b)')
+  const press = async (path: string) => {
+    const open = vi.fn()
+    const fa = createFileActions(deps)
+    await fa.openOwnFile(path, 'Doc', open)
+    return { opened: open.mock.calls.length, error: fa.editError }
+  }
+
+  it.each([['one revision', target('co-A', 'ch-A'), 'co-A', "this revision doesn't"], ['several', several, several.revset, "these revisions don't"]] as const)(
+    '%s: a listed file opens, another is refused', async (_name, t, list, text) => {
+      liveTarget = t
+      expect(await press('README.md')).toEqual({ opened: 1, error: '' })
+      expect(mockApi.diff).not.toHaveBeenCalled() // nothing asked beyond the list
+      const { opened, error } = await press('unlisted.md')
+      expect(opened).toBe(0)
+      expect(error).toContain(`Doc failed: ${text} change a file named unlisted.md`)
+      expect(mockApi.files.mock.calls.every(([rev]) => rev === list)).toBe(true)
+    })
+
+  // The list of several is each one's own changes; jj's one diff can hold more.
+  it('several: a file that only their one diff has opens', async () => {
+    liveTarget = several
+    mockApi.diff.mockResolvedValue({ diff: 'diff --git a/old.md b/old.md\n' })
+    expect(await press('old.md')).toEqual({ opened: 1, error: '' })
+    expect(mockApi.diff).toHaveBeenCalledWith(several.revset, 'old.md')
+  })
+
+  it.each([['one revision', target('co-A', 'ch-A')], ['several', several]] as const)('%s: opens when the list cannot be read', async (_name, t) => {
+    liveTarget = t
+    mockApi.files.mockRejectedValue(new Error('down'))
+    expect(await press('README.md')).toEqual({ opened: 1, error: '' })
+  })
+
+  it.each([
+    ['one revision', target('co-A', 'ch-A'), target('co-B', 'ch-B'), 0],
+    ['several, then one', several, target('co-A', 'ch-A'), 0],
+    ['one revision, only snapshotted', target('co-A', 'ch-A'), target('co-A2', 'ch-A'), 1],
+  ] as const)('a late list, then another target: %s', async (_name, t, next, opened) => {
+    liveTarget = t
+    const d = deferred<FileChange[]>()
+    mockApi.files.mockReturnValue(d.p)
+    const pressed = press('README.md')
+    await flush()
+    liveTarget = next
+    d.resolve([changed('README.md')])
+    expect(await pressed).toEqual({ opened, error: '' })
+  })
+
+  // Their key is their commits, which a save outside changes too: the user may
+  // have done nothing but wait for the file to open.
+  it('several, one of them rewritten while the list was out: says so', async () => {
+    liveTarget = several
+    const d = deferred<FileChange[]>()
+    mockApi.files.mockReturnValue(d.p)
+    const pressed = press('README.md')
+    await flush()
+    liveTarget = multi('roots(a2|b)-..heads(a2|b)')
+    d.resolve([changed('README.md')])
+    expect(await pressed).toEqual({ opened: 0, error: 'Doc: the selected revisions changed before README.md could open. Try again.' })
+  })
+
+  it('several: when neither the list nor the diff tells, says that, not that they leave the file alone', async () => {
+    liveTarget = several
+    mockApi.diff.mockRejectedValue(new Error('The answer was cut short'))
+    expect(await press('old.md')).toEqual({ opened: 0,
+      error: "Doc failed: couldn't check that these revisions change old.md (The answer was cut short). Try again." })
+  })
 })
 
 describe('startEdit — post-await identity guards', () => {
@@ -174,14 +282,17 @@ describe('startEdit — post-await identity guards', () => {
     expect(fa.editingFiles.has('a.go')).toBe(false)
   })
 
-  it('NO lock + api.edit resolving undefined does NOT read as blocked (the && lock semantic)', async () => {
-    // The exact case DiffPanel.test.ts exercises with mockResolvedValue(undefined):
-    // without a lock, an undefined resolve must not be mistaken for "blocked".
+  // api.ts gives undefined for an answer cut short, and the lock gives it for
+  // "blocked, and already reported": the first must not read as the second.
+  it.each([['with a lock', true], ['without', false]])('an answer to jj edit cut short says so and reloads (%s)', async (_name, locked) => {
+    if (locked) lock = fn => fn()
+    onFileSaved = vi.fn()
     mockApi.edit.mockResolvedValueOnce(undefined as never)
     const fa = createFileActions(deps)
     await fa.startEdit('a.go')
-    expect(mockApi.fileShow).toHaveBeenCalled()
-    expect(fa.editingFiles.has('a.go')).toBe(true)
+    expect(fa.editError).toBe('Edit: The answer was cut short — the operation may have completed (check the log).')
+    expect(fa.editingFiles.has('a.go')).toBe(false)
+    expect(onFileSaved).toHaveBeenCalledOnce()
   })
 
   it('opening the editor closes an open preview for the same file (edit wins)', async () => {
@@ -258,6 +369,16 @@ describe('discardFile', () => {
     await fa.discardFile('a.go')
     expect(onFileSaved).not.toHaveBeenCalled()
     expect(fa.editError).toBe('')
+  })
+
+  it('an answer cut short says that it may be done, and reloads', async () => {
+    lock = fn => fn()
+    onFileSaved = vi.fn()
+    mockApi.restore.mockResolvedValueOnce(undefined as never)
+    const fa = createFileActions(deps)
+    await fa.discardFile('a.go')
+    expect(fa.editError).toBe('Discard: The answer was cut short — the operation may have completed (check the log).')
+    expect(onFileSaved).toHaveBeenCalledOnce()
   })
 
   it('jj mutation routes through the lock when present', async () => {
@@ -453,6 +574,17 @@ describe('quickResolve — conflict resolution strategy', () => {
     expect(mockApi.fileWrite).toHaveBeenCalledWith('a.go', 'OURS', { expectChangeId: 'ch-A', baseCommitId: 'co-A' })
     expect(fa.editError).toContain('working copy moved')
     expect(onFileSaved).toHaveBeenCalled()
+  })
+
+  // The write can be refused because the file was resolved outside meanwhile.
+  it('SSH fallback whose write is refused: says that @ moved, not that the file is still conflicted', async () => {
+    mockApi.mergeResolve.mockRejectedValue(new Error('merge-resolve requires local mode'))
+    mockApi.fileWrite.mockRejectedValueOnce(new ApiError('a.go changed since you opened it', 409, 'content_changed'))
+    const fa = createFileActions(deps)
+    await fa.quickResolve('a.go', 'ours')
+    expect(fa.editError).toContain('a.go changed since you opened it')
+    expect(fa.editError).toContain('The working copy was moved to ch-A (remote mode).')
+    expect(fa.editError).not.toContain('still conflicted')
   })
 
   it('SSH fallback + nav during the failed mergeResolve → isStale blocks the jj edit', async () => {
@@ -694,6 +826,37 @@ describe('saveFile', () => {
     expect(fa.editError).toContain('no longer at')
   })
 
+  it.each([['with a lock', true], ['without', false]])('an answer cut short → says so, editor and text kept (%s)', async (_name, locked) => {
+    if (locked) lock = fn => fn()
+    liveTarget = target('co-A', 'ch-A', { isWorkingCopy: true })
+    const fa = createFileActions(deps)
+    await fa.startEdit('a.go')
+    mockApi.fileWrite.mockResolvedValueOnce(undefined as never)
+    await fa.saveFile('a.go', 'mine')
+    expect(fa.editError).toBe('Save: The answer was cut short — the operation may have completed (check the log). Your text is still here; save again to make sure.')
+    expect(fa.editingFiles.has('a.go')).toBe(true)
+    // Still checked against what the editor was opened on.
+    await fa.saveFile('a.go', 'mine')
+    expect(mockApi.fileWrite).toHaveBeenLastCalledWith('a.go', 'mine', { expectChangeId: 'ch-A', baseCommitId: 'co-A' })
+  })
+
+  it.each([['content_changed', 'Save again to overwrite'], ['wc_moved', 'jj edit back']])(
+    'a Save after an unanswered one, refused (%s) → it may have been saved; not said of other text', async (code, then) => {
+      liveTarget = target('co-A', 'ch-A', { isWorkingCopy: true })
+      const fa = createFileActions(deps)
+      await fa.startEdit('a.go')
+      mockApi.fileWrite.mockRejectedValueOnce(answerCut('No answer', 0))
+      await fa.saveFile('a.go', 'mine')
+      const refusal = new ApiError('REFUSED', 409, code)
+      mockApi.fileWrite.mockRejectedValueOnce(refusal)
+      await fa.saveFile('a.go', 'mine')
+      expect(fa.editError).toContain('It may have been saved already — REFUSED')
+      expect(fa.editError).toContain(then)
+      mockApi.fileWrite.mockRejectedValueOnce(refusal)
+      await fa.saveFile('a.go', 'mine and more')
+      expect(fa.editError).toContain('Not saved — REFUSED')
+    })
+
   it('blocked by another mutation → nothing written, editor kept', async () => {
     liveTarget = target('co-A', 'ch-A', { isWorkingCopy: true })
     const fa = createFileActions({ ...deps, getMutationLock: () => async () => undefined })
@@ -926,6 +1089,17 @@ describe('an action that lands after the panel is gone', () => {
     // No "your text is still here": the editor went with the panel.
     expect(left).toEqual([{ kind: 'error', text: 'Save a.ts failed: wc moved' }])
     expect(fa.editError).toBe('')
+  })
+
+  it('a save without an answer: may be done, and no text left to save again', async () => {
+    const d = deferred<{ output: string }>()
+    mockApi.fileWrite.mockReturnValueOnce(d.p)
+    const fa = createFileActions(goneDeps)
+    const saving = fa.saveFile('a.ts', 'text')
+    gone = true
+    d.reject(new ApiError('No answer — the operation may have completed (check the log)', 0, 'answer_cut'))
+    await saving
+    expect(left).toEqual([{ kind: 'warning', text: 'Save a.ts: No answer — the operation may have completed (check the log).' }])
   })
 
   it('a save that lands runs no step for the dead target', async () => {

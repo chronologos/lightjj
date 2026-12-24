@@ -58,6 +58,15 @@ type Server struct {
 	savedOps   []string
 	savedOpsMu sync.Mutex
 
+	// describeMu makes a describe wait for the one before it. The page stops
+	// waiting for an answer after a minute, and the user may then save again while
+	// the first still runs: two jj processes rewriting the same commit at once
+	// leave it divergent. (One save that arrives twice is onceGate's, once.go.)
+	describeMu sync.Mutex
+	// fileWriteMu does the same for file saves: one that stalls (SSH) would
+	// otherwise land after a newer one, whose check it had passed before.
+	fileWriteMu sync.Mutex
+
 	// aliasRuns are the alias runs in progress, by id (*aliasRun; alias_run.go).
 	aliasRuns sync.Map
 
@@ -325,6 +334,9 @@ func (s *Server) routes() {
 
 	reg("GET /api/config", handleConfigGet)
 	reg("POST /api/config", handleConfigSet)
+	// The same save, by the name the page uses for one choice of a key that holds
+	// many (mergeChoices): a server too old to merge it must refuse it.
+	reg("PATCH /api/config", handleConfigSet)
 	reg("GET /api/config/raw", handleConfigGetRaw)
 	reg("POST /api/config/raw", handleConfigSetRaw)
 

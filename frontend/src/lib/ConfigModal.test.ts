@@ -36,6 +36,7 @@ describe('saving', () => {
   let raw: string, status: number, saves: Record<string, unknown>[]
   beforeEach(() => {
     saves = []
+    config.theme = 'dark' // whatever the test before left: setting it to what it is saves nothing
     vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
       if (init?.method !== 'POST') return new Response(raw)
       if (url === '/api/config/raw') return new Response(null)

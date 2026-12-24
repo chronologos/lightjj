@@ -341,7 +341,7 @@ flags:
 	}
 
 	httpServer := &http.Server{
-		Handler:           hostPolicy.Middleware(api.Gzip(tm.Mux)),
+		Handler:           hostPolicy.Middleware(api.Gzip(tm.Handler())),
 		ReadHeaderTimeout: 10 * time.Second,
 		WriteTimeout:      120 * time.Second,
 		IdleTimeout:       60 * time.Second,

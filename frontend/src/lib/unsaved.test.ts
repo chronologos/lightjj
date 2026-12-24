@@ -6,6 +6,40 @@ afterEach(() => vi.restoreAllMocks())
 const answer = (v: boolean) => vi.spyOn(window, 'confirm').mockReturnValue(v)
 
 describe('createUnsaved', () => {
+  const later = () => { let end!: (v: boolean) => void, fail!: (e: Error) => void; const p = new Promise<boolean>((res, rej) => { end = res; fail = rej }); return { p, end, fail } }
+
+  it('an editor on its way counts for its revision until it has opened', async () => {
+    const onRelease = vi.fn()
+    const u = createUnsaved({ onRelease })
+    const a = later(), b = later()
+    const one = u.opening('a', () => a.p), two = u.opening('a', () => b.p)
+    expect([u.isOpening('a'), u.isOpening('b')]).toEqual([true, false])
+    a.end(true); await one
+    expect([u.isOpening('a'), onRelease.mock.calls.length]).toEqual([true, 0])
+    b.end(true); await two
+    expect([u.isOpening('a'), onRelease.mock.calls.length]).toEqual([false, 0])
+  })
+
+  it('one that did not open releases what waited for it', async () => {
+    const onRelease = vi.fn()
+    const u = createUnsaved({ onRelease })
+    await u.opening('a', async () => false)
+    await expect(u.opening('a', async () => { throw new Error('unread') })).rejects.toThrow('unread')
+    expect([u.isOpening('a'), onRelease.mock.calls.length]).toEqual([false, 2])
+  })
+
+  it('an agreed discard, not a declined one, gives up an editor on its way', () => {
+    const u = createUnsaved()
+    void u.opening('a', () => later().p)
+    const h = u.register(src('file', 'selection'))
+    answer(false)
+    u.confirmDiscard('selection')
+    expect(u.isOpening('a')).toBe(true)
+    h.dispose()
+    u.confirmDiscard('selection')
+    expect(u.isOpening('a')).toBe(false)
+  })
+
   it.each<[Leave, string[]]>([
     ['selection', ['file']],
     ['view', ['file', 'doc']],

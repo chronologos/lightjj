@@ -8,7 +8,7 @@
   import { expandGaps, type ExpandedDiff } from './context-expand'
   import type { WordSpan } from './word-diff'
   import {
-    derivedCache, collapseStateCache, parseDiffCached, lruSet,
+    derivedCache, collapseStateCache, parseDiffSettled, lruSet,
     DERIVED_CACHE_SIZE, COLLAPSE_CACHE_SIZE, type DerivedCacheEntry,
   } from './diff-cache'
   import { groupByWithIndex } from './group-by'
@@ -274,12 +274,23 @@
     isGone: () => gone,
     leftBehind: m => leftBehind?.(m),
     confirmDiscard: () => unsaved?.confirmDiscard('selection') ?? true,
+    opening: unsaved?.opening,
     getDiffTarget: () => diffTarget,
     getMutationLock: () => onjjmutation,
     getOnFileSaved: () => onfilesaved,
     revealFile: (path) => revealFile(path),
     setScrollTop: (v) => { if (panelContentEl) panelContentEl.scrollTop = v },
     getOnRevisionChanged: () => onrevisionchanged,
+  })
+
+  // Both open the working copy's file by a name from the diff, so each checks it.
+  let openInEditor = $derived.by(() => {
+    const open = onopenfile
+    return open && ((path: string, line?: number) => void fileActions.openOwnFile(path, 'Open in editor', () => open(path, line)))
+  })
+  let openDoc = $derived.by(() => {
+    const open = onopendoc
+    return open && ((path: string) => void fileActions.openOwnFile(path, 'Doc', () => open(path)))
   })
 
   // --- Inline compare picker ---
@@ -352,8 +363,8 @@
 
     const items: ContextMenuItem[] = [
       { label: 'Copy file path', action: () => navigator.clipboard.writeText(info.filePath) },
-      onopenfile
-        ? { label: 'Open in editor', action: () => onopenfile(info.filePath, allOldSide ? undefined : (start ?? undefined)) }
+      openInEditor
+        ? { label: 'Open in editor', action: () => openInEditor(info.filePath, allOldSide ? undefined : (start ?? undefined)) }
         : { label: 'Open in editor (not configured)', disabled: true },
       ...(onfilehistory ? [{ label: 'View history', action: () => onfilehistory(info.filePath) }] : []),
       { separator: true },
@@ -439,7 +450,7 @@
     }
   }
 
-  let parsedDiff = $derived(parseDiffCached(diffContent))
+  let parsedDiff = $derived(parseDiffSettled(diffContent, changedFiles))
 
   let flatHunks = $derived(
     parsedDiff.flatMap(f => f.hunks.map((_, hi) => ({ path: f.filePath, hunkIdx: hi })))
@@ -513,10 +524,12 @@
    *  collapsed file still counts: its composer is hidden with it, not moved. */
   function canHostInline(path: string, line: number, side: DiffSide): boolean {
     if (fileShowsSplit(path)) return false
+    const shown = renderFiles.find(f => f.filePath === path)
+    if (!shown) return false
     if (line === FILE_LEVEL) return true
     if (fileActions.previewContents.has(path)) return false
-    const file = expandedByPath.get(path)?.file ?? renderFiles.find(f => f.filePath === path)
-    return !!file && hunkIndexForLine(file.hunks, line, side) >= 0
+    const file = expandedByPath.get(path)?.file ?? shown
+    return hunkIndexForLine(file.hunks, line, side) >= 0
   }
   // Inline composer (full-width row below the line) wherever the view can show it;
   // popup fallback (split, rendered preview, line no longer in the diff).
@@ -915,7 +928,24 @@
   let conflictFiles = $derived(conflictOnlyFiles.flatMap(f => conflictFetch.value.get(f.path)?.file ?? []))
   const isConflictOnly = (path: string) => conflictFiles.some(f => f.filePath === path)
   // Everything that renders, in order. Same array as parsedDiff in the common case.
-  let renderFiles = $derived(conflictFiles.length > 0 ? [...parsedDiff, ...conflictFiles] : parsedDiff)
+  // An open file editor keeps its file here when a refresh finds the file no longer
+  // in the diff (removed or squashed away in a terminal), or the editor would go with
+  // its row, text and all. It stays after the file it came after: moved in the DOM,
+  // it would lose the focus.
+  let rendered: DiffFile[] = []
+  let renderFiles = $derived.by(() => {
+    const files = conflictFiles.length > 0 ? [...parsedDiff, ...conflictFiles] : parsedDiff
+    const gone = [...fileActions.editingFiles].filter(p => !files.some(f => f.filePath === p))
+    if (gone.length === 0) return rendered = files
+    const out = [...files]
+    const at = (p: string, list: DiffFile[]) => list.findIndex(f => f.filePath === p)
+    for (const p of gone.sort((a, b) => at(a, rendered) - at(b, rendered))) {
+      let i = at(p, rendered) - 1
+      while (i >= 0 && at(rendered[i].filePath, out) < 0) i--
+      out.splice(i < 0 ? 0 : at(rendered[i].filePath, out) + 1, 0, { header: '', filePath: p, isBinary: false, hunks: [] })
+    }
+    return rendered = out
+  })
   // Intersect with current diff so a file marked-reviewed-then-removed
   // doesn't push N > M (annotations persist per changeId across rewrites).
   let reviewedCount = $derived(renderFiles.filter(f => annotations.isReviewed(f.filePath)).length)
@@ -1010,7 +1040,7 @@
     return file.hunks.reduce((sum, h) => sum + h.lines.length, 0)
   }
 
-  // DiffFile objects have stable identity within a nav (parseDiffCached) →
+  // DiffFile objects have stable identity within a nav (parseDiffSettled) →
   // WeakMap memo avoids redundant char walks across effect re-runs.
   const charCountMemo = new WeakMap<DiffFile, number>()
   function fileCharCount(file: DiffFile): number {
@@ -2056,7 +2086,7 @@
             onsave={fileActions.saveMerge} oncancel={fileActions.closeMerge} />
         {/await}
       {/key}
-    {:else if diffPending || (diffLoading && parsedDiff.length === 0)}
+    {:else if diffPending || (diffLoading && renderFiles.length === 0)}
       <!-- Spinner when: (a) diffPending (target set sync, content in flight —
            progressive render path; header+file-list already visible above),
            or (b) initial load (no prior content). For refreshes where neither
@@ -2071,7 +2101,7 @@
         <span class="empty-hint">Select a revision to view changes</span>
         <span class="empty-subhint">Use <kbd>j</kbd>/<kbd>k</kbd> to navigate, <kbd>Enter</kbd> to select</span>
       </div>
-    {:else if parsedDiff.length === 0 && changedFiles.length === 0 && conflictOnlyFiles.length === 0}
+    {:else if renderFiles.length === 0 && changedFiles.length === 0 && conflictOnlyFiles.length === 0}
       <div class="empty-state">
         <span class="empty-hint">No changes in this revision</span>
       </div>
@@ -2094,6 +2124,8 @@
           <!-- Not in the diff: no context to expand, nothing to restore, no real hunks to
                review. Opens the editor only through the resolve fallback. -->
           {@const conflictOnly = isConflictOnly(filePath)}
+          <!-- Its path is no file's until the file list settles it. -->
+          {@const canMutate = canMutateFiles && !file.pathUnclear}
           {@const expanded = expandedByPath.get(filePath)}
           {@const effectiveFile = expanded?.file ?? file}
           <!-- N hunks → N+1 gaps; `file` = parsedDiff original (pre-merge) -->
@@ -2118,23 +2150,23 @@
             editing={fileActions.editingFiles.has(filePath)}
             editContent={fileActions.editFileContents.get(filePath)}
             editBusy={fileActions.editBusy.has(filePath)}
-            onedit={canMutateFiles && !conflictOnly ? fileActions.startEdit : undefined}
+            onedit={canMutate && !conflictOnly ? fileActions.startEdit : undefined}
             onpreview={previewCommitId && !hunkReview ? fileActions.togglePreview : undefined}
             previewContent={fileActions.previewContents.get(filePath)}
             previewRevision={diffTarget?.kind === 'single' ? diffTarget.changeId : previewCommitId}
             imageRevision={previewCommitId}
             imageBaseRevision={imageBase.rev}
             imageBaseNote={imageBase.note}
-            onmerge={canMutateFiles ? startMerge : undefined}
-            onresolveconflict={canMutateFiles ? fileActions.quickResolve : undefined}
-            ondiscard={canMutateFiles && !conflictOnly ? fileActions.discardFile : undefined}
+            onmerge={canMutate ? startMerge : undefined}
+            onresolveconflict={canMutate ? fileActions.quickResolve : undefined}
+            ondiscard={canMutate && !conflictOnly ? fileActions.discardFile : undefined}
             onsavefile={fileActions.saveFile}
             oncanceledit={fileActions.cancelEdit}
             onlinecontext={openDiffLineContextMenu}
             {oncontextmenu}
-            {onopenfile}
+            onopenfile={openInEditor}
             {onfilehistory}
-            {onopendoc}
+            onopendoc={openDoc}
             oncompare={diffTarget?.kind === 'single' ? toggleCompare : undefined}
             annotationsForLine={diffTarget?.kind === 'single' ? annotations.forLine : undefined}
             annotationsForFile={diffTarget?.kind === 'single' ? annotations.forFile : undefined}

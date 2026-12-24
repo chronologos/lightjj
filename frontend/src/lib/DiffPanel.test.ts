@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, type Mock } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest'
 import { render, fireEvent } from '@testing-library/svelte'
 import { SvelteSet } from 'svelte/reactivity'
 
@@ -11,6 +11,7 @@ vi.mock('./api', async (importOriginal) => {
     api: {
       ...actual.api,
       edit: vi.fn(),
+      files: vi.fn(async () => { throw new Error('not mocked') }),
       fileShow: vi.fn(),
       fileWrite: vi.fn(),
       mergeResolve: vi.fn(),
@@ -135,7 +136,7 @@ describe('DiffPanel', () => {
     })
 
     it('navigation during api.fileShow await → stale content NOT written', async () => {
-      mockEdit.mockResolvedValue(undefined)
+      mockEdit.mockResolvedValue({ output: '' })
       let resolveShow!: (v: { content: string }) => void
       mockFileShow.mockReturnValue(new Promise(r => { resolveShow = r }))
 
@@ -164,7 +165,7 @@ describe('DiffPanel', () => {
     })
 
     it('no navigation → editor opens normally (happy path)', async () => {
-      mockEdit.mockResolvedValue(undefined)
+      mockEdit.mockResolvedValue({ output: '' })
       mockFileShow.mockResolvedValue({ content: 'file body' })
 
       const { container } = render(DiffPanel, { props: props() })
@@ -199,7 +200,7 @@ describe('DiffPanel', () => {
     // otherwise restore succeeds, then the resumed fileShow writes pre-discard
     // content.
     it('Discard while startEdit has editBusy → no-op (restore NOT called)', async () => {
-      mockEdit.mockResolvedValue(undefined)
+      mockEdit.mockResolvedValue({ output: '' })
       let resolveShow!: (v: { content: string }) => void
       mockFileShow.mockReturnValue(new Promise(r => { resolveShow = r }))
       const mockRestore = api.restore as Mock
@@ -271,7 +272,7 @@ describe('DiffPanel', () => {
 
   describe('reset effect — DiffPanel nav-identity reset', () => {
     it('navigation clears editing state', async () => {
-      mockEdit.mockResolvedValue(undefined)
+      mockEdit.mockResolvedValue({ output: '' })
       mockFileShow.mockResolvedValue({ content: 'body' })
 
       const { container, rerender } = render(DiffPanel, { props: props() })
@@ -1192,6 +1193,91 @@ describe('DiffPanel', () => {
     })
   })
 
+  describe('a file whose name only the file list tells', () => {
+    // jj's header for an empty file that a merge has under another name.
+    const unclear = (from: string, to: string) => `diff --git a/${from} b/${to}\nnew file mode 100644\nindex 0000000000..e69de29bb2\n`
+    const names = (c: HTMLElement) => [...c.querySelectorAll('.diff-file')].map(f => f.getAttribute('data-file-path'))
+    const discardBtn = (c: HTMLElement) => headerBtn(c, 'Discard')
+
+    it('shows it under its own name, and Edit opens that file', async () => {
+      mockEdit.mockResolvedValue({ output: '' })
+      mockFileShow.mockResolvedValue({ content: '' })
+      const { container } = render(DiffPanel, { props: props({ diffContent: unclear('x b/e', 'm/e'), changedFiles: [mkFile('m/e', { type: 'R' })] }) })
+      await settle()
+      expect(names(container)).toEqual(['m/e'])
+      await fireEvent.click(editBtn(container)!)
+      await waitFor(() => saveBtn(container) !== null)
+      expect(mockFileShow).toHaveBeenCalledWith('co-A', 'm/e')
+    })
+
+    it('offers neither Edit nor Discard until the list tells, on that file alone', async () => {
+      const diffContent = unclear('x b/e', 'm/e') + tinyDiff('a.go')
+      const { container, rerender } = render(DiffPanel, { props: props({ diffContent, changedFiles: [] }) })
+      await settle()
+      const buttons = () => [...container.querySelectorAll('.diff-file')].map(f => [...f.querySelectorAll('.diff-file-header .btn')].map(b => b.textContent).filter(t => t === 'Edit' || t === 'Discard'))
+      expect(buttons()).toEqual([[], ['Edit', 'Discard']])
+      await rerender(props({ diffContent, changedFiles: [mkFile('m/e', { type: 'R' }), mkFile('a.go')] }))
+      await settle()
+      expect(names(container)).toEqual(['m/e', 'a.go'])
+      expect(buttons()).toEqual([['Edit', 'Discard'], ['Edit', 'Discard']])
+    })
+
+    it('shows the diff when the first line also fits a file changed beside it', async () => {
+      const diffContent = tinyDiff('e b/m/e') + unclear('x b/e', 'm/e')
+      const { container, rerender } = render(DiffPanel, { props: props({ diffContent, changedFiles: [] }) })
+      await settle()
+      expect(names(container)).toHaveLength(2)
+      await rerender(props({ diffContent, changedFiles: [mkFile('e b/m/e'), mkFile('m/e', { type: 'R' })] }))
+      await settle()
+      expect(names(container)).toEqual(['e b/m/e', 'm/e'])
+      expect(discardBtn(container)).toBeDefined()
+    })
+  })
+
+  describe('Doc and Open in editor, by a name the diff gives', () => {
+    const files = api.files as Mock
+    const several: DiffTarget = { kind: 'multi', revset: 'roots(co-A|co-B)-..heads(co-A|co-B)', commitIds: ['co-A', 'co-B'] }
+    const mount = async (over: Record<string, unknown>) => {
+      const onopendoc = vi.fn(), onopenfile = vi.fn(), oncontextmenu = vi.fn()
+      const { container } = render(DiffPanel, { props: props({ diffContent: tinyDiff('own.md') + tinyDiff('misread.md'), changedFiles: [mkFile('own.md'), mkFile('misread.md')], onopendoc, onopenfile, oncontextmenu, ...over }) })
+      await settle()
+      const file = (path: string) => container.querySelector(`.diff-file[data-file-path="${path}"]`)!
+      const docBtn = (path: string) => [...file(path).querySelectorAll('.diff-file-header .btn')].find(b => b.textContent?.trim() === 'Doc')
+      const menu = async (path: string, on: string) => {
+        await fireEvent.contextMenu(file(path).querySelector(on)!)
+        return oncontextmenu.mock.calls.at(-1)![0] as { label?: string; disabled?: boolean; action?: () => void }[]
+      }
+      return { container, onopendoc, onopenfile, docBtn, menu }
+    }
+    afterEach(() => files.mockImplementation(async () => { throw new Error('not mocked') }))
+
+    it.each([['one revision', target('co-A', 'ch-A')], ['several', several]] as const)('%s: every way in reaches the changed file and no other', async (_name, diffTarget) => {
+      files.mockResolvedValue([mkFile('own.md')])
+      ;(api.diff as Mock).mockResolvedValue({ diff: '' })
+      const { container, onopendoc, onopenfile, docBtn, menu } = await mount({ diffTarget })
+      for (const path of ['misread.md', 'own.md']) {
+        await fireEvent.click(docBtn(path)!)
+        ;(await menu(path, '.diff-file-header')).find(i => i.label === 'Open as document')!.action!()
+        ;(await menu(path, '.diff-file-header')).find(i => i.label === 'Open in editor')!.action!()
+        ;(await menu(path, '.diff-line')).find(i => i.label === 'Open in editor')!.action!()
+        await settle()
+        if (path === 'misread.md') expect(container.querySelector('.edit-error-banner')?.textContent).toContain('misread.md')
+      }
+      expect(onopendoc.mock.calls).toEqual([['own.md'], ['own.md']])
+      expect(onopenfile.mock.calls).toEqual([['own.md', undefined], ['own.md', 1]])
+      expect(container.querySelector('.edit-error-banner')).toBeNull()
+    })
+
+    it('neither is offered on a name that only the file list could tell', async () => {
+      const diffContent = 'diff --git a/x b/e.md b/m/e.md\nnew file mode 100644\nindex 0000000000..e69de29bb2\n' + tinyDiff('own.md')
+      const { container, menu } = await mount({ diffTarget: several, diffContent, changedFiles: [] })
+      expect([...container.querySelectorAll('.diff-file')].map(f => f.querySelector('.diff-file-header')!.textContent!.includes('Doc'))).toEqual([false, true])
+      const items = await menu(container.querySelector('.diff-file')!.getAttribute('data-file-path')!, '.diff-file-header')
+      expect(items.some(i => i.label === 'Open as document')).toBe(false)
+      expect(items.find(i => i.label === 'Open in editor')?.disabled).toBe(true)
+    })
+  })
+
   describe('file list of several checked revisions', () => {
     // multiA adds g.txt and mf.txt; multiB deletes g.txt and appends to mf.txt.
     // /api/files sums each revision's own changes (what squash moves); the
@@ -1348,7 +1434,7 @@ describe('DiffPanel', () => {
       await settle()
       confirmSpy.mockRestore()
       if (agree) {
-        expect(container.querySelector('.merge-panel')).not.toBeNull()
+        await vi.waitFor(() => expect(container.querySelector('.merge-panel')).not.toBeNull()) // its import is lazy
         await cancelMerge(container)
         await vi.waitFor(() => expect(container.querySelector('.merge-panel')).toBeNull())
         await settle()
@@ -1633,7 +1719,7 @@ describe('DiffPanel', () => {
       // open editor's stale conflict-marker buffer would survive and a later
       // Save would re-introduce the resolved-away conflict. Gating on !editing
       // makes that click impossible.
-      mockEdit.mockResolvedValue(undefined)
+      mockEdit.mockResolvedValue({ output: '' })
       mockFileShow.mockResolvedValue({ content: conflictContent })
       const { container } = render(DiffPanel, { props: conflictProps() })
       await settle()
@@ -1647,7 +1733,7 @@ describe('DiffPanel', () => {
     })
 
     it('unparseable conflict (N-way / git-style) → falls back to editor, no fileWrite', async () => {
-      mockEdit.mockResolvedValue(undefined)
+      mockEdit.mockResolvedValue({ output: '' })
       // Git-style markers — reconstructSides returns null.
       mockFileShow.mockResolvedValue({ content: '<<<<<<< ours\nA\n=======\nB\n>>>>>>> theirs\n' })
       mockFileWrite.mockResolvedValue({ ok: true })
@@ -1664,7 +1750,7 @@ describe('DiffPanel', () => {
       // conflicted.go is conflicted but absent from the diff (a.go is the diff) →
       // must render the editor too, or openFileEditor (the N-way fallback) sets
       // editingFiles and nothing appears.
-      mockEdit.mockResolvedValue(undefined)
+      mockEdit.mockResolvedValue({ output: '' })
       // Git-style markers → reconstructSides null → fallback. Serves both the
       // conflictFetch display-load and quickResolve's re-fetch.
       mockFileShow.mockResolvedValue({ content: '<<<<<<< ours\nA\n=======\nB\n>>>>>>> theirs\n' })

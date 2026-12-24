@@ -44,6 +44,7 @@ afterEach(() => {
 })
 
 const posts = () => fetchCalls.filter(c => c.method === 'POST')
+const saves = () => fetchCalls.filter(c => c.method !== 'GET')
 
 describe('config dirty-key saves (cross-instance lost-update fix)', () => {
   it('hydration applies remote values without POSTing anything back', async () => {
@@ -229,7 +230,7 @@ describe('a key config.json lacks is at its default', () => {
 describe('remote eyes and hidden authors are saved one choice at a time', () => {
   const on = { visible: true }, off = { visible: false }
   let status: number
-  const bodies = () => posts().map(p => JSON.parse(p.body!) as unknown)
+  const bodies = () => saves().map(p => JSON.parse(p.body!) as unknown)
   async function settle() {
     flushSync()
     await vi.advanceTimersByTimeAsync(1000)
@@ -323,6 +324,69 @@ describe('remote eyes and hidden authors are saved one choice at a time', () => 
     expect(config.hiddenCommentAuthors).toEqual([])
     await settle()
     expect(bodies().slice(1)).toEqual([{ remoteVisibility: { '/c': { origin: on } } }])
+  })
+
+  // An older lightjj started on this page's port: it writes a POSTed choice over
+  // the whole key, so choices take a route that it doesn't have.
+  describe.each([404, 405])('on a server that answers PATCH with %i', refusal => {
+    let older: boolean
+    beforeEach(() => {
+      older = true
+      vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+        const method = init?.method ?? 'GET'
+        fetchCalls.push({ url: String(url), method, body: init?.body as string | undefined })
+        if (older && method === 'PATCH') return new Response('404 page not found', { status: refusal })
+        if (method === 'POST') await new Promise(r => setTimeout(r, 50)) // the refusal comes first
+        return new Response(JSON.stringify(method === 'GET' ? remoteConfig : {}))
+      })
+    })
+    const sent = () => saves().map(s => [s.method, JSON.parse(s.body!) as unknown])
+
+    it('no choice is posted, the page says so, and whole values are still saved', async () => {
+      const config = await loadConfig()
+      config.hiddenCommentAuthors = [...config.hiddenCommentAuthors, 'al']
+      config.remoteVisibility = { ...config.remoteVisibility, '/a': { ...config.remoteVisibility['/a'], origin: off } }
+      config.theme = 'light'
+      await settle()
+      expect(sent()).toEqual([
+        ['POST', { theme: 'light' }],
+        ['PATCH', { hiddenCommentAuthors: { al: true }, remoteVisibility: { '/a': { origin: off } } }],
+      ])
+      expect(config.choicesRefused).toBe(true)
+      expect(config.lastError).toBeNull()
+      expect(JSON.parse(localStorage.getItem('lightjj-config-unsaved')!)).toHaveLength(2) // the theme isn't one
+
+      // A later whole value goes through and doesn't take the notice away.
+      config.theme = 'dark'
+      await settle()
+      expect(posts().map(p => JSON.parse(p.body!) as unknown)).toEqual([{ theme: 'light' }, { theme: 'dark' }])
+      expect(config.choicesRefused).toBe(true)
+    })
+
+    it('a save of choices that goes through clears the notice and sends what was refused', async () => {
+      const config = await loadConfig()
+      config.hiddenCommentAuthors = [...config.hiddenCommentAuthors, 'al']
+      await settle()
+      expect(config.choicesRefused).toBe(true)
+      older = false
+      config.hiddenCommentAuthors = [...config.hiddenCommentAuthors, 'bo']
+      await settle()
+      expect(sent().at(-1)).toEqual(['PATCH', { hiddenCommentAuthors: { al: true, bo: true } }])
+      expect(config.choicesRefused).toBe(false)
+      expect(localStorage.getItem('lightjj-config-unsaved')).toBe('[]')
+    })
+
+    it('once dismissed, the notice stays away', async () => {
+      const config = await loadConfig()
+      config.hiddenCommentAuthors = [...config.hiddenCommentAuthors, 'al']
+      await settle()
+      config.dismissChoicesRefused()
+      expect(config.choicesRefused).toBe(false)
+      config.hiddenCommentAuthors = [...config.hiddenCommentAuthors, 'bo']
+      await settle()
+      expect(saves()).toHaveLength(2)
+      expect(config.choicesRefused).toBe(false)
+    })
   })
 
   it('hand-edited values of the wrong shape read as no choices', async () => {

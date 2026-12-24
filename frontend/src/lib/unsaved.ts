@@ -40,11 +40,19 @@ export interface Unsaved {
    *  leaves no "agreed" mark: the caller drops or resets them at once, and a
    *  buffer that lives on asks again next time. */
   confirmDiscardOf(handles: readonly (UnsavedHandle | null)[]): boolean
+  /** Runs `work`, which reads what an editor on revision `id` opens with, and
+   *  resolves with whether it opened. Until then that editor is on its way, and
+   *  whatever would take an open one away has to wait for it too: the user may
+   *  type already. A confirmed confirmDiscard ends that: they went elsewhere. */
+  opening(id: string, work: () => Promise<boolean>): Promise<void>
+  /** Is an editor on its way for revision `id`? Imperative, not reactive. */
+  isOpening(id: string): boolean
 }
 
 export function createUnsaved(opts: { onRelease?: () => void } = {}): Unsaved {
   const sources = new Map<UnsavedSource, { discarded: boolean }>()
   const sourceOf = new WeakMap<UnsavedHandle, UnsavedSource>()
+  const openings = new Set<{ id: string }>()
   const atRisk = (leave: Leave) => [...sources].filter(([s, st]) =>
     !st.discarded && RANK[s.lostOn] <= RANK[leave] && s.dirty())
   const ask = (labels: string[]) => confirm(`Discard unsaved changes to ${labels.join(', ')}?`)
@@ -64,8 +72,8 @@ export function createUnsaved(opts: { onRelease?: () => void } = {}): Unsaved {
     any: (leave) => atRisk(leave).length > 0,
     confirmDiscard(leave) {
       const lost = atRisk(leave)
-      if (lost.length === 0) return true
-      if (!ask(lost.map(([s]) => s.label()))) return false
+      if (lost.length > 0 && !ask(lost.map(([s]) => s.label()))) return false
+      openings.clear()
       // Agreed to: the action that follows may take a moment to unmount them.
       for (const [, st] of lost) st.discarded = true
       return true
@@ -78,6 +86,16 @@ export function createUnsaved(opts: { onRelease?: () => void } = {}): Unsaved {
       })
       return lost.length === 0 || ask(lost.map((s) => s.label()))
     },
+    async opening(id, work) {
+      const o = { id }
+      openings.add(o)
+      let opened = false
+      try { opened = await work() } finally {
+        openings.delete(o)
+        if (!opened) opts.onRelease?.() // an open one says so itself, when it closes
+      }
+    },
+    isOpening: (id) => [...openings].some((o) => o.id === id),
   }
 }
 

@@ -112,12 +112,16 @@
         <div class="spinner"></div>
         <span>Loading operations...</span>
       </div>
-    {:else if error}
+    {:else if error && entries.length === 0}
       <div class="empty-state error-state">
         <span>⚠ {error}</span>
         <button class="btn" onclick={onrefresh}>Retry</button>
       </div>
     {:else}
+      {#if error}
+        <!-- A reload that got no answer: the list stays (App's loader). -->
+        <div class="reload-error" role="alert">⚠ Couldn't reload this list, so it may be out of date: {error}</div>
+      {/if}
       {#each entries as op, i (op.id)}
         <!-- svelte-ignore a11y_click_events_have_key_events -->
         <div
@@ -247,8 +251,13 @@
     font-size: var(--font-size);
   }
 
-  .error-state {
+  .error-state, .reload-error {
     color: var(--red);
+  }
+
+  .reload-error {
+    padding: 4px 12px;
+    font-size: var(--fs-sm);
   }
 
 </style>

@@ -308,7 +308,7 @@ func (s *Server) checkFileWrite(ctx context.Context, w http.ResponseWriter, req 
 		return jj.RevIdentity{}, false
 	}
 	// Same commit = same content. Otherwise something else changed: was it this file?
-	if req.BaseCommitId != "" && id.CommitId != req.BaseCommitId && !s.fileUnchanged(ctx, "@", req.BaseCommitId, path) {
+	if req.BaseCommitId != "" && id.CommitId != req.BaseCommitId && !s.fileUnchanged(ctx, "@", req.BaseCommitId, path, []byte(req.Content)) {
 		s.refreshOpId()
 		s.writeConflict(w, codeContentChanged, fmt.Sprintf("%s changed since you opened it", path))
 		return jj.RevIdentity{}, false
@@ -316,9 +316,10 @@ func (s *Server) checkFileWrite(ctx context.Context, w http.ResponseWriter, req 
 	return id, true
 }
 
-// checkWorkingCopy enforces the expect_change_id / expect_commit_id of the two
-// commands that act on whatever @ is, file-write and commit: @ must still be
-// that change, and that commit or a later version of the same copy (inLineage).
+// checkWorkingCopy enforces the expect_change_id / expect_commit_id of the
+// commands that act on whatever @ is (file-write, commit, a push that names
+// nothing to push): @ must still be that change, and that commit or a later
+// version of the same copy (inLineage).
 // It snapshots first, as the command will: in a colocated repo that is when jj
 // notices a `git commit` or `git checkout` made outside and moves @ off the
 // change. It returns @ after that snapshot; zero when jj's answer didn't parse,
@@ -397,14 +398,20 @@ func (s *Server) lists(ctx context.Context, at jj.RevIdentity, commit string) (b
 }
 
 // fileUnchanged reports whether path holds the same bytes at rev as at base.
-// Missing on both sides = a new file, which is not a change.
-func (s *Server) fileUnchanged(ctx context.Context, rev, base, path string) bool {
+// Missing on both sides = a new file, which is not a change. Nor is a file that
+// already holds want (nil: none), the bytes about to be written there: writing
+// them loses nothing, and it is what a save finds that the user presses again
+// because the first one's answer never reached the page.
+func (s *Server) fileUnchanged(ctx context.Context, rev, base, path string, want []byte) bool {
 	var cur, was []byte
 	var curErr, wasErr error
 	var wg sync.WaitGroup
 	wg.Go(func() { cur, curErr = s.Runner.ReadBytes(ctx, jj.FileShow(rev, path, false)) })
 	wg.Go(func() { was, wasErr = s.Runner.ReadBytes(ctx, jj.FileShow(base, path, false)) })
 	wg.Wait()
+	if want != nil && curErr == nil && bytes.Equal(cur, want) {
+		return true
+	}
 	return (curErr == nil) == (wasErr == nil) && bytes.Equal(cur, was)
 }
 
@@ -435,7 +442,7 @@ func (s *Server) checkResolveBase(ctx context.Context, w http.ResponseWriter, re
 		s.writeConflict(w, codeRevisionChanged, fmt.Sprintf("%s changed since you opened it", shortID(rev)))
 		return false
 	}
-	if id.CommitId != base && !s.fileUnchanged(ctx, id.CommitId, base, path) {
+	if id.CommitId != base && !s.fileUnchanged(ctx, id.CommitId, base, path, nil) {
 		s.refreshOpId()
 		s.writeConflict(w, codeContentChanged, fmt.Sprintf("%s changed since you opened it", path))
 		return false
@@ -457,8 +464,10 @@ func shortID(id string) string {
 // than replacing text the user never saw. A rewrite that kept the description
 // (a snapshot of @, a rebase) is not a conflict. Both descriptions are read
 // with the same template, so the comparison is byte-exact; reads skip the
-// snapshot (a description doesn't live in the working copy).
-func (s *Server) checkDescriptionBase(ctx context.Context, w http.ResponseWriter, rev, base string) bool {
+// snapshot (a description doesn't live in the working copy). Text that is
+// already want, the one about to be set, is no conflict either (fileUnchanged's
+// rule; jj ends a description with a newline).
+func (s *Server) checkDescriptionBase(ctx context.Context, w http.ResponseWriter, rev, base, want string) bool {
 	if base == "" {
 		return true
 	}
@@ -472,7 +481,9 @@ func (s *Server) checkDescriptionBase(ctx context.Context, w http.ResponseWriter
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return false
 	}
-	if !bytes.Equal(cur, was) {
+	now, read := jj.ParseDescription(string(cur))
+	saved := read && strings.TrimRight(now, "\n") == strings.TrimRight(want, "\n")
+	if !bytes.Equal(cur, was) && !saved {
 		s.refreshOpId() // tells the client to reload, so it sees the other text
 		s.writeConflict(w, codeContentChanged, fmt.Sprintf("the description of %s changed since you opened it", shortID(rev)))
 		return false

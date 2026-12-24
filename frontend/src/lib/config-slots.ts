@@ -59,7 +59,7 @@ export function fromSlots(slots: Slots): Record<string, unknown> {
   return out
 }
 
-/** What POST /api/config gets for these changed slots: a choice at its path,
+/** What /api/config gets for these changed slots: a choice at its path,
  *  null for one that is gone. The server's half is mergeChoices (config_jsonc.go). */
 export function saveBody(changed: Iterable<string>, slots: Slots): Record<string, unknown> {
   const body: Record<string, unknown> = {}

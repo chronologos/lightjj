@@ -840,6 +840,21 @@ type describeRequest struct {
 	BaseCommitId string `json:"base_commit_id,omitempty"`
 }
 
+// takeTurn locks mu for a write that must wait for the one before it. False, with
+// mu free, when the client left while it waited: nobody is told what it did, and
+// it could replace what came since.
+func takeTurn(mu *sync.Mutex, r *http.Request) bool {
+	if mu.TryLock() {
+		return true
+	}
+	mu.Lock()
+	if r.Context().Err() != nil {
+		mu.Unlock()
+		return false
+	}
+	return true
+}
+
 // handleDescribe stays hand-rolled: the description goes via stdin
 // (runMutationWithInput), which the mutation() factory doesn't model, and
 // base_commit_id is checked against the repo first.
@@ -857,7 +872,11 @@ func (s *Server) handleDescribe(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "base_commit_id must be a commit id")
 		return
 	}
-	if !s.checkDescriptionBase(r.Context(), w, req.Revision, req.BaseCommitId) {
+	if !takeTurn(&s.describeMu, r) {
+		return
+	}
+	defer s.describeMu.Unlock()
+	if !s.checkDescriptionBase(r.Context(), w, req.Revision, req.BaseCommitId, req.Description) {
 		return
 	}
 	args, stdin := jj.SetDescription(req.Revision, req.Description)
@@ -1509,7 +1528,7 @@ func (s *Server) handleCommit(w http.ResponseWriter, r *http.Request) {
 				return true // the same commit has the same description
 			}
 		}
-		return s.checkDescriptionBase(ctx, w, "@", req.BaseCommitId)
+		return s.checkDescriptionBase(ctx, w, "@", req.BaseCommitId, req.Message)
 	}
 	s.runMutationReporting(w, r, jj.CommitWorkingCopy(req.Message), "", check, nil)
 }
@@ -1627,8 +1646,17 @@ type gitFlagsRequest struct {
 	Flags []string `json:"flags,omitempty"`
 }
 
+type gitPushRequest struct {
+	gitFlagsRequest
+	// ExpectChangeId / ExpectCommitId (optional): @ must still be that change,
+	// as for commit (checkWorkingCopy). A push that names no bookmark or
+	// revision takes the bookmarks up to @, wherever @ is when jj runs.
+	ExpectChangeId string `json:"expect_change_id,omitempty"`
+	ExpectCommitId string `json:"expect_commit_id,omitempty"`
+}
+
 func (s *Server) handleGitPush(w http.ResponseWriter, r *http.Request) {
-	var req gitFlagsRequest
+	var req gitPushRequest
 	if err := decodeBody(w, r, &req); err != nil {
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -1640,6 +1668,23 @@ func (s *Server) handleGitPush(w http.ResponseWriter, r *http.Request) {
 	if err := validatePushRemotes(req.Flags); err != nil {
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	for _, id := range []string{req.ExpectChangeId, req.ExpectCommitId} {
+		if id != "" && !expectIdRe.MatchString(id) {
+			s.writeError(w, http.StatusBadRequest, "invalid precondition id")
+			return
+		}
+	}
+	if req.ExpectChangeId != "" || req.ExpectCommitId != "" {
+		// Paused and detached from here on, as in streamMutationOn.
+		resume := s.pauseSnapshot()
+		defer resume()
+		ctx, cancel := mutationContext(r)
+		_, ok := s.checkWorkingCopy(ctx, w, req.ExpectChangeId, req.ExpectCommitId)
+		cancel()
+		if !ok {
+			return
+		}
 	}
 	// A --change on a hidden commit would bring it back (jj.GitPushChanges).
 	s.streamMutationOn(w, r, jj.GitPush(req.Flags...), jj.GitPushChanges(req.Flags))
@@ -2051,6 +2096,10 @@ func (s *Server) handleFileWrite(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if !takeTurn(&s.fileWriteMu, r) {
+		return
+	}
+	defer s.fileWriteMu.Unlock()
 	// The tab's own snapshot loop waits, so the snapshots on either side of
 	// the write are this save's and the op-id read after it names the save's
 	// operation (rememberSave).

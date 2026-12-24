@@ -504,11 +504,15 @@
   >
     {#if loading && bookmarks.length === 0}
       <div class="bp-empty">Loading...</div>
-    {:else if error}
+    {:else if error && bookmarks.length === 0}
       <div class="bp-empty bp-error" role="alert">{error}</div>
     {:else if panelRows.length === 0}
       <div class="bp-empty">{query ? 'No matching bookmarks' : 'No bookmarks'}</div>
     {:else}
+      {#if error}
+        <!-- A reload that got no answer: the list stays (App's loader). -->
+        <div class="bp-error bp-reload-error" role="alert">Couldn't reload this list, so it may be out of date: {error}</div>
+      {/if}
       {#each panelRows as row, i (row.kind === 'group' ? `g:${row.remote}` : `b:${row.remote}:${row.bm.name}`)}
         {#if row.kind === 'group'}
           <!-- svelte-ignore a11y_click_events_have_key_events -- Enter handled on panel -->
@@ -1006,4 +1010,5 @@
   }
 
   .bp-error { color: var(--red); }
+  .bp-reload-error { padding: 4px 12px; font-size: var(--fs-sm); }
 </style>

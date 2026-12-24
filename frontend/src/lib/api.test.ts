@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { api, isCached, getCached, onStale, onStaleWC, onPollFail, onTabsChanged, wireAutoRefresh, multiRevset, prefetchRevision, setActiveTab, listTabs, MAX_CACHE_SIZE, _testInternals, effectiveId, idRevset, pinRevision, imageBaseRevision, prLabel, guardEffectiveIdCollisions, commitIdOperandsExpect, idOperandsExpect, commitsExpect, targetExpect, type LogEntry, type DiffTarget } from './api'
+import { api, isCached, getCached, onStale, onStaleWC, onPollFail, onTabsChanged, onRestartRefused, wireAutoRefresh, multiRevset, prefetchRevision, setActiveTab, listTabs, MAX_CACHE_SIZE, _testInternals, effectiveId, idRevset, pinRevision, imageBaseRevision, prLabel, guardEffectiveIdCollisions, commitIdOperandsExpect, idOperandsExpect, commitsExpect, targetExpect, type LogEntry, type DiffTarget } from './api'
 
 // Mock fetch globally
 const mockFetch = vi.fn()
@@ -666,9 +666,93 @@ describe('timeout', () => {
       // POST timeout gets the "may have completed" suffix — SSH stall on
       // response delivery doesn't mean the jj command failed.
       expect((error as Error).message).toContain('may have completed')
+      expect(error).toMatchObject({ code: 'answer_cut', status: 408 })
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+// A write whose answer never came, or came cut short. The page can't know
+// whether it ran, unless the write can be sent once more.
+describe('a write without an answer', () => {
+  const lost = () => Promise.reject(new TypeError('Failed to fetch'))
+  const cut = () => Promise.resolve(new Response('{"outp', { status: 200 }))
+  const LOST = { code: 'answer_cut', status: 0, message: 'The connection was lost before an answer came — the operation may have completed (check the log)' }
+
+  it("a lost connection says what is known, not the browser's text", async () => {
+    mockFetch.mockImplementationOnce(lost)
+    await expect(api.abandon(['abc'])).rejects.toMatchObject(LOST)
+    expect(mockFetch).toHaveBeenCalledTimes(1)
+  })
+
+  it('a read keeps its own error: nothing was changed', async () => {
+    mockFetch.mockImplementationOnce(lost)
+    await expect(api.log('all()')).rejects.toThrow('Failed to fetch')
+  })
+
+  const save = () => api.fileWrite('a.txt', 'text', { expectChangeId: 'z1', baseCommitId: 'c1' })
+  const describeIt = () => api.describe('z1', 'text', 'c1')
+  const twice = [
+    ['a file save, cut short', save, cut], ['a file save, lost', save, lost],
+    ['a describe, cut short', describeIt, cut], ['a describe, lost', describeIt, lost],
+    ['an overwrite (no base)', () => api.fileWrite('a.txt', 'text', { expectChangeId: 'z1' }), lost],
+    ['a describe with no base', () => api.describe('z1', 'text'), lost],
+    ['a describe bound to a commit it rewrites', () => api.describe('c1', 'text', 'c1', { c1: 'c1' }), lost],
+  ] as const
+
+  it.each(twice)('%s: sent once more, and that answer counts', async (_name, send, first) => {
+    mockFetch.mockImplementationOnce(first)
+    mockFetch.mockResolvedValueOnce(mockResponse({ output: '', commit_id: 'c2' }))
+    expect(await send()).toEqual({ output: '', commit_id: 'c2' })
+    expect(mockFetch).toHaveBeenCalledTimes(2)
+    expect(mockFetch.mock.calls[1][0]).toBe(mockFetch.mock.calls[0][0])
+    expect(mockFetch.mock.calls[1][1].body).toBe(mockFetch.mock.calls[0][1].body)
+  })
+
+  it.each(twice)('%s, twice: not known', async (_name, send, first) => {
+    mockFetch.mockImplementation(first)
+    await expect(send()).rejects.toMatchObject({ code: 'answer_cut' })
+    expect(mockFetch).toHaveBeenCalledTimes(2)
+  })
+
+  // The first may have been saved before what the second is refused for: a file
+  // changed outside since, `@` moved, lightjj restarted.
+  it.each(twice.flatMap(([name, send, first]) => (['content_changed', 'wc_moved', 'server_restarted', undefined] as const)
+    .map(code => [name, code, send, first] as const)))('%s, then refused (%s): not known, and nothing says that it did not run', async (_name, code, send, first) => {
+    const refused = vi.fn()
+    const off = onRestartRefused(refused)
+    try {
+      mockFetch.mockImplementationOnce(first)
+      mockFetch.mockResolvedValueOnce(new Response(JSON.stringify({ error: 'refused', code }), { status: 409 }))
+      await expect(send()).rejects.toMatchObject({ code: 'answer_cut', message: expect.stringContaining('may have completed') })
+      expect(mockFetch).toHaveBeenCalledTimes(2)
+      expect(refused).not.toHaveBeenCalled()
+    } finally { off() }
+  })
+
+  it('goes to the same tab the second time, whatever tab is shown by then', async () => {
+    mockFetch.mockImplementationOnce(() => { setActiveTab('7'); return lost() })
+    mockFetch.mockResolvedValueOnce(mockResponse({ output: '' }))
+    try {
+      await save()
+      expect(mockFetch.mock.calls.map(c => c[0])).toEqual(Array(2).fill('/tab/0/api/file-write'))
+    } finally { setActiveTab('0') }
+  })
+
+  it('a refusal is an answer: not sent again', async () => {
+    mockFetch.mockResolvedValue(new Response('{"error":"changed","code":"content_changed"}', { status: 409 }))
+    await expect(save()).rejects.toMatchObject({ code: 'content_changed' })
+    expect(mockFetch).toHaveBeenCalledTimes(1)
+  })
+
+  it.each<[string, () => Promise<unknown>]>([
+    ['new', () => api.newRevision(['z1'])],
+    ['undo', () => api.undo()],
+  ])('%s is sent once', async (_name, send) => {
+    mockFetch.mockImplementation(lost)
+    await expect(send()).rejects.toMatchObject({ code: 'answer_cut' })
+    expect(mockFetch).toHaveBeenCalledTimes(1)
   })
 })
 
@@ -1244,5 +1328,16 @@ describe('streamed commands', () => {
       message: 'Alias x failed: two', output: 'one\nError: two', code: 'needs_editor' })
     mockFetch.mockResolvedValueOnce(stream([{ done: true, error: 'Error: rejected' }]))
     await expect(api.gitPush([], () => {})).rejects.toThrow('git push failed: rejected')
+  })
+
+  // The server lets the command run on when the page is gone.
+  it.each<[string, () => void, string]>([
+    ['ends early', () => mockFetch.mockResolvedValueOnce(stream([{ line: 'a' }])), 'the answer was cut short'],
+    ['breaks off', () => mockFetch.mockResolvedValueOnce(new Response(new ReadableStream({ pull: c => c.error(new TypeError('network error')) }))), 'the answer was cut short'],
+    ['never begins', () => mockFetch.mockRejectedValueOnce(new TypeError('Failed to fetch')), 'the connection was lost before an answer came'],
+  ])('one whose answer %s may still be running', async (_name, answer, why) => {
+    answer()
+    await expect(api.gitFetch([], () => {})).rejects.toMatchObject({
+      code: 'answer_cut', message: `git fetch: ${why} — the operation may still be running or have completed (check the log)` })
   })
 })

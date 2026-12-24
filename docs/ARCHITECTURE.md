@@ -79,7 +79,7 @@ flowchart TD
 | GET | `/api/file-tree` | One directory's children in a revision's FULL tree (dirs first; per-commit cached `jj file list` index) |
 | GET | `/api/file-tree/search` | Ranked fuzzy path search over a revision's full tree (same cached index) |
 | POST | `/api/index-paths` | Build jj's changed-path index (streamed output) |
-| POST | `/api/file-write` | Write file to working copy (path-validated). Optional `expect_change_id` / `expect_commit_id` (one copy of a divergent change: `@` is that commit or a later version of it that no other copy also comes from) / `base_commit_id` preconditions → 409 `wc_moved` / `content_changed`; returns the resulting `commit_id` |
+| POST | `/api/file-write` | Write file to working copy (path-validated). Optional `expect_change_id` / `expect_commit_id` (one copy of a divergent change: `@` is that commit or a later version of it that no other copy also comes from) / `base_commit_id` preconditions → 409 `wc_moved` / `content_changed`; a file that already holds `content` is no conflict, so a save can be sent again; one runs at a time; returns the resulting `commit_id` |
 | POST | `/api/open-file` | Open file in the user's editor (`{file}`/`{urlpath}`/`{line}` substitution) |
 
 **Mutations**
@@ -90,7 +90,7 @@ flowchart TD
 | POST | `/api/edit` | Check out a revision (`jj edit`) |
 | POST | `/api/abandon` | Abandon revisions |
 | POST | `/api/metaedit-change-id` | Assign fresh change-id (divergence "split identity") |
-| POST | `/api/describe` | Set description (stdin via `RunWithInput`); optional `base_commit_id` refuses it if the description changed since (409 `content_changed`) |
+| POST | `/api/describe` | Set description (stdin via `RunWithInput`); optional `base_commit_id` refuses it if the description changed since (409 `content_changed`), unless it is already the one sent; one runs at a time |
 | POST | `/api/restore` | Reset listed files to parent content |
 | POST | `/api/restore-from` | Restore content from one revision into another (its whole tree). Optional `own_changes` (the evolog's restore): `from`'s own changes on `to`'s current parents, keeping what they brought → 409 `parents_changed` where that needs a merge (a path both the parents and either version changed, or another number of parents) |
 | POST | `/api/rebase` | Rebase (`-r`/`-s`/`-b` × `-d`/`--insert-after`/`--insert-before`); `destination` (single) or `destinations[]` (megamerge edit-parents — repeated `-d` per parent); a source or destination naming a hidden commit is 409 `hidden_revision` |
@@ -125,7 +125,7 @@ A file path that restore or split by files names and that matches no file is 409
 | Method | Path | Purpose |
 |--------|------|---------|
 | GET | `/api/remotes` | Git remotes + the forge (`github`/`gitlab`) and web URL of the repo PRs go to (empty if none), and of each remote on that forge (`repo_urls`), for new-PR/MR URLs |
-| POST | `/api/git/push` | `jj git push` (streamed; flag-whitelisted); a `--change` naming a hidden commit is 409 `hidden_revision`, before the stream starts |
+| POST | `/api/git/push` | `jj git push` (streamed; flag-whitelisted); a `--change` naming a hidden commit is 409 `hidden_revision`, before the stream starts. Naming no bookmark or revision pushes the bookmarks up to `@`, so the UI then sends `expect_change_id` / `expect_commit_id` (which change `@` must still be) as for commit → 409 `wc_moved`, also before it |
 | POST | `/api/git/fetch` | `jj git fetch` (streamed; flag-whitelisted) |
 
 **Conflicts & merge**
@@ -184,6 +184,7 @@ Tab routes are host-level (registered by `TabManager` in `tabs.go`, not in `rout
 |--------|------|---------|
 | GET | `/api/config` | Parsed config values (JSON) |
 | POST | `/api/config` | Patch config keys (comment-preserving merge) |
+| PATCH | `/api/config` | The same. The page saves single choices of `remoteVisibility` and `hiddenCommentAuthors` this way, so that a server too old to merge them refuses instead of overwriting the key |
 | GET | `/api/config/raw` | Raw JSONC config text (ConfigModal) |
 | POST | `/api/config/raw` | Save raw JSONC config text |
 
@@ -292,6 +293,8 @@ Parses `jj log` graph output into `[]GraphRow` structs. Each node line is jj's g
 Svelte 5 SPA using runes (`$state`, `$derived`). Built with Vite, output goes to `cmd/lightjj/frontend-dist/`. In production, files are embedded in the Go binary via `//go:embed`. In development, Vite's dev server proxies `/api`, `/tab`, and `/tabs` to the Go backend.
 
 `src/lib/api.ts` is a typed client that mirrors the Go API endpoints 1:1. It tracks the `X-JJ-Op-Id` header from responses and fires stale callbacks when the operation ID changes, triggering automatic cache invalidation and log refresh.
+
+**One request runs once.** A browser that loses a connection before an answer begins sends the request again by itself, a POST too, so the server can't take each arrival for a new press. Everything the page sends but reads carries an `X-Lightjj-Request` id; `onceGate` (`once.go`), in front of the top-level mux, runs the first copy and gives every other one its answer, live or remembered. That is why handlers may assume that a request is one thing the user asked for, and why a second try of the page's own is safe under the same id. A request without an id runs each time it arrives. The memory is bounded and lives as long as the process: after a restart, the run token above refuses a copy.
 
 **Tab switching** is `{#key mountGen}<App/>` in `AppShell.svelte` — a full remount (`mount()` bumps the counter with `activeTabId`; it is a counter so a page that kept unsaved work over a restart can stay mounted while acting on no tab). `setActiveTab()` sets the active base (`tab-scope.ts`) and clears per-repo memos (`_remotes`/`_aliases`/`_info`) + `lastOpId` before `activeTabId` changes, so the remounted App's top-level fetches hit the new prefix. The commit_id cache is **not** cleared: `commit_id` is a SHA-256 content hash (tree + parents + message), collision across repos is cryptographically negligible, so switching back to a tab serves cached diffs instantly. The highlight/word-diff `derivedCache` in `DiffPanel` is also commit_id-keyed and survives for the same reason.
 
@@ -484,7 +487,7 @@ defer runner.Verify()  // asserts all expectations called
 
 11. **Divergent commit identity** — Divergent commits share the same `change_id`, so the frontend uses `effectiveId()` (falls back to `commit_id`) for identity operations. The `change_id()` revset function (not `all:` which doesn't exist in jj 0.38) resolves all divergent versions. The number of a copy (`/0`, `/1`) is jj's own, from the `change_offset` template keyword in both `/api/log` and `/api/divergence`. The frontend never counts it from the rows: that would mislabel which copy `jj restore --from abc/0` names. The DivergencePanel is self-fetching — it receives only a `changeId` and manages its own data loading with separate generation counters for version fetching and diff fetching.
 
-12. **Host allow-list is the security boundary (no auth)** — lightjj has no authentication; it trusts whoever can address it. `HostPolicy` (`internal/api/hostgate.go`) wraps the whole mux: requests whose `Host` isn't `localhost`/`127.0.0.1`/`::1` get 403 (DNS-rebinding defense), and the same policy — carried in the request context, so later-opened tabs and the package-level config/state handlers need no per-`Server` plumbing — gates the browser `Origin` on cross-origin-reachable writes (`POST /api/config`, `/api/config/raw`, `/api/state/recent-actions`, `/api/open-file`; missing `Origin` = non-browser client, allowed). `--allowed-host` (issue #45, reverse proxies) adds exact, case-insensitive hostnames to both checks; no wildcards or allow-all, since that would re-open rebinding. It does not change the bind address. The frontend uses root-absolute URLs (`/tab/{id}/api/…`, `/api/config`, `/tabs`), so a proxy must serve lightjj at the root of its origin — sub-path mounting is unsupported.
+12. **Host allow-list is the security boundary (no auth)** — lightjj has no authentication; it trusts whoever can address it. `HostPolicy` (`internal/api/hostgate.go`) wraps the whole mux: requests whose `Host` isn't `localhost`/`127.0.0.1`/`::1` get 403 (DNS-rebinding defense), and the same policy — carried in the request context, so later-opened tabs and the package-level config/state handlers need no per-`Server` plumbing — gates the browser `Origin` on cross-origin-reachable writes (`POST`/`PATCH /api/config`, `/api/config/raw`, `/api/state/recent-actions`, `/api/open-file`; missing `Origin` = non-browser client, allowed). `--allowed-host` (issue #45, reverse proxies) adds exact, case-insensitive hostnames to both checks; no wildcards or allow-all, since that would re-open rebinding. It does not change the bind address. The frontend uses root-absolute URLs (`/tab/{id}/api/…`, `/api/config`, `/tabs`), so a proxy must serve lightjj at the root of its origin — sub-path mounting is unsupported.
 
 ## Frontend Performance Patterns
 

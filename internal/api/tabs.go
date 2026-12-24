@@ -96,8 +96,10 @@ type TabRef struct {
 // TabManager owns the top-level mux. Each repo tab is a full Server mounted
 // at /tab/{id}/ via StripPrefix — Server struct stays untouched, zero handler
 // changes. Host-scoped routes (config, static files) live on this mux directly.
+// Serve Handler(), not Mux: it runs a request that arrives twice only once.
 type TabManager struct {
-	Mux *http.ServeMux
+	Mux  *http.ServeMux
+	once onceGate
 
 	mu   sync.RWMutex
 	tabs map[string]*Tab
@@ -212,6 +214,7 @@ func (m *TabManager) tabRecovered(path string) {
 func NewTabManager(newTab TabFactory, resolve TabResolve) *TabManager {
 	m := &TabManager{
 		Mux:        http.NewServeMux(),
+		once:       newOnceGate(),
 		tabs:       make(map[string]*Tab),
 		writes:     make(map[*http.Request]struct{}),
 		newTab:     newTab,
@@ -230,6 +233,7 @@ func NewTabManager(newTab TabFactory, resolve TabResolve) *TabManager {
 	// redundant; same backing file).
 	m.Mux.HandleFunc("GET /api/config", handleConfigGet)
 	m.Mux.HandleFunc("POST /api/config", handleConfigSet)
+	m.Mux.HandleFunc("PATCH /api/config", handleConfigSet) // see routes()
 	m.Mux.HandleFunc("GET /api/config/raw", handleConfigGetRaw)
 	m.Mux.HandleFunc("POST /api/config/raw", handleConfigSetRaw)
 	// Machine state (state.json) is host-scoped like config. Also registered
@@ -238,6 +242,10 @@ func NewTabManager(newTab TabFactory, resolve TabResolve) *TabManager {
 	m.Mux.HandleFunc("POST /api/state/recent-actions", handleStateRecentActionsSet)
 	return m
 }
+
+// Handler is every route, tab's or host's, behind the gate that runs a request
+// once however often the browser sends it (once.go).
+func (m *TabManager) Handler() http.Handler { return m.once.wrap(m.Mux) }
 
 func newRunToken() string {
 	var b [8]byte

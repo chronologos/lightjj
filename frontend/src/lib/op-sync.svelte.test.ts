@@ -14,6 +14,7 @@ function makeHarness(opts: Partial<OpSyncOptions> = {}) {
   let opId = $state<string | null>(null)
   let gateOn = $state(false)
   let enabledOn = $state(true)
+  let connections = $state(0)
 
   const runs: Array<{ resolve: (applied: boolean) => void; reject: (e: unknown) => void }> = []
   const run = vi.fn(
@@ -27,6 +28,7 @@ function makeHarness(opts: Partial<OpSyncOptions> = {}) {
       opId: () => opId,
       gate: () => gateOn,
       enabled: () => enabledOn,
+      reconnects: () => connections,
       ...opts,
     })
   })
@@ -39,6 +41,7 @@ function makeHarness(opts: Partial<OpSyncOptions> = {}) {
     destroy,
     setOpId(v: string | null) { opId = v; flushSync() },
     setGate(v: boolean) { gateOn = v; flushSync() },
+    reconnect() { connections++; flushSync() },
     setEnabled(v: boolean) { enabledOn = v; flushSync() },
     /** Resolve the i-th run() call and let continuations + effects settle. */
     async resolveRun(i: number, applied: boolean) {
@@ -69,6 +72,61 @@ const tracked = <T extends { destroy: () => void }>(h: T): T => {
   cleanup.push(h.destroy)
   return h
 }
+
+// An outage: the reload after an operation failed, and no new op-id follows it.
+describe('createOpSync — a reconnect', () => {
+  it('tries a failed run again, once, and leaves an applied one alone', async () => {
+    const h = tracked(makeHarness())
+    await h.settle()
+    await h.resolveRun(0, true)
+    h.reconnect()
+    await h.settle()
+    expect(h.run).toHaveBeenCalledTimes(1)
+
+    void h.sync.refresh()
+    await h.resolveRun(1, false)
+    await h.settle()
+    expect(h.run).toHaveBeenCalledTimes(2)
+    h.reconnect()
+    await h.settle()
+    expect(h.run).toHaveBeenCalledTimes(3)
+    await h.resolveRun(2, false)
+    await h.settle()
+    expect(h.run).toHaveBeenCalledTimes(3)
+    h.reconnect()
+    await h.settle()
+    await h.resolveRun(3, true)
+    h.reconnect()
+    await h.settle()
+    expect(h.run).toHaveBeenCalledTimes(4)
+  })
+
+  it('waits for the gate, and for a run that was out when the connection came back', async () => {
+    const h = tracked(makeHarness())
+    await h.settle()
+    await h.resolveRun(0, true)
+    h.setGate(true)
+    void h.sync.refresh()
+    h.reconnect() // while it is out: its failure may date from before
+    await h.resolveRun(1, false)
+    await h.settle()
+    expect(h.run).toHaveBeenCalledTimes(2)
+    h.setGate(false)
+    await h.settle()
+    expect(h.run).toHaveBeenCalledTimes(3)
+  })
+
+  it('a superseded run that comes back late is not a failure', async () => {
+    const h = tracked(makeHarness())
+    await h.settle()
+    void h.sync.refresh()
+    await h.resolveRun(1, true)
+    await h.resolveRun(0, false)
+    h.reconnect()
+    await h.settle()
+    expect(h.run).toHaveBeenCalledTimes(2)
+  })
+})
 
 describe('createOpSync — auto-refresh', () => {
   it('a never-fetched sync is stale by definition: fetches once even before any op-id', async () => {

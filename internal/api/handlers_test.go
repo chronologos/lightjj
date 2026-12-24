@@ -16,6 +16,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2364,6 +2366,72 @@ func TestHandleGitPush_RefusesHiddenChange(t *testing.T) {
 	assert.Contains(t, w.Body.String(), `"done":true`)
 }
 
+// expect_change_id / expect_commit_id: a push that names no bookmark or revision
+// takes the bookmarks up to @, wherever @ is when jj runs. Moved in a terminal
+// before the client's log showed it, that was another branch's bookmark: refused
+// (409 wc_moved) before the stream starts.
+func TestHandleGitPush_ExpectWorkingCopy(t *testing.T) {
+	at := func(commit, change string) []byte {
+		return []byte(`{"commit_id":"` + commit + `","change_id":"` + change + `","hidden":false}` + "\n")
+	}
+	post := func(runner *testutil.MockRunner, req gitPushRequest) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(req)
+		w := httptest.NewRecorder()
+		newTestServer(runner).Mux.ServeHTTP(w, jsonPost("/api/git/push", b))
+		return w
+	}
+	remote := gitFlagsRequest{Flags: []string{"--remote", "origin"}}
+
+	for name, out := range map[string][]byte{
+		"@ is another change":      at("c9", "y9"),
+		"jj's answer didn't parse": []byte("?"),
+	} {
+		t.Run(name+": refused, nothing pushed", func(t *testing.T) {
+			runner := testutil.NewMockRunner(t)
+			defer runner.Verify()
+			runner.Expect(jj.SnapshotIdentity("@")).SetOutput(out)
+			w := post(runner, gitPushRequest{gitFlagsRequest: remote, ExpectChangeId: "z1"})
+			assert.Equal(t, http.StatusConflict, w.Code)
+			assert.JSONEq(t, `{"error":"the working copy is no longer at z1","code":"wc_moved"}`, w.Body.String())
+		})
+	}
+	// Files changed or the description was edited since: a new commit id, the
+	// same change. One look at @, then the push.
+	t.Run("@ was rewritten: pushed", func(t *testing.T) {
+		runner := testutil.NewMockRunner(t)
+		defer runner.Verify()
+		runner.Expect(jj.SnapshotIdentity("@")).SetOutput(at("c2", "z1"))
+		runner.Expect(jj.GitPush(remote.Flags...)).SetOutput([]byte("Nothing changed.\n"))
+		w := post(runner, gitPushRequest{gitFlagsRequest: remote, ExpectChangeId: "z1"})
+		assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.Contains(t, w.Body.String(), `"done":true`)
+	})
+	t.Run("a copy of a divergent change: its commit", func(t *testing.T) {
+		runner := testutil.NewMockRunner(t)
+		defer runner.Verify()
+		runner.Expect(jj.SnapshotIdentity("@")).SetOutput(at("c1", "z1"))
+		runner.Expect(jj.GitPush(remote.Flags...)).SetOutput([]byte("Nothing changed.\n"))
+		w := post(runner, gitPushRequest{gitFlagsRequest: remote, ExpectCommitId: "c1"})
+		assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	})
+	t.Run("a hidden --change is still refused", func(t *testing.T) {
+		const hidden = "0123456789ab"
+		runner := testutil.NewMockRunner(t)
+		defer runner.Verify()
+		runner.Expect(jj.SnapshotIdentity("@")).SetOutput(at("c1", "z1"))
+		runner.Expect(jj.HiddenAmong([]string{hidden}, true)).SetOutput([]byte(`{"commit_id":"` + hidden + `","change_id":"z2","hidden":true}` + "\n"))
+		w := post(runner, gitPushRequest{gitFlagsRequest: gitFlagsRequest{Flags: []string{"--change", hidden}}, ExpectChangeId: "z1"})
+		assert.Equal(t, http.StatusConflict, w.Code)
+		assert.Contains(t, w.Body.String(), codeHiddenRevision)
+	})
+	t.Run("ids only, never revset syntax", func(t *testing.T) {
+		runner := testutil.NewMockRunner(t)
+		defer runner.Verify()
+		assert.Equal(t, http.StatusBadRequest, post(runner, gitPushRequest{ExpectChangeId: "all()"}).Code)
+		assert.Equal(t, http.StatusBadRequest, post(runner, gitPushRequest{ExpectCommitId: "@-"}).Code)
+	})
+}
+
 func TestHandleGitPush_RunnerError(t *testing.T) {
 	// Real-world failure: jj writes "Error: ..." to stderr (streamed as a line),
 	// then exits non-zero (surfaces on Close). streamMutation echoes the streamed
@@ -2528,6 +2596,19 @@ func TestHandleDescribeCommit_BaseCommitId(t *testing.T) {
 			w := post(newTestServer(runner), c.path, c.body)
 			assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
 		})
+		// The first send's answer was lost and the page sent it again.
+		t.Run(c.name+": already the text sent (jj ends it with a newline) writes", func(t *testing.T) {
+			runner := testutil.NewMockRunner(t)
+			runner.Expect(jj.GetDescription(c.rev)).SetOutput(descRecord("mine\n"))
+			runner.Expect(jj.GetDescription("c1")).SetOutput(descRecord("theirs\n"))
+			runner.Expect(c.write).SetExpectedStdin(c.stdin).SetOutput([]byte(""))
+			if c.path == "/api/describe" {
+				expectVisible(runner, c.rev)
+			}
+			defer runner.Verify()
+			w := post(newTestServer(runner), c.path, c.body)
+			assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		})
 		t.Run(c.name+": changed outside is refused, nothing written", func(t *testing.T) {
 			runner := testutil.NewMockRunner(t)
 			runner.Expect(jj.GetDescription(c.rev)).SetOutput(descRecord("written outside\n"))
@@ -2548,6 +2629,87 @@ func TestHandleDescribeCommit_BaseCommitId(t *testing.T) {
 		assert.Equal(t, http.StatusBadRequest, post(srv, "/api/describe", describeRequest{Revision: "abc", BaseCommitId: "all()"}).Code)
 		assert.Equal(t, http.StatusBadRequest, post(srv, "/api/commit", commitRequest{BaseCommitId: "@-"}).Code)
 	})
+}
+
+// slowWriter keeps each jj describe and each file write running a moment, and
+// notes how many ran and whether two ran at the same time. hold, when set, keeps
+// each one until it is closed.
+type slowWriter struct {
+	*testutil.MockRunner
+	running, ran atomic.Int32
+	overlapped   atomic.Bool
+	hold         chan struct{}
+}
+
+func (r *slowWriter) write() {
+	r.ran.Add(1)
+	if r.running.Add(1) > 1 {
+		r.overlapped.Store(true)
+	}
+	if r.hold != nil {
+		<-r.hold
+	}
+	time.Sleep(20 * time.Millisecond)
+	r.running.Add(-1)
+}
+
+func (r *slowWriter) RunForMutation(context.Context, []string, string) ([]byte, []byte, error) {
+	r.write()
+	return nil, nil, nil
+}
+
+func (r *slowWriter) WriteFile(context.Context, string, []byte) error {
+	r.write()
+	return nil
+}
+
+// The page sends a describe or a file save again when the connection is lost,
+// with the first maybe still running: two describes at once can leave the commit
+// divergent, and a save that arrives late can replace a newer one.
+func TestWritesSentAgain_OneAtATime(t *testing.T) {
+	for path, body := range map[string]any{
+		"/api/describe":   describeRequest{Revision: "abc", Description: "mine"},
+		"/api/file-write": fileWriteRequest{Path: "f.txt", Content: "mine"},
+	} {
+		setup := func(t *testing.T) (*slowWriter, func(context.Context)) {
+			r := &slowWriter{MockRunner: testutil.NewMockRunner(t)}
+			r.Allow(jj.HiddenAmong([]string{"abc"}, true))
+			r.Allow(jj.CurrentOpId())
+			r.Allow(jj.SnapshotIdentity("@"))
+			srv := NewServer(r, "")
+			data, err := json.Marshal(body)
+			require.NoError(t, err)
+			return r, func(ctx context.Context) {
+				srv.Mux.ServeHTTP(httptest.NewRecorder(), jsonPost(path, data).WithContext(ctx))
+			}
+		}
+		t.Run(path, func(t *testing.T) {
+			r, post := setup(t)
+			var wg sync.WaitGroup
+			for range 3 {
+				wg.Go(func() { post(t.Context()) })
+			}
+			wg.Wait()
+			assert.EqualValues(t, 3, r.ran.Load())
+			assert.False(t, r.overlapped.Load())
+		})
+		// The first can hang for minutes: a second whose page gave up on it must
+		// not run after all that, over whatever came since.
+		t.Run(path+": not run once the client left while it waited", func(t *testing.T) {
+			r, post := setup(t)
+			r.hold = make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Go(func() { post(t.Context()) })
+			require.Eventually(t, func() bool { return r.ran.Load() == 1 }, 5*time.Second, time.Millisecond)
+			gone, leave := context.WithCancel(t.Context())
+			leave()
+			wg.Go(func() { post(gone) })
+			time.Sleep(50 * time.Millisecond) // it waits by now; without a lock it runs
+			close(r.hold)
+			wg.Wait()
+			assert.EqualValues(t, 1, r.ran.Load())
+		})
+	}
 }
 
 // expect_change_id / expect_commit_id: `jj commit` takes whatever @ is, so the
@@ -4516,6 +4678,13 @@ func TestHandleFileWrite_RoundTrips(t *testing.T) {
 		r.Expect(jj.FileShow("c1", "f.txt", false)).SetOutput([]byte("same"))
 		defer r.Verify()
 		assert.Equal(t, "c10", post(t, r)["commit_id"])
+	})
+	t.Run("the file already holds what is sent (a save sent again): writes", func(t *testing.T) {
+		r := &replyRunner{MockRunner: testutil.NewMockRunner(t), replies: []runReply{ident("c9"), ident("c9"), op}}
+		r.Expect(jj.FileShow("@", "f.txt", false)).SetOutput([]byte("mine"))
+		r.Expect(jj.FileShow("c1", "f.txt", false)).SetOutput([]byte("old"))
+		defer r.Verify()
+		assert.Equal(t, "c9", post(t, r)["commit_id"])
 	})
 	t.Run("snapshot failed after the write: no base to hand out", func(t *testing.T) {
 		r := &replyRunner{MockRunner: testutil.NewMockRunner(t), replies: []runReply{ident("c1"), {err: errors.New("locked")}, op}}

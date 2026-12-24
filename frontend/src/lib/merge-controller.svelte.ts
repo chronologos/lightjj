@@ -8,8 +8,8 @@ import { api as sharedApi, type ConflictEntry } from './api'
 import { bindTab } from './tab-scope'
 import { notUtf8Message } from './eol'
 import { reconstructSides, type MergeSides } from './conflict-extract'
-import { resolveConflictFile } from './conflict-resolve'
-import { apiErrorCode } from './api-error'
+import { movedWorkingCopyText, resolveConflictFile } from './conflict-resolve'
+import { ANSWER_CUT, apiErrorCode } from './api-error'
 
 export interface MergeQueueItem {
   commitId: string
@@ -70,6 +70,9 @@ export interface MergeControllerDeps {
   onError: (e: unknown) => void
   onWarning: (text: string) => void
   withMutation: <T>(fn: () => Promise<T>) => Promise<T | undefined>
+  /** The merge view was left (another view or tab) while a save was out, and the
+   *  panel with its result went with it: there is no "save again" to offer. */
+  panelGone?: () => boolean
   reload: () => Promise<void>
   getWorkingCopyChangeId: () => string | undefined
   /** The working copy's commit_id: decides whether a divergent item, which
@@ -237,42 +240,64 @@ export function createMergeController(deps: MergeControllerDeps): MergeControlle
         // away (gen bump) does not undo that. The MessageBar warning is
         // app-level, not tied to the (possibly superseded) selection.
         // conflict-resolve.ts contract: "Callers MUST surface this."
-        if (outcome.movedWorkingCopy) {
-          deps.onWarning(outcome.ok
-            ? `Resolved ${cur.path}; working copy moved to ${cur.changeId.slice(0, 8)} (remote mode)`
-            : `Working copy was moved to ${cur.changeId.slice(0, 8)} before the write failed (remote mode); the file there is still conflicted.`)
+        // A failed write reports it with the failure (below), in one message:
+        // the second would replace the first.
+        if (outcome.ok && outcome.movedWorkingCopy) {
+          deps.onWarning(`Resolved ${cur.path}; working copy moved to ${cur.changeId.slice(0, 8)} (remote mode)`)
         }
         // Landed: clean before the refresh below. Over SSH the fallback's
         // `jj edit` abandons an empty @, so a refresh that still saw this
         // buffer as unsaved held the diff on that vanished @ and replaced the
         // moved-@ warning above with "your unsaved edits are kept".
         if (outcome.ok) written?.()
-        if (g !== gen) return false  // superseded — not an error (@ move reported above)
         if (!outcome.ok) {
-          if (outcome.reason !== 'error') return false  // 'stale' is silent: gen check above already covers it
+          if (outcome.reason !== 'error') {
+            // 'stale': over SSH a save outside @ first moves @ there, which isn't
+            // done for a file the user has left. Nothing was written, and they
+            // pressed Save: say so.
+            deps.onError(new Error(`${cur.path} was not saved — you moved on before it could be. If it still has a conflict, open it again in the merge view.`))
+            return false
+          }
           const code = apiErrorCode(outcome.error)
           const msg = outcome.error instanceof Error ? outcome.error.message : String(outcome.error)
-          if (code === 'content_changed') {
+          const moved = outcome.movedWorkingCopy ? ` ${movedWorkingCopyText(cur.changeId)}` : ''
+          // The panel this save came from is gone, and what the user typed in it:
+          // the view was left, or came back, or shows another file by now. The
+          // user still has to hear that it wasn't saved, and of which file; the
+          // panel that may be open now isn't this save's to change.
+          const left = g !== gen || !!deps.panelGone?.()
+          const notSaved = left && !msg.includes(cur.path) ? `${cur.path} was not saved` : 'Not saved'
+          /** `next` is what the user can do in the panel. */
+          const refused = (next: string) => deps.onError(new Error(`${notSaved} — ${msg}.${moved} ${left
+            ? 'If it still has a conflict, open it again in the merge view.' : next}`))
+          if (code === ANSWER_CUT) {
+            // Saved or not: the reloaded list and log show which.
+            deps.onWarning(`${cur.path}: ${msg}.${moved}`)
+            await deps.reload().catch(() => {})
+          } else if (left) {
+            refused('')
+            if (code === 'wc_moved') await deps.reload().catch(() => {}) // as below
+          } else if (code === 'content_changed') {
             // Changed outside since it was read (resolved by hand, `jj resolve`):
             // the panel's result was built from the old conflict.
             writeBases.set(key, undefined)
-            deps.onError(new Error(`Not saved — ${msg}. Save again to overwrite it (the other version stays in jj evolog).`))
+            refused('Save again to overwrite it (the other version stays in jj evolog).')
           } else if (code === 'revision_changed') {
             // The revision itself was rewritten or abandoned outside (or, for a
             // divergent item, by this panel's own earlier save): saving again
             // would be refused again. The panel (and its buffer) stays; the
             // reloaded list holds the conflicts as they are now.
-            deps.onError(new Error(`Not saved — ${msg}. The list now shows its conflicts as they are; saving this panel again would be refused.`))
+            refused('The list now shows its conflicts as they are; saving this panel again would be refused.')
           } else if (code === 'wc_moved') {
             // Decided `@` from a log that hadn't caught up: something outside
             // moved the working copy (onto the other copy of a divergent
             // change, say). Nothing was written; reload the log so the next
             // Save sees where `@` is and resolves the item in place.
-            deps.onError(new Error(`Not saved — ${msg}. Save again to resolve it in its own revision.`))
+            refused('Save again to resolve it in its own revision.')
             await deps.reload().catch(() => {})
             return false
           } else {
-            deps.onError(outcome.error)
+            deps.onError(moved ? new Error(`${msg}.${moved}`) : outcome.error)
             return false
           }
           // Refused: the list shows what was read before the outside change
@@ -280,9 +305,10 @@ export function createMergeController(deps: MergeControllerDeps): MergeControlle
           // conflict as it is now is one click away. The panel stays put, as
           // after a save, so the user's result isn't lost. A failed reload
           // keeps the old list and the message above.
-          await refreshQueue(g).catch(() => {})
+          await refreshQueue(gen).catch(() => {})
           return false
         }
+        if (g !== gen) return false  // superseded — not an error (@ move reported above)
         resolved = new Set([...resolved, `${cur.commitId}:${cur.path}`])
         // issue #24: the resolve REWROTE cur's commit (and possibly auto-
         // resolved descendants). The queue still holds pre-rewrite commit_ids;

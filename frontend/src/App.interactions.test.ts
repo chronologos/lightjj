@@ -27,13 +27,13 @@ vi.stubGlobal('fetch', async () => new Response(null, { status: 204 }))
 
 import App from './App.svelte'
 import {
-  resetMockApi, calls, triggerNavigate, triggerStale, triggerPollFail,
+  resetMockApi, calls, triggerNavigate, triggerStale, triggerPollFail, triggerSSEState,
   setFixtures, defaultFixtures, mkRevision, setLogHandler, setEvologHandler, setMutationError, setApiDelay, setApiHandler, mkInfo, mkFileChange,
 } from './testutil/mock-api'
 import { multiRevset, idRevset, type LogEntry, type PullRequest } from './lib/api'
 import { waitFor, waitForFrame } from './testutil/wait-for'
 import { EditorView } from '@codemirror/view'
-import { ApiError } from './lib/api-error'
+import { ApiError, answerCut } from './lib/api-error'
 import { config } from './lib/config.svelte'
 import { APP_VERSION } from './lib/version'
 import { setActiveBase } from './lib/tab-scope'
@@ -491,7 +491,7 @@ describe('App.svelte interactions', () => {
 
   it('agent navigate with an invalid revset surfaces jj\'s error and does not select the change', async () => {
     setLogHandler(async (revset) => {
-      if (revset === 'bad((') throw new Error('Failed to parse revset: bad((')
+      if (revset === 'bad((') throw new ApiError('Failed to parse revset: bad((', 500)
       return defaultFixtures().revisions
     })
     await mountApp()
@@ -835,20 +835,24 @@ describe('App routable-URL initial selection', () => {
     expect(qs('.message-bar.kind-warning')).toBeNull()
   })
 
-  it('(c) widen load ERRORS (ambiguous prefix) → previous revset restored, jj error kept, no not-found overwrite', async () => {
+  it.each([
+    ['ERRORS (ambiguous prefix)', new ApiError('Commit ID prefix "00ff" is ambiguous', 500), 'ambiguous', ['mine()']],
+    // The rows are still the previous revset's: nothing to load.
+    ['gets no answer', new TypeError('Failed to fetch'), "The lookup of 00ff got no answer, so the list stays as it was. The revision list couldn't load", []],
+  ])('(c) widen load %s → previous revset restored, the reason kept, no not-found overwrite', async (_, error, said, reload) => {
     const AMBIG = '00ff'
     const loc = `present(commit_id(${AMBIG})) | present(@) | present(trunk())`
     setLogHandler(async (revset) => {
-      if (revset === loc) throw new Error(`Commit ID prefix "${AMBIG}" is ambiguous`)
+      if (revset === loc) throw error
       return defaultFixtures().revisions
     })
     render(App, state({ revsetFilter: 'mine()', selectRef: AMBIG }))
-    await waitFor(() => logCalls().length === 3)
+    await waitFor(() => qs('.message-bar') !== null)
     await waitFor(() => rows() === 3)
     await settle()
-    expect(logRevsets()).toEqual(['mine()', loc, 'mine()'])
+    expect(logRevsets()).toEqual(['mine()', loc, ...reload])
     expect(revsetInput()).toBe('mine()')
-    expect(qs('.message-bar.kind-error')?.textContent).toContain('ambiguous')
+    expect(qs('.message-bar.kind-error')?.textContent).toContain(said)
     expect(qs('.message-bar.kind-warning')).toBeNull()
     expect(selectedEntry()).toBe('0') // fell back to @
   })
@@ -888,7 +892,7 @@ describe('App routable-URL initial selection', () => {
 
   it('(f) an armed slot that outlives an ERRORED first load never widens over the user\'s next revset', async () => {
     setLogHandler(async (revset) => {
-      if (revset === 'bad(') throw new Error('syntax error')
+      if (revset === 'bad(') throw new ApiError('syntax error', 500)
       return defaultFixtures().revisions // no zzzz anywhere
     })
     render(App, state({ revsetFilter: 'bad(', selectRef: 'zzzz' }))
@@ -943,6 +947,323 @@ describe('App routable-URL initial selection', () => {
     await waitFor(() => qs('.message-bar.kind-warning') !== null)
     expect(qs('.message-bar.kind-warning')?.textContent).toContain('?revset=')
     expect(logCalls()).toHaveLength(1)
+  })
+})
+
+// ── The connection to lightjj is lost ───────────────────────────────────────
+// The reload after an operation gets no answer either. It emptied the graph, took
+// an open description editor with it, and replaced what was said of the operation.
+describe('App while the connection is down', () => {
+  const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
+  const MAYBE = 'No answer — the operation may have completed (check the log)'
+  const UNREAD = "The revision list couldn't load: Failed to fetch"
+  const shown = () => document.querySelectorAll('.graph-row.node-row').length
+  const text = () => qs('.message-text')?.textContent
+  const logs = () => calls.filter(c => c.method === 'log').length
+  const lost = async () => { throw new TypeError('Failed to fetch') }
+  const editor = () => qs('.desc-editor textarea') as HTMLTextAreaElement | null
+  /** Its text, typed on cmid (row 1), sent and lost. */
+  async function describeLost() {
+    await mountApp()
+    await fireEvent.click(qs('.graph-row.node-row[data-entry="1"]')!)
+    await waitFor(() => selectedEntry() === '1')
+    await press('e')
+    await waitFor(() => editor() !== null)
+    editor()!.value = 'TYPED'
+    await fireEvent.input(editor()!)
+    setMutationError('describe', answerCut('No answer', 0))
+    setLogHandler(lost)
+    await fireEvent.keyDown(editor()!, { key: 'Enter', metaKey: true })
+  }
+
+  it('keeps the list, the editor and what was said of the save; once back, reloads the list', async () => {
+    await describeLost()
+    await waitFor(() => text() === `${MAYBE}. ${UNREAD}`)
+    expect(qs('.message-bar')!.className).toContain('kind-warning')
+    expect([shown(), editor()?.value, selectedEntry()]).toEqual([3, 'TYPED', '1'])
+    // Failing again doesn't say it twice.
+    triggerSSEState(false)
+    triggerSSEState(true)
+    await waitFor(() => logs() === 3)
+    await sleep(20)
+    expect(text()).toBe(`${MAYBE}. ${UNREAD}`)
+    setLogHandler(async () => [...defaultFixtures().revisions, mkRevision({ change_id: 'cnew', commit_id: 'knew' })])
+    triggerSSEState(false)
+    triggerSSEState(true)
+    await waitFor(() => shown() === 4)
+    expect([text(), editor()?.value]).toEqual([MAYBE, 'TYPED'])
+    // Nothing failed since: nothing to try again.
+    triggerSSEState(false)
+    triggerSSEState(true)
+    await sleep(20)
+    expect(logs()).toBe(4)
+  })
+
+  it('a reload refused after a restart keeps them too, and says so', async () => {
+    await describeLost()
+    await waitFor(() => text() === `${MAYBE}. ${UNREAD}`)
+    setLogHandler(async () => { throw new ApiError("lightjj restarted, so this didn't run: try again", 409, 'server_restarted') })
+    triggerStale('op-1')
+    await waitFor(() => text() === `${MAYBE}. lightjj restarted, so the revision list couldn't load: try again`)
+    expect([shown(), editor()?.value]).toEqual([3, 'TYPED'])
+  })
+
+  it('an operation that was answered is still reported', async () => {
+    await mountApp()
+    setLogHandler(lost)
+    await press('u')
+    await waitFor(() => text()?.includes(UNREAD) === true)
+    expect(text()).not.toBe(UNREAD)
+    expect(qs('.message-bar')!.className).toContain('kind-warning')
+    expect(shown()).toBe(3)
+  })
+
+  it('a refresh says that it failed, and nothing more once the list is back', async () => {
+    await mountApp()
+    setLogHandler(lost)
+    await press('r')
+    await waitFor(() => text() === UNREAD)
+    expect(shown()).toBe(3)
+    setLogHandler(null)
+    triggerSSEState(false)
+    triggerSSEState(true)
+    await waitFor(() => qs('.message-bar') === null)
+  })
+
+  it('what is said after a failed load outlives the next good one', async () => {
+    await mountApp()
+    setLogHandler(lost)
+    await press('r')
+    await waitFor(() => text() === UNREAD)
+    await press('u')
+    await waitFor(() => text()?.endsWith(UNREAD) === true && text() !== UNREAD)
+    const undone = text()!.slice(0, -`. ${UNREAD}`.length)
+    setLogHandler(null)
+    triggerSSEState(false)
+    triggerSSEState(true)
+    await waitFor(() => text()?.includes(UNREAD) === false)
+    expect(text()).toBe(undone)
+  })
+
+  // What was asked of the list with a load that got no answer. Kept for the next
+  // good one, it swapped the rows or moved the cursor under what was being typed by
+  // then: the editor went, and the letters after it ran as shortcuts.
+  describe('what got no answer is given up', () => {
+    afterEach(() => { config.remoteVisibility = {} })
+    const far = () => mkRevision({ change_id: 'cfar', commit_id: 'kfar' })
+    const ref = { remote: '', commit_id: 'kfar', description: '', author_name: '', author_email: '', commit_ts: 0, mine: true, tracked: false, ahead: 0, behind: 0 }
+    const input = () => qs('.revset-input') as HTMLInputElement
+    const lastLog = () => calls.filter(c => c.method === 'log').at(-1)!.args[0]
+    const EYES = '(builtin_log()) | ancestors(remote_bookmarks(remote=exact:"origin"), 2)'
+    const JUMP = 'ancestors(bookmarks(exact:"far"), 20) | @'
+    const kept = (what: string) => `${what} got no answer, so the list stays as it was`
+    async function submit(revset: string) {
+      await fireEvent.input(input(), { target: { value: revset } })
+      await fireEvent.keyDown(input(), { key: 'Enter' })
+    }
+    async function branches() {
+      await press('2')
+      await waitFor(() => qs('.bp-row .bp-name') !== null)
+    }
+    const eye = () => fireEvent.click(qs('.bp-eye')!)
+    const jump = () => fireEvent.click(qs('.bp-row')!)
+    /** A log for each filter: `applied` keeps its rows, with the jump's target now among them. */
+    const answers = (applied: string | undefined) => setLogHandler(async revset =>
+      revset === applied ? [...defaultFixtures().revisions, far()] : [far()])
+    function back() {
+      triggerSSEState(false)
+      triggerSSEState(true)
+    }
+
+    it.each<{ name: string; first?: () => Promise<unknown>; ask: () => unknown; applied?: string; what?: string; draft: string }>([
+      { name: 'a typed filter', ask: () => submit('none()'), draft: 'none()' },
+      { name: 'a preset', ask: () => fireEvent.click([...document.querySelectorAll('.preset-chip')].find(c => c.textContent === 'WIP')!), draft: 'trunk()..@' },
+      { name: 'a cleared filter', first: () => submit('mine()'), ask: () => fireEvent.keyDown(input(), { key: 'Escape' }), applied: 'mine()', draft: '' },
+      { name: 'a jump', first: branches, ask: jump, what: 'The jump', draft: JUMP },
+      { name: 'a jump under its own filter', first: async () => { await submit(JUMP); await branches() }, ask: jump, applied: JUMP, what: 'The jump', draft: JUMP },
+      { name: "an agent's filter", ask: () => triggerNavigate({ revset: 'none()', change_id: 'cfar' }), what: 'The jump', draft: 'none()' },
+      { name: "a remote's eye", first: branches, ask: eye, draft: EYES },
+      { name: "a remote's eye in another window", ask: () => { config.remoteVisibility = { '/test/repo': { origin: { visible: true } } } }, draft: EYES },
+    ])('$name', async ({ first, ask, applied, what = 'The new filter', draft }) => {
+      setFixtures({ info: mkInfo({ log_revset: 'builtin_log()' }), bookmarks: [
+        { name: 'far', conflict: false, synced: false, commit_id: 'kfar', local: ref, remotes: [{ ...ref, remote: 'origin' }] }] })
+      await mountApp()
+      await waitFor(() => calls.some(c => c.method === 'info'))
+      await sleep(0)
+      await first?.()
+      await waitFor(() => lastLog() === applied)
+      await sleep(20)
+      setLogHandler(lost)
+      await ask()
+      await waitFor(() => text() === `${kept(what)}. ${UNREAD}`)
+      expect(input().value).toBe(draft) // Enter asks again
+      await press('1')
+      await fireEvent.click(qs('.graph-row.node-row[data-entry="1"]')!)
+      await waitFor(() => selectedEntry() === '1')
+      await press('e')
+      await waitFor(() => editor() !== null)
+      await fireEvent.input(editor()!, { target: { value: 'TYPED' } })
+      answers(applied)
+      back()
+      await waitFor(() => shown() !== 3)
+      await sleep(20)
+      expect([lastLog(), shown(), selectedEntry(), editor()?.value]).toEqual([applied, 4, '1', 'TYPED'])
+      expect([text(), input().value]).toEqual([kept(what), draft])
+    })
+
+    it('Enter asks for the filter again', async () => {
+      await mountApp()
+      setLogHandler(lost)
+      await submit('none()')
+      await waitFor(() => text() === `${kept('The new filter')}. ${UNREAD}`)
+      answers(undefined)
+      await fireEvent.keyDown(input(), { key: 'Enter' })
+      await waitFor(() => shown() === 1)
+      expect([lastLog(), qs('.message-bar')]).toEqual(['none()', null])
+    })
+
+    it('an operation pressed while the filter was out is still reported', async () => {
+      await mountApp()
+      const drop: (() => void)[] = []
+      setLogHandler(() => new Promise((_, no) => { drop.push(() => no(new TypeError('Failed to fetch'))) }))
+      await submit('none()')
+      await waitFor(() => drop.length === 1)
+      input().blur()
+      await press('u')
+      await waitFor(() => drop.length === 2)
+      const undone = text()
+      expect(undone).toBeTruthy()
+      drop[1]()
+      await waitFor(() => text()?.includes(UNREAD) === true)
+      expect(text()).toBe(`${undone}. ${kept('The new filter')}. ${UNREAD}`)
+    })
+
+    // No rows are kept, so none can be swapped: the filter waits for the connection.
+    it('a filter asked for over an empty list loads by itself', async () => {
+      await mountApp()
+      setLogHandler(async () => [])
+      await submit('none()')
+      await waitFor(() => shown() === 0)
+      setLogHandler(lost)
+      await submit('mine()')
+      await waitFor(() => text() === UNREAD)
+      setLogHandler(null)
+      back()
+      await waitFor(() => shown() === 3)
+      expect([lastLog(), qs('.message-bar')]).toEqual(['mine()', null])
+    })
+
+    // The eye itself has moved: the list follows the next one, wherever it is pressed.
+    it.each<[string, () => unknown]>([
+      ['here', eye],
+      ['in another window', () => { config.remoteVisibility = { '/test/repo': { origin: { visible: false, shown: ['far'] } } } }],
+    ])('the list still follows the eyes, pressed %s', async (where, next) => {
+      setFixtures({ info: mkInfo({ log_revset: 'builtin_log()' }), bookmarks: [
+        { name: 'far', conflict: false, synced: false, commit_id: 'kfar', local: ref, remotes: [{ ...ref, remote: 'origin' }] }] })
+      await mountApp()
+      await branches()
+      setLogHandler(lost)
+      await eye()
+      await waitFor(() => text() === `${kept('The new filter')}. ${UNREAD}`)
+      answers(undefined)
+      const before = logs()
+      await next()
+      await waitFor(() => logs() > before)
+      const now = where === 'here' ? '' : '(builtin_log()) | ancestors(remote_bookmarks(exact:"far", exact:"origin"), 2)'
+      expect([lastLog() ?? '', input().value]).toEqual([now, now])
+    })
+
+    it('a cleared input no longer follows the eyes', async () => {
+      setFixtures({ info: mkInfo({ log_revset: 'builtin_log()' }), bookmarks: [
+        { name: 'far', conflict: false, synced: false, commit_id: 'kfar', local: ref, remotes: [{ ...ref, remote: 'origin' }] }] })
+      await mountApp()
+      await branches()
+      setLogHandler(lost)
+      await eye()
+      await waitFor(() => text() === `${kept('The new filter')}. ${UNREAD}`)
+      await fireEvent.keyDown(input(), { key: 'Escape' })
+      expect(input().value).toBe('')
+      const before = logs()
+      await eye()
+      await sleep(30)
+      expect(logs()).toBe(before)
+    })
+  })
+
+  it('the operation log and the bookmarks keep their rows', async () => {
+    setApiHandler('oplog', async () => [{ id: 'op1', description: 'an op', time: 'now', is_current: true }])
+    setFixtures({ bookmarks: [{ name: 'feat', conflict: false, synced: false, commit_id: 'kmid',
+      local: { remote: '', commit_id: 'kmid', description: '', author_name: '', author_email: '', commit_ts: 0, mine: true, tracked: false, ahead: 0, behind: 0 } }] })
+    await mountApp()
+    await press('4')
+    await waitFor(() => document.querySelectorAll('.oplog-entry').length === 1)
+    setApiHandler('oplog', lost)
+    triggerStale('op-1')
+    await waitFor(() => qs('.oplog-panel [role=alert]') !== null)
+    expect(document.querySelectorAll('.oplog-entry')).toHaveLength(1)
+    await press('2')
+    await waitFor(() => document.querySelectorAll('.bp-row').length === 1)
+    setApiHandler('bookmarks', lost)
+    triggerStale('op-2')
+    await waitFor(() => qs('.bp-list [role=alert]') !== null)
+    expect(document.querySelectorAll('.bp-row')).toHaveLength(1)
+  })
+
+  it("the evolution log keeps a revision's versions, never another's", async () => {
+    setEvologHandler(async id => [{ commit_id: `v-${id}`, time: '', op: '', predecessor_ids: [] } as never])
+    await mountApp()
+    await press('5')
+    const versions = () => [...document.querySelectorAll('.entry-id')].map(e => e.textContent)
+    await waitFor(() => versions().join() === 'v-cwc')
+    setEvologHandler(lost)
+    triggerStale('op-1')
+    await waitFor(() => text() === "The evolution log couldn't load: Failed to fetch")
+    expect(versions()).toEqual(['v-cwc'])
+    await fireEvent.click(qs('.graph-row.node-row[data-entry="1"]')!)
+    await waitFor(() => versions().length === 0)
+  })
+
+  it('the evolution log alone failed: it loads again, and what was said of it goes', async () => {
+    setEvologHandler(lost)
+    await mountApp()
+    await press('5')
+    await waitFor(() => text() === "The evolution log couldn't load: Failed to fetch")
+    setEvologHandler(async id => [{ commit_id: `v-${id}`, time: '', op: '', predecessor_ids: [] } as never])
+    const before = logs()
+    triggerSSEState(false)
+    triggerSSEState(true)
+    await waitFor(() => qs('.entry-id')?.textContent === 'v-cwc')
+    await waitFor(() => qs('.message-bar') === null)
+    expect(logs()).toBe(before)
+  })
+
+  it('the evolution log is asked for once when the revision list failed too', async () => {
+    const asked = vi.fn(lost)
+    setEvologHandler(asked)
+    await mountApp()
+    await press('5')
+    setLogHandler(lost)
+    await press('r')
+    await waitFor(() => text()?.includes(UNREAD) === true)
+    const before = asked.mock.calls.length
+    setLogHandler(null)
+    triggerSSEState(false)
+    triggerSSEState(true)
+    await waitFor(() => asked.mock.calls.length > before)
+    await sleep(20)
+    expect(asked.mock.calls.length).toBe(before + 1)
+  })
+
+  it('an evolution log that loads leaves what was said of the diff', async () => {
+    await mountApp()
+    setApiHandler('diff', lost)
+    await fireEvent.click(qs('.graph-row.node-row[data-entry="1"]')!)
+    await waitFor(() => text() === "The diff couldn't load: Failed to fetch")
+    setEvologHandler(async id => [{ commit_id: `v-${id}`, time: '', op: '', predecessor_ids: [] } as never])
+    await press('5')
+    await waitFor(() => qs('.entry-id')?.textContent === 'v-cmid')
+    await sleep(20)
+    expect(text()).toBe("The diff couldn't load: Failed to fetch")
   })
 })
 
@@ -1182,6 +1503,93 @@ describe('App write targets', () => {
     expect(writes()[2]).toMatchObject({ method: 'describe', args: [id, 'TYPED', 'kwc', 'divergent' in extra ? { kwc: 'kwc' } : {}] })
   })
 
+  // The commit has probably run, so @ is a new change by then: pressing again
+  // must not commit that one with the same message.
+  it('a commit whose answer is cut short keeps the text, and pressing again stays bound to its change', async () => {
+    await mountApp()
+    await press('c')
+    await waitFor(() => editor() !== null)
+    await type('TYPED')
+    setApiHandler('commit', async () => undefined)
+    await save()
+    await waitFor(() => qs('.message-text')?.textContent === 'The answer was cut short — the operation may have completed (check the log)')
+    expect(editor()!.value).toBe('TYPED')
+    // The list is still behind: the server refuses it.
+    setMutationError('commit', new ApiError('the working copy is no longer at cwc', 409, 'wc_moved'))
+    await save()
+    await waitFor(() => qs('.message-text')?.textContent?.includes('It may have been committed already — the working copy is no longer at cwc') === true)
+    expect(writes().map(w => w.args)).toEqual(Array(2).fill(['TYPED', 'kwc', { expectChangeId: 'cwc' }]))
+    // The list shows the new @: nothing is sent.
+    const [wc, ...rest] = defaultFixtures().revisions
+    setFixtures({ revisions: [mkRevision({ change_id: 'cnew', commit_id: 'knew', is_working_copy: true }),
+      { ...wc, commit: { ...wc.commit, commit_id: 'kwc2', is_working_copy: false } }, ...rest] })
+    triggerStale('op-committed')
+    await waitFor(() => qs('.graph-row.wc.node-row')?.textContent?.includes('cnew') === true)
+    await save()
+    await sleep(30)
+    expect(qs('.message-text')?.textContent).not.toContain('Not committed')
+    expect(writes()).toHaveLength(2)
+    expect(editor()!.value).toBe('TYPED')
+  })
+
+  /** The list once `jj commit` has run: the change is described, @ a new one on it. */
+  function committed(text: string) {
+    const f = defaultFixtures()
+    const [wc, ...rest] = f.revisions
+    setFixtures({
+      revisions: [mkRevision({ change_id: 'cnew', commit_id: 'knew', is_working_copy: true, parent_ids: ['kwc2'] }),
+        { ...wc, commit: { ...wc.commit, commit_id: 'kwc2', is_working_copy: false } }, ...rest],
+      descriptions: { ...f.descriptions, kwc2: text },
+    })
+  }
+
+  // The log tells: no second press is needed, and none can be sent astray.
+  it('a commit that went through though its answer was cut short closes the editor and says so', async () => {
+    await mountApp()
+    await press('c')
+    await waitFor(() => editor() !== null)
+    await type('TYPED')
+    setApiHandler('commit', async () => { committed('TYPED\n'); return undefined })
+    await save()
+    await waitFor(() => editor() === null)
+    expect(qs('.message-bar.kind-warning .message-text')?.textContent)
+      .toBe('Committed working copy, but the answer was lost, so a warning may be missing (check the log)')
+  })
+
+  // The list couldn't be read either (the connection is down). Pressing again
+  // used to advise Describe, though the text was saved.
+  it('a commit whose answer and list were both lost is settled by the next press, not sent again', async () => {
+    await mountApp()
+    await press('c')
+    await waitFor(() => editor() !== null)
+    await type('TYPED')
+    setMutationError('commit', answerCut('No answer', 0))
+    await save()
+    await waitFor(() => qs('.message-text')?.textContent?.startsWith('No answer') === true)
+    expect(editor()!.value).toBe('TYPED')
+    committed('TYPED\n')
+    setMutationError('commit', new ApiError('the working copy is no longer at cwc', 409, 'wc_moved'))
+    await save()
+    await waitFor(() => editor() === null)
+    expect(qs('.message-text')?.textContent).toContain('Committed working copy, but the answer was lost')
+    expect(writes().every(w => w.method === 'commit')).toBe(true)
+  })
+
+  it.each([['content_changed', 'content_changed'], ['revision_changed', 'revision_changed']])(
+    'a describe after an unanswered one, refused (%s): it may have been saved; not said of other text', async (_, code) => {
+      await draftOnCmid()
+      setMutationError('describe', answerCut('No answer', 0))
+      await save()
+      await waitFor(() => qs('.message-text')?.textContent?.startsWith('No answer') === true)
+      setMutationError('describe', new ApiError('REFUSED', 409, code))
+      await save()
+      await waitFor(() => qs('.message-text')?.textContent?.startsWith('It may have been saved already — ') === true)
+      await type('DRAFT and more')
+      await save()
+      await waitFor(() => writes().length === 3)
+      await waitFor(() => /^(Not saved|Cancelled) — /.test(qs('.message-text')?.textContent ?? ''))
+    })
+
   // The commit closed the editor whatever had been typed since.
   it('text typed while a commit runs stays, as a new description of the committed change', async () => {
     await mountApp()
@@ -1236,12 +1644,10 @@ describe('App write targets', () => {
     const f = defaultFixtures()
     setFixtures({ revisions: [f.revisions[0], f.revisions[2]] })
     land!()
-    await waitFor(() => editor() === null)
-    setFixtures(f)
-    triggerStale('op-back')
-    await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 3)
-    await fireEvent.click(row(1))
-    await waitFor(() => editor()?.value === 'DRAFT and more')
+    await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 2)
+    await sleep(30)
+    expect(editor()?.value).toBe('DRAFT and more')
+    expect(label()).toBe('Description for cmid')
     await save()
     await waitFor(() => writes().length === 2)
     expect(writes()[1]).toMatchObject({ method: 'describe', args: ['cmid', 'DRAFT and more', 'kmid', {}] })
@@ -1292,14 +1698,29 @@ describe('App write targets', () => {
         mkRevision({ change_id: 'cmid', commit_id: 'kmid2', divergent: true }),
         mkRevision({ change_id: 'cmid', commit_id: 'kmid3', divergent: true }), f.revisions[2]] })
     }],
-  ])('a draft whose revision was %s is hidden, never re-bound to @', async (_, change) => {
+  ])('a draft whose revision was %s stays open and bound to it, never re-bound to @', async (_, change) => {
     await draftOnCmid()
     change()
     triggerStale('op-gone')
-    await waitFor(() => selectedEntry() === '0')
-    await waitFor(() => qs('.message-text')?.textContent?.includes('Description draft for cmid is hidden') === true)
-    expect(editor()).toBeNull()
+    await waitFor(() => qs('.message-text')?.textContent?.startsWith('cmid is no longer in view') === true)
+    await sleep(60)
+    expect([editor()?.value, label()]).toEqual(['DRAFT', 'Description for cmid'])
     expect(writes()).toEqual([])
+    await save()
+    await waitFor(() => writes().length === 1)
+    expect(writes()[0]).toMatchObject({ method: 'describe', args: ['cmid', 'DRAFT', 'kmid', {}] })
+  })
+
+  it('a draft left for another row is hidden, with its text, when its revision goes', async () => {
+    await draftOnCmid()
+    await fireEvent.click(row(0))
+    await waitFor(() => editor() === null)
+    const f = defaultFixtures()
+    setFixtures({ revisions: [f.revisions[0], f.revisions[2]] })
+    triggerStale('op-gone')
+    await waitFor(() => qs('.message-text')?.textContent?.includes('Description draft for cmid is hidden') === true)
+    expect(selectedEntry()).toBe('0')
+    expect(editor()).toBeNull()
   })
 
   it('a dirty draft survives navigation and still saves to its own revision', async () => {
@@ -1464,13 +1885,24 @@ describe('App write targets', () => {
     // Reload would only fail again, and no old number is left in the graph.
     it('says nothing about a graph that is empty because its load failed', async () => {
       await openPanel()
-      setLogHandler(async () => { throw new Error('bad revset') })
+      setLogHandler(async () => { throw new ApiError('bad revset', 500) })
       triggerStale('op-1')
       await waitFor(() => document.querySelectorAll('.graph-row.node-row').length === 0)
       triggerStale('op-2')
       await waitFor(() => count('divergence') === 3)
       await sleep(5300) // past the panel's patience with a graph that stays behind
       expect(warning()).toBeNull()
+    }, 10_000)
+
+    // The rows stay when no answer came, so an old number may be among them.
+    it('warns when the graph keeps its rows because the reload got no answer', async () => {
+      await openPanel()
+      setLogHandler(async () => { throw new TypeError('Failed to fetch') })
+      triggerStale('op-1')
+      await waitFor(() => qs('.message-text')?.textContent?.includes("The revision list couldn't load") === true)
+      expect(warning()).toBeNull()
+      await sleep(5300)
+      expect(warning()).not.toBeNull()
     }, 10_000)
 
     it('refreshes a graph that fell behind before the panel opened', async () => {
@@ -1835,6 +2267,15 @@ describe('App write targets', () => {
       expect(text()).toContain("but f10.ts and at least 49 more are back in the revisions above: ctrunk doesn't have them")
     })
 
+    it("keeps jj's own warning beside it", async () => {
+      setApiHandler('diffRange', async () => ({ diff: FROM_B }))
+      setApiHandler('squash', async () => ({ output: '', warnings: 'Rebased 1 descendant commits.\nWarning: There are unresolved conflicts at these paths:\nc.txt    2-sided conflict' }))
+      await squashMerge(4)
+      await press('Enter')
+      await waitFor(() => text().includes('f.ts is back'))
+      expect(text()).toContain('u undoes the squash — Warning: There are unresolved conflicts at these paths:')
+    })
+
     // jj names every deletion of a partial squash as a path that matches nothing.
     it('leaves out jj\'s warning about a deletion that moved', async () => {
       setApiHandler('diffRange', async () => ({ diff: '' }))
@@ -2132,6 +2573,117 @@ describe('App write targets', () => {
     expect(calls.find(c => c.method === 'squash')!.args[2]).toMatchObject({ expect: { cmid: 'kmid' } })
     expect(qs('.statusbar.squash-active')).toBeNull()
     await waitFor(() => calls.filter(c => c.method === 'log').length > logsBefore)
+  })
+
+  // The page used to say "Cannot read properties of undefined (reading
+  // 'warnings')", and stayed in squash mode as if nothing had been squashed.
+  it('a squash whose answer is cut short says that it may be done, ends the mode and refreshes', async () => {
+    setApiHandler('squash', async () => undefined)
+    await mountApp()
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await sleep(120)
+    await press('S')
+    await waitFor(() => qs('.statusbar.squash-active') !== null)
+    const logsBefore = calls.filter(c => c.method === 'log').length
+    await press('Enter')
+    await waitFor(() => qs('.message-bar.kind-warning') !== null)
+    expect(qs('.message-text')?.textContent).toBe('The answer was cut short — the operation may have completed (check the log)')
+    expect(qs('.statusbar.squash-active')).toBeNull()
+    await waitFor(() => calls.filter(c => c.method === 'log').length > logsBefore)
+  })
+
+  // The answer's landing used to blur whatever had the focus: the next letters
+  // typed into the empty filter field ran as shortcuts.
+  it.each([
+    ['squash', 'S', 'lands'], ['squash', 'S', 'is refused'], ['squash', 'S', 'is cut short'],
+    ['split', 's', 'lands'], ['split', 's', 'is refused'],
+    ['splitHunks', 'v', 'lands'],
+  ])('%s (%s) that %s leaves the focus in the field it was moved to', async (method, key, how) => {
+    const f = defaultFixtures()
+    setFixtures({
+      files: { ...f.files, kmid: [mkFileChange({ path: 'a.ts' }), mkFileChange({ path: 'b.ts' })] },
+      diffs: { ...f.diffs, kmid: ['a.ts', 'b.ts'].map(p => `diff --git a/${p} b/${p}\n--- a/${p}\n+++ b/${p}\n@@ -1 +1 @@\n-a\n+b\n@@ -9 +9 @@\n-c\n+d\n`).join('') },
+    })
+    let answer!: () => void
+    setApiHandler(method, () => new Promise((resolve, reject) => { answer = () =>
+      how === 'lands' ? resolve({ output: '' }) : how === 'is refused' ? reject(new ApiError('cmid changed since you opened it', 409, 'revision_changed')) : resolve(undefined) }))
+    await mountApp()
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await sleep(120)
+    await press(key)
+    const bar = method === 'squash' ? '.statusbar.squash-active' : '.statusbar.split-active'
+    await waitFor(() => qs(bar) !== null)
+    if (method === 'split') await fireEvent.click(qs('.file-select-row')!)
+    if (method === 'splitHunks') await press(' ')
+    await press('Enter')
+    await waitFor(() => answer !== undefined)
+    const field = qs('.revset-input') as HTMLInputElement
+    field.focus()
+    answer()
+    await waitFor(() => qs(bar) === null)
+    await waitFor(() => qs('.message-bar') !== null)
+    await sleep(50)
+    expect(document.activeElement).toBe(field)
+  })
+
+  // Escape closes the mode while its answer is out, and another may be open by then.
+  it.each([['whole', { output: '' }], ['cut short', undefined]])('a squash answered (%s) after another mode was opened leaves that mode alone', async (_, result) => {
+    let answer!: (v: unknown) => void
+    setApiHandler('squash', () => new Promise(r => { answer = r }))
+    await mountApp()
+    await fireEvent.click(row(1))
+    await waitFor(() => selectedEntry() === '1')
+    await sleep(120)
+    await press('S')
+    await waitFor(() => qs('.statusbar.squash-active') !== null)
+    await press('Enter')
+    await waitFor(() => answer !== undefined)
+    await press('Escape')
+    await waitFor(() => qs('.statusbar.squash-active') === null)
+    await press('R')
+    await waitFor(() => qs('.statusbar.rebase-active') !== null)
+    answer(result)
+    await waitFor(() => qs('.message-bar') !== null)
+    await sleep(50)
+    expect(qs('.statusbar.rebase-active')).not.toBeNull()
+  })
+
+  it('editing the parents of @: an answer cut short says that it may be done, and reloads', async () => {
+    setApiHandler('rebase', async () => undefined)
+    await mountApp()
+    await press('M')
+    await waitFor(() => qs('.statusbar.megamerge-active') !== null)
+    await press('j'); await press('j')
+    await waitFor(() => selectedEntry() === '2')
+    await press(' ')
+    await waitFor(() => document.querySelectorAll('.badge-target').length === 2)
+    const logsBefore = calls.filter(c => c.method === 'log').length
+    await press('Enter')
+    await waitFor(() => qs('.message-bar') !== null)
+    expect(qs('.message-bar.kind-warning .message-text')?.textContent).toBe('The answer was cut short — the operation may have completed (check the log)')
+    await waitFor(() => calls.filter(c => c.method === 'log').length > logsBefore)
+  })
+
+  it('adding a parent from the menu: an answer cut short says that it may be done, and reloads', async () => {
+    setApiHandler('rebase', async () => undefined)
+    await mountApp()
+    await fireEvent.contextMenu(row(2))
+    await waitFor(() => [...document.querySelectorAll('.ctx-item')].some(b => b.textContent?.includes('Add as parent of @')))
+    const logsBefore = calls.filter(c => c.method === 'log').length
+    await fireEvent.click([...document.querySelectorAll('.ctx-item')].find(b => b.textContent?.includes('Add as parent of @'))!)
+    await waitFor(() => qs('.message-bar') !== null)
+    expect(qs('.message-bar.kind-warning .message-text')?.textContent).toBe('The answer was cut short — the operation may have completed (check the log)')
+    await waitFor(() => calls.filter(c => c.method === 'log').length > logsBefore)
+  })
+
+  it.each([['undo', 'u'], ['newRevision', 'n'], ['rebase', 'J']])('%s: an answer cut short says that it may be done', async (method, key) => {
+    setApiHandler(method, async () => undefined)
+    await mountApp()
+    await press(key)
+    await waitFor(() => qs('.message-bar') !== null)
+    expect(qs('.message-text')?.textContent).toBe('The answer was cut short — the operation may have completed (check the log)')
   })
 
   it('a squash that fails for another reason keeps the mode for a retry', async () => {
@@ -2570,6 +3122,17 @@ describe('App write targets', () => {
     expect(expectArg('workspaceAdd')).toEqual({ kmid2: 'kmid2' })
   })
 
+  it('adding a workspace: an answer cut short says that it may be done', async () => {
+    const prompt = vi.spyOn(window, 'prompt').mockReturnValue('ws2')
+    onTestFinished(() => prompt.mockRestore())
+    setApiHandler('workspaceAdd', async () => undefined)
+    await mountDivergent()
+    await fireEvent.contextMenu(row(1))
+    await fireEvent.click(await menuItem('Add workspace here'))
+    await waitFor(() => qs('.message-bar.kind-warning') !== null)
+    expect(qs('.message-text')?.textContent).toBe('The answer was cut short — the operation may have completed (check the log)')
+  })
+
   // The panel's actions are bound to the commits it loaded (divergence-actions.ts).
   // Refused, a retry from the same panel would be refused again: it closes, and
   // says why.
@@ -2592,6 +3155,20 @@ describe('App write targets', () => {
     expect(calls.find(c => c.method === 'abandon')!.args).toEqual([[full], false, { [full]: full.slice(0, 12) }])
   })
 
+  /** Keeps kmid2 and drops kmid3, which has a bookmark: an abandon, then a bookmark move. */
+  async function keepFirst(bookmarks = ['feat']) {
+    const version = (commit: string, bookmarks: string[]) => ({
+      change_id: 'cmid', commit_id: commit.padEnd(40, '0'), divergent: true, parent_commit_ids: ['ktrunk'.padEnd(40, '0')],
+      parent_change_ids: ['ctrunk'], wc_reachable: false, bookmarks, description: 'mid', empty: false, is_working_copy: false,
+    })
+    setApiHandler('divergence', async () => [version('kmid2', []), version('kmid3', bookmarks)])
+    await mountDivergent()
+    await fireEvent.click(row(1).querySelector('.alert-badge-click')!)
+    await waitFor(() => qs('.divergence-panel .keep-btn') !== null)
+    await fireEvent.click(qs('.divergence-panel .keep-btn')!)
+    await waitFor(() => qs('.divergence-panel') === null)
+  }
+
   // A Keep refused after some of its steps went through (a commit it names
   // moved outside lightjj while it ran): the panel's plan no longer matches
   // the repo, so it closes, and the message says what was done and what wasn't.
@@ -2602,22 +3179,51 @@ describe('App write targets', () => {
     ['revision_changed', 'kmid2000 changed since you opened it'],
     ['not_one_revision', "a revision it names isn't exactly one commit: a change that is divergent or gone, or a conflicted bookmark"],
   ])('a Keep stopped partway (%s) closes the panel and says what was done', async (code, serverText) => {
-    const version = (commit: string, bookmarks: string[]) => ({
-      change_id: 'cmid', commit_id: commit.padEnd(40, '0'), divergent: true, parent_commit_ids: ['ktrunk'.padEnd(40, '0')],
-      parent_change_ids: ['ctrunk'], wc_reachable: false, bookmarks, description: 'mid', empty: false, is_working_copy: false,
-    })
-    setApiHandler('divergence', async () => [version('kmid2', []), version('kmid3', ['feat'])])
     setMutationError('bookmarkSet', new ApiError(serverText, 409, code))
-    await mountDivergent()
-    await fireEvent.click(row(1).querySelector('.alert-badge-click')!)
-    await waitFor(() => qs('.divergence-panel .keep-btn') !== null)
-    await fireEvent.click(qs('.divergence-panel .keep-btn')!) // keep kmid2, drop kmid3
-    await waitFor(() => qs('.divergence-panel') === null)
+    await keepFirst()
     expect(qs('.message-text')!.textContent).toBe(
       'Keep stopped partway: abandoned 1 commit; not done: move bookmark feat. A commit it acts on changed outside lightjj while it ran. '
       + 'Bookmark feat is on ktrunk00, where the abandon left it, not on the kept version: set it before you push.')
     const kept = 'kmid2'.padEnd(40, '0')
     expect(calls.find(c => c.method === 'bookmarkSet')!.args).toEqual([kept, 'feat', { [kept]: kept.slice(0, 12) }])
+  })
+
+  it('a Keep stopped partway after an answer cut short still says what was done', async () => {
+    setApiHandler('abandon', async () => undefined)
+    setMutationError('bookmarkSet', new ApiError('kmid2000 changed since you opened it', 409, 'revision_changed'))
+    await keepFirst()
+    await waitFor(() => qs('.message-bar') !== null)
+    expect(qs('.message-text')!.textContent).toContain('Keep stopped partway: abandoned 1 commit; not done: move bookmark feat.')
+  })
+
+  // One step, so nothing was stopped partway; the panel's versions may be gone.
+  it('a Keep of a single step that gets no answer closes the panel and says that it may be done', async () => {
+    setMutationError('abandon', answerCut('No answer', 0))
+    await keepFirst([])
+    await waitFor(() => qs('.message-bar.kind-warning') !== null)
+    expect(qs('.message-text')!.textContent).toBe('No answer — the operation may have completed (check the log)')
+  })
+
+  // The server answers 200 only once the step has run, so all of them did.
+  it("a Keep with an answer cut short runs to its end, says so, and keeps the other steps' warnings", async () => {
+    setApiHandler('abandon', async () => undefined)
+    setApiHandler('bookmarkSet', async () => ({ output: '', warnings: 'Warning: from the bookmark' }))
+    await keepFirst()
+    await waitFor(() => qs('.message-bar.kind-warning') !== null)
+    expect(qs('.message-text')!.textContent).toBe(
+      'Resolved divergence — kept kmid2000 (every step ran, but an answer was cut short, so a warning may be missing: check the log) — Warning: from the bookmark')
+  })
+
+  it.each([
+    ['its first step', 'abandon', 'Keep stopped partway: may or may not be done: abandon 1 commit; not done: move bookmark feat. No answer came to that step: check the log. '
+      + 'Check where bookmark feat is before you push. If the divergence is still there, open it again to see it as it is now.'],
+    ['its last step', 'bookmarkSet', 'Keep stopped partway: abandoned 1 commit; may or may not be done: move bookmark feat. No answer came to that step: check the log. '
+      + 'Check where bookmark feat is before you push.'],
+  ])('a Keep that gets no answer to %s claims neither, and closes the panel', async (_, method, text) => {
+    setMutationError(method, answerCut('No answer', 0))
+    await keepFirst()
+    await waitFor(() => qs('.message-bar') !== null)
+    expect(qs('.message-text')!.textContent).toBe(text)
   })
 })
 
@@ -2834,7 +3440,7 @@ describe('App unsaved edits', () => {
     const f = defaultFixtures()
     setFixtures({ revisions: [mkRevision({ change_id: 'cnew', commit_id: 'knew', is_working_copy: true }), f.revisions[1], f.revisions[2]] })
     triggerStale('op-vanish')
-    await waitFor(() => qs('.message-text')?.textContent?.includes('your unsaved edits are kept') === true)
+    await waitFor(() => qs('.message-text')?.textContent === 'cwc is no longer in view — its editor stays open until you save or cancel')
     expect(cm()).toBe(el)
     expect(text()).toBe('MINE')
     expect(confirmSpy).not.toHaveBeenCalled() // nobody asked for this; nothing to agree to
@@ -4033,6 +4639,23 @@ describe('App Escape closes one layer', () => {
     await waitFor(() => qs('.welcome-modal') === null)
   })
 
+  it('dismissing About raises an older tutorialVersion, never lowers a newer one', async () => {
+    const dismissAbout = async () => {
+      await runPaletteCommand('About lightjj')
+      await waitFor(() => qs('.welcome-backdrop') !== null)
+      await fireEvent.click(qs('.welcome-backdrop')!)
+      await waitFor(() => qs('.welcome-backdrop') === null)
+    }
+    await mountApp()
+    config.tutorialVersion = '999.0.0'
+    await dismissAbout()
+    expect(config.tutorialVersion).toBe('999.0.0')
+
+    config.tutorialVersion = '0.0.1'
+    await dismissAbout()
+    expect(config.tutorialVersion).toBe(APP_VERSION)
+  })
+
   it('Escape closes a context menu that has lost focus, and nothing beneath it', async () => {
     await mountApp()
     await checkWorkingCopy()
@@ -4335,6 +4958,30 @@ describe('merge view over SSH', () => {
     } finally { confirmSpy.mockRestore() }
   })
 
+  it('a save refused after the merge view was left offers no second save', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    onTestFinished(() => confirmSpy.mockRestore())
+    setApiHandler('conflicts', async () => [
+      { commit_id: 'kmid', change_id: 'cmid', description: 'feature work', files: [{ path: 'a.go', sides: 2 }] },
+    ])
+    setApiHandler('fileShow', async () => ({ content: conflict }))
+    let refuse!: (e: Error) => void
+    setApiHandler('mergeResolve', () => new Promise((_, reject) => { refuse = reject }))
+    await mountApp()
+    await press('3')
+    await waitFor(() => qs('.cq-item') !== null)
+    await fireEvent.click(qs('.cq-item')!)
+    await waitFor(() => qs('.merge-btn-ours') !== null)
+    await fireEvent.click(qs('.merge-btn-ours')!)
+    await fireEvent.click(qs('.merge-panel .btn-success')!)
+    await waitFor(() => calls.some(c => c.method === 'mergeResolve'))
+    await press('1')
+    await waitFor(() => qs('.merge-panel') === null)
+    refuse(new ApiError('a.go changed since you opened it', 409, 'content_changed'))
+    await waitFor(() => qs('.message-bar') !== null)
+    expect(qs('.message-text')?.textContent).toBe('Not saved — a.go changed since you opened it. If it still has a conflict, open it again in the merge view.')
+  })
+
   it('a resolve that moved @ keeps its notice, and the saved text is not held as unsaved', async () => {
     const f = defaultFixtures()
     const [, mid, trunk] = f.revisions
@@ -4457,6 +5104,120 @@ describe('App message bar: notice order', () => {
     await fireEvent.click([...document.querySelectorAll('.message-bar button')].find(b => b.textContent === 'Dismiss')!)
     await waitFor(() => barText().startsWith('1 stale immutable commit'))
   })
+
+  it('a choice that an older lightjj on this port refuses is said not to be saved', async () => {
+    vi.stubGlobal('fetch', async (_url: string, init?: RequestInit) =>
+      init?.method === 'PATCH' ? new Response('404 page not found', { status: 404 }) : new Response(null, { status: 204 }))
+    const hidden = config.hiddenCommentAuthors
+    try {
+      await mountApp()
+      config.hiddenCommentAuthors = [...hidden, 'some bot']
+      await waitFor(() => barText().startsWith("Hidden authors and remotes aren't saved"), { timeout: 3000 })
+      await fireEvent.click([...document.querySelectorAll('.message-bar button')].find(b => b.textContent === 'Dismiss')!)
+      await waitFor(() => barText() === '')
+    } finally {
+      vi.stubGlobal('fetch', async () => new Response(null, { status: 204 }))
+      config.hiddenCommentAuthors = hidden
+    }
+  })
+})
+
+// A push that names nothing takes the bookmarks up to @, wherever @ is by then.
+// After `jj edit` in a terminal, before the list showed it, that was another
+// branch's bookmark. The page says which change @ was when the user looked.
+describe('a push that names nothing is bound to the working copy on screen', () => {
+  const pushes = () => calls.filter(c => c.method === 'gitPush').map(c => [c.args[0], c.args[2]])
+  const settled = () => waitFor(() => qs('.message-text')?.textContent?.includes('Git push complete') === true)
+  const openDialog = async () => {
+    await press('g')
+    await waitFor(() => qs('.modal .git-item') !== null)
+  }
+  const inDialog = (key: string) => fireEvent.keyDown(qs('.modal[aria-label="Git operations"]')!, { key })
+  const openPalette = async () => {
+    await fireEvent.keyDown(document.body, { key: 'k', metaKey: true })
+    await waitFor(() => qs('.palette-input') !== null)
+  }
+  const chooseInPalette = async () => {
+    const input = qs('.palette-input') as HTMLInputElement
+    input.value = 'Git push'
+    await fireEvent.input(input)
+    await waitFor(() => qs('.palette-item')?.textContent?.includes('Git push') === true)
+    await fireEvent.keyDown(input, { key: 'Enter' })
+  }
+  const WAYS = [
+    ['p', async () => {}, () => press('p'), []],
+    ['the palette', openPalette, chooseInPalette, []],
+    ['the Git dialog', openDialog, () => inDialog('p'), ['--remote', 'origin']],
+  ] as const
+  /** The list as it is once @ is on cmid. */
+  const moveTo = (id: string) => {
+    const { revisions } = defaultFixtures()
+    setFixtures({ revisions: revisions.map(r => ({ ...r, commit: { ...r.commit, is_working_copy: r.commit.change_id === id } })) })
+  }
+  const shown = () => qs('.graph-row.wc.node-row')?.getAttribute('data-entry')
+
+  it.each(WAYS)('%s: refused once @ moved; the list reloads and the next press goes', async (_, open, go, flags) => {
+    await mountApp()
+    moveTo('cmid') // the page hasn't heard
+    let refusals = 1
+    setApiHandler('gitPush', async () => {
+      if (refusals-- > 0) throw new ApiError('the working copy is no longer at cwc', 409, 'wc_moved')
+      return { output: '' }
+    })
+    await open()
+    await go()
+    await waitFor(() => qs('.message-text')?.textContent?.includes('Not pushed — the working copy is no longer at cwc') === true)
+    expect(pushes()).toEqual([[flags, { expectChangeId: 'cwc' }]])
+    await waitFor(() => shown() === '1')
+    await open()
+    await go()
+    await settled()
+    expect(pushes()[1]).toEqual([flags, { expectChangeId: 'cmid' }])
+  })
+
+  // The list doesn't reload beneath a dialog, however long that is open.
+  it.each(WAYS.slice(1))('%s: @ moves while it is open: names the one still shown', async (_, open, go, flags) => {
+    await mountApp()
+    await open()
+    moveTo('cmid')
+    triggerStale('op-moved-beneath')
+    await new Promise(r => setTimeout(r, 50))
+    expect(shown()).toBe('0')
+    await go()
+    await settled()
+    expect(pushes()).toEqual([[flags, { expectChangeId: 'cwc' }]])
+  })
+
+  it('a divergent @ goes by its commit', async () => {
+    const [wc, ...rest] = defaultFixtures().revisions
+    setFixtures({ revisions: [{ ...wc, commit: { ...wc.commit, divergent: true } }, ...rest] })
+    await mountApp()
+    await press('p')
+    await settled()
+    expect(pushes()).toEqual([[[], { expectCommitId: 'kwc' }]])
+  })
+
+  it('@ not in the list: nothing on screen to hold it to', async () => {
+    moveTo('none')
+    await mountApp()
+    await press('p')
+    await settled()
+    expect(pushes()).toEqual([[[], undefined]])
+  })
+
+  it.each([
+    ['a', ['--all']],
+    ['t', ['--tracked']],
+    ['c', ['--change', 'cwc']],
+    ['1', ['--bookmark', 'exact:"feat"']],
+  ])('dialog %s says what to push: it goes wherever @ is', async (key, flags) => {
+    setFixtures({ bookmarks: [{ name: 'feat', local: { is_tracked: false } } as never] })
+    await mountApp()
+    await openDialog()
+    await inDialog(key)
+    await settled()
+    expect(pushes()).toEqual([[[...flags, '--remote', 'origin'], undefined]])
+  })
 })
 
 // "Push current change" sends the row's effectiveId: a divergent row's change
@@ -4565,6 +5326,32 @@ describe('App hunk review across a tab change', () => {
       setActiveBase('/tab/0')
     }
     expect(calls.find(c => c.method === 'splitHunks')?.base).toBe('/tab/0')
+  })
+})
+
+describe('App hunk review and file names', () => {
+  const oneHunk = (p: string) => `diff --git a/${p} b/${p}\n--- a/${p}\n+++ b/${p}\n@@ -1,1 +1,1 @@\n-a\n+b\n`
+  const open = async (diff: string, paths: string[]) => {
+    const f = defaultFixtures()
+    setFixtures({ diffs: { ...f.diffs, kwc: diff }, files: { ...f.files, kwc: paths.map(path => mkFileChange({ path })) } })
+    await mountApp()
+    await waitFor(() => qs('.diff-file') !== null)
+    await press('v')
+  }
+
+  it('keeps a file by the name the file list gives it, where the diff leaves it open', async () => {
+    await open(oneHunk('x.ts') + 'diff --git a/x b/e b/m/e\nnew file mode 100644\nindex 0000000000..e69de29bb2\n' + oneHunk('y.ts'), ['x.ts', 'm/e', 'y.ts'])
+    await press(' ') // leave out x.ts
+    await press('Enter')
+    await waitFor(() => calls.some(c => c.method === 'split'))
+    expect(calls.find(c => c.method === 'split')?.args[1]).toEqual(['m/e', 'y.ts'])
+  })
+
+  it('does not start on a diff that names a file the revision does not change', async () => {
+    await open(oneHunk('x.ts') + oneHunk('other.ts'), ['x.ts'])
+    expect(qs('.message-bar.kind-warning')?.textContent).toContain("Can't review by hunks")
+    await press('Enter')
+    expect(calls.some(c => c.method === 'split' || c.method === 'splitHunks')).toBe(false)
   })
 })
 

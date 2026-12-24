@@ -1,6 +1,10 @@
 import { describe, it, expect } from 'vitest'
-import { parseDiffContent, filePathFromHeader, newSideAddedLines, expandTabs, hunkIndexForLine, oldCount, withRenameSources, fileChangesOf } from './diff-parser'
+import { parseDiffContent, filePathFromHeader, newSideAddedLines, expandTabs, hunkIndexForLine, oldCount, withRenameSources, fileChangesOf, settlePaths } from './diff-parser'
 import type { FileChange } from './api'
+
+/** A new file with no content to show, under another name than its parent has. */
+const empty = (from: string, to: string) => `diff --git a/${from} b/${to}\nnew file mode 100644\nindex 0000000000..e69de29bb2\n`
+const change = (path: string): FileChange => ({ type: 'A', path, additions: 0, deletions: 0, conflict: false, conflict_sides: 0 })
 
 describe('expandTabs', () => {
   it('passes through tab-free strings unchanged', () => {
@@ -654,8 +658,157 @@ rename to dir with space/rënamed "fïle".txt
       expect(mode.isBinary).toBe(false)
     })
 
+    // A path that holds a header's lines as jj writes them, around another file's
+    // name: read to anywhere but the header's end, it is that file, `g.txt`.
+    describe.each([
+      ['a new file\'s', 'g.txt\nnew file mode 100644\nindex 1..2\n--- /dev/null\n+++ b/g.txt'],
+      ['an edited file\'s', 'g.txt\nindex 1..2 100644\n--- a/g.txt\n+++ b/g.txt'],
+      ['a binary file\'s', 'g.txt\nnew file mode 100644\nindex 1..2\nBinary files /dev/null and b/g.txt'],
+      ['a renamed file\'s', 'g.txt b/g.txt\nrename from g.txt\nrename to g.txt\nq'],
+      ['only the first line and an index line of', 'g.txt b/g.txt\nindex 1..2\nq'],
+    ])('a path that holds %s header lines', (_name, p) => {
+      const index = 'index 0000000000..45b983be36'
+      it.each([
+        ['added', `new file mode 100644\n${index}\n--- /dev/null\n+++ b/${p}\n@@ -0,0 +1,1 @@\n+hi\n`],
+        ['edited', `${index} 100644\n--- a/${p}\n+++ b/${p}\n@@ -1,1 +1,1 @@\n-ho\n+hi\n`],
+        ['deleted', `deleted file mode 100644\n${index}\n--- a/${p}\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-hi\n`],
+        ['made executable', 'old mode 100644\nnew mode 100755\n'],
+        ['made executable and edited', `old mode 100644\nnew mode 100755\n${index}\n--- a/${p}\n+++ b/${p}\n@@ -1,1 +1,1 @@\n-ho\n+hi\n`],
+        ['added empty', `new file mode 100644\n${index}\n`],
+        ['an edited binary', `${index} 100644\nBinary files a/${p} and b/${p} differ\n`],
+        // jj gives a conflict no hash of its own, so there is no index line.
+        ['in conflict on both sides', `--- a/${p}\n+++ b/${p}\n@@ -1,1 +1,1 @@\n-ho\n+hi\n`],
+        ['in conflict on both sides, the same text', ''],
+      ])('%s', (_kind, rest) => {
+        const files = parseDiffContent(`diff --git a/${p} b/${p}\n${rest}`)
+        expect(files.map(f => f.filePath)).toEqual([p])
+        expect(files[0].sourcePath).toBeUndefined()
+      })
+
+      it('renamed to', () => {
+        const [f] = parseDiffContent(`diff --git a/old b/${p}\nrename from old\nrename to ${p}\n${index} 100644\n--- a/old\n+++ b/${p}\n@@ -1,1 +1,1 @@\n-ho\n+hi\n`)
+        expect([f.sourcePath, f.filePath]).toEqual(['old', p])
+      })
+
+      it('a new file under another name than its parent has', () => {
+        const rest = (d: string) => `new file mode 100644\n${index}\n--- /dev/null\n+++ b/${d}\n@@ -0,0 +1,1 @@\n+hi\n`
+        expect(parseDiffContent(`diff --git a/old b/${p}\n${rest(p)}`)[0].filePath).toBe(p)
+        expect(parseDiffContent(`diff --git a/${p} b/new\n${rest('new')}`)[0].filePath).toBe('new')
+      })
+    })
+
     it('reads a header with a line jj doesn\'t write after the first', () => {
       expect(filePathFromHeader('diff --git a/x\ny b/x\ny\nsome new line')).toBe('x\ny')
+    })
+  })
+
+  // Usually a merge that takes a file from one parent under a new name, when another
+  // parent has renamed or deleted it: the old name is in the first line alone,
+  // and no `rename from` follows. The form of `jj diff --git` on such merges, jj
+  // 0.40.0 and 0.48.0 (0.40.0 differs only in the hunk headers' context text).
+  describe('a merge\'s new file under another name than its parent has', () => {
+    it.each([
+      ['ordinary names', 'old.txt', 'new.txt'],
+      ['spaces', 'old one', 'new one'],
+      ['the old name in a directory "x b"', 'x b/old.txt', 'new.txt'],
+      ['the new name in a directory "x b"', 'old.txt', 'x b/n t.txt'],
+      ['both in a directory "x b"', 'x b/old', 'x b/new'],
+      ['a line break in the old name', 'old\nname.txt', 'new.txt'],
+      ['a line break in the new name', 'old.txt', 'new\nname.txt'],
+      ['a line break in both', 'o\nld', 'n\new'],
+      ['a line in the new name like one of the header', 'old', 'n\nnew file mode 100644\nindex 1..2'],
+      ['a first line that also fits one file, "q b/q"', 'q b/q b/q', 'q'],
+    ])('%s', (_name, from, to) => {
+      const files = parseDiffContent(
+        `diff --git a/${from} b/${to}\nnew file mode 100644\nindex 0000000000..45b983be36\n--- /dev/null\n+++ b/${to}\n@@ -0,0 +1,1 @@ hi\n+hi\n` +
+        'diff --git a/z b/z\nindex 587be6b4c3..975fbec8e2 100644\n--- a/z\n+++ b/z\n@@ -1,1 +1,1 @@ y\n-x\n+y\n')
+      expect(files.map(f => f.filePath)).toEqual([to, 'z'])
+      expect(files[0].hunks).toHaveLength(1)
+      // Not in the merged parents: Discard has nothing to restore there.
+      expect(files[0].sourcePath).toBeUndefined()
+      expect(fileChangesOf(files, [])[0].type).toBe('A')
+    })
+
+    it('a binary file', () => {
+      const [f] = parseDiffContent('diff --git a/x b/old b/x b/n\new\nnew file mode 100644\nindex 0000000000..850e05ef50\nBinary files /dev/null and b/x b/n\new differ\n')
+      expect(f.filePath).toBe('x b/n\new')
+      expect(f.isBinary).toBe(true)
+    })
+
+    // An empty file is a plain new one when its directory was there before.
+    it('an empty file, under one name', () => {
+      const [f] = parseDiffContent('diff --git a/x b/n\new b/x b/n\new\nnew file mode 100644\nindex 0000000000..e69de29bb2\n')
+      expect(f.filePath).toBe('x b/n\new')
+    })
+
+    // jj pairs an empty file in a directory its parent doesn't have with any empty
+    // file that is gone, and a file in conflict because one side made it executable
+    // and the other deleted it with its old name. Nothing follows `index`, so the
+    // new name is in the first line alone: read right unless " b/" is in either, when
+    // only the file list tells (settlePaths).
+    it.each([
+      ['ordinary names', 'dir/empty.txt', 'moved/empty.txt'],
+      ['a line break in the old name', 'o\nld/e', 'moved/e'],
+      ['a line break in the new name', 'dir/e', 'mo\nved/e'],
+      ['the old name as the first line of the new one', 'a.md', 'a.md\nz/e.md'],
+    ])('a file under two names with no content to show: %s', (_name, from, to) => {
+      const [f] = parseDiffContent(empty(from, to))
+      expect([f.filePath, f.pathUnclear]).toEqual([to, undefined])
+    })
+
+    it.each([
+      ['" b/" in the new name', 'dir/e', 'x b/e'],
+      ['" b/" in the old name', 'x b/e', 'moved/e'],
+      ['" b/" in both, and line breaks', 'x b/o\nld', 'y b/n\new'],
+    ])('a file under two names with no content to show, unclear: %s', (_name, from, to) => {
+      const parsed = parseDiffContent(empty(from, to))
+      expect([parsed[0].filePath, parsed[0].pathUnclear]).toEqual([`${from} b/${to}`, true])
+      expect(settlePaths(parsed, [change('k.txt'), change(to)]).map(f => [f.filePath, f.pathUnclear])).toEqual([[to, undefined]])
+    })
+
+    it('a deleted file under two names', () => {
+      const [f] = parseDiffContent('diff --git a/x b/old b/x b/mid\ndeleted file mode 100644\nindex 45b983be36..0000000000\n--- a/x b/old\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-hi\n')
+      expect([f.filePath, f.pathUnclear]).toEqual(['x b/mid', undefined])
+    })
+  })
+
+  describe('settlePaths', () => {
+    const edited = (p: string) => `diff --git a/${p} b/${p}\nindex 587be6b4c3..975fbec8e2 100644\n--- a/${p}\n+++ b/${p}\n@@ -1,1 +1,1 @@\n-x\n+y\n`
+    const settle = (raw: string, ...listed: string[]) => settlePaths(parseDiffContent(raw), listed.map(change)).map(f => f.pathUnclear ? ['unclear', f.filePath] : f.filePath)
+
+    it('returns the same array when every path is clear', () => {
+      const parsed = parseDiffContent(edited('a') + empty('d/e', 'm/e'))
+      expect(settlePaths(parsed, [])).toBe(parsed)
+    })
+
+    it('leaves a path unclear while the list is missing, or says nothing about it', () => {
+      expect(settle(empty('x b/e', 'm/e'))).toEqual([['unclear', 'x b/e b/m/e']])
+      expect(settle(empty('x b/e', 'm/e'), 'other')).toEqual([['unclear', 'x b/e b/m/e']])
+    })
+
+    it('never takes the name of another file of the diff', () => {
+      // "e b/m/e" fits too, but has its own entry.
+      expect(settle(edited('e b/m/e') + empty('x b/e', 'm/e'), 'e b/m/e', 'm/e')).toEqual(['e b/m/e', 'm/e'])
+      expect(settle(edited('e b/m/e') + empty('x b/e', 'm/e'), 'e b/m/e')).toEqual(['e b/m/e', ['unclear', 'x b/e b/m/e']])
+    })
+
+    it('leaves it unclear when several listed names fit', () => {
+      expect(settle(empty('x b/e', 'm/e'), 'e b/m/e', 'm/e')).toEqual([['unclear', 'x b/e b/m/e']])
+    })
+
+    it('settles one by what another turns out to be', () => {
+      expect(settle(empty('x', 'e b/m/e') + empty('q b/z', 'm/e'), 'e b/m/e', 'm/e')).toEqual(['e b/m/e', 'm/e'])
+    })
+
+    it('gives files with the same header one listed name each, and different names without a list', () => {
+      const two = empty('a b/c', 'd') + empty('a', 'c b/d')
+      expect(settle(two, 'd', 'c b/d')).toEqual(['d', 'c b/d'])
+      expect(new Set(settlePaths(parseDiffContent(two), []).map(f => f.filePath)).size).toBe(2)
+    })
+
+    it('an unclear path is never another file\'s', () => {
+      const files = settlePaths(parseDiffContent(edited('x b/e b/m/e') + empty('x b/e', 'm/e')), [])
+      expect(new Set(files.map(f => f.filePath)).size).toBe(2)
     })
   })
 })

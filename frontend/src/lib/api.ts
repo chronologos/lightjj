@@ -1,6 +1,7 @@
-import { ApiError, StreamError } from './api-error'
+import { ANSWER_CUT, ApiError, CONNECTION_LOST, StreamError, answerCut, apiErrorCode, operationAnswer } from './api-error'
 import { getActiveBase, setActiveBase, requestBase, requestRun, adoptRun as adoptTabRun, _resetRuns } from './tab-scope'
 import { revsetQuote } from './remote-visibility'
+import { REQUEST_HEADER, requestId } from './request-id'
 
 // API client for lightjj backend
 
@@ -676,14 +677,30 @@ interface RequestOpts {
    *  refusal after a restart is no news to them. */
   background?: boolean
   onResponse?: (res: Response) => void
+  /** A save: an answer cut short, or a connection lost before one, is settled by
+   *  sending it once more, instead of leaving the user to find out whether it was
+   *  saved. Both tries carry one id (stamped), so the server runs it once and
+   *  answers the second from the first. Only a success settles it: a refusal may
+   *  come from a lightjj that restarted in between, after the first was saved. */
+  again?: boolean
+  /** This is that second time (request): its refusal isn't the action's. */
+  second?: boolean
 }
 
-/** Adds the run token (RUN_HEADER) to a request's headers. Reads tab-scope's
- *  requestRun, so call it synchronously, beside tabScoped. */
-function withRun(init: RequestInit | undefined): RequestInit | undefined {
+/** Adds the headers every request carries: the run token (RUN_HEADER), and on
+ *  anything but a read an id of its own (REQUEST_HEADER), under which the server
+ *  runs it once however often it arrives. Reads tab-scope's requestRun, so call it
+ *  synchronously, beside tabScoped, and once for a request that may be sent again:
+ *  each try carries the same id. */
+function stamped(init: RequestInit | undefined): RequestInit | undefined {
   const run = requestRun()
-  if (run === null) return init
-  return { ...init, headers: { ...(init?.headers as Record<string, string> | undefined), [RUN_HEADER]: run } }
+  const isRead = !init?.method || init.method === 'GET'
+  if (run === null && isRead) return init
+  return { ...init, headers: {
+    ...(init?.headers as Record<string, string> | undefined),
+    ...(run === null ? {} : { [RUN_HEADER]: run }),
+    ...(isRead ? {} : { [REQUEST_HEADER]: requestId() }),
+  } }
 }
 
 /** lightjj restarted since this page loaded its tab list: the request didn't run.
@@ -692,7 +709,7 @@ function withRun(init: RequestInit | undefined): RequestInit | undefined {
  *  something (action: userInputs when the request was sent). */
 function restartRefused(code: string | undefined, isRead: boolean, action: number, opts?: RequestOpts): void {
   if (code !== 'server_restarted') return
-  if (!isRead && !opts?.background) notifyRestartRefused(actionWrote === action)
+  if (!isRead && !opts?.background && !opts?.second) notifyRestartRefused(actionWrote === action)
   tabsMayHaveChanged()
 }
 
@@ -711,9 +728,21 @@ function userWriteSent(isRead: boolean, opts?: RequestOpts): () => void {
 }
 
 async function request<T>(url: string, init?: RequestInit, opts?: RequestOpts): Promise<T> {
+  // Before the first await: both attempts go to the same tab, for the same action.
   const full = tabScoped(url)
-  init = withRun(init)
   const action = userInputs
+  init = stamped(init)
+  if (!opts?.again) return send<T>(full, init, action, opts)
+  try {
+    return operationAnswer(await send<T>(full, init, action, opts))
+  } catch (e) {
+    // Not after a timeout: the server is stuck, and the user has waited enough.
+    if (apiErrorCode(e) !== ANSWER_CUT || (e as ApiError).status === 408) throw e
+    return send<T>(full, init, action, { ...opts, second: true }).then(operationAnswer).catch(() => { throw e })
+  }
+}
+
+async function send<T>(full: string, init: RequestInit | undefined, action: number, opts?: RequestOpts): Promise<T> {
   // All non-streaming requests get a timeout. Streaming (gitPush/gitFetch)
   // bypasses this function entirely so "push can take minutes" is handled
   // structurally, not by special-casing POST here. DELETE counts as a
@@ -728,9 +757,11 @@ async function request<T>(url: string, init?: RequestInit, opts?: RequestOpts): 
     timeoutId = setTimeout(() => controller.abort(), isRead ? READ_TIMEOUT_MS : MUTATION_TIMEOUT_MS)
   }
   const settled = userWriteSent(isRead, opts)
+  let answered = false
 
   try {
     const res = await fetch(full, signal ? { ...init, signal } : init)
+    answered = true
     if (timeoutId !== undefined) clearTimeout(timeoutId) // disarm after headers arrive
     if (fromActiveTab(full)) trackOpId(res)
     opts?.onResponse?.(res)
@@ -762,10 +793,11 @@ async function request<T>(url: string, init?: RequestInit, opts?: RequestOpts): 
       // before response delivery stalled (esp. SSH). The SSE watcher will
       // still fire the op-id update → log refresh picks it up. Tell the
       // user to check rather than assume the operation failed.
-      throw new Error(isRead
-        ? 'Request timed out'
-        : 'Request timed out — the operation may have completed (check the log)')
+      throw isRead ? new Error('Request timed out') : answerCut('Request timed out', 408)
     }
+    // fetch rejected ("Failed to fetch"): the browser doesn't say whether the
+    // request got there before the connection went, so neither can we.
+    if (!isRead && !answered) throw answerCut(CONNECTION_LOST, 0)
     throw e
   } finally {
     settled()
@@ -773,6 +805,10 @@ async function request<T>(url: string, init?: RequestInit, opts?: RequestOpts): 
 }
 
 export interface FileWriteGuard { expectChangeId?: string; expectCommitId?: string; baseCommitId?: string }
+
+/** Which change @ must still be, for a command that acts on whatever @ is
+ *  (commit, a push that names nothing). */
+type WorkingCopyAt = Pick<FileWriteGuard, 'expectChangeId' | 'expectCommitId'>
 
 /** "These revisions must still be these commits": rev → commit_id. The server
  *  snapshots, checks, and 409s (code revision_changed) before mutating. */
@@ -795,7 +831,9 @@ function post<T>(url: string, body: unknown, expect?: Expect, opts?: RequestOpts
  *  as it arrives (live status-bar update). Resolves/rejects on the terminal
  *  message — same `{output}` shape as runMutation so callers stay unchanged.
  *  what names the command in the error (StreamError). onStart gets the id of
- *  a command that can be cancelled (`{"run":id}`, before any line). */
+ *  a command that can be cancelled (`{"run":id}`, before any line). A stream
+ *  that never begins, or ends before the terminal message, is an ANSWER_CUT:
+ *  the server lets the command run on, so it may even still be running. */
 async function streamPost(
   what: string,
   url: string,
@@ -805,13 +843,14 @@ async function streamPost(
 ): Promise<MutationResult> {
   const full = tabScoped(url)
   const action = userInputs
+  const lost = (why: string, status: number) => answerCut(`${what}: ${why}`, status, 'still be running or have completed')
   // Not counted in flight (userWriteSent): every stream is an action of one step,
   // and what the user does during a push that takes minutes is another action.
-  const res = await fetch(full, withRun({
+  const res = await fetch(full, stamped({
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
-  }))
+  })).catch(() => { throw lost(CONNECTION_LOST.toLowerCase(), 0) })
   if (!res.ok) {
     // Pre-stream rejection (400 validation) — still JSON, not NDJSON.
     const data = await res.json().catch(() => null) as { error?: string; code?: string } | null
@@ -825,7 +864,7 @@ async function streamPost(
   let buf = ''
   try {
     for (;;) {
-      const { done, value } = await reader.read()
+      const { done, value } = await reader.read().catch(() => { throw lost('the answer was cut short', 200) })
       if (done) break
       buf += value
       let nl: number
@@ -856,15 +895,7 @@ async function streamPost(
     // writing to a body nobody reads, and jj behind it on a full pipe.
     reader.cancel().catch(() => {})
   }
-  throw new Error('stream ended without completion marker')
-}
-
-/** request() for a read that always has an answer. request() gives undefined for
- *  a body it can't read, so one was cut short on the way: an error, not data. */
-async function requestAnswer<T>(url: string): Promise<T> {
-  const answer = await request<T | undefined>(url)
-  if (answer === undefined) throw new Error('The answer was cut short')
-  return answer
+  throw lost('the answer was cut short', 200)
 }
 
 async function cachedRequest<T>(cacheId: string, url: string): Promise<T>
@@ -880,7 +911,7 @@ async function cachedRequest<T>(cacheId: string, url: string, keep = (answer: T)
   }
   return inFlight(url, async () => {
     // A cut-short answer throws here: cached, it would fail every later try too.
-    const result = keep(await requestAnswer<T>(url))
+    const result = keep(await request<T>(url))
     storeInCache(cacheId, result)
     return result
   })
@@ -1440,11 +1471,12 @@ export const api = {
    *  divergent change, which its change_id can't name: every copy has it
    *  (409 wc_moved).
    *  baseCommitId: the file must still equal its content there (409
-   *  content_changed). Returns the resulting @ commit_id — the next write's base. */
+   *  content_changed), or already hold `content`. Returns the resulting @
+   *  commit_id — the next write's base. */
   fileWrite: (path: string, content: string, guard?: FileWriteGuard) =>
     post<MutationResult & { commit_id?: string }>('/api/file-write', {
       path, content, expect_change_id: guard?.expectChangeId, expect_commit_id: guard?.expectCommitId, base_commit_id: guard?.baseCommitId,
-    }),
+    }, undefined, { again: true }),
 
   /** Commit MergePanel's resolved content at any mutable revision via
    *  `jj resolve --tool` (cp). Local-only — 501 in SSH; caller should fall
@@ -1503,7 +1535,7 @@ export const api = {
   // without changing any commit_id the panel already holds). Fetched on panel
   // open + after any mutation — same cadence as evolog. A cut-short answer must
   // fail: the panel warns about old copy numbers only when its check says so.
-  divergence: () => requestAnswer<DivergenceEntry[]>('/api/divergence'),
+  divergence: () => request<DivergenceEntry[]>('/api/divergence'),
 
   // Uncached: same reasoning as divergence — any mutation can resolve/create
   // conflicts without changing commit_ids the merge-mode queue already holds.
@@ -1572,7 +1604,7 @@ export const api = {
    *  write is refused (409 content_changed) if the description changed
    *  since — outside, by the CLI or an agent. Omit it to overwrite. */
   describe: (revision: string, description: string, baseCommitId?: string, expect?: Expect) =>
-    post<MutationResult>('/api/describe', { revision, description, base_commit_id: baseCommitId }, expect),
+    post<MutationResult>('/api/describe', { revision, description, base_commit_id: baseCommitId }, expect, { again: true }),
 
   // destination: a single revision (rebase/squash/slide) OR an array of
   // revisions that becomes the target's whole parent set in place (megamerge
@@ -1659,7 +1691,7 @@ export const api = {
   /** baseCommitId: as for describe, for @'s description. `jj commit` takes
    *  whatever @ is, so `at` says which change that must be (409 wc_moved), as
    *  in fileWrite's guard. */
-  commit: (message: string = '', baseCommitId?: string, at?: Pick<FileWriteGuard, 'expectChangeId' | 'expectCommitId'>) =>
+  commit: (message: string = '', baseCommitId?: string, at?: WorkingCopyAt) =>
     post<MutationResult>('/api/commit', {
       message, base_commit_id: baseCommitId, expect_change_id: at?.expectChangeId, expect_commit_id: at?.expectCommitId,
     }),
@@ -1692,8 +1724,11 @@ export const api = {
   bookmarkUntrack: (name: string, remote: string) =>
     post<MutationResult>('/api/bookmark/untrack', { name, remote }),
 
-  gitPush: (flags: string[] | undefined, onLine: (line: string) => void) =>
-    streamPost('git push', '/api/git/push', { flags }, onLine),
+  /** A push whose flags name no bookmark or revision takes the bookmarks up to
+   *  @, wherever @ is by then, so `at` says which change that must be (409
+   *  wc_moved), as for commit. */
+  gitPush: (flags: string[] | undefined, onLine: (line: string) => void, at?: WorkingCopyAt) =>
+    streamPost('git push', '/api/git/push', { flags, expect_change_id: at?.expectChangeId, expect_commit_id: at?.expectCommitId }, onLine),
 
   gitFetch: (flags: string[] | undefined, onLine: (line: string) => void) =>
     streamPost('git fetch', '/api/git/fetch', { flags }, onLine),

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { config, readConfigError } from './config.svelte'
   import type FileEditor from './FileEditor.svelte'
+  import { REQUEST_HEADER, requestId } from './request-id'
 
   interface Props {
     open: boolean
@@ -60,7 +61,7 @@
     try {
       const res = await fetch('/api/config/raw', {
         method: 'POST',
-        headers: { 'Content-Type': 'text/plain' },
+        headers: { 'Content-Type': 'text/plain', [REQUEST_HEADER]: requestId() },
         body: text,
       })
       // The server's message, not its JSON: for a read-only config it names

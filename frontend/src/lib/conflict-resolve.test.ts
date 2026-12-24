@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { answerCut } from './api-error'
 import { resolveConflictFile, isLocalOnlyError, emptySideTaken, type ResolveConflictDeps } from './conflict-resolve'
 
 // Pure DI — no api.ts / network mocking needed. These tests are the spec for
@@ -192,6 +193,17 @@ describe('resolveConflictFile — error handling (never throws)', () => {
     edit.mockRejectedValueOnce(boom)
     const r = await resolveConflictFile(deps(), target, 'a.go', 'x')
     expect(r).toEqual({ ok: false, reason: 'error', error: boom })
+    expect(fileWrite).not.toHaveBeenCalled()
+  })
+
+  // The write is never sent, so the file isn't saved; only the move is unknown.
+  it("SSH fallback: jj edit's answer lost → not saved, @ may have moved", async () => {
+    mergeResolve.mockRejectedValueOnce(localModeError())
+    edit.mockRejectedValueOnce(answerCut('No answer', 0))
+    expect(await resolveConflictFile(deps(), target, 'a.go', 'x')).toMatchObject({ ok: false, reason: 'error', error: {
+      code: 'answer_cut',
+      message: 'not saved, and the working copy may have moved to qqqqqqqq: the answer to that step was lost (check the log)',
+    } })
     expect(fileWrite).not.toHaveBeenCalled()
   })
 

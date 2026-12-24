@@ -136,9 +136,9 @@ describe('executeKeepPlan', () => {
     }))
 
     expect(results).toHaveLength(3)
-    expect(results[0].warnings).toBe('Warning: conflict in foo.go')
-    expect(results[1].output).toBe('abandoned')
-    expect(results[2].output).toBe('moved')
+    expect(results[0]?.warnings).toBe('Warning: conflict in foo.go')
+    expect(results[1]?.output).toBe('abandoned')
+    expect(results[2]?.output).toBe('moved')
   })
 
   it('text reflects what actually ran', async () => {
@@ -248,6 +248,26 @@ describe('executeKeepPlan', () => {
       expect(mockBookmarkSet).not.toHaveBeenCalled()
     })
 
+    // It may have run: it is neither done nor "not done", and nothing more is sent.
+    it.each([
+      ['rebase', 0, 'rebase 1 descendant onto the kept version', ['abandon 3 commits', 'move bookmark feat'], []],
+      ['abandon', 1, 'abandon 3 commits', ['move bookmark feat'], ['feat']],
+      ['bookmark', 2, 'move bookmark feat', [], ['feat']],
+    ] as const)('no answer to the %s: that step is unknown', async (_name, at, step, left, bookmarks) => {
+      const lost = new ApiError('The connection was lost', 0, 'answer_cut')
+      const mocks = [mockRebase, mockAbandon, mockBookmarkSet]
+      mocks[at].mockRejectedValueOnce(lost)
+      const err = await executeKeepPlan({ ...full(), entries: [
+        e({ change_id: 'x', commit_id: loser0, parent_commit_ids: [id('7777')], bookmarks: ['feat'] }),
+      ] }).catch(e => e)
+      expect(err).toBeInstanceOf(KeepStopped)
+      expect(err.unknown).toEqual({ step, bookmarks })
+      expect(err.left).toEqual(left)
+      expect(err.done).toHaveLength(at)
+      expect(err.stranded).toEqual([]) // where it is isn't known
+      expect(mocks.slice(at + 1).every(m => m.mock.calls.length === 0)).toBe(true)
+    })
+
     it('with no rebase, the abandon is the first step and checks the whole group', async () => {
       await executeKeepPlan({ ...full(), rebaseSources: [] })
       expect(mockAbandon).toHaveBeenCalledWith([loser0, loser1, empty], false, bound(...seen))
@@ -289,6 +309,17 @@ describe('keepStoppedText', () => {
   it('after it: where the bookmark is, and no divergence to open', () => {
     expect(keepStoppedText(stopped([{ name: 'feat', at: ['7777aaaabbbbcccc'] }], true), 'Why.'))
       .toBe('Keep stopped partway: abandoned 2 commits; not done: move bookmark feat. Why. Bookmark feat is on 7777aaaa, where the abandon left it, not on the kept version: set it before you push.')
+  })
+
+  it('a step without an answer: may or may not be done, and what to check', () => {
+    const lost = new ApiError('x', 0, 'answer_cut')
+    expect(keepStoppedText(new KeepStopped([], ['abandon 2 commits', 'move bookmark feat'], [], lost, [], false,
+      { step: 'rebase 1 descendant onto the kept version', bookmarks: [] }), 'Why.'))
+      .toBe('Keep stopped partway: may or may not be done: rebase 1 descendant onto the kept version; not done: abandon 2 commits, move bookmark feat. Why. '
+        + 'If the divergence is still there, open it again to see it as it is now.')
+    expect(keepStoppedText(new KeepStopped(['abandoned 2 commits'], [], [], lost, [], true,
+      { step: 'move bookmark feat', bookmarks: ['feat'] }), 'Why.'))
+      .toBe('Keep stopped partway: abandoned 2 commits; may or may not be done: move bookmark feat. Why. Check where bookmark feat is before you push.')
   })
 
   it('a bookmark left on two commits is conflicted', () => {

@@ -212,6 +212,18 @@ describe('save()', () => {
     expect(mockApi.fileWrite).toHaveBeenLastCalledWith('a.go', 'fixed', { expectChangeId: 'zzz' })
   })
 
+  it.each(['content_changed', 'revision_changed', 'wc_moved'])('refused (%s) once the panel is gone: no second save is offered', async (code) => {
+    mockApi.fileWrite.mockRejectedValueOnce(new ApiError('a.go changed since you opened it', 409, code))
+    const mc = createMergeController({ ...deps, panelGone: () => true })
+    mc.selectFile(item('a.go'))
+    await flush()
+    expect(await mc.save('fixed')).toBe(false)
+    expect(onError).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      message: 'Not saved — a.go changed since you opened it. If it still has a conflict, open it again in the merge view.',
+    }))
+    expect(reload).toHaveBeenCalledTimes(code === 'wc_moved' ? 1 : 0) // the list was behind
+  })
+
   it('non-@: a conflict changed outside since it was read is not replaced; Save again overwrites', async () => {
     // `jj resolve -r` at a revision other than @: a parent rewritten outside
     // (the conflict now holds other sides), or the file resolved there by hand.
@@ -335,6 +347,8 @@ describe('save()', () => {
     expect(await savePromise).toBe(false)
     expect(mockApi.edit).not.toHaveBeenCalled()
     expect(mc.resolved.has('c_a.go:a.go')).toBe(false)
+    expect(onError).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      message: 'a.go was not saved — you moved on before it could be. If it still has a conflict, open it again in the merge view.' }))
   })
 
   it('non-@ SSH 501 + supersede AFTER the fallback edit ran → moved @ is still reported', async () => {
@@ -615,6 +629,84 @@ describe('save()', () => {
     expect(await mc.save('fixed')).toBe(false)
     expect(onError).toHaveBeenCalledOnce()
     expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining('Not saved') }))
+  })
+
+  // Leaving the view and coming back, or opening another file, supersedes the
+  // save: its panel is gone, but the refusal is still news to the user.
+  const LEAVE: [string, (mc: ReturnType<typeof createMergeController>) => unknown][] = [
+    ['coming back to the view', mc => mc.enter()],
+    ['coming back and opening it again', async mc => { await mc.enter(); mc.selectFile(item('a.go', 'aaa')) }],
+    ['opening another file', mc => mc.selectFile(item('b.go', 'bbb'))],
+  ]
+  it.each(LEAVE)('refused after %s: says so, reloads the list, and leaves the open panel alone', async (_name, leave) => {
+    const d = deferred<never>()
+    mockApi.mergeResolve.mockReturnValueOnce(d.p)
+    const mc = createMergeController(deps)
+    mc.selectFile(item('a.go', 'aaa'))
+    await flush()
+    const saving = mc.save('fixed')
+    await flush()
+    await leave(mc)
+    await flush()
+    const { current, sides } = mc
+    const lists = mockApi.conflicts.mock.calls.length
+    d.reject(new ApiError('a.go changed since you opened it', 409, 'content_changed'))
+    expect(await saving).toBe(false)
+    expect(onError).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      message: 'Not saved — a.go changed since you opened it. If it still has a conflict, open it again in the merge view.' }))
+    expect(mockApi.conflicts.mock.calls.length).toBe(lists + 1)
+    expect(mc.queueLoading).toBe(false)
+    expect(mc.current).toEqual(current)
+    expect(mc.sides).toEqual(sides)
+    // A panel opened on it since is still checked against what it read.
+    if (current?.path === 'a.go') {
+      await mc.save('again')
+      expect(mockApi.mergeResolve).toHaveBeenLastCalledWith('aaa', 'a.go', 'again', { baseCommitId: 'c_a.go' }, undefined)
+    }
+  })
+
+  it('refused after leaving, in words that name no file: names it', async () => {
+    const d = deferred<never>()
+    mockApi.mergeResolve.mockReturnValueOnce(d.p)
+    const mc = createMergeController(deps)
+    mc.selectFile(item('a.go', 'aaa'))
+    await flush()
+    const saving = mc.save('fixed')
+    await flush()
+    await mc.enter()
+    d.reject(new Error('jj: internal error'))
+    await saving
+    expect(onError).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      message: 'a.go was not saved — jj: internal error. If it still has a conflict, open it again in the merge view.' }))
+  })
+
+  // One message: the notice of the move used to be replaced by the refusal at once.
+  it.each([
+    ['content_changed', false, 'Not saved — a.go changed since you opened it. The working copy was moved to aaa (remote mode). Save again to overwrite it (the other version stays in jj evolog).'],
+    ['content_changed', true, 'Not saved — a.go changed since you opened it. The working copy was moved to aaa (remote mode). If it still has a conflict, open it again in the merge view.'],
+    [undefined, false, 'a.go changed since you opened it. The working copy was moved to aaa (remote mode).'],
+  ])('SSH: a write refused (%s) after `jj edit` moved @ says both at once (panel gone: %s)', async (code, gone, message) => {
+    mockApi.mergeResolve.mockRejectedValueOnce(new Error('501: merge-resolve requires local mode'))
+    mockApi.fileWrite.mockRejectedValueOnce(new ApiError('a.go changed since you opened it', 409, code))
+    const mc = createMergeController({ ...deps, panelGone: () => gone })
+    mc.selectFile(item('a.go', 'aaa'))
+    await flush()
+    expect(await mc.save('fixed')).toBe(false)
+    expect(onError).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message }))
+    expect(onWarning).not.toHaveBeenCalled()
+  })
+
+  it('no answer: says that it may be saved, and reloads the list and the log', async () => {
+    mockApi.mergeResolve.mockRejectedValueOnce(new ApiError('No answer — the operation may have completed (check the log)', 0, 'answer_cut'))
+    const mc = createMergeController(deps)
+    mc.selectFile(item('a.go', 'aaa'))
+    await flush()
+    expect(await mc.save('fixed')).toBe(false)
+    expect(onWarning).toHaveBeenCalledExactlyOnceWith('a.go: No answer — the operation may have completed (check the log).')
+    expect(onError).not.toHaveBeenCalled()
+    expect(reload).toHaveBeenCalledOnce()
+    expect(mockApi.conflicts).toHaveBeenCalledOnce()
+    expect(mc.current?.path).toBe('a.go') // the typed result stays
   })
 
   it('any other failure leaves the list alone', async () => {

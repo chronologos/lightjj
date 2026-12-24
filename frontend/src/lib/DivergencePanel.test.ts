@@ -404,6 +404,111 @@ describe('DivergencePanel — which files are compared', () => {
   })
 })
 
+// The end of a stack can be alike while its lower changes aren't. Dropping a copy
+// then drops the only one with a file that its lower change adds and its top deletes.
+describe('DivergencePanel — the levels of a stack', () => {
+  const DIFF = (f: string) => `diff --git a/${f} b/${f}\nindex 0000000000..1111111111 100644\n--- a/${f}\n+++ b/${f}\n@@ -1,1 +1,1 @@\n-a\n+b\n`
+  /** Changes A, B, C, … with copies a0/a1, …; copy 1 is rebased (unless said) and live. */
+  const stack = (names = 'AB', base = 'q') => [...names].flatMap((c, i) => [0, 1].map(n => e({
+    change_id: c, commit_id: c.toLowerCase() + n, change_offset: n, wc_reachable: n === 1,
+    parent_commit_ids: [i > 0 ? names[i - 1].toLowerCase() + n : n ? base : 'p'], parent_change_ids: [i > 0 ? names[i - 1] : n ? base : 'p'],
+  })))
+  /** diffs: from commit → its diff to the other copy, or an error. */
+  async function open(entries: DivergenceEntry[], diffs: Record<string, string | Error> = {}, files?: Record<string, object[]>) {
+    mockDivergence.mockResolvedValue(entries)
+    mockFiles.mockImplementation(async (id: string) => files?.[id] ?? [{ path: `${id[0]}.go` }])
+    mockDiffRange.mockImplementation(async (from: string) => {
+      const d = diffs[from] ?? ''
+      if (d instanceof Error) throw d
+      return { diff: d }
+    })
+    const { container } = render(DivergencePanel, { props: { changeId: 'A', ...handlers() } })
+    await settle()
+    const text = (sel: string) => [...container.querySelectorAll(sel)].map(el => el.textContent!.replace(/\s+/g, ' ').trim())
+    return { container, text, badge: () => text('.kind-badge')[0], confidence: () => text('.strategy-conf') }
+  }
+
+  it('tops alike, a lower change not (rebased): no high confidence, and shows where they differ', async () => {
+    const { container, text, badge, confidence } = await open(stack(), { a0: DIFF('gone.go') }, { a0: [{ path: 'gone.go' }] })
+    expect(badge()).toBe('rebase + edit')
+    expect(confidence()).toEqual(['medium'])
+    expect(container.textContent).not.toMatch(/identical|No content drift/i)
+    expect(text('.below-note')).toEqual(['The top changes are alike, but the copies differ below them:'])
+    expect(text('.level-label')).toEqual(['A /0 → /1'])
+    expect(text('.cross-diff')).toHaveLength(1)
+    expect(text('.cross-diff')[0]).toContain('gone.go')
+  })
+
+  it('tops alike, a lower change not (same parent): not "only the description differs"', async () => {
+    const { container, badge } = await open(stack('AB', 'p'), { a0: DIFF('gone.go') })
+    expect(badge()).toBe('edit conflict')
+    expect(container.textContent).not.toMatch(/identical|only metadata|only the description/i)
+  })
+
+  it('alike at every level: high confidence, each level compared on the files changed up to it', async () => {
+    const { badge, confidence, text } = await open(stack('ABC'))
+    expect(badge()).toBe('pure rebase')
+    expect(confidence()).toEqual(['high'])
+    expect(text('.below-note')).toEqual([])
+    expect(mockDiffRange.mock.calls).toEqual([
+      ['c0', 'c1', ['a.go', 'b.go', 'c.go']],
+      ['a0', 'a1', ['a.go']],
+      ['b0', 'b1', ['a.go', 'b.go']],
+    ])
+  })
+
+  it('alike at every level, same parent: the whole trees', async () => {
+    const { badge } = await open(stack('AB', 'p'))
+    expect(badge()).toBe('metadata only')
+    expect(mockDiffRange.mock.calls).toEqual([['b0', 'b1', undefined], ['a0', 'a1', undefined]])
+  })
+
+  it('no verdict until the lower levels are in', async () => {
+    let answer!: (r: { diff: string }) => void
+    mockDivergence.mockResolvedValue(stack())
+    mockFiles.mockResolvedValue([{ path: 'f.go' }])
+    mockDiffRange.mockImplementation((from: string) => from === 'b0' ? Promise.resolve({ diff: '' }) : new Promise(r => { answer = r }))
+    const { container } = render(DivergencePanel, { props: { changeId: 'A', ...handlers() } })
+    await settle()
+    expect(container.querySelector('.kind-badge')!.textContent!.trim()).toBe('…')
+    expect(container.querySelector('.strategy-card')).toBeNull()
+    answer({ diff: '' })
+    await settle()
+    expect(container.querySelector('.strategy-conf')!.textContent).toBe('high')
+  })
+
+  it('a lower level that cannot be compared: says so and recommends nothing', async () => {
+    const { container, badge, confidence } = await open(stack(), { a0: new Error('jj timed out') })
+    expect(badge()).toBe('not compared')
+    expect(confidence()).toEqual([])
+    expect(container.querySelector('.compare-failed')).not.toBeNull()
+  })
+
+  it('tops differ: their diff, and no request for the levels below', async () => {
+    const { text, badge } = await open(stack(), { b0: DIFF('b.go') })
+    expect(badge()).toBe('rebase + edit')
+    expect(mockDiffRange).toHaveBeenCalledTimes(1)
+    expect(text('.below-note')).toEqual(["This is how the top changes differ. Those below them weren't compared, and may differ too:"])
+    expect(text('.level-label')).toEqual([])
+    expect(text('.cross-diff')).toHaveLength(1)
+  })
+
+  it('levels with the same difference show it once', async () => {
+    const { text } = await open(stack('ABCD'), { a0: DIFF('gone.go'), b0: DIFF('gone.go'), c0: DIFF('gone.go') + DIFF('mid.go') })
+    expect(text('.level-label')).toEqual(['A /0 → /1, B /0 → /1', 'C /0 → /1'])
+  })
+
+  it('columns that are no lines of descent: the tops alone', async () => {
+    // Both copies of B sit on a0.
+    const crossed = stack().map(v => v.commit_id === 'b1' ? { ...v, parent_commit_ids: ['a0'] } : v)
+    const { container, badge } = await open(crossed)
+    expect(badge()).toBe('compound')
+    expect(container.textContent).toContain("weren't compared, so the copies may still differ")
+    expect(container.textContent).not.toMatch(/No content drift/)
+    expect(mockDiffRange).toHaveBeenCalledTimes(1)
+  })
+})
+
 // No answer is not the answer "identical", which recommends dropping a copy.
 describe('DivergencePanel — comparison without an answer', () => {
   const same = twoColumn

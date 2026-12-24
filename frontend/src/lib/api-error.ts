@@ -11,6 +11,28 @@ export class ApiError extends Error {
   }
 }
 
+/** ApiError code: an operation was sent, and its answer was cut short or never
+ *  came (connection lost, timed out). Whether it ran isn't known, so whoever
+ *  handles it claims neither. The server sends it too, for a request it has run
+ *  before and whose answer it no longer has (internal/api/once.go). */
+export const ANSWER_CUT = 'answer_cut'
+
+/** What an ANSWER_CUT error says. `status`: 200 when an answer began, 408 when
+ *  the wait for one ended, 0 when the connection did. `outcome`: what may have
+ *  become of the operation, where that isn't only "completed". */
+export const answerCut = (why: string, status: number, outcome = 'have completed') =>
+  new ApiError(`${why} — the operation may ${outcome} (check the log)`, status, ANSWER_CUT)
+
+export const CONNECTION_LOST = 'The connection was lost before an answer came'
+
+/** An operation's answer, for whoever reads it. api.ts gives undefined for one it
+ *  can't read (cut short on the way): an error, as for a read (request),
+ *  but the operation itself may well have run, so it says that. */
+export function operationAnswer<T>(answer: T | undefined): T {
+  if (answer === undefined) throw answerCut('The answer was cut short', 200)
+  return answer
+}
+
 /** Longest text a StreamError shows; the rest is in its output. */
 const STREAM_ERROR_MAX = 300
 
@@ -29,5 +51,13 @@ export class StreamError extends ApiError {
     this.output = output
   }
 }
+
+/** A read that failed without lightjj saying anything about what was asked for:
+ *  the connection was lost, the wait ended, the answer was cut short, or it was
+ *  refused because of a restart, a closed tab or a gateway in between. What the
+ *  page already shows is then as good as it was, so it stays (keepValueOnError);
+ *  a real answer, such as a revset jj rejects, replaces it. */
+export const noAnswer = (e: unknown): boolean => !(e instanceof ApiError)
+  || e.status >= 502 || e.code === 'server_restarted' || e.code === 'tab_not_open'
 
 export const apiErrorCode = (e: unknown): string | undefined => e instanceof ApiError ? e.code : undefined
