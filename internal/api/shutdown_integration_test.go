@@ -381,24 +381,29 @@ func TestIntegrationShutdown_LeftByAlias(t *testing.T) {
 	}
 }
 
-// Ctrl-C also ends what an alias leaves that finishes only while lightjj waits for it.
+// Ctrl-C also ends what an alias leaves that finishes only while lightjj waits for
+// it, also when that holds the alias's output: lightjj would wait for it too.
 func TestIntegrationShutdown_LeftWhileWaiting(t *testing.T) {
-	r, _ := aliasRepo(t, map[string]string{"leave": leaveAlias(">/dev/null 2>&1", ": > .jj/up; until [ -e .jj/go ]; do sleep 0.01; done; ", "")})
-	p := startLightjj(t, r.RepoDir, nil)
-	go func() {
-		resp, err := http.Post(p.url+"/tab/0/api/alias", "application/json", strings.NewReader(`{"name":"leave"}`))
-		if assert.NoError(t, err) {
-			resp.Body.Close()
-		}
-	}()
-	require.Eventually(t, func() bool { _, err := os.Stat(filepath.Join(r.RepoDir, ".jj", "up")); return err == nil },
-		30*time.Second, 10*time.Millisecond)
-	require.NoError(t, p.cmd.Process.Signal(syscall.SIGINT))
-	require.Eventually(t, func() bool { return strings.Contains(p.out.String(), "waiting up to") }, 30*time.Second, 10*time.Millisecond)
-	require.NoError(t, os.WriteFile(filepath.Join(r.RepoDir, ".jj", "go"), nil, 0o644))
-	assert.Equal(t, 0, p.waitExit(t, 30*time.Second), p.out.String())
-	pid := leftPid(t, r.RepoDir)
-	assert.Eventually(t, func() bool { return !alive(pid) }, 5*time.Second, 10*time.Millisecond)
+	for name, redirect := range map[string]string{"quiet": ">/dev/null 2>&1", "output held": ""} {
+		t.Run(name, func(t *testing.T) {
+			r, _ := aliasRepo(t, map[string]string{"leave": leaveAlias(redirect, ": > .jj/up; until [ -e .jj/go ]; do sleep 0.01; done; ", "")})
+			p := startLightjj(t, r.RepoDir, nil)
+			go func() {
+				resp, err := http.Post(p.url+"/tab/0/api/alias", "application/json", strings.NewReader(`{"name":"leave"}`))
+				if assert.NoError(t, err) {
+					resp.Body.Close()
+				}
+			}()
+			require.Eventually(t, func() bool { _, err := os.Stat(filepath.Join(r.RepoDir, ".jj", "up")); return err == nil },
+				30*time.Second, 10*time.Millisecond)
+			require.NoError(t, p.cmd.Process.Signal(syscall.SIGINT))
+			require.Eventually(t, func() bool { return strings.Contains(p.out.String(), "waiting up to") }, 30*time.Second, 10*time.Millisecond)
+			require.NoError(t, os.WriteFile(filepath.Join(r.RepoDir, ".jj", "go"), nil, 0o644))
+			assert.Equal(t, 0, p.waitExit(t, 30*time.Second), p.out.String())
+			pid := leftPid(t, r.RepoDir)
+			assert.Eventually(t, func() bool { return !alive(pid) }, 5*time.Second, 10*time.Millisecond)
+		})
+	}
 }
 
 // While a closed terminal's aliases are being ended, nothing new is begun: neither

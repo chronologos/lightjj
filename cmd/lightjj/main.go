@@ -372,16 +372,21 @@ flags:
 	go func() {
 		defer close(shutDown)
 		// Ctrl-C reaches only lightjj too. What aliases left running gets it here;
-		// an alias still at work is waited for.
+		// an alias still at work is waited for, and what it leaves gets it then: that
+		// can hold the alias's output, and so the wait.
 		passOn := func() {}
 		select {
 		case sig := <-sigCh:
 			if sig == syscall.SIGINT {
 				passOn = func() { tm.SignalLeft(syscall.SIGINT) }
+				go func() {
+					for ; ; time.Sleep(100 * time.Millisecond) {
+						passOn()
+					}
+				}()
 			}
 		case <-tm.ShutdownCh:
 		}
-		passOn()
 		session.Remove()
 		go func() {
 			<-sigCh
@@ -395,7 +400,7 @@ flags:
 			os.Exit(1)
 		}()
 		tm.Drain(api.ShutdownWait)
-		passOn() // to what an alias left that ended while lightjj waited
+		passOn() // to what an alias left that ended just now
 		tm.Shutdown()
 		ctx, cancel := context.WithTimeout(context.Background(), responsesWait)
 		defer cancel()

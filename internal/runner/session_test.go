@@ -139,6 +139,29 @@ func TestSession_Signal(t *testing.T) {
 	assert.False(t, exists(dir, "left.ended"), "it got the signal")
 }
 
+// However often Signal is called, each signal is sent once.
+func TestSession_SignalOnce(t *testing.T) {
+	needs(t, "ps", "perl")
+	s, dir := startSession(t, t.Context(), `perl -e '
+		$SIG{$_} = sub { open F, ">>", "got"; print F "$_[0] "; close F } for qw(INT HUP);
+		open F, ">", "left.up"; close F;
+		for (1 .. 600) { last if -e "left.stop"; select undef, undef, undef, 0.1 }' &
+		until [ -e left.up ]; do sleep 0.01; done`)
+	up(t, dir, "left")
+	require.NoError(t, s.Close())
+	got := func() []string {
+		b, _ := os.ReadFile(filepath.Join(dir, "got"))
+		return strings.Fields(string(b))
+	}
+	for range 2 {
+		s.Signal(syscall.SIGINT)
+		s.Signal(syscall.SIGHUP)
+		assert.Eventually(t, func() bool { return len(got()) >= 2 }, ended, soon)
+	}
+	time.Sleep(300 * time.Millisecond)
+	assert.ElementsMatch(t, []string{"INT", "HUP"}, got())
+}
+
 // The command is reaped when nothing is left of it, and that ends the signals.
 func TestSession_Reaped(t *testing.T) {
 	needs(t, "ps")
@@ -155,7 +178,7 @@ func TestSession_Reaped(t *testing.T) {
 	assert.Equal(t, syscall.ECHILD, err)
 	assert.False(t, signalLeft(pid, 0))
 	s.Signal(syscall.SIGHUP)
-	assert.Zero(t, s.told)
+	assert.Empty(t, s.told)
 }
 
 // A signal takes a child of this process that has exited and wasn't reaped.

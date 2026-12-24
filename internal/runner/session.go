@@ -3,6 +3,7 @@ package runner
 import (
 	"io"
 	"os/exec"
+	"slices"
 	"sync"
 	"syscall"
 )
@@ -23,7 +24,7 @@ type Session struct {
 
 	mu     sync.Mutex // held over a signal too, so that Reap waits for it
 	reaped bool
-	told   syscall.Signal // the last signal sent
+	told   []syscall.Signal // the signals sent
 }
 
 func (s *Session) Read(p []byte) (int, error) { return s.out.Read(p) }
@@ -66,14 +67,14 @@ func (s *Session) Reaped() bool {
 
 // Signal sends sig to what the command left running, as a terminal does to the
 // process group in its foreground. It does nothing while the command itself still
-// runs, once nothing is left (Reap), and when sig was the last one sent.
+// runs, once nothing is left (Reap), and when sig was sent before.
 func (s *Session) Signal(sig syscall.Signal) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.reaped || s.told == sig {
+	if s.reaped || slices.Contains(s.told, sig) {
 		return
 	}
 	if signalLeft(s.cmd.Process.Pid, sig) {
-		s.told = sig
+		s.told = append(s.told, sig)
 	}
 }
