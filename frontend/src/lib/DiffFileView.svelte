@@ -72,7 +72,7 @@
      *  commit) — shown by ImageDiff instead of inferring from a 404. */
     imageBaseNote?: string
     ondiscard?: (path: string, sourcePath?: string) => void
-    onsavefile?: (path: string, content: string) => void
+    onsavefile?: (path: string, content: string, written: () => boolean) => void
     oncanceledit?: (path: string) => void
     onlinecontext?: (e: MouseEvent, info: DiffLineInfo) => void
     /** File-header context menu. Items built here (component owns filePath/
@@ -189,6 +189,7 @@
   })
 
   let editorRef: FileEditor | undefined = $state(undefined)
+  const save = (content: string) => onsavefile?.(filePath, content, () => editorRef?.saved(content) ?? true)
 
   // Compute hunk line ranges (1-based) for the "new" side, used by FileEditor for folding
   let changedRanges = $derived(
@@ -832,7 +833,7 @@
       <button class="btn btn-sm btn-danger" disabled={editBusy} onclick={(e: MouseEvent) => { e.stopPropagation(); ondiscard(filePath, file.sourcePath) }} title="Discard changes to this file from this revision (jj restore)">Discard</button>
     {/if}
     {#if editing && onsavefile && oncanceledit}
-      <button class="btn btn-sm btn-primary" disabled={editBusy || !editorRef} onclick={(e: MouseEvent) => { e.stopPropagation(); if (editorRef) onsavefile(filePath, editorRef.getContent()) }} title="Save changes (Ctrl+S)">{editBusy ? 'Saving…' : 'Save'}</button>
+      <button class="btn btn-sm btn-primary" disabled={editBusy || !editorRef} onclick={(e: MouseEvent) => { e.stopPropagation(); if (editorRef) save(editorRef.getContent()) }} title="Save changes (Ctrl+S)">{editBusy ? 'Saving…' : 'Save'}</button>
       <button class="btn btn-sm" disabled={editBusy} onclick={(e: MouseEvent) => { e.stopPropagation(); if (editorRef) editorRef.requestCancel(); else oncanceledit(filePath) }} title="Cancel editing (Esc)">Cancel</button>
     {/if}
     {#if isConflict}
@@ -956,7 +957,7 @@
               content={editContent}
               {filePath}
               {changedRanges}
-              onsave={(c) => onsavefile?.(filePath, c)}
+              onsave={save}
               oncancel={() => oncanceledit?.(filePath)}
             />
           {/await}

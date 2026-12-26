@@ -2325,6 +2325,29 @@ func TestHandleGitPush_PinsChangeId(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code)
 }
 
+// The change was abandoned, or became divergent, after the page showed it: the
+// push says so, not in jj's words about a revset.
+func TestHandleGitPush_ChangeGone(t *testing.T) {
+	for _, text := range []string{
+		"Error: The revset has fewer than the expected 1 revisions (got 0)\n",
+		"Error: The revset has more than the expected 1 revisions\n",
+	} {
+		runner := testutil.NewMockRunner(t)
+		runner.Expect([]string{"git", "push", "--change", "exactly(change_id(kxyzwvutsrqp), 1)"}).
+			SetOutput([]byte(text)).SetError(errors.New("exit status 1"))
+		srv := newTestServer(runner)
+		body, _ := json.Marshal(gitFlagsRequest{Flags: []string{"--change", "kxyzwvutsrqp"}})
+		w := httptest.NewRecorder()
+		srv.Mux.ServeHTTP(w, jsonPost("/api/git/push", body))
+		runner.Verify()
+		frames := strings.Split(strings.TrimSpace(w.Body.String()), "\n")
+		var done map[string]any
+		require.NoError(t, json.Unmarshal([]byte(frames[len(frames)-1]), &done))
+		assert.Equal(t, codeNotOneRevision, done["code"], text)
+		assert.Equal(t, "the revision to push isn't exactly one commit: its change is divergent or gone", done["error"], text)
+	}
+}
+
 // A --change naming a hidden commit is refused before the push starts: jj
 // would create the push bookmark on it and bring it back. A change id isn't
 // looked at (TestHandleGitPush_PinsChangeId); a visible commit id is pushed.

@@ -73,7 +73,8 @@
       // jsonc-parser reads what it can of it.
       const opened = (parseJsonc(content, [], { allowTrailingComma: true }) ?? {}) as Record<string, unknown>
       config.applySavedFile(parsed as Record<string, unknown>, opened)
-      onclose()
+      if (editorRef?.saved(text) ?? true) onclose()
+      else content = text // more was typed during the save: the next one goes from here
     } catch (e) {
       onerror(e)
     }

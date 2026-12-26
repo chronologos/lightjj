@@ -30,7 +30,7 @@
 
   interface Props {
     open: boolean
-    /** What "Push current change" pushes: the selected row's effectiveId (its
+    /** What "Push current change" pushes: the effectiveId of the row selected when it opened (its
      *  change id, or its commit id when divergent), null for none or a hidden row
      *  (pushing one revives it as a divergent copy). Sent bare; the server pins it. */
     currentRevisionId: string | null
@@ -49,12 +49,13 @@
   let inputEl: HTMLInputElement | undefined = $state(undefined)
   let inputFocused: boolean = $state(false)
   let previousFocus: HTMLElement | null = null
-  const data = createLoader(
-    () => Promise.all([api.bookmarks({ local: true }), api.remotes()]),
-    [[], { remotes: [], github_repo: '', forge: '', repo_url: '', repo_urls: {} }] as [Bookmark[], RemotesResponse],
-  )
-  let bookmarks = $derived(data.value[0])
-  let remotes = $derived(data.value[1].remotes)
+  // Read at each opening; null until this opening's answer is in, or when it failed. Two
+  // loaders: the remotes are usually known at once (memoized), and a push key needs only them.
+  const bms = createLoader(() => api.bookmarks({ local: true }), null as Bookmark[] | null)
+  const remoteInfo = createLoader(() => api.remotes(), null as RemotesResponse | null)
+  let error = $derived(bms.error || remoteInfo.error)
+  let listed = $derived(bms.value !== null && remoteInfo.value !== null)
+  let remotes = $derived(remoteInfo.value?.remotes ?? [])
   let selectedRemote = $derived(remoteOverride ?? remotes[0] ?? 'origin')
 
   function buildOps(bms: Bookmark[], remote: string, allRemotes: string[], revisionId: string | null, here: ReadonlySet<string>): GitOp[] {
@@ -105,11 +106,16 @@
     return ops
   }
 
-  let allOps = $derived(buildOps(bookmarks, selectedRemote, remotes, currentRevisionId, new Set(currentBookmarks)))
-  let hotkeyMap = $derived(new Map(allOps.filter(o => o.hotkey).map(o => [o.hotkey!, o])))
+  let allOps = $derived(buildOps(bms.value ?? [], selectedRemote, remotes, currentRevisionId, new Set(currentBookmarks)))
+  // A letter means the same before the list is there, but a push waits for the remotes:
+  // until then selectedRemote is only a guess.
+  let hotkeyMap = $derived(new Map(allOps
+    .filter(o => o.hotkey && (o.type === 'fetch' || remoteInfo.value !== null))
+    .map(o => [o.hotkey!, o])))
 
   let filtered = $derived.by(() => {
-    if (!open) return []
+    // Behind "Loading..." or an error there is no row, so Enter has none to take.
+    if (!open || !listed) return []
     if (!query) return allOps
     // Match against title, bookmark name, and scope
     return allOps.filter(op =>
@@ -142,7 +148,7 @@
     },
     onEscape: (e) => {
       e.stopPropagation()
-      if (query) { query = ''; modalEl?.focus(); return }
+      if (query) { query = ''; cursor.toFirst(); modalEl?.focus(); return }
       close()
     },
     onSlash: (e) => {
@@ -160,7 +166,11 @@
       query = ''
       cursor.index = 0
       remoteOverride = null
-      data.load()
+      // Else 1-9 push the last opening's bookmarks until the new list lands.
+      bms.reset()
+      remoteInfo.reset()
+      bms.load()
+      remoteInfo.load()
       tick().then(() => modalEl?.focus())
     }
   })
@@ -179,7 +189,7 @@
     if (remotes.length <= 1) return
     const i = remotes.indexOf(selectedRemote)
     remoteOverride = remotes[(i + delta + remotes.length) % remotes.length]
-    cursor.index = 0
+    cursor.toFirst()
   }
 
   function handleKeydown(e: KeyboardEvent) {
@@ -236,7 +246,7 @@
           <button
             class="git-remote-pill"
             class:active={r === selectedRemote}
-            onclick={() => { remoteOverride = r; cursor.index = 0 }}
+            onclick={() => { remoteOverride = r; cursor.toFirst() }}
           >{r}</button>
         {/each}
         <span class="git-remotes-hint">h/l</span>
@@ -251,7 +261,7 @@
       placeholder="Filter..."
       tabindex={inputCollapsed ? -1 : 0}
       aria-hidden={inputCollapsed}
-      oninput={() => { cursor.index = 0 }}
+      oninput={() => cursor.toFirst()}
       onfocus={() => { inputFocused = true }}
       onblur={() => { inputFocused = false }}
     />
@@ -265,10 +275,10 @@
       onmousemove={cursor.onRowsMouseMove}
       onmouseleave={cursor.onRowsMouseLeave}
     >
-      {#if data.loading}
+      {#if error}
+        <div class="git-empty git-error" role="alert">{error}</div>
+      {:else if !listed}
         <div class="git-empty">Loading...</div>
-      {:else if data.error}
-        <div class="git-empty git-error" role="alert">{data.error}</div>
       {:else if filtered.length === 0}
         <div class="git-empty">No matching operations</div>
       {:else}

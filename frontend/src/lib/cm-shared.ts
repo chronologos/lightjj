@@ -1,14 +1,39 @@
 // Shared CodeMirror 6 helpers — extracted from FileEditor.svelte for reuse
 // in MergePanel.svelte. CSS-var-driven theme so toggle is a pure CSS swap.
 
-import { EditorView } from '@codemirror/view'
+import { EditorView, lineNumbers, ViewPlugin } from '@codemirror/view'
 import { LanguageSupport, LRLanguage, syntaxHighlighting } from '@codemirror/language'
 import { classHighlighter } from '@lezer/highlight'
 import { javascript } from '@codemirror/lang-javascript'
 import { python } from '@codemirror/lang-python'
 import { go } from '@codemirror/lang-go'
 import { rust } from '@codemirror/lang-rust'
+import type { Arrival } from './unsaved'
 import { detectLanguage, LANGUAGES, ensureLegacyParsers, streamLanguageFor } from './languages'
+
+/** For an editor that takes text. CodeMirror lets its scroller take the focus, and a
+ *  press on the gutter gives it: no key reaches the text from there, not even
+ *  Escape. So the text takes it back, with the caret on the line whose number was
+ *  pressed. */
+export const cmKeepsKeys = [
+  lineNumbers({ domEventHandlers: {
+    mousedown(view, line, e) {
+      if ((e as MouseEvent).button === 0) view.dispatch({ selection: { anchor: line.from } })
+      return false
+    },
+  } }),
+  ViewPlugin.define((view) => {
+    const back = () => view.focus()
+    view.scrollDOM.addEventListener('focus', back)
+    return { destroy: () => view.scrollDOM.removeEventListener('focus', back) }
+  }),
+]
+
+/** Unsaved.arrived's editor, for a CodeMirror one. */
+export const cmArrival = (view: EditorView): Arrival => ({
+  focus: () => view.focus(),
+  insert: (text: string) => view.dispatch(view.state.replaceSelection(text), { userEvent: 'input.type', scrollIntoView: true }),
+})
 
 /** Scan leading whitespace to infer indentation style. Falls back to 2-space. */
 export function detectIndent(src: string): { usesTabs: boolean; width: number } {

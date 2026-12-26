@@ -38,6 +38,7 @@ import { notUtf8Message, withEol } from './eol'
 import { reconstructSides, type MergeSides } from './conflict-extract'
 import { movedWorkingCopyText, resolveConflictFile } from './conflict-resolve'
 import type { Message } from './MessageBar.svelte'
+import { EDITOR_KEY, type Unsaved } from './unsaved'
 
 /** App's withMutation shape (DiffPanel's onjjmutation prop). Returns undefined
  *  when blocked by another in-flight mutation. */
@@ -75,12 +76,16 @@ export interface FileActionsDeps {
    *  editor/preview about to open has body DOM to land in. */
   revealFile: (path: string) => void
   /** Ask before an action that unmounts every open editor. False = keep them.
-   *  Called synchronously right before that action, never ahead of an await. */
-  confirmDiscard?: () => boolean
+   *  Called synchronously right before that action, never ahead of an await.
+   *  `arriving`: Unsaved.confirmDiscard's. */
+  confirmDiscard?: (arriving: string) => boolean
   /** Unsaved.opening: keeps the panel on revision `id` while `work` reads what an
    *  editor, or a resolution, needs. A log load that moved it would call that off
    *  without a word (stillOn). Undefined (test mounts): nothing moves it. */
-  opening?: (id: string, work: () => Promise<boolean>) => Promise<void>
+  opening?: Unsaved['opening']
+  /** The panel moves to another revision as soon as nothing here is in use (a jump
+   *  waits, or its revision is gone): its banner goes with it. */
+  movesOn?: () => boolean
   /** Restore the diff panel's scrollTop (refreshPreviews' post-write restore). */
   setScrollTop: (v: number) => void
   /** A write refused because its divergent target was rewritten outside since
@@ -134,10 +139,12 @@ export interface FileActions {
   closeMerge(): void
   /** One-click whole-file resolve to ours/theirs (no 3-pane editor). */
   quickResolve(path: string, side: 'ours' | 'theirs'): Promise<void>
-  /** Save the 3-pane merge result via the shared resolution strategy. */
-  saveMerge(content: string): Promise<boolean>
+  /** Save the 3-pane merge result via the shared resolution strategy. `written`,
+   *  here and below, is called once `content` has landed: false when more was typed
+   *  during the save, so the editor stays open, and its next save goes on from there. */
+  saveMerge(content: string, written?: () => boolean): Promise<boolean>
   /** Save an inline FileEditor buffer to the working copy. */
-  saveFile(path: string, content: string): Promise<void>
+  saveFile(path: string, content: string, written?: () => boolean): Promise<void>
   cancelEdit(path: string): void
   /** `jj restore` a file back to its parent state. */
   discardFile(path: string, sourcePath?: string): Promise<void>
@@ -189,6 +196,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
   // (writeResolution). undefined once a save was refused as changed: the next
   // Save overwrites, as in FileEditor.
   let mergeBase: string | undefined
+  let mergeOverwrite = false
 
   /** Post-await identity guard: still showing the single-rev target whose
    *  changeId was captured before the await? Reads the LIVE target — exactly
@@ -242,15 +250,24 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
    *  revision. */
   const goesOn = (revId: string, opensEditor: boolean) => deps.isGone?.() ? !opensEditor : stillOn(revId)
 
+  /** Is the editor that is being opened still wanted? (Unsaved.opening) */
+  type Wanted = () => boolean
+
   /** Runs an action on `path` that reads before it opens an editor or writes, with
-   *  the panel kept on the revision it was asked for (deps.opening). */
-  async function onShown(path: string, action: () => Promise<void>): Promise<void> {
+   *  the panel kept on the revision it was asked for (deps.opening). `editor`: it is
+   *  there to open one, so what is typed meanwhile is text for it. The action
+   *  resolves true when it opened one. */
+  async function onShown(path: string, action: (wanted: Wanted) => Promise<boolean | void>, editor = false): Promise<void> {
     const t = deps.getDiffTarget()
-    if (t?.kind !== 'single' || !deps.opening) return action()
-    await deps.opening(t.changeId, async () => {
-      await action()
-      return editingFiles.has(path) || mergingPath === path
-    })
+    if (t?.kind !== 'single' || !deps.opening) return void await action(() => true)
+    await deps.opening(t.changeId, async wanted => {
+      const opened = !!await action(wanted)
+      // The banner is about to go with the panel: said where it stays.
+      if (!opened && editError && !deps.isGone?.() && deps.movesOn?.()) {
+        deps.leftBehind?.({ kind: 'error', text: editError.includes(path) ? editError : `${path}: ${editError}` })
+      }
+      return opened
+    }, editor ? { key: EDITOR_KEY.file(path), label: path } : undefined)
   }
 
   /** A write that landed after the panel went: nothing on screen shows it. */
@@ -405,7 +422,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
    *
    *  `resolution`: the target quickResolve captured at its click. Given, the
    *  read goes on to the write once the panel is gone (goesOn); without it,
-   *  the read is for an editor, which stops.
+   *  the read is for an editor, which stops, there or once it isn't `wanted`.
    *
    *  Returns the content with what it was read from: `readAt`, the commit, and
    *  `changeId` (undefined when divergent), both captured BEFORE the read's
@@ -413,7 +430,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
    *  the target a new commit_id the content does not come from, so re-deriving
    *  them from the target afterwards would take that change as already seen. */
   async function fetchFileForEdit(
-    path: string, errorPrefix: string, moveWorkingCopy: boolean, resolution?: DiffTarget,
+    path: string, errorPrefix: string, moveWorkingCopy: boolean, wanted: Wanted, resolution?: DiffTarget,
   ): Promise<ReadFile | undefined> {
     const target = resolution ?? deps.getDiffTarget()
     if (target?.kind !== 'single' || editBusy.has(path)) return undefined
@@ -429,8 +446,11 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
       // content-addressed — the cache stays provably valid, and the editor opens
       // with exactly what the displayed diff (also commit_id-keyed) shows.
       // Mutations (api.edit below) and identity guards keep change_id.
-      const [resp, own] = await Promise.all([api.fileShow(commitId, path), isOwnFile(target, path)])
-      if (!goesOn(revId, !resolution)) return undefined
+      // The editor's code comes with it: from here on nothing keeps the editor from
+      // opening, so one that is called off or can't load hasn't opened at all.
+      const [resp, own] = await Promise.all([api.fileShow(commitId, path), isOwnFile(target, path),
+        !resolution && (moveWorkingCopy ? import('./FileEditor.svelte') : import('./MergePanel.svelte'))])
+      if (!goesOn(revId, !resolution) || !wanted()) return undefined
       if (!own) {
         refuseNotOwn(target, path, errorPrefix)
         return undefined
@@ -448,7 +468,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
         const result = lock ? await lock(edit) : await edit()
         if (result === undefined) return undefined
         // @ moved, and the editor it was moved for went with the panel.
-        if (deps.isGone?.()) {
+        if (deps.isGone?.() || !wanted()) {
           report(`Working copy moved to ${revId.slice(0, 8)} to edit ${path}, but its editor closed before it opened.`, 'warning')
           return undefined
         }
@@ -470,9 +490,10 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
    *  prologue WITH moveWorkingCopy (the editor-opening semantic, same as
    *  startEdit). It is the only resolution-flow step that still moves the
    *  working copy; the actual resolution writes never do (in local mode). */
-  async function openEditorFallback(path: string, errorPrefix: string) {
-    const read = await fetchFileForEdit(path, errorPrefix, true)
+  async function openEditorFallback(path: string, errorPrefix: string, wanted: Wanted): Promise<boolean> {
+    const read = await fetchFileForEdit(path, errorPrefix, true, wanted)
     if (read) openFileEditor(path, read)
+    return !!read
   }
 
   /** Single write path for conflict resolutions (quickResolve + saveMerge).
@@ -481,8 +502,8 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
    *    @ → api.fileWrite; non-@ local → api.mergeResolve (does NOT move @);
    *    non-@ SSH (501) → explicit jj edit + fileWrite, surfaced via the
    *    error banner ("working copy moved"), never silent.
-   *  Returns true when the write succeeded AND the target is still current,
-   *  so callers run their post-steps (closeMerge / onfilesaved).
+   *  Returns the commit written when the write succeeded AND the target is still
+   *  current, so callers run their post-steps (closeMerge / onfilesaved).
    *  baseCommitId: the commit the conflict was read from; a working-copy write
    *  is refused if the file changed since (content_changed). onChanged: the
    *  caller lets a second attempt overwrite, and does what that takes. */
@@ -492,7 +513,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
     // The revision the user acted on, captured at the click: after a read, the
     // live target may be dead with the panel or, after a view change, another one.
     target = deps.getDiffTarget(),
-  ): Promise<boolean> {
+  ): Promise<{ commitId?: string } | false> {
     if (target?.kind !== 'single' || editBusy.has(path)) return false
     const revId = target.changeId
     editBusy.add(path)
@@ -569,7 +590,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
       // Post-await identity guard: nav during the resolve → the write already
       // happened, but don't run post-steps (reload) for the wrong revision.
       if (!stillOn(revId)) return false
-      return true
+      return { commitId: outcome.commitId }
     } catch (e) {
       report(`${errorPrefix} failed: ${e instanceof Error ? e.message : String(e)}`)
       return false
@@ -582,6 +603,9 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
    *  commit that read came from (the bytes the buffer holds), never on
    *  whatever the target is by now. */
   function openFileEditor(path: string, read: ReadFile): void {
+    // One that is open already (⧉ Merge on a file that only it can take) keeps its
+    // text, so also what that was read from.
+    if (editingFiles.has(path)) return deps.revealFile(path)
     // Edit wins over preview — DiffFileView's {#if previewContent} branch
     // precedes the FileEditor branch; a stale preview would hide the editor.
     if (previewContents.has(path)) closePreview(path)
@@ -591,15 +615,17 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
     editingFiles.add(path)
   }
 
-  async function startEdit(path: string) {
+  async function startEdit(path: string, wanted: Wanted): Promise<boolean> {
     // Editor-opening path: moving @ to the target is the expected semantic —
     // the editor's Save writes via fileWrite-to-@.
-    const read = await fetchFileForEdit(path, 'Edit', true)
+    const read = await fetchFileForEdit(path, 'Edit', true, wanted)
     if (read) openFileEditor(path, read)
+    return !!read
   }
 
   async function togglePreview(path: string) {
     if (previewContents.has(path)) return closePreview(path)
+    if (editingFiles.has(path)) return // it would take the open editor's place, and its text
     const revId = previewCommitId()
     if (!revId || editBusy.has(path)) return
     deps.revealFile(path)
@@ -622,7 +648,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
     }
   }
 
-  async function startMerge(path: string) {
+  async function startMerge(path: string, wanted: Wanted): Promise<boolean> {
     // Pure read — opening the 3-pane editor no longer moves @; the eventual
     // save goes through writeResolution (conflict-resolve.ts strategy). It
     // comes BEFORE the discard question: fetchFileForEdit's identity guards
@@ -631,24 +657,23 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
     // nothing typed during the read goes unasked, and a read that fails or
     // falls back to the raw editor leaves no "agreed" mark on buffers that
     // live on.
-    const read = await fetchFileForEdit(path, 'Merge', false)
-    if (!read) return
+    const read = await fetchFileForEdit(path, 'Merge', false, wanted)
+    if (!read) return false
     const sides = reconstructSides(read.content)
     // Unparseable (N-way, git-style) OR auto-resolved race (conflict_sides
     // said 2 but jj resolved between /api/files and here → all identical)
     // → fall back to raw FileEditor (which DOES need @ at the target).
-    if (!sides || sides.ours === sides.theirs) {
-      await openEditorFallback(path, 'Merge')
-      return
-    }
+    if (!sides || sides.ours === sides.theirs) return openEditorFallback(path, 'Merge', wanted)
     // Entering merge clears ALL in-progress file editors — MergePanel takes
     // over .panel-content entirely. Ask now, synchronously before the takeover.
-    if (!(deps.confirmDiscard?.() ?? true)) return
+    if (!(deps.confirmDiscard?.(EDITOR_KEY.file(path)) ?? true)) return false
     editingFiles.clear()
     editFileContents = new Map()
     mergeSides = sides
     mergingPath = path
     mergeBase = read.readAt
+    mergeOverwrite = false
+    return true
   }
 
   function closeMerge() {
@@ -665,16 +690,17 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
    *  (conflict-resolve.ts: @ → fileWrite, non-@ local → mergeResolve, non-@
    *  SSH → explicit jj-edit fallback). N-way / git-style / auto-resolved-race
    *  → fall back to the editor, same as startMerge. */
-  async function quickResolve(path: string, side: 'ours' | 'theirs') {
+  async function quickResolve(path: string, side: 'ours' | 'theirs'): Promise<boolean | void> {
     const target = deps.getDiffTarget() // bound at the click: see writeResolution
-    const read = await fetchFileForEdit(path, 'Resolve', false, target)
+    const read = await fetchFileForEdit(path, 'Resolve', false, () => true, target)
     if (!read) return
     const sides = reconstructSides(read.content)
     if (!sides || sides.ours === sides.theirs) {
       // The editor it would fall back to went with the panel.
       if (deps.isGone?.()) return report(`${path} was not resolved: it needs the editor. Open it again to resolve it.`, 'warning')
-      await openEditorFallback(path, 'Resolve')
-      return
+      let opened = false
+      await onShown(path, async w => opened = await openEditorFallback(path, 'Resolve', w), true)
+      return opened
     }
     // Modify/delete conflicts: jj materializes the deleted side as empty, so
     // reconstructSides yields '' for it — as it does for a side that emptied
@@ -685,13 +711,25 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
     await deps.getOnFileSaved()?.()
   }
 
-  async function saveMerge(content: string): Promise<boolean> {
+  async function saveMerge(content: string, written?: () => boolean): Promise<boolean> {
     const path = mergingPath
     if (!path) return false
     const sides = mergeSides
     if (!sides) return false
-    if (!await writeResolution(path, content, 'Save', mergeBase, sides, () => { mergeBase = undefined })) return false
-    closeMerge()
+    const saved = await writeResolution(path, content, 'Save', mergeOverwrite ? undefined : mergeBase, sides, () => { mergeOverwrite = true })
+    if (!saved) return false
+    if (written?.() ?? true) closeMerge()
+    else {
+      // Without that commit the next save is refused once, not unchecked.
+      mergeBase = saved.commitId ?? mergeBase
+      mergeOverwrite = false
+      const t = deps.getDiffTarget()
+      // Off the working copy the write is `jj resolve`, which takes a conflict only.
+      // (Moved there over SSH, which the banner already says, it can be saved again.)
+      if (t?.kind === 'single' && !t.isWorkingCopy && !editError) {
+        editError = `Saved, without what you typed during the save. ${path} has no conflict to save to any more: copy that text, then close the merge and use Edit.`
+      }
+    }
     await deps.getOnFileSaved()?.()
     return true
   }
@@ -704,7 +742,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
     editFileContents = next
   }
 
-  async function saveFile(path: string, content: string) {
+  async function saveFile(path: string, content: string, written?: () => boolean) {
     const target = deps.getDiffTarget()
     if (editBusy.has(path) || target?.kind !== 'single') return
     const revId = target.changeId
@@ -722,7 +760,8 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
       if (result === undefined) return
       // Guard: display target may have changed during the await (navigation)
       if (!stillOn(revId)) return landed(`Saved ${path}`)
-      clearEditState(path)
+      if (written?.() ?? true) clearEditState(path)
+      else editBases.set(path, { ...base, commitId: result.commit_id ?? base?.commitId ?? '', overwrite: false, unanswered: undefined })
       // Reload to show updated diff. Scroll position is preserved by the
       // stale-while-revalidate pattern in the panel-content {#if} — it keeps
       // showing the old diff until the new one arrives, and the keyed {#each}
@@ -799,11 +838,11 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
     get editError() { return editError },
     set editError(v: string) { editError = v },
 
-    startEdit: path => onShown(path, () => startEdit(path)),
+    startEdit: path => onShown(path, wanted => startEdit(path, wanted), true),
     openOwnFile: (path, ...rest) => onShown(path, () => openOwnFile(path, ...rest)),
     togglePreview,
     closePreview,
-    startMerge: path => onShown(path, () => startMerge(path)),
+    startMerge: path => onShown(path, wanted => startMerge(path, wanted), true),
     closeMerge,
     quickResolve: (path, side) => onShown(path, () => quickResolve(path, side)),
     saveMerge,

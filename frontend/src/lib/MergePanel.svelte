@@ -53,11 +53,11 @@
   import { defaultKeymap, indentWithTab, historyKeymap, moveLineUp, moveLineDown, copyLineUp, copyLineDown } from '@codemirror/commands'
   import { indentUnit } from '@codemirror/language'
   import { highlightActiveLine, highlightActiveLineGutter } from '@codemirror/view'
-  import { detectIndent, getCmLanguage, cmTheme, cmHighlight } from './cm-shared'
+  import { cmArrival, cmKeepsKeys, detectIndent, getCmLanguage, cmTheme, cmHighlight } from './cm-shared'
   import { blocksToLineSets } from './merge-diff'
   import { initialTrackPos } from './merge-surgery'
   import type { MergeSides } from './conflict-extract'
-  import { registerUnsaved } from './unsaved'
+  import { EDITOR_KEY, registerUnsaved, useUnsaved } from './unsaved'
   import { withEol } from './eol'
   import { isChord } from './keyboard-gate'
 
@@ -68,8 +68,9 @@
     error?: string     // saveMerge error — shown in toolbar (bug_027: not visible behind {#if mergeSides})
     /** Resolves true when the content was written. A save that refreshes
      *  before resolving calls `written` once the content has landed, so the
-     *  refresh doesn't see the saved text as unsaved work. */
-    onsave: (content: string, written: () => void) => Promise<boolean>
+     *  refresh doesn't see the saved text as unsaved work. False: more was typed
+     *  during the save, and the panel has to stay with it. */
+    onsave: (content: string, written: () => boolean) => Promise<boolean>
     oncancel: () => void
   }
   let { sides, filePath, busy = false, error = '', onsave, oncancel }: Props = $props()
@@ -86,6 +87,7 @@
   // Tracks USER edits for Escape confirm. Save is always enabled (see below).
   let dirty = $state(false)
   const unsaved = registerUnsaved({ label: () => `${filePath} (merge)`, lostOn: 'selection', dirty: () => dirty })
+  const registry = useUnsaved()
 
   // Per-block arrow state — mirrors the blockTracker StateField but in Svelte
   // $state so the gutter arrows can react. Updated on every center transaction
@@ -167,7 +169,6 @@
     const langCompartment = new Compartment()
 
     const sharedExts: Extension[] = [
-      lineNumbers(),
       cmHighlight,  // tok-* classes → theme.css --syn-* vars (see cm-shared.ts)
       EditorState.tabSize.of(4),
       indentUnit.of(usesTabs ? '\t' : ' '.repeat(width)),
@@ -176,6 +177,7 @@
     ]
 
     const readonlyExts = [
+      lineNumbers(),
       EditorState.readOnly.of(true),
       EditorView.editable.of(false),
     ]
@@ -211,6 +213,7 @@
       state: EditorState.create({
         doc: sides.theirs,  // seed with theirs
         extensions: [
+          cmKeepsKeys,
           ...sharedExts,
           // Undo restores TEXT but not StateField state: trackerHistory
           // bundles history() with the tracker's whole-array undo/redo
@@ -273,7 +276,8 @@
       scrollHandlers.push({ el: self.scrollDOM, fn })
     }
 
-    cv.focus()
+    const arrival = cmArrival(cv)
+    if (!registry?.arrived(EDITOR_KEY.file(filePath), arrival)) cv.focus()
     refreshArrows()  // initial population
 
     getCmLanguage(filePath).then(ls => {
@@ -282,6 +286,7 @@
     }).catch(() => {})
 
     return () => {
+      registry?.left(arrival)
       for (const { el, fn } of scrollHandlers) el.removeEventListener('scroll', fn)
       ov.destroy(); tv.destroy(); cv.destroy()
       oursView = centerView = theirsView = undefined
@@ -369,7 +374,10 @@
     if (!centerView || busy) return
     const doc = centerView.state.doc
     // Only what was written is clean — keystrokes during the save aren't.
-    const written = () => { if (centerView?.state.doc.eq(doc)) dirty = false }
+    const written = () => {
+      if (centerView?.state.doc.eq(doc)) dirty = false
+      return !dirty
+    }
     if (await onsave(withEol(doc.toString(), sides.eol), written)) written()
   }
 
