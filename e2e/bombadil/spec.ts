@@ -246,8 +246,9 @@ const POPUPS: ReadonlyArray<readonly [string, string]> = [
 // layer, sorted: each overlay, popup and non-log view, any text typed into a
 // filter inside one (BookmarkModal's and BookmarksPanel's first Escape clears
 // the query), the inline mode, the revset completion popup (RevsetInput's first
-// Escape closes only that), and a focused text field with its text (Escape
-// blurs it). escapeUnwindsLayers compares this list across one Escape.
+// Escape closes only that), an editor still loading, and a focused text field
+// with its text (Escape blurs it). escapeUnwindsLayers compares this list across
+// one Escape.
 const escapeLayers = extract((s) => {
   const d = s.document;
   const layers: string[] = [];
@@ -263,6 +264,13 @@ const escapeLayers = extract((s) => {
   const mode = d.querySelector(".mode-badge")?.textContent?.trim();
   if (mode) layers.push(`mode: ${mode}`);
   if (d.querySelector(".revset-suggestions")) layers.push("revset suggestions");
+  // The box that stands in for an editor still loading, or for one that didn't
+  // open (TypeAhead.svelte). Escape calls that editor off, focused or not (App's
+  // closeDiffLayer), asking first if text was typed for it. If another one is
+  // still loading, the box then stands for that, hence the label. Reached only by
+  // spec-wide.ts.
+  const loading = d.querySelector(".type-ahead label")?.textContent?.trim();
+  if (loading) layers.push(`editor on its way: ${loading}`);
   const a = d.activeElement as HTMLElement | null;
   if (a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA" || a.isContentEditable)) {
     const text = "value" in a ? ` "${(a as HTMLInputElement).value}"` : "";
