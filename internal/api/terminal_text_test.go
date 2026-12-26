@@ -135,8 +135,8 @@ func TestHandleCancelAlias_Twice(t *testing.T) {
 	defer mock.Verify()
 	srv := NewServer(mock, "")
 	run := newAliasRun()
-	run.abort = func() {}
-	srv.aliasRuns.Store(run.id, run)
+	run.srv, run.abort = srv, func() {}
+	srv.aliasRuns.add(run)
 	mock.Expect([]string{"sh", "-c", stopAliasScript, "sh", run.id})
 	for range 2 {
 		w := httptest.NewRecorder()

@@ -135,7 +135,9 @@ func alive(pid int) bool {
 	}
 	stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
 	if err != nil {
-		return true // no /proc (macOS)
+		// No /proc (macOS). Not the PATH's ps, which can be a stand-in (shimPs).
+		stat, err := exec.Command("/bin/ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
+		return err == nil && !strings.HasPrefix(string(stat), "Z")
 	}
 	_, after, _ := strings.Cut(string(stat), ") ")
 	return !strings.HasPrefix(after, "Z")
@@ -220,7 +222,23 @@ func TestIntegration_Alias_CancelDetached(t *testing.T) {
 	ctx, leave := context.WithCancel(t.Context())
 	run, _, _ = startWaitingAlias(t, ctx, hs.URL)
 	leave()
-	assert.Eventually(t, func() bool { _, on := srv.aliasRuns.Load(run); return !on }, 10*time.Second, 50*time.Millisecond)
+	assert.Eventually(t, func() bool { return srv.aliasRuns.get(run) == nil }, 10*time.Second, 50*time.Millisecond)
+}
+
+// A run that has ended before Cancel looks for it finished: nothing was left to stop.
+func TestIntegration_Alias_CancelEnded(t *testing.T) {
+	for _, mode := range []string{"local", "ssh"} {
+		t.Run(mode, func(t *testing.T) {
+			r, _ := aliasRepo(t, nil)
+			srv := NewServer(r, r.RepoDir)
+			if mode == "ssh" {
+				srv = NewServer(sshTo(t, r.RepoDir), "")
+			}
+			found, err := srv.stopAlias(newAliasRun().id)
+			assert.NoError(t, err)
+			assert.Equal(t, aliasFinished, found)
+		})
+	}
 }
 
 // A process that ignores the request to end is killed, also on a machine where
@@ -491,8 +509,10 @@ func TestIntegration_Alias_CancelFinishing(t *testing.T) {
 	r, _ := aliasRepo(t, map[string]string{"wait": waitAlias})
 	lock := filepath.Join(r.RepoDir, ".git/index.lock")
 	dir := fakeJJ(t, ": > '"+lock+"'\necho $$ > pid\necho $$\nwhile [ ! -e go ]; do :; done")
-	// Once it has gone, one more look finds it like that.
-	shimPs(t, "cd '"+dir+"' && [ -e go ] && [ ! -e listed ] && ! kill -0 $(cat pid) && : > listed && echo \"$(cat pid) 1 $(cat pid) E (jj)\"")
+	ps, err := exec.LookPath("ps")
+	require.NoError(t, err)
+	// Once it has ended, one more look finds it like that.
+	shimPs(t, "cd '"+dir+"' && [ -e go ] && [ ! -e listed ] && case $('"+ps+"' -o stat= -p $(cat pid)) in '' | Z*) : > listed && echo \"$(cat pid) 1 $(cat pid) E (jj)\" ;; esac")
 	onceHeld(t, lock, func() { assert.NoError(t, os.WriteFile(filepath.Join(dir, "go"), nil, 0o644)) })
 	done := cancelWaiting(t, r.RepoDir)
 	assert.FileExists(t, filepath.Join(dir, "listed"))

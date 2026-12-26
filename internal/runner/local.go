@@ -585,11 +585,16 @@ func notStore(info os.FileInfo, dir string) error {
 }
 
 func (r *LocalRunner) StreamCombined(ctx context.Context, args []string) (io.ReadCloser, error) {
-	return r.stream(ctx, args, nil)
+	pipe, cmd, err := r.start(ctx, args, nil)
+	if err != nil {
+		return nil, err
+	}
+	return &streamCloser{ReadCloser: pipe, cmd: cmd}, nil
 }
 
-// stream is StreamCombined; prepare, when not nil, gets the command before it starts.
-func (r *LocalRunner) stream(ctx context.Context, args []string, prepare func(*exec.Cmd)) (io.ReadCloser, error) {
+// start starts a jj command and returns its combined output; prepare, when not
+// nil, gets the command before it starts.
+func (r *LocalRunner) start(ctx context.Context, args []string, prepare func(*exec.Cmd)) (io.ReadCloser, *exec.Cmd, error) {
 	args = r.prependJJFlags(args)
 	cmd := exec.CommandContext(ctx, r.Binary, args...)
 	cmd.Dir = r.RepoDir
@@ -600,7 +605,7 @@ func (r *LocalRunner) stream(ctx context.Context, args []string, prepare func(*e
 	cmd.WaitDelay = waitDelay
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// StdoutPipe() set cmd.Stdout to the pipe's write end — reuse it
 	// for stderr so both fds write to the same pipe. OS-level dup;
@@ -610,9 +615,9 @@ func (r *LocalRunner) stream(ctx context.Context, args []string, prepare func(*e
 		prepare(cmd)
 	}
 	if err := cmd.Start(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return &streamCloser{ReadCloser: pipe, cmd: cmd}, nil
+	return pipe, cmd, nil
 }
 
 type streamCloser struct {
