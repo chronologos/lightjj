@@ -5,10 +5,14 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"io"
 	"log"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/chronologos/lightjj/internal/jj"
@@ -23,6 +27,7 @@ import (
 // aliasRun is an alias run in progress (Server.aliasRuns).
 type aliasRun struct {
 	id    string
+	srv   *Server            // the tab's
 	abort context.CancelFunc // set by stream before the run is listed
 
 	mu        sync.Mutex // held while a cancel is at work, so the stream reports how that went
@@ -94,6 +99,89 @@ func (a *aliasRun) end() {
 	a.ended = true
 }
 
+// aliasRuns are the aliases that lightjj has started, whichever tab they belong to:
+// a tab can be closed under one, which goes on.
+type aliasRuns struct {
+	mu      sync.Mutex
+	runs    map[string]*aliasRun       // in progress, by id
+	started map[string]*runner.Session // their processes, on this machine
+	left    []*runner.Session          // ended, but a program they started still runs
+	closed  bool                       // lightjj exits: no new ones
+}
+
+func newAliasRuns() *aliasRuns {
+	return &aliasRuns{runs: map[string]*aliasRun{}, started: map[string]*runner.Session{}}
+}
+
+// add lists a run that is about to start, unless lightjj is ending them.
+func (a *aliasRuns) add(run *aliasRun) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.closed {
+		a.runs[run.id] = run
+	}
+	return !a.closed
+}
+
+// start starts a listed run's jj.
+func (a *aliasRuns) start(ctx context.Context, run *aliasRun, args []string) (io.ReadCloser, error) {
+	rc, err := runner.StreamSession(ctx, run.srv.Runner, args)
+	if s, ok := rc.(*runner.Session); ok {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		a.started[run.id] = s
+	}
+	return rc, err
+}
+
+// done takes a run off the list, once it has been closed. What it left running is
+// kept for signalLeft, and earlier runs are looked at again.
+func (a *aliasRuns) done(run *aliasRun) {
+	a.mu.Lock()
+	delete(a.runs, run.id)
+	s := a.started[run.id]
+	if s == nil {
+		a.mu.Unlock()
+		return
+	}
+	delete(a.started, run.id)
+	a.left = append(a.left, s)
+	left := slices.Clone(a.left)
+	a.mu.Unlock()
+	runner.Reap(left) // not under the lock: it runs ps
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.left = slices.DeleteFunc(a.left, (*runner.Session).Reaped)
+}
+
+func (a *aliasRuns) get(id string) *aliasRun {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.runs[id]
+}
+
+// close lets no more runs start, and returns those in progress.
+func (a *aliasRuns) close() []*aliasRun {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.closed = true
+	return slices.Collect(maps.Values(a.runs))
+}
+
+// signalLeft sends sig to the programs that aliases left running in the
+// background: also to those that keep their run in progress, by holding its output,
+// after its jj has exited.
+func (a *aliasRuns) signalLeft(sig syscall.Signal) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, s := range a.started {
+		s.Signal(sig)
+	}
+	for _, s := range a.left {
+		s.Signal(sig)
+	}
+}
+
 type cancelAliasRequest struct {
 	Run string `json:"run"`
 }
@@ -110,12 +198,12 @@ func (s *Server) handleCancelAlias(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "run is required")
 		return
 	}
-	v, ok := s.aliasRuns.Load(req.Run)
-	if !ok {
+	run := s.aliasRuns.get(req.Run)
+	if run == nil {
 		writeJSONErrorCode(w, http.StatusNotFound, codeNotRunning, "that alias is not running")
 		return
 	}
-	s.cancelRun(v.(*aliasRun))
+	s.cancelRun(run)
 	s.writeJSON(w, r, http.StatusOK, map[string]string{})
 }
 
@@ -146,34 +234,33 @@ func (s *Server) cancelRun(run *aliasRun) {
 	run.abort()
 }
 
-// runsAlias reports whether an alias run is in progress.
-func (s *Server) runsAlias() (on bool) {
-	s.aliasRuns.Range(func(_, _ any) bool {
-		on = true
-		return false
-	})
-	return on
-}
-
 // StopAliases ends the alias runs on this machine, for a lightjj that exits
-// without waiting for them: each has a session of its own, so neither a Ctrl-C
-// at lightjj's terminal nor closing that terminal reaches it. One over SSH goes
-// on, as it does when the connection breaks.
+// without waiting for them, and lets no new ones start: each has a session of its
+// own, so neither a Ctrl-C at lightjj's terminal nor closing that terminal reaches
+// it. One over SSH goes on, as it does when the connection breaks.
 func (m *TabManager) StopAliases() {
-	m.mu.RLock()
-	tabs := append(m.sortedTabs(), m.closed...)
-	m.mu.RUnlock()
 	var wg sync.WaitGroup
-	for _, t := range tabs {
-		if t.srv == nil || !t.srv.hasLocalFS() {
-			continue
+	for _, run := range m.aliasRuns.close() {
+		if run.srv.hasLocalFS() {
+			wg.Go(func() { run.srv.cancelRun(run) })
 		}
-		t.srv.aliasRuns.Range(func(_, v any) bool {
-			wg.Go(func() { t.srv.cancelRun(v.(*aliasRun)) })
-			return true
-		})
 	}
 	wg.Wait()
+}
+
+// SignalLeft passes sig, which lightjj got from its terminal, on to the programs
+// that aliases left running in the background on this machine. They would get it
+// too if aliases ran in lightjj's own process group: a server started with & ends
+// when the terminal is closed, and one started with nohup goes on.
+func (m *TabManager) SignalLeft(sig syscall.Signal) { m.aliasRuns.signalLeft(sig) }
+
+// HangUp is for a terminal that was closed: lightjj exits at once, so new writes
+// are refused, and the aliases end with what they left running.
+func (m *TabManager) HangUp() {
+	m.refuseWrites()
+	m.SignalLeft(syscall.SIGHUP)
+	m.StopAliases()
+	m.SignalLeft(syscall.SIGHUP) // of a run that came to its own end meanwhile
 }
 
 // stopAlias ends the run's processes where they run. Cancelling the stream's
@@ -182,10 +269,9 @@ func (m *TabManager) StopAliases() {
 // jj doesn't notice. So it goes first, while jj still leads to the rest, and
 // the caller cancels the context after it: that alone stops jj where the
 // script can't run (Windows has no sh). An error means that some of the run
-// may still be there: the script didn't run, the connection failed, it found
-// nothing to stop (jj has exited, leaving a process that holds its output), or
-// something didn't end. locks are the Git lock files that are there afterwards,
-// or aliasFinished.
+// may still be there: the script didn't run, the connection failed, or something
+// didn't end. locks are the Git lock files that are there afterwards, or
+// aliasFinished.
 func (s *Server) stopAlias(id string) (locks string, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), stopAliasTimeout)
 	defer cancel()
@@ -200,8 +286,9 @@ func (s *Server) stopAlias(id string) (locks string, err error) {
 }
 
 // aliasFinished is what stopAliasScript prints for a run that came to its own end
-// before it was asked to: between the looks, or while it was given time to (a Git
-// lock).
+// before it was asked to: before the first look, between two, or while it was given
+// time to (a Git lock). cancelRun sees whether its output has ended too: a program
+// it left behind can hold that, and so can a run that the script couldn't see.
 const aliasFinished = "finished"
 
 // stopAliasScript ends the run as Ctrl-C does in a terminal: by its process
@@ -244,8 +331,8 @@ const aliasFinished = "finished"
 //     config, HEAD and refs that all workspaces share. Another workspace's
 //     index lock is not looked for: it never blocks this one, and a live command
 //     may hold it (handleUnlockRepo).
-//   - It looks for a second before it gives up: in SSH mode a run that has just
-//     started may not be there yet.
+//   - It looks for a second before it takes a run that it can't find for one that
+//     has ended: in SSH mode one that has just started may not be there yet.
 const stopAliasScript = `id=$1
 all=
 held=
@@ -303,7 +390,7 @@ END {
 signal() { kill -s $1 -- ${group:+-$group} $single 2>/dev/null; }
 i=0
 while look; [ -z "$all" ]; do
-  if [ $i -ge 5 ] || late 3; then echo 'no process of the alias run found' >&2; exit 1; fi
+  if [ $i -ge 5 ] || late 3; then echo ` + aliasFinished + `; exit; fi
   sleep 0.2
   i=$((i + 1))
 done

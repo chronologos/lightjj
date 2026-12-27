@@ -100,6 +100,8 @@
      *  setMessage, which hands on to the shell when App is gone too. Read once,
      *  at mount. Unset: such an outcome isn't shown. */
     onleftbehind?: (m: Message) => void
+    /** file-actions' movesOn. */
+    movesOn?: boolean
     /** Singleton context-menu dispatcher — items built here (component owns
      *  domain data), rendered by App's single <ContextMenu>. */
     oncontextmenu?: ContextMenuHandler
@@ -119,7 +121,7 @@
     diffContent, changedFiles, diffTarget, selectionFiles, pulledInCount = 0, pulledInFailed = false,
     diffLoading, diffPending = false, diffContentKey, splitView = $bindable(false), vis, header,
     fileSelectionMode, selectedFiles, ontogglefile, hunkReview = null,
-    onfilesaved, onjjmutation, onrevisionchanged, onleftbehind, oncontextmenu, onopenfile, onfilehistory, onopendoc,
+    onfilesaved, onjjmutation, onrevisionchanged, onleftbehind, movesOn = false, oncontextmenu, onopenfile, onfilehistory, onopendoc,
     covered = false,
   }: Props = $props()
 
@@ -273,8 +275,9 @@
   const fileActions = createFileActions({
     isGone: () => gone,
     leftBehind: m => leftBehind?.(m),
-    confirmDiscard: () => unsaved?.confirmDiscard('selection') ?? true,
+    confirmDiscard: arriving => unsaved?.confirmDiscard('selection', arriving) ?? true,
     opening: unsaved?.opening,
+    movesOn: () => movesOn,
     getDiffTarget: () => diffTarget,
     getMutationLock: () => onjjmutation,
     getOnFileSaved: () => onfilesaved,
@@ -1625,7 +1628,8 @@
   // --- Collapse helpers ---
   function toggleFile(path: string) {
     const file = renderFiles.find(f => f.filePath === path)
-    if (!file) return
+    // An open editor would go with the body, and its text (collapseAll's rule).
+    if (!file || fileActions.editingFiles.has(path)) return
     if (isFileCollapsed(file)) {
       userCollapsed.delete(path)
       userExpanded.add(path)

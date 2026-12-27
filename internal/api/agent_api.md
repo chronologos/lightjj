@@ -42,7 +42,10 @@ piped to `jq`. Status and discovery errors go to **stderr**. Exit codes:
 nothing ran, so run the same command again), `5` HTTP 5xx (server error,
 maybe retry — except a 503 whose `code` is `shutting_down`: lightjj is
 exiting once the commands already running finish, and this one didn't run)
-or a streamed command whose last line reports an error. A
+or a streamed command whose last line reports an error. In both, the `code`
+`connection_lost` means that lightjj lost its SSH connection to the
+repository's machine while the command ran: it may still be running or have
+completed, so read `GET <base>/api/oplog` before you send it again. A
 response cut off before its end exits `1`, and so does a streamed command
 whose last line isn't its `{"done":true,…}` frame: its outcome is unknown.
 That frame's `error`, `output` or `warnings` repeats the command's output, at
@@ -77,6 +80,11 @@ third exits without waiting for that, and the alias ends a moment later. Ctrl-\,
 or a single Ctrl-C when lightjj's messages go through a pipe (`lightjj 2>&1 | tee
 log`), can stop lightjj at once and leave the alias running. With an SSH remote
 lightjj exits at once and the alias keeps running there, so cancel it first.
+
+A program that a local alias leaves running in the background (`server &`) ends
+when you close that terminal, unless it was started with `nohup` or detached
+itself. Ctrl-C reaches it too, but a shell has what it starts with `&` ignore
+that. On an SSH remote it goes on.
 
 **Quote query strings.** A bare `&` backgrounds the shell command:
 
