@@ -3,7 +3,6 @@ package runner
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -490,8 +489,8 @@ func (r *SSHRunner) writeFileScript(relPath, content string) string {
 // apart. (What did arrive is right: ssh authenticates every packet.)
 //
 // stdin waits in the repository's .jj, out of sight of jj and git, or in the
-// temp directory where that can't be written; under a name of its own, never
-// through a link or into another file (set -C), and readable by the user alone.
+// temp directory where that can't be written; in a new file that is created for
+// the user alone (mktemp: not in POSIX, but in GNU, BSD, macOS and busybox).
 // The script reads it from there, as its stdin, and its name is gone before
 // anything else runs, or is printed: once sshd knows that the connection is
 // gone, a line printed ends sh (SIGPIPE). It is written twice: with room for
@@ -505,13 +504,14 @@ func (r *SSHRunner) receiveScript(stdin string) string {
 	if stdin == "" {
 		return ""
 	}
+	const create = `$(mktemp "$lightjj_in/lightjj-in.XXXXXXXXXX")`
 	return "trap '' HUP TERM\nlightjj_in=" + remoteDir(r.RepoPath) + "/.jj\n" +
 		`[ -d "$lightjj_in" ] && [ -w "$lightjj_in" ] || lightjj_in=${TMPDIR:-/tmp}` + "\n" +
-		"lightjj_in=$lightjj_in/lightjj-in." + rand.Text() + "\n" +
-		`lightjj_n=` + "\n" +
-		`(umask 077; set -C; cat >"$lightjj_in" && cat "$lightjj_in" >"$lightjj_in.2") &&` + "\n" +
-		`lightjj_n=$(wc -c <"$lightjj_in") && exec <"$lightjj_in"` + "\n" +
-		`rm -f -- "$lightjj_in" "$lightjj_in.2"; trap - HUP TERM` + "\n" +
+		"lightjj_1= lightjj_2= lightjj_n=\n" +
+		"lightjj_1=" + create + " && lightjj_2=" + create + " &&\n" +
+		`cat >"$lightjj_1" && cat "$lightjj_1" >"$lightjj_2" &&` + "\n" +
+		`lightjj_n=$(wc -c <"$lightjj_1") && exec <"$lightjj_1"` + "\n" +
+		`rm -f -- "$lightjj_1" "$lightjj_2"; trap - HUP TERM` + "\n" +
 		`[ -n "$lightjj_n" ] || exit 1` + "\n" +
 		fmt.Sprintf(`[ $lightjj_n -eq %d ] || { echo 'the content did not arrive whole' >&2; exit 1; }`, len(stdin)) + "\n"
 }
