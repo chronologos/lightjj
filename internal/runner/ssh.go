@@ -319,12 +319,16 @@ const failed255 = 254
 // counts as not started; mostly it wasn't, since a line printed to a connection
 // that sshd knows is gone ends sh (SIGPIPE).
 //
-// The one it can't tell is a signal that ends that sh too: an alias's script
-// that signals its own process group (`kill 0`, often in a trap that cleans up
-// background jobs) counts as a lost connection, though the connection is fine.
+// That sh outlives a signal to its whole process group: an alias's script may
+// send one (`kill 0`, often in a trap that cleans up background jobs). What it
+// can't tell is that signal ending the login shell, where that waits for sh
+// rather than becoming it: dash, fish, tcsh and others do, bash, zsh and ksh
+// don't. That counts as a lost connection, though the connection is fine. An
+// `exec` in front of the trampoline would settle it, but a restricted shell
+// (rbash) refuses one.
 func announced(script string) string {
 	return "echo " + strings.TrimSuffix(startedLine, "\n") + " || exit\n" + script + " && set -- sh -c " +
-		posixQuote(fmt.Sprintf(`"$@"; s=$?; [ $s -ne 255 ] || s=%d; exit $s`, failed255)) + ` sh "$@"`
+		posixQuote(fmt.Sprintf(`trap : HUP INT TERM; "$@"; s=$?; [ $s -ne 255 ] || s=%d; exit $s`, failed255)) + ` sh "$@"`
 }
 
 // cutStarted is out without its startedLine, and whether it had one. What an
@@ -362,7 +366,7 @@ func (e *connectionLostError) Error() string {
 // WriteFile or a StreamCombined reader's Close, means that the SSH connection
 // broke while the command ran: it may run on, and nobody knows how it ended. False for a
 // connection that never opened and for a command that failed by itself, unless
-// a signal to its whole process group ended it (see announced).
+// a signal to its whole process group ended the login shell too (see announced).
 func ConnectionLost(err error) bool {
 	var lost *connectionLostError
 	return errors.As(err, &lost)
