@@ -54,8 +54,9 @@ type CommandRunner interface {
 	// from the repo, no .git/.jj at any depth, by identity): local with
 	// os.SameFile, then writing only to the file it checked
 	// (RewriteChecked); SSH on the remote with its POSIX tools (cd -P,
-	// pwd -P, test -ef), then pipes content to `cat` with stdout pointed at
-	// the file.
+	// pwd -P, test -ef), once all of content is there, before `cat` copies it
+	// to the file. An SSH connection that breaks leaves the file unchanged or
+	// written whole (ConnectionLost).
 	WriteFile(ctx context.Context, relPath string, content []byte) error
 }
 
@@ -74,6 +75,20 @@ func RunAfter(ctx context.Context, r CommandRunner, first, args []string) (out [
 	}
 	out, err = r.Run(ctx, args)
 	return out, nil, err
+}
+
+// RunRawMutation is r.RunRaw for a command that changes something: over SSH, a
+// connection that breaks while it runs is told from its failure
+// (ConnectionLost), as RunForMutation does.
+func RunRawMutation(ctx context.Context, r CommandRunner, argv []string) ([]byte, error) {
+	if ssh, ok := r.(*SSHRunner); ok {
+		if err := ssh.checkShell(ctx); err != nil {
+			return nil, err
+		}
+		out, _, err := ssh.runAnnounced(ctx, ssh.rawScript(argv), "")
+		return out, err
+	}
+	return r.RunRaw(ctx, argv)
 }
 
 // StreamSession is r.StreamCombined for a command that gets a session of its own
