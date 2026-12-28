@@ -286,6 +286,35 @@
     getOnRevisionChanged: () => onrevisionchanged,
   })
 
+  // The files move up or down when the error message above them comes or goes, and most
+  // presses clear it. The second click of a double click (on its ×, or on a file's Discard)
+  // was then a press of what had moved under the pointer: Discard, which doesn't ask, or
+  // Cancel. So a click in the files, right after another one and where that was, goes
+  // nowhere if they moved in between, and so does the next; a pause ends it. Another click
+  // on the same button is meant.
+  const STRAY_CLICK_MS = 1000
+  const STRAY_CLICK_PX = 24 // about a button
+  let shownError = $derived(fileActions.mergeSides ? '' : fileActions.editError)
+  let lastClick: { at: number; x: number; y: number; button: Element | null } | undefined
+  let movedSince = false
+  $effect(() => { shownError; movedSince = true })
+  function guardStrayClick(e: MouseEvent) {
+    if (e.detail === 0) return // the keyboard's
+    const target = e.target as Element
+    const button = target.closest('button')
+    if (movedSince && lastClick && button !== lastClick.button
+      && e.timeStamp - lastClick.at < STRAY_CLICK_MS
+      && Math.hypot(e.clientX - lastClick.x, e.clientY - lastClick.y) < STRAY_CLICK_PX
+      && panelContentEl?.contains(target)) {
+      lastClick.at = e.timeStamp
+      e.preventDefault()
+      e.stopPropagation()
+      return
+    }
+    lastClick = { at: e.timeStamp, x: e.clientX, y: e.clientY, button }
+    movedSince = false
+  }
+
   // Both open the working copy's file by a name from the diff, so each checks it.
   let openInEditor = $derived.by(() => {
     const open = onopenfile
@@ -1902,7 +1931,7 @@
 
 </script>
 
-<div class="panel diff-panel">
+<div class="panel diff-panel" onclickcapture={guardStrayClick}>
   {#if header && diffTarget?.kind === 'single'}
     {@render header()}
   {:else if diffTarget?.kind === 'multi'}
@@ -2081,9 +2110,9 @@
   <!-- Outside the scroller, so it is in view wherever the diff is scrolled, and above
        the sticky file header, whose Save it would otherwise cover. MergePanel shows
        the same error itself. -->
-  {#if fileActions.editError && !fileActions.mergeSides}
+  {#if shownError}
     <div class="edit-error-banner" role="alert">
-      <span class="edit-error-text">{fileActions.editError}</span>
+      <span class="edit-error-text">{shownError}</span>
       <button class="close-btn edit-error-dismiss" onclick={() => fileActions.editError = ''} aria-label="Dismiss">×</button>
     </div>
   {/if}

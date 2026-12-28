@@ -221,6 +221,70 @@ describe('DiffPanel', () => {
     expect(banner()).toBeNull()
   })
 
+  // The files move up when the message goes, and Discard, which doesn't ask, comes to lie
+  // where the message's × was, or the next file's where this one's was.
+  describe('a double click that makes the message go', () => {
+    const mockRestore = api.restore as Mock
+    const discardBtn = (c: HTMLElement, path: string) =>
+      [...c.querySelectorAll(`[data-file-path="${path}"] .diff-file-header .btn`)].find(b => b.textContent === 'Discard')!
+    let clock = 0 // 200 ms from click to click
+    const click = (el: Element, detail = 1, x = 900, after = 200) => {
+      const e = new MouseEvent('click', { bubbles: true, cancelable: true, detail, clientX: x, clientY: 200 })
+      Object.defineProperty(e, 'timeStamp', { value: clock += after })
+      return fireEvent(el, e)
+    }
+    const dismiss = (c: HTMLElement) => c.querySelector('.edit-error-dismiss')!
+    async function refused() {
+      mockRestore.mockReset().mockResolvedValue({ output: '' })
+      mockFileShow.mockResolvedValue({ content: 'x', lossy: true }) // Edit is refused
+      const { container } = render(DiffPanel, { props: props({
+        diffTarget: target('co-A', 'ch-A', { isWorkingCopy: true }), diffContent: tinyDiff('a.go') + tinyDiff('b.go'), changedFiles: [mkFile('a.go'), mkFile('b.go')],
+      }) })
+      await settle()
+      await fireEvent.click(editBtn(container)!)
+      await waitFor(() => container.querySelector('.edit-error-banner') !== null)
+      return container
+    }
+
+    it.each([[2, 903, 200], [1, 900, 200], [1, 920, 200], [1, 900, 900]])('on its ×: nothing beneath is pressed (click count %i, at %i, after %i ms), nor by the next', async (detail, x, after) => {
+      const c = await refused()
+      await click(dismiss(c))
+      expect(c.querySelector('.edit-error-banner')).toBeNull()
+      await click(discardBtn(c, 'a.go'), detail, x, after)
+      await click(discardBtn(c, 'a.go'), detail, x, after)
+      expect(mockRestore).not.toHaveBeenCalled()
+    })
+
+    it("on a file's Discard: the next file's isn't pressed", async () => {
+      const c = await refused()
+      await click(discardBtn(c, 'a.go'))
+      expect(c.querySelector('.edit-error-banner')).toBeNull()
+      await click(discardBtn(c, 'b.go'), 2)
+      await settle()
+      expect(mockRestore.mock.calls.map(a => a[1])).toEqual([['a.go']])
+    })
+
+    it.each([['the pointer elsewhere', 1, 800, 200], ['the keyboard', 0, 900, 200], ['a pause', 1, 900, 1000]])('Discard still works right after it, with %s', async (_name, detail, x, after) => {
+      const c = await refused()
+      await click(dismiss(c))
+      await click(discardBtn(c, 'a.go'), detail, x, after)
+      expect(mockRestore).toHaveBeenCalledTimes(1)
+    })
+
+    it('Save, pressed again where it is, saves again', async () => {
+      const c = await refused()
+      mockFileShow.mockResolvedValue({ content: 'x\n' })
+      const write = (api.fileWrite as Mock).mockReset().mockRejectedValue(new Error('disk full'))
+      await click(editBtn(c)!, 1, 700)
+      await waitFor(() => c.querySelector('.cm-editor') !== null && !saveBtn(c)!.disabled)
+      for (const n of [1, 2, 3]) {
+        await click(saveBtn(c)!)
+        await waitFor(() => c.querySelector('.edit-error-banner') !== null && !saveBtn(c)!.disabled)
+        expect(write).toHaveBeenCalledTimes(n)
+      }
+    })
+  })
+
   describe('discardFile busy-guard — file-actions.svelte.ts editBusy hold', () => {
     // The race documented at discardFile in file-actions.svelte.ts: startEdit
     // releases the mutation lock after api.edit resolves, then awaits fileShow

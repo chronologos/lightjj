@@ -971,6 +971,42 @@ describe('saveFile', () => {
     expect(fa.editError).toBe('Discard failed: locked')
   })
 
+  it('closing the merge takes the message of its failed save with it; one that saved says that @ moved', async () => {
+    liveTarget = target('co-A', 'ch-A', { isWorkingCopy: true })
+    mockApi.fileShow.mockResolvedValueOnce({ content: conflictContent }).mockResolvedValueOnce({ content: conflictContent })
+    const fa = createFileActions(deps)
+    await fa.startMerge('a.go')
+    mockApi.fileWrite.mockRejectedValueOnce(new Error('disk full'))
+    await fa.saveMerge('mine')
+    expect(fa.editError).toBe('Save failed: disk full')
+    fa.closeMerge()
+    expect(fa.editError).toBe('')
+
+    liveTarget = target('co-B', 'ch-B')
+    await fa.startMerge('a.go')
+    mockApi.mergeResolve.mockRejectedValueOnce(new ApiError('merge-resolve requires local mode', 501))
+    await fa.saveMerge('mine')
+    expect(fa.mergingPath).toBeNull()
+    expect(fa.editError).toContain('working copy moved')
+  })
+
+  it('a preview that works takes its own failure away, and no other message', async () => {
+    liveTarget = target('co-A', 'ch-A', { isWorkingCopy: true })
+    const fa = createFileActions(deps)
+    mockApi.fileShow.mockRejectedValueOnce(new Error('network down'))
+    await fa.togglePreview('a.md')
+    expect(fa.editError).toBe('Preview failed: network down')
+    await fa.togglePreview('b.md')
+    expect(fa.editError).toBe('Preview failed: network down') // a.md still has none
+    await fa.togglePreview('a.md')
+    expect(fa.editError).toBe('')
+
+    mockApi.restore.mockRejectedValueOnce(new Error('locked'))
+    await fa.discardFile('c.md')
+    await fa.togglePreview('d.md')
+    expect(fa.editError).toBe('Discard failed: locked')
+  })
+
   it('cancelEdit clears the editor without writing', async () => {
     liveTarget = target('co-A', 'ch-A', { isWorkingCopy: true })
     const fa = createFileActions(deps)
