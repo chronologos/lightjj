@@ -91,6 +91,17 @@ func TestSSHRunner_ConnectionLost(t *testing.T) {
 			assert.Equal(t, tt.lost, ConnectionLost(err))
 
 			_ = os.Remove(filepath.Join(dir, "lose"))
+			stdout, err = RunRawMutation(ctx, r, []string{"jj", "workspace", "update-stale"})
+			if works {
+				require.NoError(t, err)
+				assert.Equal(t, strings.TrimSuffix("rc file says hi\n"+tt.out, "\n"), string(stdout))
+			} else {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.says)
+			}
+			assert.Equal(t, tt.lost, ConnectionLost(err))
+
+			_ = os.Remove(filepath.Join(dir, "lose"))
 			rc, err := r.StreamCombined(ctx, []string{"git", "fetch"})
 			require.NoError(t, err)
 			b, err := io.ReadAll(rc)
@@ -178,4 +189,45 @@ func TestAnnouncedStream_CloseDuringRead(t *testing.T) {
 	_ = s.Close()
 	<-read
 	assert.True(t, ConnectionLost(s.Close()))
+}
+
+// A script that signals its own process group (an alias's `kill 0`) ends by
+// itself, not with the connection, under a login shell that becomes the command
+// it runs, as macOS's and most Linux accounts' do.
+func TestSSHRunner_ConnectionKept_GroupSignal(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in ssh is a shell script")
+	}
+	if _, err := exec.LookPath("perl"); err != nil {
+		t.Skip("the stand-in ssh needs perl, for a session of the command's own")
+	}
+	shells := shellsToTest([]string{"bash", "zsh"}, "")
+	if len(shells) == 0 {
+		t.Skip("neither bash nor zsh is installed")
+	}
+	for name, shell := range shells {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("LIGHTJJ_TEST_DIR", dir)
+			t.Setenv("LIGHTJJ_LOGIN_SHELL", shell)
+			for name, script := range map[string]string{
+				"ssh": `[ "$1" != -G ] || exit 0
+for last; do :; done
+PATH=$LIGHTJJ_TEST_DIR:$PATH exec perl -MPOSIX -e '
+	$pid = fork; if (!$pid) { POSIX::setsid(); exec $ENV{LIGHTJJ_LOGIN_SHELL}, "-c", $ARGV[0] }
+	waitpid $pid, 0; exit($? & 127 ? 255 : $? >> 8)' "$last"`,
+				"jj": "echo cleaning up; trap 'exit 3' TERM; kill 0; exit 4",
+			} {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script+"\n"), 0o755))
+			}
+			r := NewSSHRunner("example", dir)
+			r.local.Binary = filepath.Join(dir, "ssh")
+			_, _, err := r.RunForMutation(context.Background(), []string{"new"}, "")
+			assert.EqualError(t, err, "exit code 3: cleaning up")
+			rc, err := r.StreamCombined(context.Background(), []string{"mark"})
+			require.NoError(t, err)
+			_, _ = io.Copy(io.Discard, rc)
+			assert.EqualError(t, rc.Close(), "exit status 3")
+		})
+	}
 }

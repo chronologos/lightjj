@@ -243,14 +243,20 @@ func (r *SSHRunner) RunWithInput(ctx context.Context, args []string, stdin strin
 	if err := r.checkShell(ctx); err != nil {
 		return nil, err
 	}
-	return r.local.RunWithInput(ctx, r.wrapArgs(args), stdin)
+	return r.local.RunWithInput(ctx, r.sshArgv(r.receiveScript(stdin)+r.jjScript(args)), stdin)
 }
 
 func (r *SSHRunner) RunForMutation(ctx context.Context, args []string, stdin string) ([]byte, []byte, error) {
 	if err := r.checkShell(ctx); err != nil {
 		return nil, nil, err
 	}
-	stdout, stderr, err := r.local.RunForMutation(ctx, r.sshArgv(announced(r.jjScript(args))), stdin)
+	return r.runAnnounced(ctx, r.receiveScript(stdin)+r.jjScript(args), stdin)
+}
+
+// runAnnounced runs script, which sets a command's argv, announced: a connection
+// that breaks while it runs is a connectionLostError.
+func (r *SSHRunner) runAnnounced(ctx context.Context, script, stdin string) ([]byte, []byte, error) {
+	stdout, stderr, err := r.local.RunForMutation(ctx, r.sshArgv(announced(script)), stdin)
 	if err != nil {
 		var exit *exitError
 		if !errors.As(err, &exit) {
@@ -264,10 +270,13 @@ func (r *SSHRunner) RunForMutation(ctx context.Context, args []string, stdin str
 		if exit.code == 255 && started {
 			return nil, nil, &connectionLostError{host: r.Host}
 		}
+		if exit.code == 255 && exit.output == "" {
+			exit.output = "ssh gave no reason" // rather than a page of script
+		}
 		exit.code = remoteStatus(exit.code)
 		return nil, nil, err
 	}
-	// Run trims the newline that ends startedLine when jj prints nothing.
+	// Run trims the newline that ends startedLine when the command prints nothing.
 	stdout, _ = cutStarted(append(stdout, '\n'))
 	return bytes.TrimRight(stdout, "\n"), stderr, nil
 }
@@ -285,15 +294,15 @@ func (r *SSHRunner) StreamCombined(ctx context.Context, args []string) (io.ReadC
 	return &announcedStream{ReadCloser: rc, host: r.Host}, nil
 }
 
-// startedLine is what an announced script prints right before its command
-// starts, ahead of anything the command prints; the caller never sees it.
+// startedLine is what an announced script prints first, ahead of anything its
+// command prints; the caller never sees it.
 const startedLine = "lightjj-started\n"
 
 // failed255 is the status an announced script ends with when its command
 // exits with 255, so that a 255 is always ssh's own.
 const failed255 = 254
 
-// announced has script, which sets a jj command's argv, tell a connection that
+// announced has script, which sets a command's argv, tell a connection that
 // broke while the command ran from the other ways to fail, but for one (below).
 // All that ssh says is 255, and that is also
 //
@@ -309,12 +318,16 @@ const failed255 = 254
 // counts as not started; mostly it wasn't, since a line printed to a connection
 // that sshd knows is gone ends sh (SIGPIPE).
 //
-// The one it can't tell is a signal that ends that sh too: an alias's script
-// that signals its own process group (`kill 0`, often in a trap that cleans up
-// background jobs) counts as a lost connection, though the connection is fine.
+// That sh outlives a signal to its whole process group: an alias's script may
+// send one (`kill 0`, often in a trap that cleans up background jobs). What it
+// can't tell is that signal ending the login shell, where that waits for sh
+// rather than becoming it: dash, fish, tcsh and others do, bash, zsh and ksh
+// don't. That counts as a lost connection, though the connection is fine. An
+// `exec` in front of the trampoline would settle it, but a restricted shell
+// (rbash) refuses one.
 func announced(script string) string {
-	return script + " && echo " + strings.TrimSuffix(startedLine, "\n") + " && set -- sh -c " +
-		posixQuote(fmt.Sprintf(`"$@"; s=$?; [ $s -ne 255 ] || s=%d; exit $s`, failed255)) + ` sh "$@"`
+	return "echo " + strings.TrimSuffix(startedLine, "\n") + " || exit\n" + script + " && set -- sh -c " +
+		posixQuote(fmt.Sprintf(`trap : HUP INT TERM; "$@"; s=$?; [ $s -ne 255 ] || s=%d; exit $s`, failed255)) + ` sh "$@"`
 }
 
 // cutStarted is out without its startedLine, and whether it had one. What an
@@ -335,17 +348,25 @@ func remoteStatus(code int) int {
 	return code
 }
 
-type connectionLostError struct{ host string }
-
-func (e *connectionLostError) Error() string {
-	return "SSH connection to " + e.host + " lost — the operation may still be running or have completed (check the log)"
+type connectionLostError struct {
+	host    string
+	outcome string // what is known of the command, if more than that nothing is
 }
 
-// ConnectionLost reports whether err, from RunForMutation or a StreamCombined
-// reader's Close, means that the SSH connection broke while the command ran:
-// the command may run on, and nobody knows how it ended. False for a
-// connection that never opened and for a command that failed by itself, unless
-// a signal to its whole process group ended it (see announced).
+func (e *connectionLostError) Error() string {
+	outcome := e.outcome
+	if outcome == "" {
+		outcome = "the operation may still be running or have completed (check the log)"
+	}
+	return "SSH connection to " + e.host + " lost — " + outcome
+}
+
+// ConnectionLost reports whether err, from RunForMutation, RunRawMutation,
+// WriteFile or a StreamCombined reader's Close, means that the SSH connection
+// broke while the command ran: it may run on, and nobody knows how it ended.
+// False for a connection that never opened and for a command that failed by
+// itself, unless a signal to its whole process group ended the login shell too
+// (see announced).
 func ConnectionLost(err error) bool {
 	var lost *connectionLostError
 	return errors.As(err, &lost)
@@ -434,7 +455,13 @@ func (r *SSHRunner) RunRaw(ctx context.Context, argv []string) ([]byte, error) {
 // writeFileScript is the remote half of WriteFile. It makes on the remote the
 // checks LocalRunner's checkWriteTarget makes, with the POSIX tools there
 // (writeFileCheck), and, from the file's resolved directory, points sh's own
-// stdout at the file and runs cat, which copies stdin there. The file's
+// stdout at the file and runs cat, which copies stdin there. By then stdin is
+// the whole content, on the remote (receiveScript), so this copy, a matter of
+// milliseconds, no longer depends on the connection. The trap, there and here,
+// is for a login manager that ends what a session leaves behind once it is over
+// (KillUserProcesses). It writes into the file that is there, as local mode
+// does, rather than putting a new one in its place: the file keeps its mode,
+// owner, ACLs and hard links, and its directory needn't be writable. The file's
 // paths are single-quoted: no ~/$VAR expansion, so a file literally named
 // `$HOME` writes as-is under RepoPath (itself quoted by remoteDir, as every
 // script's cd is). "./" keeps cd from searching CDPATH, and a name from
@@ -445,13 +472,48 @@ func (r *SSHRunner) RunRaw(ctx context.Context, argv []string) ([]byte, error) {
 // host, `src/main.go` → `src\main.go`, and `exec > 'src\main.go'` on the
 // POSIX remote writes a literal backslash-in-name file at repo root. Same
 // pattern as open.go:127 for the remote-editor substitution path.
-func (r *SSHRunner) writeFileScript(relPath string) string {
+func (r *SSHRunner) writeFileScript(relPath, content string) string {
 	dir, name := path.Split(filepath.ToSlash(relPath))
-	return "lightjj_repo=" + remoteDir(r.RepoPath) +
+	return r.receiveScript(content) + "trap '' HUP TERM\nlightjj_repo=" + remoteDir(r.RepoPath) +
 		" lightjj_dir=" + posixQuote("./"+dir) +
 		" lightjj_file=" + posixQuote("./"+name) + "\n" +
 		writeFileCheck +
 		`exec >"$lightjj_file" && set -- cat`
+}
+
+// receiveScript has the remote take all of stdin before the rest of a script
+// runs, and stop there if it doesn't get all of it. When a connection breaks,
+// sshd closes the command's stdin, which reads as its ordinary end: cat would
+// leave the part that had arrived as the whole file, and jj take it for the
+// whole description. Only the length, sent ahead in the script, tells the two
+// apart. (What did arrive is right: ssh authenticates every packet.)
+//
+// stdin waits in the repository's .jj, out of sight of jj and git, or in the
+// temp directory where that can't be written; in a new file that is created for
+// the user alone (mktemp: not in POSIX, but in GNU, BSD, macOS and busybox).
+// The script reads it from there, as its stdin, and its name is gone before
+// anything else runs, or is printed: once sshd knows that the connection is
+// gone, a line printed ends sh (SIGPIPE). It is written twice: with room for
+// both, a copy over the file it is meant for, on the same disk, doesn't run out
+// of space halfway. A connection that goes silent leaves it there until sshd
+// gives up.
+//
+// It must come before any cd: a relative RepoPath is relative to the remote
+// home. Without stdin there is nothing to wait for.
+func (r *SSHRunner) receiveScript(stdin string) string {
+	if stdin == "" {
+		return ""
+	}
+	const create = `$(mktemp "$lightjj_in/lightjj-in.XXXXXXXXXX")`
+	return "trap '' HUP TERM\nlightjj_in=" + remoteDir(r.RepoPath) + "/.jj\n" +
+		`[ -d "$lightjj_in" ] && [ -w "$lightjj_in" ] || lightjj_in=${TMPDIR:-/tmp}` + "\n" +
+		"lightjj_1= lightjj_2= lightjj_n=\n" +
+		"lightjj_1=" + create + " && lightjj_2=" + create + " &&\n" +
+		`cat >"$lightjj_1" && cat "$lightjj_1" >"$lightjj_2" &&` + "\n" +
+		`lightjj_n=$(wc -c <"$lightjj_1") && exec <"$lightjj_1"` + "\n" +
+		`rm -f -- "$lightjj_1" "$lightjj_2"; trap - HUP TERM` + "\n" +
+		`[ -n "$lightjj_n" ] || exit 1` + "\n" +
+		fmt.Sprintf(`[ $lightjj_n -eq %d ] || { echo 'the content did not arrive whole' >&2; exit 1; }`, len(stdin)) + "\n"
 }
 
 // writeFileCheck refuses the write unless it lands in a working-copy file
@@ -537,15 +599,30 @@ lightjj_fail "$lightjj_why"
 fi
 `
 
-// WriteFile pipes content through `cat` into <relPath> on the remote host,
-// after the remote has checked where the write really lands (writeFileCheck,
-// the same rules as LocalRunner's). relPath MUST be pre-validated (lexical:
-// no `..`/`.jj`/abs/null).
+// WriteFile pipes content to the remote host, which writes it to <relPath> once
+// all of it is there (receiveScript) and it has checked where the write really
+// lands (writeFileCheck, the same rules as LocalRunner's). A connection that
+// breaks meanwhile leaves the file as it was, or holding all of content, and
+// nobody here knows which (ConnectionLost). relPath MUST be pre-validated
+// (lexical: no `..`/`.jj`/abs/null).
 func (r *SSHRunner) WriteFile(ctx context.Context, relPath string, content []byte) error {
 	if err := r.checkShell(ctx); err != nil {
 		return err
 	}
-	_, err := r.local.RunWithInput(ctx, r.sshArgv(r.writeFileScript(relPath)), string(content))
+	_, _, err := r.runAnnounced(ctx, r.writeFileScript(relPath, string(content)), string(content))
+	const outcome = "the file is either unchanged or saved whole"
+	var lost *connectionLostError
+	var exit *exitError
+	switch {
+	case errors.As(err, &lost):
+		lost.outcome = outcome
+	case errors.As(err, &exit) && exit.code == 255:
+		// Nothing in the script exits with 255, so this is ssh, before it had
+		// startedLine: the connection never opened, or broke within a round
+		// trip of it, when a small file is already on its way. No code then,
+		// as for every other command.
+		return fmt.Errorf("SSH connection to %s failed (%s) — %s", r.Host, exit.output, outcome)
+	}
 	return err
 }
 

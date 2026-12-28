@@ -400,6 +400,35 @@ describe('GitModal', () => {
     expect(active()).toContain('Fetch')
   })
 
+  it('a digit pushes no bookmark that the filter hides', async () => {
+    mockBookmarks.mockResolvedValue([localBm('one'), localBm('two'), localBm('other')])
+    mockRemotes.mockResolvedValue({ remotes: ['origin'] })
+    const props = defaultProps()
+    const { container } = render(GitModal, { props })
+    await waitFor(() => expect(container.textContent).toContain('other'))
+    const modal = container.querySelector('.modal')!
+    await fireEvent.input(container.querySelector('.modal-input')!, { target: { value: 'other' } })
+    expect([...container.querySelectorAll('.git-bm-badge')].map(b => b.textContent)).toEqual(['⑂ other'])
+    await fireEvent.keyDown(modal, { key: 'ArrowDown' }) // out of the filter, to the list
+    await fireEvent.keyDown(modal, { key: '1' })
+    await fireEvent.keyDown(modal, { key: '2' })
+    expect(props.onexecute).not.toHaveBeenCalled()
+    // The row on screen keeps the digit it shows.
+    expect(container.querySelector('.git-bm-badge ~ .git-hotkey')?.textContent).toBe('3')
+    await fireEvent.keyDown(modal, { key: '3' })
+    expect(props.onexecute).toHaveBeenCalledExactlyOnceWith('push', ['--bookmark', 'exact:"other"', '--remote', 'origin'])
+  })
+
+  it('p says what jj pushes by default: up to the working copy, whatever the revset filter', async () => {
+    mockBookmarks.mockResolvedValue([])
+    mockRemotes.mockResolvedValue({ remotes: ['origin'] })
+    const { container } = render(GitModal, { props: defaultProps() })
+    await waitFor(() => expect(container.querySelector('.git-item')).not.toBeNull())
+    const row = [...container.querySelectorAll('.git-item')].find(r => r.querySelector('.git-hotkey')?.textContent === 'p')
+    expect(row?.querySelector('.git-title')?.textContent).toContain('Push tracked bookmarks up to the working copy')
+    expect(row?.querySelector('.git-cmd')?.textContent).toBe('git push --remote origin')
+  })
+
   describe('before the list is there', () => {
     const press = (c: HTMLElement, key: string) => fireEvent.keyDown(c.querySelector('.modal')!, { key })
     const rows = (c: HTMLElement) => c.querySelectorAll('.git-item').length
