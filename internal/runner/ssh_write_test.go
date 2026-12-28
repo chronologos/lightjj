@@ -132,6 +132,7 @@ func TestSSHRunner_WriteFile_OrdinaryPathsStillWrite(t *testing.T) {
 	// directory with quotes, a backslash, $HOME and a newline in its name,
 	// and an existing file, which is replaced and keeps its mode.
 	eachRemoteSh(t, func(t *testing.T, rm *remote) {
+		t.Setenv("TMPDIR", t.TempDir())
 		dir := rm.repo
 		odd := "d 'q' \\ $HOME ü\n"
 		mkdirs(t, dir, ".git/hooks", ".jj/repo", ".github/workflows", "sub/.git", "src", "documentation", odd)
@@ -171,6 +172,7 @@ func TestSSHRunner_WriteFile_OrdinaryPathsStillWrite(t *testing.T) {
 }
 
 // received is what receiveScript has left on the remote, which should be nothing.
+// The test has to have a TMPDIR of its own: other tests' content waits there too.
 func received(t *testing.T, rm *remote) []string {
 	t.Helper()
 	left, err := filepath.Glob(filepath.Join(os.Getenv("TMPDIR"), "lightjj-in*"))
@@ -256,6 +258,7 @@ func TestSSHRunner_InputCutMidway(t *testing.T) {
 	// jj doesn't run on a part of its input: describe --stdin would take it for
 	// the whole description.
 	eachRemoteSh(t, func(t *testing.T, rm *remote) {
+		t.Setenv("TMPDIR", t.TempDir())
 		mkdirs(t, rm.repo, ".jj")
 		ctx := context.Background()
 		require.NoError(t, rm.r.checkShell(ctx))

@@ -1440,8 +1440,8 @@ func (s *Server) handleWorkspaceUpdateStale(w http.ResponseWriter, r *http.Reque
 // targets a sibling by name, resolving its absolute root server-side via
 // workspacePathMap so the -R path is jj's OWN output, never request-injected.
 //
-// RunRawMutation (not runMutation) is deliberate: targeting a sibling needs an explicit
-// -R that conflicts with the runner's injected -R RepoDir (see
+// RunRawMutation (not runMutation) is deliberate: targeting a sibling needs an
+// explicit -R that conflicts with the runner's injected -R RepoDir (see
 // WorkspaceUpdateStaleAt). Works in both modes — local: -R overrides cwd; SSH:
 // its `cd RepoPath && <argv>` adds no -R of its own.
 func (s *Server) handleWorkspaceUpdateStaleOther(w http.ResponseWriter, r *http.Request) {
