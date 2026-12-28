@@ -81,7 +81,8 @@
   let view: EditorView | undefined
   let affordance = $state<{ x: number; y: number; from: number; to: number } | null>(null)
   // The last thing done in the document was a mouse press, now released: the
-  // Comment button follows the selection. Not during a drag, nor for keys in Edit.
+  // Comment button follows the selection. Not during a drag, nor for keys in
+  // Edit, nor once the button was pressed.
   let released = false
 
   // Comment highlights. Pure f(session.comments, session.doc) — pushed to
@@ -126,7 +127,6 @@
           const ns = view.state.apply(tr)
           view.updateState(ns)
           session.onTransaction(tr, ns.doc)
-          if (released && tr.selectionSet) placeAffordance()
         },
       })
     } else if (d !== importedDoc && d !== view.state.doc) {
@@ -167,21 +167,43 @@
     el?.scrollIntoView({ block: 'center', behavior: 'smooth' })
   }
 
-  // At the release, view.state can still hold the selection from before the
-  // press: ProseMirror learns of one the browser made from selectionchange, up to
-  // a frame later (View, from prosemirror-view 1.45), and handles a click on
-  // selected text only after this handler. So place the button now, and again when
-  // the selection arrives (dispatchTransaction). Not from a timer: it would run
-  // after handleAddClick and bring the pressed button back, or after unmount.
+  // The selection can still change after the release: a click on selected text
+  // drops it only then. So place the button now, and again on selectionchange.
+  // Not from a timer: it would run after handleAddClick and bring the pressed
+  // button back, or after unmount.
   function handleMouseUp() {
     released = true
     placeAffordance()
   }
 
+  // The text the browser shows as selected, as document positions; null when no
+  // text is, as with an image alone (a comment is anchored to text). Not
+  // view.state.selection: from prosemirror-view 1.45 the browser selects in View,
+  // and ProseMirror hears of it late, or never when the selection is dropped or
+  // ends outside the document (Chromium ends a triple click on the last paragraph
+  // in the comment rail).
+  function selectedText(v: EditorView): { from: number; to: number } | null {
+    const sel = getSelection()
+    if (!sel?.rangeCount) return null
+    const r = sel.getRangeAt(0)
+    if (!r.intersectsNode(v.dom)) return null
+    const doc = v.state.doc
+    const start = v.dom.contains(r.startContainer) ? v.posAtDOM(r.startContainer, r.startOffset, 1) : 0
+    const end = v.dom.contains(r.endContainer) ? v.posAtDOM(r.endContainer, r.endOffset, -1) : doc.content.size
+    let from = -1
+    let to = -1
+    doc.nodesBetween(start, end, (node, pos) => {
+      if (!node.isText) return
+      if (from < 0) from = Math.max(start, pos)
+      to = Math.min(end, pos + node.nodeSize)
+    })
+    return from < to ? { from, to } : null
+  }
+
   function placeAffordance() {
     if (!view) return
-    const sel = view.state.selection
-    if (sel.empty) {
+    const sel = selectedText(view)
+    if (!sel) {
       affordance = null
       return
     }
@@ -205,8 +227,11 @@
       onaddcomment(affordance.from, affordance.to, c.left, c.bottom)
     }
     affordance = null
+    released = false
   }
 </script>
+
+<svelte:document onselectionchange={() => { if (released) placeAffordance() }} />
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <div
