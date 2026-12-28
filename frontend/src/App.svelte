@@ -2418,7 +2418,7 @@
   async function runMutation<R extends MutationResult>(
     fn: () => Promise<R>,
     successMsg: string | ((result: R) => string),
-    opts?: { before?: () => void, after?: () => void, changedText?: string, failure?: (e: unknown) => Message | undefined },
+    opts?: { before?: () => void, after?: () => void, changedText?: string | (() => string), failure?: (e: unknown) => Message | undefined },
   ) {
     return withMutation(async () => {
       try {
@@ -2430,7 +2430,7 @@
       } catch (e) {
         const failure = opts?.failure?.(e)
         if (failure) setMessage(failure)
-        else showChangedUnderneathError(e, { text: opts?.changedText })
+        else showChangedUnderneathError(e, { text: typeof opts?.changedText === 'function' ? opts.changedText() : opts?.changedText })
       }
     })
   }
@@ -2678,9 +2678,9 @@
     if (apiErrorCode(e) !== 'content_changed' || descEdit?.targetId !== targetId) return false
     descEdit.baseCommitId = undefined
     const msg = e instanceof Error ? e.message : String(e)
-    // Gone (a tab switch): the editor and its text went with the App.
-    setMessage({ kind: 'warning', text: destroyed ? `${notDone} — ${msg}.`
-      : `${notDone} — ${msg}. Your text is still here; save again to overwrite it (the other version stays in jj evolog).` })
+    // Gone (a tab switch): the editor went with the App, so the message has its text.
+    setMessage(destroyed ? { kind: 'warning', text: `${notDone} — ${msg}.`, details: descEdit.draft }
+      : { kind: 'warning', text: `${notDone} — ${msg}. Your text is still here; save again to overwrite it (the other version stays in jj evolog).` })
     return true
   }
 
@@ -2816,10 +2816,14 @@
     // @ moved while the editor was open (CLI `jj edit`, agent): committing now
     // would commit a different change with this message. The log may not show
     // it yet, so the server checks again (409 wc_moved).
-    // Gone (a tab switch): the editor and its text went with the App.
+    // Gone (a tab switch): the editor went with the App, so the message has its text.
     // An earlier press whose answer was lost may have committed, and `@` moved on since.
     const notDone = edit.unanswered === undefined ? 'Not committed' : 'It may have been committed already'
-    const moved = () => setMessage({ kind: 'warning', text: `${notDone} — the working copy is no longer at ${targetId.slice(0, 8)}.${destroyed ? '' : ' Your text is still here: choose Describe to save it there.'}` })
+    const moved = () => {
+      const text = `${notDone} — the working copy is no longer at ${targetId.slice(0, 8)}.`
+      setMessage(destroyed ? { kind: 'warning', text, details: edit.draft }
+        : { kind: 'warning', text: `${text} Your text is still here: choose Describe to save it there.` })
+    }
     if (!workingCopyEntry || effectiveId(workingCopyEntry.commit) !== targetId) {
       if (!await settleCommit(edit)) moved()
       return
@@ -2874,7 +2878,8 @@
       `Git ${type} complete`,
       // We caused the change — refresh both immediately, bypassing the throttle.
       { after: () => { void prsSync.refresh(); void staleImmSync.refresh() },
-        changedText: `Not pushed — the working copy is no longer at ${(at?.expectChangeId ?? at?.expectCommitId ?? '').slice(0, 8)}, and this pushes the bookmarks up to it. Push again to push from where it is now.` },
+        // Gone (a tab switch): pushing again would push the new tab's bookmarks.
+        changedText: () => `Not pushed — the working copy is no longer at ${(at?.expectChangeId ?? at?.expectCommitId ?? '').slice(0, 8)}, and this pushes the bookmarks up to it.${destroyed ? '' : ' Push again to push from where it is now.'}` },
     )
   }
 
@@ -4274,7 +4279,11 @@
   // avoids preventDefault on disallowed state; function gate protects
   // palette/context-menu callers.
   function handleLogKeys(e: KeyboardEvent): void {
-    if (navKey(e, selectRevision)) return
+    // j/k that the focused operation log took move its cursor alone. The evolution log
+    // is about the selected revision and follows it, so there they move the revision, and
+    // the arrows step through its versions. (An inline mode has j/k for itself: inlineNav.)
+    const inOplog = e.defaultPrevented && (e.target as Element).closest?.('.oplog-panel')
+    if (!inOplog && navKey(e, selectRevision)) return
 
     const singleOnly = selectedRevision && checkedRevisions.size === 0
     const oneOrMany = selectedRevision || checkedRevisions.size > 0

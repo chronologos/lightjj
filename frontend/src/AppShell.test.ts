@@ -544,27 +544,38 @@ describe('AppShell and an operation that outlives its tab', () => {
   })
 
   // Both are refused before anything ran, because @ is another change by then.
-  it('shows a refused push in the shell', async () => {
+  // Without "push again": that would push the bookmarks of the tab they are in now.
+  it('shows a refused push in the shell, and offers no second one', async () => {
     const op = hold('gitPush')
     await startOnA('gitPush', () => fireEvent.keyDown(document.body, { key: 'p' }))
     await switchToB()
     op.fail(new ApiError('the working copy is no longer at cwc', 409, 'wc_moved'))
     await waitFor(() => bar() !== null)
-    expect(qs('.message-bar.kind-warning')?.textContent).toContain('In /a: Not pushed — the working copy is no longer at cwc')
+    expect(qs('.message-bar.kind-warning .message-text')?.textContent)
+      .toBe('In /a: Not pushed — the working copy is no longer at cwc, and this pushes the bookmarks up to it.')
   })
 
-  // Without "your text is still here": the editor went with the App.
-  it('shows a refused commit in the shell, and offers no text that is gone', async () => {
+  // Without "your text is still here": the editor went with the App, and the
+  // message is the only place left that has the text.
+  it.each([
+    ['wc_moved', 'the working copy is no longer at cwc'],
+    ['content_changed', 'the description changed'],
+  ])('shows a refused commit in the shell (%s), with its text in the details', async (code, why) => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true) // "Discard unsaved changes?", at the switch
+    onTestFinished(() => { vi.mocked(window.confirm).mockRestore() })
     const op = hold('commit')
     await startOnA('commit', async () => {
       await fireEvent.keyDown(document.body, { key: 'c' })
       await waitFor(() => qs('.desc-editor textarea') !== null)
+      await fireEvent.input(qs('.desc-editor textarea')!, { target: { value: 'TYPED\n\nmore' } })
       await fireEvent.keyDown(qs('.desc-editor textarea')!, { key: 'Enter', metaKey: true })
     })
     await switchToB()
-    op.fail(new ApiError('the working copy is no longer at cwc', 409, 'wc_moved'))
+    op.fail(new ApiError(why, 409, code))
     await waitFor(() => bar() !== null)
-    expect(qs('.message-bar.kind-warning .message-text')?.textContent).toBe('In /a: Not committed — the working copy is no longer at cwc.')
+    expect(qs('.message-bar.kind-warning .message-text')?.textContent).toBe(`In /a: Not committed — ${why}.`)
+    await fireEvent.click(qs('.message-bar .expand-badge')!)
+    expect(qs('.message-details pre')?.textContent).toBe('TYPED\n\nmore')
   })
 
   // The editor it was for would have opened in the tab the user left.

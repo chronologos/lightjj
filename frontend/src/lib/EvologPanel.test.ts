@@ -152,7 +152,10 @@ describe('EvologPanel', () => {
       return (oncontextmenu.mock.calls[0][0] as { label?: string, disabled?: boolean }[]).find(i => i.label?.startsWith('Restore'))!
     }
     it('an earlier version of a visible revision can be restored', async () => {
-      expect((await restoreItem(commit({}))).disabled).toBe(false)
+      const item = await restoreItem(commit({}))
+      expect(item.disabled).toBe(false)
+      // Not "overwrites current tree": what the revision's new parents brought stays.
+      expect(item.label).toBe("Restore this version (replaces this revision's changes)")
     })
     it.each([['divergent', { divergent: true }], ['hidden', { hidden: true }]])('not into a %s row', async (_, over) => {
       expect((await restoreItem(commit(over))).disabled).toBe(true)
