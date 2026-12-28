@@ -177,6 +177,9 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
   const editBases = new Map<string, { changeId?: string; commitId: string; copy?: string; overwrite?: boolean; unanswered?: string }>()
   const editBusy = new SvelteSet<string>() // concurrency guard + loading indicator
   let editError = $state('') // last error message (shown in the edit-error banner)
+  // What the last failed Save or Preview of a file said: moot once its editor (or merge)
+  // is closed, or its preview shows.
+  let mootable: { of: 'save' | 'preview'; path: string; text: string } | undefined
 
   // --- Markdown preview ---
   // Presence = previewing. Simpler than editing (read-only, no busy/dirty);
@@ -268,6 +271,11 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
       }
       return opened
     }, editor ? { key: EDITOR_KEY.file(path), label: path } : undefined)
+  }
+
+  /** The banner's message goes if it is that failure's; any other stays. */
+  function dropError(of: 'save' | 'preview', path: string): void {
+    if (mootable?.of === of && mootable.path === path && mootable.text === editError) editError = ''
   }
 
   /** A write that landed after the panel went: nothing on screen shows it. */
@@ -641,8 +649,11 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
       // comparison — covers commit_id churn that doesn't bump the gen.
       if (gen !== previewGen || previewCommitId() !== revId) return
       previewContents = new Map(previewContents).set(path, content)
+      dropError('preview', path)
     } catch (e) {
-      if (gen === previewGen) editError = `Preview failed: ${e instanceof Error ? e.message : String(e)}`
+      if (gen !== previewGen) return
+      editError = `Preview failed: ${e instanceof Error ? e.message : String(e)}`
+      mootable = { of: 'preview', path, text: editError }
     } finally {
       editBusy.delete(path)
     }
@@ -677,6 +688,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
   }
 
   function closeMerge() {
+    if (mergingPath) dropError('save', mergingPath)
     mergeSides = null
     mergingPath = null
     mergeBase = undefined
@@ -717,7 +729,10 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
     const sides = mergeSides
     if (!sides) return false
     const saved = await writeResolution(path, content, 'Save', mergeOverwrite ? undefined : mergeBase, sides, () => { mergeOverwrite = true })
-    if (!saved) return false
+    if (!saved) {
+      mootable = { of: 'save', path, text: editError }
+      return false
+    }
     if (written?.() ?? true) closeMerge()
     else {
       // Without that commit the next save is refused once, not unchecked.
@@ -777,18 +792,19 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
       switch (apiErrorCode(e)) {
         case ANSWER_CUT:
           if (base) base.unanswered = content
-          failed('Save', e, 'Your text is still here; save again to make sure.')
+          failed(`Save ${path}`, e, 'Your text is still here; save again to make sure.')
           break
         case 'content_changed':
           if (base) base.overwrite = true
           report(`${notDone} — ${msg}. Save again to overwrite it (the other version stays in jj evolog).`)
           break
         case 'wc_moved':
-          report(`${notDone} — ${msg}. Your text is still here; jj edit back to it to save.`)
+          report(`${notDone} — ${msg}. Your text in ${path} is still here; jj edit back to it to save.`)
           break
         default:
-          report(`Save failed: ${msg}`)
+          report(`Save ${path} failed: ${msg}`)
       }
+      mootable = { of: 'save', path, text: editError }
     } finally {
       editBusy.delete(path)
     }
@@ -796,6 +812,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
 
   function cancelEdit(path: string) {
     clearEditState(path)
+    dropError('save', path)
   }
 
   function bumpPreviewGen() {
