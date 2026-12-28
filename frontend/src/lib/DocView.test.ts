@@ -1,5 +1,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { render, cleanup } from '@testing-library/svelte'
+import { tick } from 'svelte'
+import { EditorView } from 'prosemirror-view'
 import DocView from './DocView.svelte'
 import { docSchema } from './pm-schema'
 import type { DocSession } from './doc-session.svelte'
@@ -119,5 +121,95 @@ describe('DocView Shift+Enter', () => {
     const after = press(docSchema.node('doc', null, [docSchema.node('code_block', null, [docSchema.text('ab')])]))
     expect(after.firstChild!.type.name).toBe('code_block')
     expect(after.firstChild!.textContent).toBe('\nab')
+  })
+})
+
+// The Comment button follows the selection a mouse press made, also when
+// ProseMirror hears of it only after the release. In View, prosemirror-view 1.45
+// leaves selecting to the browser, whose selectionchange comes up to a frame
+// later, so a quick double click showed no button and a quick click elsewhere
+// left the old one. jsdom selects nothing on a press and fires no
+// selectionchange, so these tests do both, in the order seen in Chromium.
+describe('DocView Comment button', () => {
+  afterEach(() => { cleanup(); vi.restoreAllMocks() })
+
+  function mount(editable = false) {
+    // jsdom has no layout
+    vi.spyOn(EditorView.prototype, 'coordsAtPos').mockReturnValue({ left: 0, right: 0, top: 0, bottom: 0 })
+    const doc = docSchema.node('doc', null, [docSchema.node('paragraph', null, [docSchema.text('hello world')])])
+    const session = { doc, comments: [], onTransaction: vi.fn() } as unknown as DocSession
+    const onaddcomment = vi.fn()
+    render(DocView, { props: { session, editable, onaddcomment } })
+    return { onaddcomment, pm: document.querySelector('.ProseMirror') as HTMLElement }
+  }
+  const mouse = async (type: string) => {
+    document.querySelector('.doc-view')!.dispatchEvent(new MouseEvent(type, { bubbles: true }))
+    await tick()
+  }
+  const domSelect = (from: number, to: number) => {
+    const text = document.querySelector('.ProseMirror p')!.firstChild!
+    getSelection()!.setBaseAndExtent(text, from, text, to)
+  }
+  const selectionChange = async () => {
+    document.dispatchEvent(new Event('selectionchange'))
+    await tick()
+  }
+  const button = () => document.querySelector<HTMLElement>('.doc-add-comment')
+
+  async function quickSelect(from: number, to: number) {
+    await mouse('mousedown')
+    domSelect(from, to)
+    await mouse('mouseup')
+    await selectionChange()
+  }
+
+  it('appears when the selection is reported after the release', async () => {
+    const { onaddcomment } = mount()
+    await quickSelect(0, 5)
+    expect(button()).not.toBeNull()
+    button()!.click()
+    expect(onaddcomment).toHaveBeenCalledWith(1, 6, 0, 0)
+  })
+
+  it('goes when the click that drops the selection is reported after the release', async () => {
+    mount()
+    await quickSelect(0, 5)
+    expect(button()).not.toBeNull()
+    await quickSelect(8, 8)
+    expect(button()).toBeNull()
+  })
+
+  it('waits for the release while a drag selects', async () => {
+    mount()
+    await quickSelect(8, 8)
+    await mouse('mousedown')
+    domSelect(0, 5)
+    await selectionChange()
+    expect(button()).toBeNull()
+    await mouse('mouseup')
+    expect(button()).not.toBeNull()
+  })
+
+  it('stays away once pressed, though the text is still selected', async () => {
+    mount()
+    await quickSelect(0, 5)
+    for (const type of ['mousedown', 'mouseup', 'click']) {
+      button()!.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true }))
+    }
+    await new Promise((resolve) => setTimeout(resolve))
+    await selectionChange()
+    expect(button()).toBeNull()
+  })
+
+  it('does not appear for a selection made with the keyboard in Edit', async () => {
+    const { pm } = mount(true)
+    pm.focus()
+    await quickSelect(8, 8)
+    pm.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', shiftKey: true, bubbles: true, cancelable: true }))
+    domSelect(8, 3)
+    await selectionChange()
+    expect(button()).toBeNull()
+    await mouse('mouseup') // proves the selection had reached the document
+    expect(button()).not.toBeNull()
   })
 })
