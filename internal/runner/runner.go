@@ -77,6 +77,20 @@ func RunAfter(ctx context.Context, r CommandRunner, first, args []string) (out [
 	return out, nil, err
 }
 
+// RunRawMutation is r.RunRaw for a command that changes something: over SSH, a
+// connection that breaks while it runs is told from its failure
+// (ConnectionLost), as RunForMutation does.
+func RunRawMutation(ctx context.Context, r CommandRunner, argv []string) ([]byte, error) {
+	if ssh, ok := r.(*SSHRunner); ok {
+		if err := ssh.checkShell(ctx); err != nil {
+			return nil, err
+		}
+		out, _, err := ssh.runAnnounced(ctx, ssh.rawScript(argv), "")
+		return out, err
+	}
+	return r.RunRaw(ctx, argv)
+}
+
 // StreamSession is r.StreamCombined for a command that gets a session of its own
 // on this machine (OwnSession), so that it can be ended together with all it
 // starts, by process group. Over SSH the remote's sshd makes one for every command.

@@ -91,6 +91,17 @@ func TestSSHRunner_ConnectionLost(t *testing.T) {
 			assert.Equal(t, tt.lost, ConnectionLost(err))
 
 			_ = os.Remove(filepath.Join(dir, "lose"))
+			stdout, err = RunRawMutation(ctx, r, []string{"jj", "workspace", "update-stale"})
+			if works {
+				require.NoError(t, err)
+				assert.Equal(t, strings.TrimSuffix("rc file says hi\n"+tt.out, "\n"), string(stdout))
+			} else {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.says)
+			}
+			assert.Equal(t, tt.lost, ConnectionLost(err))
+
+			_ = os.Remove(filepath.Join(dir, "lose"))
 			rc, err := r.StreamCombined(ctx, []string{"git", "fetch"})
 			require.NoError(t, err)
 			b, err := io.ReadAll(rc)

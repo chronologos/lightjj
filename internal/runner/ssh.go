@@ -358,9 +358,9 @@ func (e *connectionLostError) Error() string {
 	return "SSH connection to " + e.host + " lost — " + outcome
 }
 
-// ConnectionLost reports whether err, from RunForMutation, WriteFile or a
-// StreamCombined reader's Close, means that the SSH connection broke while the command ran:
-// the command may run on, and nobody knows how it ended. False for a
+// ConnectionLost reports whether err, from RunForMutation, RunRawMutation,
+// WriteFile or a StreamCombined reader's Close, means that the SSH connection
+// broke while the command ran: it may run on, and nobody knows how it ended. False for a
 // connection that never opened and for a command that failed by itself, unless
 // a signal to its whole process group ended it (see announced).
 func ConnectionLost(err error) bool {
