@@ -26,8 +26,8 @@ export default defineConfig({
     // Output to a directory the Go binary will embed
     outDir: '../cmd/lightjj/frontend-dist',
     emptyOutDir: true,
-    // Startup JS (entry + modulepreloads) ~810K with the CodeMirror editor and
-    // markdown stack lazy-loaded. Shipped embedded in a Go binary so chunk
+    // Startup JS (entry + modulepreloads) ~840K with the CodeMirror editor,
+    // markdown stack and release notes lazy-loaded. Shipped embedded in a Go binary so chunk
     // count doesn't matter for deployment; the split is purely for
     // initial-parse latency. See bundle.test.ts for the regression assertion.
     chunkSizeWarningLimit: 1000,

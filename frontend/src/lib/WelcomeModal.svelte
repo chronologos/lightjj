@@ -4,12 +4,14 @@
 
   interface Props {
     version: string
-    features: TutorialFeature[]
+    /** undefined until they have loaded */
+    features: TutorialFeature[] | undefined
+    failed: boolean
     title: string
     onclose: () => void
   }
 
-  let { version, features, title, onclose }: Props = $props()
+  let { version, features, failed, title, onclose }: Props = $props()
 
   let modalEl: HTMLDivElement | undefined = $state(undefined)
 
@@ -31,7 +33,12 @@
 <div class="welcome-modal" bind:this={modalEl} onkeydown={handleKeydown} tabindex="-1">
   <div class="welcome-header">{title}</div>
   <div class="welcome-features">
-    {#each features as f}
+    {#if failed}
+      <div class="welcome-feature-desc" role="alert">The notes couldn't load. Check that lightjj is still running, then reload this page.</div>
+    {:else if !features}
+      <div class="placeholder-text">Loading…</div>
+    {/if}
+    {#each features ?? [] as f}
       <div class="welcome-feature">
         {#if f.shortcut}
           <kbd class="welcome-kbd">{f.shortcut}</kbd>

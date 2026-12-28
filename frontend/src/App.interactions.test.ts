@@ -4642,7 +4642,7 @@ describe('App Escape closes one layer', () => {
   it('dismissing About raises an older tutorialVersion, never lowers a newer one', async () => {
     const dismissAbout = async () => {
       await runPaletteCommand('About lightjj')
-      await waitFor(() => qs('.welcome-backdrop') !== null)
+      await waitFor(() => qs('.welcome-feature') !== null) // its notes have loaded
       await fireEvent.click(qs('.welcome-backdrop')!)
       await waitFor(() => qs('.welcome-backdrop') === null)
     }
