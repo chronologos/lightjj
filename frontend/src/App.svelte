@@ -120,8 +120,8 @@
   import { createCommentVisibility } from './lib/comment-visibility.svelte'
   import { config, FONT_SIZE_MIN, FONT_SIZE_MAX, FONT_SIZE_DEFAULT } from './lib/config.svelte'
   import { THEMES, isThemeDark, loadGhosttyThemes, applyGhosttyTheme, type GhosttyTheme } from './lib/themes'
-  import { APP_VERSION, CURRENT_RELEASE_URL, RELEASES_URL, parseSemver, semverGt, semverMinorGt, checkForUpdate, type UpdateInfo } from './lib/version'
-  import { FEATURES, type TutorialFeature } from './lib/tutorial-content'
+  import { APP_VERSION, CURRENT_RELEASE_URL, RELEASES_URL, parseSemver, semverGt, semverMinorGt, checkForUpdate, type Semver, type UpdateInfo } from './lib/version'
+  import type { TutorialFeature } from './lib/tutorial-content'
   import WelcomeModal from './lib/WelcomeModal.svelte'
   import ConfigModal from './lib/ConfigModal.svelte'
   import { bookmarkRevset, buildVisibilityRevset, syncVisibility } from './lib/remote-visibility'
@@ -215,7 +215,6 @@
   let evologOpen: boolean = $state(false)
   let oplogOpen: boolean = $state(false)
   let welcomeOpen: boolean = $state(false)
-  let welcomeFeatures: TutorialFeature[] = $state([])
   let welcomeTitle: string = $state('')
 
   // Set in onDestroy. An App is destroyed by a tab switch (AppShell's {#key}
@@ -1281,10 +1280,10 @@
     { label: 'Toggle operation log', shortcut: 'O', category: 'View', action: toggleOplog },
     { label: 'Toggle evolution log', shortcut: 'E', category: 'View', action: toggleEvolog, when: () => !!selectedRevision },
     // Help — showInCheatsheet lets shortcut-less entries appear in the empty-query grid
-    { label: 'Show welcome / keyboard shortcuts', category: 'Help', showInCheatsheet: true, action: () => { welcomeTitle = `Welcome to lightjj v${APP_VERSION}`; welcomeFeatures = FEATURES; welcomeOpen = true } },
+    { label: 'Show welcome / keyboard shortcuts', category: 'Help', showInCheatsheet: true, action: () => openWelcome(`Welcome to lightjj v${APP_VERSION}`) },
     { label: `Changelog for v${APP_VERSION}`, category: 'Help', showInCheatsheet: true, action: () => window.open(CURRENT_RELEASE_URL, '_blank', 'noopener') },
     { label: 'Full changelog (all releases)', category: 'Help', showInCheatsheet: true, action: () => window.open(RELEASES_URL, '_blank', 'noopener') },
-    { label: `About lightjj v${APP_VERSION}`, category: 'Help', showInCheatsheet: true, action: () => { welcomeTitle = `lightjj v${APP_VERSION}`; welcomeFeatures = FEATURES; welcomeOpen = true } },
+    { label: `About lightjj v${APP_VERSION}`, category: 'Help', showInCheatsheet: true, action: () => openWelcome(`lightjj v${APP_VERSION}`) },
 
     // Actions
     { label: 'Undo last operation', shortcut: 'u', category: 'Actions', action: handleUndo, when: () => !inlineMode },
@@ -4579,25 +4578,34 @@
     const storedSemver = parseSemver(storedVersion)
 
     if (!storedVersion) {
-      welcomeTitle = `Welcome to lightjj v${APP_VERSION}`
-      welcomeFeatures = FEATURES
-      welcomeOpen = true
+      openWelcome(`Welcome to lightjj v${APP_VERSION}`)
     } else if (currentSemver && storedSemver && semverMinorGt(currentSemver, storedSemver)) {
-      const newFeatures = FEATURES.filter(f => {
-        const fv = parseSemver(f.version)
-        return fv && semverMinorGt(fv, storedSemver)
-      })
-      if (newFeatures.length > 0) {
-        welcomeTitle = `What's New in lightjj v${APP_VERSION}`
-        welcomeFeatures = newFeatures
-        welcomeOpen = true
-      } else {
-        markVersionSeen()
-      }
+      openWelcome(`What's New in lightjj v${APP_VERSION}`, storedSemver)
     } else {
       markVersionSeen()
     }
     })
+  }
+
+  // The notes load when the dialog opens: 60K of text that few page loads show.
+  // (Type-only import above; bundle.test.ts checks that they stay out of startup.)
+  const welcomeNotes = createLoader(async (since: Semver | null) => {
+    const { FEATURES } = await import('./lib/tutorial-content')
+    if (!since) return FEATURES
+    return FEATURES.filter(f => {
+      const fv = parseSemver(f.version)
+      return fv && semverMinorGt(fv, since)
+    })
+  }, undefined as TutorialFeature[] | undefined)
+
+  /** The dialog opens at once and fills when the notes are here, so it never lands
+   *  late, over what the user has begun meanwhile. `since`: only what is newer. */
+  async function openWelcome(title: string, since: Semver | null = null) {
+    welcomeTitle = title
+    welcomeOpen = true
+    welcomeNotes.reset()
+    await welcomeNotes.load(since)
+    if (welcomeNotes.value?.length === 0) dismissWelcome() // a release without notes
   }
 
   // Never lowers it: a newer lightjj sharing this config.json would show its
@@ -4612,7 +4620,8 @@
 
   function dismissWelcome() {
     welcomeOpen = false
-    markVersionSeen()
+    // Notes that couldn't load haven't been seen: the next launch shows them.
+    if (welcomeNotes.value) markVersionSeen()
   }
 </script>
 
@@ -5198,7 +5207,7 @@
   />
 
   {#if welcomeOpen}
-    <WelcomeModal version={APP_VERSION} features={welcomeFeatures} title={welcomeTitle} onclose={dismissWelcome} />
+    <WelcomeModal version={APP_VERSION} features={welcomeNotes.value} failed={!!welcomeNotes.error} title={welcomeTitle} onclose={dismissWelcome} />
   {/if}
 
   <ConfigModal
