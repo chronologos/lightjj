@@ -2112,7 +2112,7 @@ func (s *Server) handleFileWrite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.Runner.WriteFile(ctx, cleaned, []byte(req.Content)); err != nil {
-		s.writeError(w, http.StatusInternalServerError, fmt.Sprintf("failed to write %s: %v", cleaned, err))
+		writeJSONErrorCode(w, http.StatusInternalServerError, codeOf(err), fmt.Sprintf("failed to write %s: %v", cleaned, err))
 		return
 	}
 	// Snapshot + refresh so the X-JJ-Op-Id header is fresh. Without this the

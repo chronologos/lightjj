@@ -138,6 +138,8 @@ func TestSSHRunner_WriteFile_OrdinaryPathsStillWrite(t *testing.T) {
 		require.NoError(t, os.Symlink("documentation", filepath.Join(dir, "docs")))
 		existing := filepath.Join(dir, "src", "main.go")
 		require.NoError(t, os.WriteFile(existing, []byte("a longer file than the one written over it\n"), 0o600))
+		linked := filepath.Join(dir, "src", "linked")
+		require.NoError(t, os.Link(existing, linked))
 		ctx := context.Background()
 
 		for _, c := range []struct{ path, lands string }{
@@ -161,6 +163,122 @@ func TestSSHRunner_WriteFile_OrdinaryPathsStillWrite(t *testing.T) {
 		info, err := os.Stat(existing)
 		require.NoError(t, err)
 		assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+		link, err := os.Stat(linked)
+		require.NoError(t, err)
+		assert.True(t, os.SameFile(info, link), "the file itself is written, not put in its place")
+		assert.Empty(t, received(t, rm))
+	})
+}
+
+// received is what receiveScript has left on the remote, which should be nothing.
+func received(t *testing.T, rm *remote) []string {
+	t.Helper()
+	left, err := filepath.Glob(filepath.Join(os.Getenv("TMPDIR"), "lightjj-in*"))
+	require.NoError(t, err)
+	entries, err := os.ReadDir(filepath.Join(rm.repo, ".jj")) // no Glob: the path holds a backslash
+	if !os.IsNotExist(err) {
+		require.NoError(t, err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "lightjj-in") {
+			left = append(left, e.Name())
+		}
+	}
+	return left
+}
+
+func TestSSHRunner_WriteFile_CutMidway(t *testing.T) {
+	// However much of a save arrives before the connection breaks, the file is
+	// the old one or the new one, a file that wasn't there isn't there in part,
+	// and nothing is left behind.
+	const old = "the old text\n"
+	content := strings.Repeat("the new text, line after line\n", 5000)
+	eachRemoteSh(t, func(t *testing.T, rm *remote) {
+		t.Setenv("TMPDIR", t.TempDir())
+		mkdirs(t, rm.repo, ".jj")
+		file, added := filepath.Join(rm.repo, "f"), filepath.Join(rm.repo, "new")
+		ctx := context.Background()
+		require.NoError(t, rm.r.checkShell(ctx))
+
+		for _, arrived := range []int{0, 1, 70000, len(content) - 1, len(content)} {
+			whole := arrived == len(content)
+			require.NoError(t, os.WriteFile(file, []byte(old), 0o755))
+			t.Setenv("LIGHTJJ_SSH_CUT", strconv.Itoa(arrived))
+			for _, name := range []string{"f", "new"} {
+				err := rm.r.WriteFile(ctx, name, []byte(content))
+				assert.EqualError(t, err, "SSH connection to example lost — the file is either unchanged or saved whole")
+				assert.True(t, ConnectionLost(err))
+			}
+
+			got, err := os.ReadFile(file)
+			require.NoError(t, err)
+			want := old
+			if whole {
+				want = content
+			}
+			assert.True(t, want == string(got), "%d bytes arrived: the file has %d bytes, not the %d of its old or new text", arrived, len(got), len(want))
+			got, err = os.ReadFile(added)
+			if whole {
+				require.NoError(t, err)
+				assert.True(t, content == string(got), "%d bytes in the new file", len(got))
+			} else {
+				assert.True(t, os.IsNotExist(err), "%d bytes arrived: a new file of %d bytes is there", arrived, len(got))
+				_ = os.Remove(added)
+			}
+			assert.Empty(t, received(t, rm))
+		}
+	})
+}
+
+func TestSSHRunner_WriteFile_ReceivesInTheTempDir(t *testing.T) {
+	// Where the repository has no .jj to write to, the content waits in the
+	// temp directory.
+	eachRemoteSh(t, func(t *testing.T, rm *remote) {
+		tmp := filepath.Join(t.TempDir(), "a tmp")
+		require.NoError(t, os.Mkdir(tmp, 0o700))
+		t.Setenv("TMPDIR", tmp)
+		require.NoError(t, rm.r.WriteFile(context.Background(), "f", []byte("text\n")))
+		got, err := os.ReadFile(filepath.Join(rm.repo, "f"))
+		require.NoError(t, err)
+		assert.Equal(t, "text\n", string(got))
+		assert.Empty(t, received(t, rm))
+
+		// Nor there: refused, and the file is untouched.
+		t.Setenv("TMPDIR", filepath.Join(tmp, "missing"))
+		require.Error(t, rm.r.WriteFile(context.Background(), "f", []byte("other\n")))
+		got, err = os.ReadFile(filepath.Join(rm.repo, "f"))
+		require.NoError(t, err)
+		assert.Equal(t, "text\n", string(got))
+	})
+}
+
+func TestSSHRunner_InputCutMidway(t *testing.T) {
+	// jj doesn't run on a part of its input: describe --stdin would take it for
+	// the whole description.
+	eachRemoteSh(t, func(t *testing.T, rm *remote) {
+		mkdirs(t, rm.repo, ".jj")
+		ctx := context.Background()
+		require.NoError(t, rm.r.checkShell(ctx))
+		ran := filepath.Join(rm.home, "ran")
+		t.Setenv("LIGHTJJ_TEST_FIRST_LOG", ran)
+		const text = "a description\n\nof some length\n"
+
+		for _, arrived := range []int{0, 5, len(text)} {
+			t.Setenv("LIGHTJJ_SSH_CUT", strconv.Itoa(arrived))
+			_, _, err := rm.r.RunForMutation(ctx, []string{firstArg}, text)
+			assert.True(t, ConnectionLost(err), "%v", err)
+			b, err := os.ReadFile(ran)
+			if arrived < len(text) {
+				assert.True(t, os.IsNotExist(err), "jj ran with %d bytes of its input", arrived)
+				_ = os.Remove(ran)
+				continue
+			}
+			require.NoError(t, err)
+			ds := parseDumps(t, b)
+			require.Len(t, ds, 1)
+			assert.Equal(t, text, ds[0].stdin)
+		}
+		assert.Empty(t, received(t, rm))
 	})
 }
 
@@ -273,7 +391,9 @@ func shWith(t *testing.T, functions string) (sh, log string) {
 	require.NoError(t, err)
 	dir := t.TempDir()
 	sh, log = filepath.Join(dir, "sh"), filepath.Join(dir, "log")
-	script := "#!" + real + "\nexec " + real + " -c " + posixQuote(functions+"\neval \"$1\"") + " " + posixQuote(log) + ` "$2"` + "\n"
+	// Called as sh -c <command> [<name> [<argument>...]].
+	inner := functions + "\n" + `lightjj_c=$1; shift; [ $# -eq 0 ] || shift; eval "$lightjj_c"`
+	script := "#!" + real + "\nshift\nexec " + real + " -c " + posixQuote(inner) + " " + posixQuote(log) + ` "$@"` + "\n"
 	require.NoError(t, os.WriteFile(sh, []byte(script), 0o755))
 	return sh, log
 }

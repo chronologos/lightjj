@@ -115,7 +115,9 @@ func parseDumps(t *testing.T, out []byte) []dump {
 // fakeSSH stands in for ssh + sshd: it logs the call, then runs the last
 // argument with the login shell from the cwd sshd uses. `ssh -G`, which reads
 // the local ssh config and reaches no remote, prints $LIGHTJJ_SSH_CONFIG and
-// is logged apart, as a config read.
+// is logged apart, as a config read. With LIGHTJJ_SSH_CUT the connection
+// breaks once the command has had that many bytes of stdin: its stdin ends
+// there, as when sshd closes it, and ssh exits with 255.
 const fakeSSH = `#!/bin/sh
 if [ "$1" = -G ]; then
 	echo config >> "$LIGHTJJ_SSH_LOG"
@@ -129,6 +131,10 @@ if [ -n "$LIGHTJJ_SSH_FAIL" ]; then
 fi
 for last; do :; done
 cd "$HOME" || exit 1
+if [ -n "$LIGHTJJ_SSH_CUT" ]; then
+	head -c "$LIGHTJJ_SSH_CUT" | "$LIGHTJJ_LOGIN_SHELL" -c "$last"
+	exit 255
+fi
 exec "$LIGHTJJ_LOGIN_SHELL" -c "$last"
 `
 
@@ -190,6 +196,7 @@ func newRemote(t *testing.T, loginShell, innerSh string) *remote {
 	t.Setenv("LIGHTJJ_LOGIN_SHELL", loginShell)
 	t.Setenv("LIGHTJJ_SSH_LOG", filepath.Join(root, "ssh.log"))
 	t.Setenv("LIGHTJJ_SSH_FAIL", "")
+	t.Setenv("LIGHTJJ_SSH_CUT", "")
 
 	r := NewSSHRunner("example", repo)
 	r.local.Binary = ssh

@@ -54,8 +54,9 @@ type CommandRunner interface {
 	// from the repo, no .git/.jj at any depth, by identity): local with
 	// os.SameFile, then writing only to the file it checked
 	// (RewriteChecked); SSH on the remote with its POSIX tools (cd -P,
-	// pwd -P, test -ef), then pipes content to `cat` with stdout pointed at
-	// the file.
+	// pwd -P, test -ef), once all of content is there, then has `cat` copy it
+	// to the file. An SSH connection that breaks leaves the file unchanged or
+	// written whole (ConnectionLost).
 	WriteFile(ctx context.Context, relPath string, content []byte) error
 }
 
