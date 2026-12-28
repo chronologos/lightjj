@@ -177,6 +177,8 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
   const editBases = new Map<string, { changeId?: string; commitId: string; copy?: string; overwrite?: boolean; unanswered?: string }>()
   const editBusy = new SvelteSet<string>() // concurrency guard + loading indicator
   let editError = $state('') // last error message (shown in the edit-error banner)
+  // What the last failed Save of an editor said: moot once that editor is closed.
+  let saveError: { path: string; text: string } | undefined
 
   // --- Markdown preview ---
   // Presence = previewing. Simpler than editing (read-only, no busy/dirty);
@@ -777,18 +779,19 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
       switch (apiErrorCode(e)) {
         case ANSWER_CUT:
           if (base) base.unanswered = content
-          failed('Save', e, 'Your text is still here; save again to make sure.')
+          failed(`Save ${path}`, e, 'Your text is still here; save again to make sure.')
           break
         case 'content_changed':
           if (base) base.overwrite = true
           report(`${notDone} — ${msg}. Save again to overwrite it (the other version stays in jj evolog).`)
           break
         case 'wc_moved':
-          report(`${notDone} — ${msg}. Your text is still here; jj edit back to it to save.`)
+          report(`${notDone} — ${msg}. Your text in ${path} is still here; jj edit back to it to save.`)
           break
         default:
-          report(`Save failed: ${msg}`)
+          report(`Save ${path} failed: ${msg}`)
       }
+      saveError = { path, text: editError }
     } finally {
       editBusy.delete(path)
     }
@@ -796,6 +799,7 @@ export function createFileActions(deps: FileActionsDeps): FileActions {
 
   function cancelEdit(path: string) {
     clearEditState(path)
+    if (saveError?.path === path && saveError.text === editError) editError = ''
   }
 
   function bumpPreviewGen() {

@@ -873,7 +873,7 @@ describe('saveFile', () => {
       expect(mockApi.fileWrite).toHaveBeenLastCalledWith('a.go', 'mine', { expectChangeId: 'ch-A', baseCommitId: 'co-A' })
     }
     expect(fa.editingFiles.has('a.go')).toBe(true)
-    expect(fa.editError).toContain('no longer at')
+    expect(fa.editError).toBe('Not saved — the working copy is no longer at ch-A. Your text in a.go is still here; jj edit back to it to save.')
   })
 
   it.each([['with a lock', true], ['without', false]])('an answer cut short → says so, editor and text kept (%s)', async (_name, locked) => {
@@ -883,7 +883,7 @@ describe('saveFile', () => {
     await fa.startEdit('a.go')
     mockApi.fileWrite.mockResolvedValueOnce(undefined as never)
     await fa.saveFile('a.go', 'mine')
-    expect(fa.editError).toBe('Save: The answer was cut short — the operation may have completed (check the log). Your text is still here; save again to make sure.')
+    expect(fa.editError).toBe('Save a.go: The answer was cut short — the operation may have completed (check the log). Your text is still here; save again to make sure.')
     expect(fa.editingFiles.has('a.go')).toBe(true)
     // Still checked against what the editor was opened on.
     await fa.saveFile('a.go', 'mine')
@@ -945,6 +945,30 @@ describe('saveFile', () => {
 
     expect(fa.editingFiles.has('a.go')).toBe(true) // reset effect handles the clear on nav
     expect(onFileSaved).not.toHaveBeenCalled()
+  })
+
+  // It offers to save again, or says that the text is still here.
+  it('closing the editor takes the message of its failed save with it, and no other', async () => {
+    liveTarget = target('co-A', 'ch-A', { isWorkingCopy: true })
+    const fa = createFileActions(deps)
+    await fa.startEdit('a.go')
+    await fa.startEdit('b.go')
+    const failSave = async () => {
+      mockApi.fileWrite.mockRejectedValueOnce(new Error('disk full'))
+      await fa.saveFile('a.go', 'mine')
+    }
+    await failSave()
+    fa.cancelEdit('b.go')
+    expect(fa.editError).toBe('Save a.go failed: disk full')
+    fa.cancelEdit('a.go')
+    expect(fa.editError).toBe('')
+
+    await fa.startEdit('a.go')
+    await failSave()
+    mockApi.restore.mockRejectedValueOnce(new Error('locked'))
+    await fa.discardFile('b.go')
+    fa.cancelEdit('a.go')
+    expect(fa.editError).toBe('Discard failed: locked')
   })
 
   it('cancelEdit clears the editor without writing', async () => {

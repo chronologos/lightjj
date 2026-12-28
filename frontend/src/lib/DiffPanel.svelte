@@ -2078,6 +2078,15 @@
       {/if}
     </div>
   {/if}
+  <!-- Outside the scroller, so it is in view wherever the diff is scrolled, and above
+       the sticky file header, whose Save it would otherwise cover. MergePanel shows
+       the same error itself. -->
+  {#if fileActions.editError && !fileActions.mergeSides}
+    <div class="edit-error-banner" role="alert">
+      <span class="edit-error-text">{fileActions.editError}</span>
+      <button class="close-btn edit-error-dismiss" onclick={() => fileActions.editError = ''} aria-label="Dismiss">×</button>
+    </div>
+  {/if}
   <div class="panel-content" bind:this={panelContentEl} onscrollcapture={() => symbolHover.clear()}>
     <SymbolHover hover={symbolHover} {covered} />
     {#if fileActions.mergeSides && fileActions.mergingPath}
@@ -2116,12 +2125,6 @@
         <button class="btn" onclick={() => forceShowLargeDiff = true}>Show anyway</button>
       </div>
     {:else}
-      {#if fileActions.editError}
-        <div class="edit-error-banner" role="alert">
-          {fileActions.editError}
-          <button class="close-btn edit-error-dismiss" onclick={() => fileActions.editError = ''} aria-label="Dismiss">×</button>
-        </div>
-      {/if}
       <div class="diff-content">
         {#each renderFiles as file (file.filePath)}
           {@const filePath = file.filePath}
@@ -2614,9 +2617,10 @@
   }
 
   .edit-error-banner {
+    flex-shrink: 0;
     display: flex;
-    align-items: center;
     gap: 8px;
+    max-height: 30%; /* the rest is for the file it is about */
     padding: 6px 12px;
     background: var(--bg-error);
     border-bottom: 1px solid var(--red);
@@ -2624,8 +2628,14 @@
     font-size: var(--fs-md);
     font-weight: 600;
   }
+  .edit-error-text {
+    flex: 1;
+    min-width: 0;
+    overflow-y: auto;
+    overflow-wrap: anywhere;
+  }
   /* Scoped `color: inherit` out-specifies theme.css's .close-btn:hover, so the
      hover state is restated here (same as MessageBar's .dismiss). */
-  .edit-error-dismiss { margin-left: auto; color: inherit; }
+  .edit-error-dismiss { align-self: flex-start; color: inherit; }
   .edit-error-dismiss:hover { color: var(--text); }
 </style>

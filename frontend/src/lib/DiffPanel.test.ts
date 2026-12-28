@@ -38,6 +38,7 @@ import { api, diffTargetKey, type DiffTarget, type FileChange } from './api'
 import { clearDiffCaches, derivedCache } from './diff-cache'
 import { createCommentVisibility } from './comment-visibility.svelte'
 import { waitFor } from '../testutil/wait-for'
+import { cssRule } from '../testutil/css-rule'
 
 const mockEdit = api.edit as Mock
 const mockFileShow = api.fileShow as Mock
@@ -190,6 +191,34 @@ describe('DiffPanel', () => {
     await rerender(props({ changedFiles: files, diffTarget: target('co-H', 'co-H', { hidden: true }) }))
     await settle()
     for (const w of writes) expect(labels()).not.toContain(w)
+  })
+
+  // In the scrolling part it went out of sight with the first file, and a refused
+  // save further down looked like one that worked.
+  it('a failed save is said outside the part that scrolls, and goes with a save that works', async () => {
+    mockFileShow.mockResolvedValue({ content: 'x\n' })
+    const mockFileWrite = api.fileWrite as Mock
+    mockFileWrite.mockRejectedValueOnce(new Error('disk full')).mockResolvedValue({ output: '' })
+    const { container } = render(DiffPanel, { props: props({ diffTarget: target('co-A', 'ch-A', { isWorkingCopy: true }) }) })
+    const banner = () => container.querySelector('.edit-error-banner')
+    await settle()
+    await fireEvent.click(editBtn(container)!)
+    await waitFor(() => container.querySelector('.cm-editor') !== null && !saveBtn(container)!.disabled)
+    await fireEvent.click(saveBtn(container)!)
+    await waitFor(() => banner() !== null)
+
+    expect(banner()!.getAttribute('role')).toBe('alert')
+    expect(banner()!.closest('.panel-content')).toBeNull()
+    expect(banner()!.nextElementSibling!.matches('.panel-content')).toBe(true) // above it: the sticky header holds Save
+    expect(banner()!.textContent).toContain('Save a.go failed: disk full')
+    // A long one wraps and scrolls by itself, leaving the file most of the panel.
+    expect(cssRule('src/lib/DiffPanel.svelte', '.edit-error-banner')).toMatch(/max-height/)
+    expect(cssRule('src/lib/DiffPanel.svelte', '.edit-error-text')).toMatch(/overflow-y:\s*auto;\s*overflow-wrap:\s*anywhere/)
+
+    await fireEvent.click(saveBtn(container)!)
+    await waitFor(() => container.querySelector('.cm-editor') === null)
+    expect(mockFileWrite).toHaveBeenCalledTimes(2)
+    expect(banner()).toBeNull()
   })
 
   describe('discardFile busy-guard — file-actions.svelte.ts editBusy hold', () => {
@@ -1695,6 +1724,19 @@ describe('DiffPanel', () => {
       expect(onfilesaved).toHaveBeenCalled()
       // ... and surfaces it — never silent.
       expect(container.querySelector('.edit-error-banner')?.textContent).toContain('working copy moved')
+    })
+
+    it('the open 3-pane merge shows its failed save itself, once', async () => {
+      mockFileShow.mockResolvedValue({ content: conflictContent })
+      mockFileWrite.mockRejectedValueOnce(new Error('disk full'))
+      const { container } = render(DiffPanel, { props: conflictProps({ diffTarget: target('co-A', 'ch-A', { isWorkingCopy: true }) }) })
+      await settle()
+      await fireEvent.click([...container.querySelectorAll('.resolve-btn')].find(b => b.textContent?.includes('⧉ Merge'))!)
+      await waitFor(() => container.querySelector('.merge-panel') !== null)
+      await fireEvent.click([...container.querySelectorAll('.merge-toolbar button')].find(b => b.textContent?.trim().startsWith('Save'))!)
+      await waitFor(() => container.querySelector('.merge-error') !== null)
+      expect(container.querySelector('.merge-error')!.textContent).toContain('disk full')
+      expect(container.querySelector('.edit-error-banner')).toBeNull()
     })
 
     it('"Theirs ▶" writes sides.theirs; no jj edit when target is @', async () => {
