@@ -598,6 +598,15 @@ func streamContext(r *http.Request, expired func()) (context.Context, context.Ca
 // have completed (runner.ConnectionLost).
 const codeConnectionLost = "connection_lost"
 
+// codeOf is the code for the error of a command that was run: codeConnectionLost
+// or none.
+func codeOf(err error) string {
+	if runner.ConnectionLost(err) {
+		return codeConnectionLost
+	}
+	return ""
+}
+
 // runMutation executes a jj command, synchronously refreshes the op-id, and
 // writes the output as JSON. This is the standard pattern for all mutation handlers.
 // Reports whether the command succeeded; on failure the error response has
@@ -694,11 +703,7 @@ func (s *Server) runMutationPlanned(w http.ResponseWriter, r *http.Request, stdi
 			s.writeConflict(w, codeNotOneRevision, "a revision it names isn't exactly one commit: a change that is divergent or gone, or a conflicted bookmark")
 			return false
 		}
-		code := ""
-		if runner.ConnectionLost(err) {
-			code = codeConnectionLost
-		}
-		writeJSONErrorCode(w, http.StatusInternalServerError, code, err.Error())
+		writeJSONErrorCode(w, http.StatusInternalServerError, codeOf(err), err.Error())
 		return false
 	}
 	resp := map[string]string{}

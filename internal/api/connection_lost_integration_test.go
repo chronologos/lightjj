@@ -248,3 +248,59 @@ func TestIntegration_ConnectionKept_Cancel(t *testing.T) {
 	assert.Equal(t, "alias_cancelled", done["code"])
 	assert.NotContains(t, done["error"], "connection")
 }
+
+// inputCutSSH stands in for ssh and a remote in the directory it is written to.
+// While the file "cut" is there, the connection breaks once the command has had
+// that many bytes of its input: sshd closes the command's stdin then, and ssh
+// exits with 255.
+const inputCutSSH = `#!/bin/sh
+[ "$1" != -G ] || exit 0
+for last; do :; done
+cut=${0%/*}/cut
+[ -e "$cut" ] || exec sh -c "$last"
+head -c "$(cat "$cut")" | sh -c "$last"
+exit 255
+`
+
+// A connection that breaks while a file or a description is on its way leaves the
+// old one, whole, and sending it again saves it.
+func TestIntegration_ConnectionLost_InputCut(t *testing.T) {
+	r, jjExec := aliasRepo(t, nil)
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "ssh"), []byte(inputCutSSH), 0o755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	srv := NewServer(runner.NewSSHRunner("host", r.RepoDir), "")
+	require.Equal(t, http.StatusOK, apiGet(t, srv, "/api/log").Code)
+
+	cut := filepath.Join(dir, "cut")
+	oldText, newText := strings.Repeat("old\n", 50000), strings.Repeat("new\n", 50000)
+	writeFile(t, r.RepoDir, "f", oldText)
+	jjExec("describe", "-m", "the old description")
+	describe := map[string]string{"revision": "@", "description": newText[:4000]}
+	save := map[string]string{"path": "f", "content": newText}
+	description := func() string {
+		return jjExec("log", "--no-graph", "-r", "@", "-T", "description")
+	}
+
+	require.NoError(t, os.WriteFile(cut, []byte("3000"), 0o644))
+	frame := answerOf(t, apiPost(t, srv, "/api/file-write", save))
+	assert.Equal(t, "connection_lost", frame["code"], "%v", frame)
+	assert.Equal(t, "failed to write f: SSH connection to host lost — the file is either unchanged or saved whole", frame["error"])
+	frame = answerOf(t, apiPost(t, srv, "/api/describe", describe))
+	assert.Equal(t, "connection_lost", frame["code"], "%v", frame)
+	got, err := os.ReadFile(filepath.Join(r.RepoDir, "f"))
+	require.NoError(t, err)
+	assert.True(t, oldText == string(got), "the file has %d bytes, not the %d of its old text", len(got), len(oldText))
+	assert.Equal(t, "the old description", strings.TrimSpace(description()))
+	left, err := filepath.Glob(filepath.Join(r.RepoDir, ".jj", "lightjj-*"))
+	require.NoError(t, err)
+	assert.Empty(t, left)
+
+	require.NoError(t, os.Remove(cut))
+	require.Equal(t, http.StatusOK, apiPost(t, srv, "/api/file-write", save).Code)
+	require.Equal(t, http.StatusOK, apiPost(t, srv, "/api/describe", describe).Code)
+	got, err = os.ReadFile(filepath.Join(r.RepoDir, "f"))
+	require.NoError(t, err)
+	assert.True(t, newText == string(got))
+	assert.Equal(t, strings.TrimSpace(newText[:4000]), strings.TrimSpace(description()))
+}
