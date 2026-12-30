@@ -6,7 +6,7 @@
 // minutes is cancelled, and the release with it. Nothing failed then, so the
 // timer may try again. Anything else that went wrong waits for a person.
 //
-// It looks at the newest release run started by a push and every release run
+// It looks at the newest release run that a push to main started and every run
 // since, whatever their commit: update-nix-hashes.yml commits to main without
 // starting a run, and such a commit must not hide a failure before it. A new
 // push does start afresh, as it always has.
@@ -57,11 +57,12 @@ export async function decide(runs, jobsOf) {
   }
   for (const { run, jobs } of seen) {
     const why = objection(run, jobs)
-    if (why) return { go: false, stop: true, why: `Release run ${run.id} needs a person: ${why}. Re-run it, or merge a fix; the timer won't try this version before that.` }
+    if (why) return { go: false, stop: true, why: `Release run ${run.id} needs a person: ${why}. Re-run it, or merge a fix. The timer waits for the next push to main.` }
   }
-  const waiting = runs.find(r => r.conclusion !== 'success')
+  // A first job that failed is no reason to stop, and none to go on either.
+  const waiting = seen.find(({ jobs }) => jobs.some(j => j.name !== FIRST_JOB && j.name !== TRIAL_JOB && gotNoMachine(j)))
   if (!waiting) return { go: false, why: 'No release run is waiting for another try.' }
-  return { go: true, why: `Trying again: release run ${waiting.id} didn't get to the end, and no test failed.` }
+  return { go: true, why: `Trying again: a job of release run ${waiting.run.id} never got a machine, and nothing failed.` }
 }
 
 // All items of a list that GitHub's API sends in pages, one by one. A list
@@ -86,11 +87,14 @@ export async function retry(get, ownId) {
   let sawPush = false
   for await (const run of paged(get, '/actions/workflows/release.yml/runs', 'workflow_runs')) {
     if (String(run.id) === String(ownId)) continue
+    // A pull request or branch that edits release.yml's triggers can add runs
+    // of its own to this list.
+    if (run.head_branch !== 'main' || !['push', 'schedule'].includes(run.event)) continue
     runs.push(run)
     sawPush = run.event === 'push'
     if (sawPush) break
   }
-  if (!sawPush) throw new Error('Found no release run started by a push')
+  if (!sawPush) throw new Error('Found no release run started by a push to main')
   return decide(runs, async run => {
     const jobs = []
     for await (const job of paged(get, `/actions/runs/${run.id}/jobs?filter=all`, 'jobs')) jobs.push(job)

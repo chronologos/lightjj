@@ -5,9 +5,9 @@ on:
     branches: [main]
   # Tries again while a version is unpublished because GitHub had no Mac for
   # its tests. Otherwise check-version ends the run in seconds. A timed run
-  # takes main's newest commit, as the last push did: it tests, builds, signs
-  # and tags that one commit, never an older one. (It couldn't sign an older
-  # one honestly: the provenance names the commit that the run is on.)
+  # takes main's newest commit, as the last push did, and tests, builds, signs
+  # and tags that one. (It couldn't sign an older one honestly: the provenance
+  # names the commit that the run is on.)
   schedule:
     - cron: '37 */2 * * *'
 
@@ -53,9 +53,9 @@ jobs:
           fi
 
       # The timer tries again only after a job that never got a machine. After
-      # a test that failed or timed out it stops here, red, until a person
-      # re-runs that run or merges something. Re-running a timed run (attempt 2
-      # and up) is a person's decision too, so it isn't asked again.
+      # a test that failed or timed out it stops here, red, until the next push
+      # to main; a person can also re-run that run. Re-running a timed run
+      # (attempt 2 and up) is a person's decision too, so it isn't asked again.
       - name: May the timer try again?
         id: retry
         if: github.event_name == 'schedule' && github.run_attempt == 1 && steps.check.outputs.should_release == 'true'

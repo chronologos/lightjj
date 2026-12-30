@@ -23,13 +23,13 @@ const notReached = [skipped('build'), skipped(PUBLISH_JOB)]
 const tests = (mac40, mac48, trial = job(TRIAL_JOB)) => [first, ...LINUX, trial, mac40, mac48]
 
 let id = 100
-const run = (event, conclusion, jobs, more = {}) => ({ id: id++, event, status: 'completed', conclusion, jobs, ...more })
+const run = (event, conclusion, jobs, more = {}) => ({ id: id++, event, head_branch: 'main', status: 'completed', conclusion, jobs, ...more })
 const push = (...a) => run('push', ...a)
 const timed = (...a) => run('schedule', ...a)
 // Newest first, as the API lists them.
 const ask = (...runs) => decide(runs, async r => r.jobs)
 
-const noMac = make => make('failure', [...tests(noMachine(MAC40), job(MAC48)), ...notReached])
+const noMac = (make, more) => make('failure', [...tests(noMachine(MAC40), job(MAC48)), ...notReached], more)
 const realFailure = make => make('failure', [...tests(job(MAC40), job(MAC48, 'failure')), ...notReached])
 const idle = () => timed('success', [first, skipped('test'), ...notReached])
 
@@ -95,7 +95,11 @@ test('a version that was published and withdrawn is not published again', async 
 
 test('the Windows trial and the first job decide nothing', async () => {
   goes(await ask(push('failure', [...tests(noMachine(MAC40), job(MAC48), job(TRIAL_JOB, 'failure')), ...notReached])))
-  goes(await ask(push('failure', [job(FIRST_JOB, 'failure')])))
+  const apiDown = make => make('failure', [job(FIRST_JOB, 'failure'), skipped('test'), ...notReached])
+  goes(await ask(apiDown(timed), noMac(push)))
+  // Alone it is no reason to try: the version may have been withdrawn before.
+  rests(await ask(apiDown(timed), push('success', [first, skipped('test'), ...notReached])))
+  rests(await ask(apiDown(push)))
   // Red because this script said stop: the reason is still the older failure.
   const stopped = timed('failure', [job(FIRST_JOB, 'failure'), skipped('test'), ...notReached])
   stops(await ask(stopped, stopped, realFailure(push)), /jj v0\.48\.0/)
@@ -130,6 +134,17 @@ test('looks back to the newest push, past its own run, and no further', async ()
   stops(await retry(api([own, noMac(timed), realFailure(push)]), String(own.id)), /failure/)
 })
 
+test('runs of a branch or a pull request that edits release.yml do not count', async () => {
+  const own = timed(null, [], { status: 'in_progress' })
+  const others = [
+    run('pull_request', 'action_required', [], { head_branch: 'main' }), // a fork's main
+    run('pull_request', null, [], { status: 'queued', head_branch: 'x' }),
+    push('failure', [job('other', 'failure')], { head_branch: 'x' }),
+  ]
+  goes(await retry(api([own, ...others, noMac(push)]), own.id))
+  stops(await retry(api([own, noMac(push, { head_branch: 'x' }), realFailure(push)]), own.id), /failure/)
+})
+
 test('reads every page', async () => {
   const own = timed(null, [], { status: 'in_progress' })
   const tries = Array.from({ length: 150 }, () => noMac(timed))
@@ -144,7 +159,7 @@ test('an answer that is cut short or makes no sense is an error', async () => {
   const spoiled = (part, change) => async path => { const a = await good(path); return path.includes(part) ? change(a) : a }
   await assert.rejects(retry(spoiled('/jobs', a => ({ ...a, total_count: a.total_count + 1 })), own.id).then(d => { throw new Error(`decided: ${d.why}`) }), /ended after/)
   await assert.rejects(retry(spoiled('/jobs', () => ({ message: 'Server Error' })), own.id), /Unexpected answer/)
-  await assert.rejects(retry(api([own, noMac(timed)]), own.id), /no release run started by a push/)
+  await assert.rejects(retry(api([own, noMac(timed)]), own.id), /no release run started by a push to main/)
 })
 
 // The script itself, as the workflow runs it, against a local server.
@@ -182,7 +197,9 @@ test('the script answers the workflow', async () => {
   assert.match(no.stdout, /^::error title=Release::Release run \d+ needs a person/)
   const odd = await runScript(serve(push('failure', [job('a\n::set-output name=go::true', 'failure')])))
   assert.equal(odd.stdout.trim().split('\n').length, 1)
-  const down = await runScript(async () => [502, {}])
+  // An error is an error, even with an answer that would say yes.
+  const answer = serve(noMac(push))
+  const down = await runScript(async (...a) => [502, (await answer(...a))[1]])
   assert.deepEqual([down.code, down.output], [1, ''])
 })
 
