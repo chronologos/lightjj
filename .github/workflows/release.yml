@@ -3,12 +3,31 @@ name: Release
 on:
   push:
     branches: [main]
+  # Tries again while a version is unpublished because GitHub had no Mac for
+  # its tests. Otherwise check-version ends the run in seconds. A timed run
+  # takes main's newest commit, as the last push did, and tests, builds, signs
+  # and tags that one. (It couldn't sign an older one honestly: the provenance
+  # names the commit that the run is on.)
+  schedule:
+    - cron: '37 */2 * * *'
+
+# One release run at a time; the others wait their turn. queue: max, because by
+# default a new run cancels the one already waiting, and a timed run would take
+# the place of a push or of a person's re-run.
+concurrency:
+  group: release
+  queue: max
 
 jobs:
   check-version:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # release-retry.mjs reads the earlier release runs
     outputs:
-      should_release: ${{ steps.check.outputs.should_release }}
+      # On the timer, the retry step has to say yes too. If that step fails,
+      # so does this job, and nothing after it runs.
+      should_release: ${{ steps.check.outputs.should_release == 'true' && (steps.retry.outcome == 'skipped' || steps.retry.outputs.go == 'true') }}
       version: ${{ steps.check.outputs.version }}
       prev_tag: ${{ steps.check.outputs.prev_tag }}
     steps:
@@ -32,6 +51,17 @@ jobs:
             echo "New version v$VERSION detected"
             echo "should_release=true" >> $GITHUB_OUTPUT
           fi
+
+      # The timer tries again only after a job that never got a machine. After
+      # a test that failed or timed out it stops here, red, until the next push
+      # to main; a person can also re-run that run. Re-running a timed run
+      # (attempt 2 and up) is a person's decision too, so it isn't asked again.
+      - name: May the timer try again?
+        id: retry
+        if: github.event_name == 'schedule' && github.run_attempt == 1 && steps.check.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/scripts/release-retry.mjs
 
   test:
     needs: check-version
@@ -197,6 +227,11 @@ jobs:
             echo "EOF"
           } >> $GITHUB_OUTPUT
 
+      - name: Stop if the version was published meanwhile
+        env:
+          TAG: v${{ needs.check-version.outputs.version }}
+        run: .github/scripts/refuse-published.sh "$TAG"
+
       # Pinned by commit: this third-party action runs with write access, and its
       # v3 tag moves with each release. Dependabot updates the commit and the
       # version after it; keep the version last on the line.
@@ -206,6 +241,12 @@ jobs:
           # created on GitHub. The default only warns and publishes without it.
           fail_on_unmatched_files: true
           tag_name: v${{ needs.check-version.outputs.version }}
+          # The commit that was tested and built. The default is main's newest
+          # at this moment, which may have been merged since. If main's
+          # workflow files have changed since, GitHub may refuse this token the
+          # older commit: then the job fails with nothing public, and the newer
+          # commit's own run is next.
+          target_commitish: ${{ github.sha }}
           name: v${{ needs.check-version.outputs.version }}
           body: |
             Browser UI for [Jujutsu](https://docs.jj-vcs.dev/) version control.
