@@ -38,6 +38,7 @@ import { api, diffTargetKey, type DiffTarget, type FileChange } from './api'
 import { clearDiffCaches, derivedCache } from './diff-cache'
 import { createCommentVisibility } from './comment-visibility.svelte'
 import { waitFor } from '../testutil/wait-for'
+import { cssRule } from '../testutil/css-rule'
 
 const mockEdit = api.edit as Mock
 const mockFileShow = api.fileShow as Mock
@@ -190,6 +191,134 @@ describe('DiffPanel', () => {
     await rerender(props({ changedFiles: files, diffTarget: target('co-H', 'co-H', { hidden: true }) }))
     await settle()
     for (const w of writes) expect(labels()).not.toContain(w)
+  })
+
+  // In the scrolling part it went out of sight with the first file, and a refused
+  // save further down looked like one that worked.
+  it('a failed save is said outside the part that scrolls, and goes with a save that works', async () => {
+    mockFileShow.mockResolvedValue({ content: 'x\n' })
+    const mockFileWrite = api.fileWrite as Mock
+    mockFileWrite.mockRejectedValueOnce(new Error('disk full')).mockResolvedValue({ output: '' })
+    const { container } = render(DiffPanel, { props: props({ diffTarget: target('co-A', 'ch-A', { isWorkingCopy: true }) }) })
+    const banner = () => container.querySelector('.edit-error-banner')
+    await settle()
+    await fireEvent.click(editBtn(container)!)
+    await waitFor(() => container.querySelector('.cm-editor') !== null && !saveBtn(container)!.disabled)
+    await fireEvent.click(saveBtn(container)!)
+    await waitFor(() => banner() !== null)
+
+    expect(banner()!.getAttribute('role')).toBe('alert')
+    expect(banner()!.closest('.panel-content')).toBeNull()
+    expect(banner()!.nextElementSibling!.matches('.panel-content')).toBe(true) // above it: the sticky header holds Save
+    expect(banner()!.textContent).toContain('Save a.go failed: disk full')
+    // A long one wraps and scrolls by itself, leaving the file most of the panel.
+    expect(cssRule('src/lib/DiffPanel.svelte', '.edit-error-banner')).toMatch(/max-height/)
+    expect(cssRule('src/lib/DiffPanel.svelte', '.edit-error-text')).toMatch(/overflow-y:\s*auto;\s*overflow-wrap:\s*anywhere/)
+
+    await fireEvent.click(saveBtn(container)!)
+    await waitFor(() => container.querySelector('.cm-editor') === null)
+    expect(mockFileWrite).toHaveBeenCalledTimes(2)
+    expect(banner()).toBeNull()
+  })
+
+  // Discard, which doesn't ask, comes to lie where the first click was: the files move up
+  // when the message goes or a file does, and it takes the place of the editor's Cancel.
+  describe('a double click whose first click moves the files', () => {
+    const mockRestore = api.restore as Mock
+    const discardBtn = (c: HTMLElement, path: string) =>
+      [...c.querySelectorAll(`[data-file-path="${path}"] .diff-file-header .btn`)].find(b => b.textContent === 'Discard')!
+    let clock = 0 // 200 ms from click to click
+    const click = (el: Element, detail = 1, x = 900, after = 200) => {
+      const e = new MouseEvent('click', { bubbles: true, cancelable: true, detail, clientX: x, clientY: 200 })
+      Object.defineProperty(e, 'timeStamp', { value: clock += after })
+      return fireEvent(el, e)
+    }
+    const dismiss = (c: HTMLElement) => c.querySelector('.edit-error-dismiss')!
+    async function refused() {
+      mockRestore.mockReset().mockResolvedValue({ output: '' })
+      mockFileShow.mockResolvedValue({ content: 'x', lossy: true }) // Edit is refused
+      const { container } = render(DiffPanel, { props: props({
+        diffTarget: target('co-A', 'ch-A', { isWorkingCopy: true }), diffContent: tinyDiff('a.go') + tinyDiff('b.go'), changedFiles: [mkFile('a.go'), mkFile('b.go')],
+      }) })
+      await settle()
+      await fireEvent.click(editBtn(container)!)
+      await waitFor(() => container.querySelector('.edit-error-banner') !== null)
+      return container
+    }
+
+    it.each([[2, 903, 200], [1, 900, 200], [1, 920, 200], [1, 900, 900]])('on its ×: nothing beneath is pressed (click count %i, at %i, after %i ms), nor by the next', async (detail, x, after) => {
+      const c = await refused()
+      await click(dismiss(c))
+      expect(c.querySelector('.edit-error-banner')).toBeNull()
+      await click(discardBtn(c, 'a.go'), detail, x, after)
+      await click(discardBtn(c, 'a.go'), detail, x, after)
+      expect(mockRestore).not.toHaveBeenCalled()
+    })
+
+    it.each([200, 900])("on the editor's Cancel: the file isn't discarded (after %i ms), and is once that is asked for", async after => {
+      mockRestore.mockReset().mockResolvedValue({ output: '' })
+      mockFileShow.mockResolvedValue({ content: 'x\n' })
+      const { container: c } = render(DiffPanel, { props: props({ diffTarget: target('co-A', 'ch-A', { isWorkingCopy: true }) }) })
+      await settle()
+      await click(editBtn(c)!, 1, 700)
+      await waitFor(() => c.querySelector('.cm-editor') !== null && !saveBtn(c)!.disabled)
+      await click(headerBtn(c, 'Cancel')!)
+      expect(c.querySelector('.cm-editor')).toBeNull()
+      await click(discardBtn(c, 'a.go'), 1, 900, after)
+      expect(mockRestore).not.toHaveBeenCalled()
+      await click(discardBtn(c, 'a.go'), 1, 900, 1000)
+      expect(mockRestore).toHaveBeenCalledTimes(1)
+    })
+
+    it.each([200, 900])("on a file's Discard, with no message: the next file's isn't pressed (after %i ms)", async after => {
+      mockRestore.mockReset().mockResolvedValue({ output: '' })
+      const { container: c, rerender } = render(DiffPanel, { props: props({ diffContent: tinyDiff('a.go') + tinyDiff('b.go'), changedFiles: [mkFile('a.go'), mkFile('b.go')] }) })
+      await settle()
+      await click(discardBtn(c, 'a.go'))
+      await rerender(props({ diffTarget: target('co-B', 'ch-A'), diffContent: tinyDiff('b.go'), changedFiles: [mkFile('b.go')] }))
+      await settle()
+      expect(c.querySelector('[data-file-path="a.go"]')).toBeNull()
+      await click(discardBtn(c, 'b.go'), 1, 900, after)
+      expect(mockRestore.mock.calls.map(a => a[1])).toEqual([['a.go']])
+    })
+
+    it('on a button outside the panel that goes with its layer (a drawer, a menu): nothing beneath is pressed', async () => {
+      const c = await refused()
+      const close = document.body.appendChild(document.createElement('button'))
+      await click(close)
+      close.remove()
+      await click(discardBtn(c, 'a.go'))
+      expect(mockRestore).not.toHaveBeenCalled()
+    })
+
+    it("on a file's Discard: the next file's isn't pressed", async () => {
+      const c = await refused()
+      await click(discardBtn(c, 'a.go'))
+      expect(c.querySelector('.edit-error-banner')).toBeNull()
+      await click(discardBtn(c, 'b.go'), 2)
+      await settle()
+      expect(mockRestore.mock.calls.map(a => a[1])).toEqual([['a.go']])
+    })
+
+    it.each([['the pointer elsewhere', 1, 800, 200], ['the keyboard', 0, 900, 200], ['a pause', 1, 900, 1000]])('Discard still works right after it, with %s', async (_name, detail, x, after) => {
+      const c = await refused()
+      await click(dismiss(c))
+      await click(discardBtn(c, 'a.go'), detail, x, after)
+      expect(mockRestore).toHaveBeenCalledTimes(1)
+    })
+
+    it('Save, pressed again where it is, saves again', async () => {
+      const c = await refused()
+      mockFileShow.mockResolvedValue({ content: 'x\n' })
+      const write = (api.fileWrite as Mock).mockReset().mockRejectedValue(new Error('disk full'))
+      await click(editBtn(c)!, 1, 700)
+      await waitFor(() => c.querySelector('.cm-editor') !== null && !saveBtn(c)!.disabled)
+      for (const n of [1, 2, 3]) {
+        await click(saveBtn(c)!)
+        await waitFor(() => c.querySelector('.edit-error-banner') !== null && !saveBtn(c)!.disabled)
+        expect(write).toHaveBeenCalledTimes(n)
+      }
+    })
   })
 
   describe('discardFile busy-guard — file-actions.svelte.ts editBusy hold', () => {
@@ -1695,6 +1824,19 @@ describe('DiffPanel', () => {
       expect(onfilesaved).toHaveBeenCalled()
       // ... and surfaces it — never silent.
       expect(container.querySelector('.edit-error-banner')?.textContent).toContain('working copy moved')
+    })
+
+    it('the open 3-pane merge shows its failed save itself, once', async () => {
+      mockFileShow.mockResolvedValue({ content: conflictContent })
+      mockFileWrite.mockRejectedValueOnce(new Error('disk full'))
+      const { container } = render(DiffPanel, { props: conflictProps({ diffTarget: target('co-A', 'ch-A', { isWorkingCopy: true }) }) })
+      await settle()
+      await fireEvent.click([...container.querySelectorAll('.resolve-btn')].find(b => b.textContent?.includes('⧉ Merge'))!)
+      await waitFor(() => container.querySelector('.merge-panel') !== null)
+      await fireEvent.click([...container.querySelectorAll('.merge-toolbar button')].find(b => b.textContent?.trim().startsWith('Save'))!)
+      await waitFor(() => container.querySelector('.merge-error') !== null)
+      expect(container.querySelector('.merge-error')!.textContent).toContain('disk full')
+      expect(container.querySelector('.edit-error-banner')).toBeNull()
     })
 
     it('"Theirs ▶" writes sides.theirs; no jj edit when target is @', async () => {

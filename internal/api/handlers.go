@@ -18,6 +18,7 @@ import (
 
 	"github.com/chronologos/lightjj/internal/jj"
 	"github.com/chronologos/lightjj/internal/parser"
+	"github.com/chronologos/lightjj/internal/runner"
 )
 
 // Whitelisted flags for git push/fetch to prevent injection of arbitrary jj flags.
@@ -1439,10 +1440,10 @@ func (s *Server) handleWorkspaceUpdateStale(w http.ResponseWriter, r *http.Reque
 // targets a sibling by name, resolving its absolute root server-side via
 // workspacePathMap so the -R path is jj's OWN output, never request-injected.
 //
-// RunRaw (not runMutation) is deliberate: targeting a sibling needs an explicit
-// -R that conflicts with the runner's injected -R RepoDir (see
+// RunRawMutation (not runMutation) is deliberate: targeting a sibling needs an
+// explicit -R that conflicts with the runner's injected -R RepoDir (see
 // WorkspaceUpdateStaleAt). Works in both modes — local: -R overrides cwd; SSH:
-// RunRaw's `cd RepoPath && <argv>` adds no -R of its own.
+// its `cd RepoPath && <argv>` adds no -R of its own.
 func (s *Server) handleWorkspaceUpdateStaleOther(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name string `json:"name"`
@@ -1469,8 +1470,8 @@ func (s *Server) handleWorkspaceUpdateStaleOther(w http.ResponseWriter, r *http.
 	}
 	ctx, cancel := mutationContext(r)
 	defer cancel()
-	if _, err := s.Runner.RunRaw(ctx, append([]string{"jj"}, jj.WorkspaceUpdateStaleAt(path)...)); err != nil {
-		s.writeError(w, http.StatusInternalServerError, err.Error())
+	if _, err := runner.RunRawMutation(ctx, s.Runner, append([]string{"jj"}, jj.WorkspaceUpdateStaleAt(path)...)); err != nil {
+		writeJSONErrorCode(w, http.StatusInternalServerError, codeOf(err), err.Error())
 		return
 	}
 	// The sibling's working-copy moved → the repo op-id advanced. Refresh so
@@ -2112,7 +2113,7 @@ func (s *Server) handleFileWrite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.Runner.WriteFile(ctx, cleaned, []byte(req.Content)); err != nil {
-		s.writeError(w, http.StatusInternalServerError, fmt.Sprintf("failed to write %s: %v", cleaned, err))
+		writeJSONErrorCode(w, http.StatusInternalServerError, codeOf(err), fmt.Sprintf("failed to write %s: %v", cleaned, err))
 		return
 	}
 	// Snapshot + refresh so the X-JJ-Op-Id header is fresh. Without this the

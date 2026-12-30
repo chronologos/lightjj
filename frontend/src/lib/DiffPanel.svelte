@@ -19,6 +19,7 @@
   import { createLoader } from './loader.svelte'
   import { fileMarkerLen } from './conflict-markers'
   import { createFileActions } from './file-actions.svelte'
+  import { createStrayClickGuard } from './stray-click'
   import { useUnsaved, type UnsavedHandle } from './unsaved'
   import DiffFileView, { type DiffLineInfo } from './DiffFileView.svelte'
   import SearchResults from './SearchResults.svelte'
@@ -285,6 +286,9 @@
     setScrollTop: (v) => { if (panelContentEl) panelContentEl.scrollTop = v },
     getOnRevisionChanged: () => onrevisionchanged,
   })
+
+  let shownError = $derived(fileActions.mergeSides ? '' : fileActions.editError)
+  const guardStrayClick = createStrayClickGuard(() => panelContentEl)
 
   // Both open the working copy's file by a name from the diff, so each checks it.
   let openInEditor = $derived.by(() => {
@@ -1902,6 +1906,8 @@
 
 </script>
 
+<svelte:window onclickcapture={guardStrayClick} />
+
 <div class="panel diff-panel">
   {#if header && diffTarget?.kind === 'single'}
     {@render header()}
@@ -2078,6 +2084,15 @@
       {/if}
     </div>
   {/if}
+  <!-- Outside the scroller, so it is in view wherever the diff is scrolled, and above
+       the sticky file header, whose Save it would otherwise cover. MergePanel shows
+       the same error itself. -->
+  {#if shownError}
+    <div class="edit-error-banner" role="alert">
+      <span class="edit-error-text">{shownError}</span>
+      <button class="close-btn edit-error-dismiss" onclick={() => fileActions.editError = ''} aria-label="Dismiss">×</button>
+    </div>
+  {/if}
   <div class="panel-content" bind:this={panelContentEl} onscrollcapture={() => symbolHover.clear()}>
     <SymbolHover hover={symbolHover} {covered} />
     {#if fileActions.mergeSides && fileActions.mergingPath}
@@ -2116,12 +2131,6 @@
         <button class="btn" onclick={() => forceShowLargeDiff = true}>Show anyway</button>
       </div>
     {:else}
-      {#if fileActions.editError}
-        <div class="edit-error-banner" role="alert">
-          {fileActions.editError}
-          <button class="close-btn edit-error-dismiss" onclick={() => fileActions.editError = ''} aria-label="Dismiss">×</button>
-        </div>
-      {/if}
       <div class="diff-content">
         {#each renderFiles as file (file.filePath)}
           {@const filePath = file.filePath}
@@ -2614,9 +2623,10 @@
   }
 
   .edit-error-banner {
+    flex-shrink: 0;
     display: flex;
-    align-items: center;
     gap: 8px;
+    max-height: 30%; /* the rest is for the file it is about */
     padding: 6px 12px;
     background: var(--bg-error);
     border-bottom: 1px solid var(--red);
@@ -2624,8 +2634,14 @@
     font-size: var(--fs-md);
     font-weight: 600;
   }
+  .edit-error-text {
+    flex: 1;
+    min-width: 0;
+    overflow-y: auto;
+    overflow-wrap: anywhere;
+  }
   /* Scoped `color: inherit` out-specifies theme.css's .close-btn:hover, so the
      hover state is restated here (same as MessageBar's .dismiss). */
-  .edit-error-dismiss { margin-left: auto; color: inherit; }
+  .edit-error-dismiss { align-self: flex-start; color: inherit; }
   .edit-error-dismiss:hover { color: var(--text); }
 </style>

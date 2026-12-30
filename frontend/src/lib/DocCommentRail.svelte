@@ -3,6 +3,7 @@
   import type { CommentVisibility } from './comment-visibility.svelte'
   import { anchorText, type PlacedReview } from './review'
   import CommentCard from './CommentCard.svelte'
+  import { createStrayClickGuard } from './stray-click'
 
   let {
     session,
@@ -43,6 +44,10 @@
   const visibleThreads = $derived(threads.filter((t) => !t.root.author || !hidden.has(t.root.author)))
   const openCount = $derived(visibleThreads.filter((t) => !t.root.resolution).length)
 
+  // A deleted comment's place goes to the next one, its ✕ included, and no undo brings one back.
+  let railBody: HTMLElement | undefined = $state()
+  const guardStrayClick = createStrayClickGuard(() => railBody)
+
   let navIdx = $state(-1)
 
   /** {/}' nav over open threads in document order. Returns false when none. */
@@ -57,6 +62,8 @@
   }
 </script>
 
+<svelte:window onclickcapture={guardStrayClick} />
+
 <div class="rail">
   <div class="panel-header">
     <span class="panel-title">Comments</span>
@@ -69,7 +76,7 @@
     {/if}
   </div>
 
-  <div class="rail-body">
+  <div class="rail-body" bind:this={railBody}>
     {#each visibleThreads as t (t.root.id)}
       <CommentCard
         review={t.root}

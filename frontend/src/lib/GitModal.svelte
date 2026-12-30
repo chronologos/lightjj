@@ -77,7 +77,9 @@
       const short = revisionId.slice(0, 8)
       ops.push({ type: 'push', group: 'common', title: 'Push current change', hotkey: 'c', revisionId: short, flags: ['--change', revisionId, ...r] })
     }
-    ops.push({ type: 'push', group: 'common', title: 'Push tracking bookmarks in current revset', hotkey: 'p', flags: r })
+    // jj's own default set, remote_bookmarks(remote=…)..@: nothing on a branch beside @
+    // or above it, and nothing untracked. The revset filter has no part in it.
+    ops.push({ type: 'push', group: 'common', title: 'Push tracked bookmarks up to the working copy', hotkey: 'p', flags: r })
     ops.push({ type: 'push', group: 'common', title: 'Push all bookmarks (incl. new)', hotkey: 'a', scope: 'all', flags: ['--all', ...r] })
 
     // Bookmarks get 1-9 (first 9 only — beyond that, j/k is faster than scanning for a digit).
@@ -107,11 +109,6 @@
   }
 
   let allOps = $derived(buildOps(bms.value ?? [], selectedRemote, remotes, currentRevisionId, new Set(currentBookmarks)))
-  // A letter means the same before the list is there, but a push waits for the remotes:
-  // until then selectedRemote is only a guess.
-  let hotkeyMap = $derived(new Map(allOps
-    .filter(o => o.hotkey && (o.type === 'fetch' || remoteInfo.value !== null))
-    .map(o => [o.hotkey!, o])))
 
   let filtered = $derived.by(() => {
     // Behind "Loading..." or an error there is no row, so Enter has none to take.
@@ -124,6 +121,13 @@
       (op.scope && fuzzyMatch(query, op.scope))
     )
   })
+
+  // A letter means the same before the list is there, but a push waits for the remotes:
+  // until then selectedRemote is only a guess. A digit means whatever bookmark its row
+  // names, so it takes only a row that the filter leaves on screen.
+  let hotkeyMap = $derived(new Map(allOps
+    .filter(o => o.hotkey && (o.type === 'fetch' || remoteInfo.value !== null) && (!o.bookmark || filtered.includes(o)))
+    .map(o => [o.hotkey!, o])))
 
   // Section per op.group (common/bookmarks/other), not push/fetch — the type
   // is already conveyed by the title color + raw command line. globalIndex
