@@ -221,9 +221,9 @@ describe('DiffPanel', () => {
     expect(banner()).toBeNull()
   })
 
-  // The files move up when the message goes, and Discard, which doesn't ask, comes to lie
-  // where the message's × was, or the next file's where this one's was.
-  describe('a double click that makes the message go', () => {
+  // Discard, which doesn't ask, comes to lie where the first click was: the files move up
+  // when the message goes or a file does, and it takes the place of the editor's Cancel.
+  describe('a double click whose first click moves the files', () => {
     const mockRestore = api.restore as Mock
     const discardBtn = (c: HTMLElement, path: string) =>
       [...c.querySelectorAll(`[data-file-path="${path}"] .diff-file-header .btn`)].find(b => b.textContent === 'Discard')!
@@ -252,6 +252,42 @@ describe('DiffPanel', () => {
       expect(c.querySelector('.edit-error-banner')).toBeNull()
       await click(discardBtn(c, 'a.go'), detail, x, after)
       await click(discardBtn(c, 'a.go'), detail, x, after)
+      expect(mockRestore).not.toHaveBeenCalled()
+    })
+
+    it.each([200, 900])("on the editor's Cancel: the file isn't discarded (after %i ms), and is once that is asked for", async after => {
+      mockRestore.mockReset().mockResolvedValue({ output: '' })
+      mockFileShow.mockResolvedValue({ content: 'x\n' })
+      const { container: c } = render(DiffPanel, { props: props({ diffTarget: target('co-A', 'ch-A', { isWorkingCopy: true }) }) })
+      await settle()
+      await click(editBtn(c)!, 1, 700)
+      await waitFor(() => c.querySelector('.cm-editor') !== null && !saveBtn(c)!.disabled)
+      await click(headerBtn(c, 'Cancel')!)
+      expect(c.querySelector('.cm-editor')).toBeNull()
+      await click(discardBtn(c, 'a.go'), 1, 900, after)
+      expect(mockRestore).not.toHaveBeenCalled()
+      await click(discardBtn(c, 'a.go'), 1, 900, 1000)
+      expect(mockRestore).toHaveBeenCalledTimes(1)
+    })
+
+    it.each([200, 900])("on a file's Discard, with no message: the next file's isn't pressed (after %i ms)", async after => {
+      mockRestore.mockReset().mockResolvedValue({ output: '' })
+      const { container: c, rerender } = render(DiffPanel, { props: props({ diffContent: tinyDiff('a.go') + tinyDiff('b.go'), changedFiles: [mkFile('a.go'), mkFile('b.go')] }) })
+      await settle()
+      await click(discardBtn(c, 'a.go'))
+      await rerender(props({ diffTarget: target('co-B', 'ch-A'), diffContent: tinyDiff('b.go'), changedFiles: [mkFile('b.go')] }))
+      await settle()
+      expect(c.querySelector('[data-file-path="a.go"]')).toBeNull()
+      await click(discardBtn(c, 'b.go'), 1, 900, after)
+      expect(mockRestore.mock.calls.map(a => a[1])).toEqual([['a.go']])
+    })
+
+    it('on a button outside the panel that goes with its layer (a drawer, a menu): nothing beneath is pressed', async () => {
+      const c = await refused()
+      const close = document.body.appendChild(document.createElement('button'))
+      await click(close)
+      close.remove()
+      await click(discardBtn(c, 'a.go'))
       expect(mockRestore).not.toHaveBeenCalled()
     })
 
