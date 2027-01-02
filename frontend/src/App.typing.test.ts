@@ -35,7 +35,10 @@ const said = () => qs('.message-text')?.textContent ?? null
 const logs = () => calls.filter(c => c.method === 'log').length
 const lastLog = () => calls.filter(c => c.method === 'log').at(-1)!.args[0]
 const READS = /^(log|info|revsetSymbols|diff|files|description|revision|fileShow|bookmarks|workspaces|remotes|aliases|pullRequests|staleImmutable|annotations\.|docComments\.|rangeCommitIds)/
-const wrote = () => calls.map(c => c.method).filter(m => !READS.test(m))
+/** What ran that could change something. setFocus can't: App reports what is on
+ *  screen by itself, 500 ms after that last changed, so whether the report falls
+ *  within a test says how fast the machine is, and nothing of the keys typed. */
+const wrote = () => calls.map(c => c.method).filter(m => !READS.test(m) && m !== 'setFocus')
 const button = (scope: string, name: string) => [...document.querySelectorAll(`${scope} button`)].find(b => b.textContent?.trim() === name)
 
 const viewTab = (name: string) => [...document.querySelectorAll('.seg-btn')].find(b => b.textContent?.includes(name))!
@@ -945,15 +948,15 @@ describe('typed for an editor before it is there', () => {
     await waitFor(() => content('x.ts') !== null)
     await typeKeys('one ')
     ;(document.activeElement as HTMLElement).blur()
-    let read!: () => void
-    setApiHandler('fileShow', () => new Promise(r => { read = () => r({ content: 'changed outside\n' }) }))
+    const reads: (() => void)[] = []
+    setApiHandler('fileShow', () => new Promise(r => { reads.push(() => r({ content: 'changed outside\n' })) }))
     triggerStale('op-new')
     await onFile('⧉ Merge')
-    await waitFor(() => read !== undefined)
+    await waitFor(() => reads.length === 1)
     await typeKeys('two ')
-    read()
-    await sleep(20)
-    read() // for the raw editor
+    reads[0]()
+    await waitFor(() => reads.length === 2) // for the raw editor, once the merge editor's code has loaded
+    reads[1]()
     await waitFor(() => standIn() === null)
     await typeKeys('three')
     expect([content('x.ts'), wrote()]).toEqual(['one two threeraw\n', []])
