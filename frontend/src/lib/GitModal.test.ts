@@ -82,6 +82,23 @@ describe('GitModal', () => {
       expect(cmds).toContain('git push --bookmark exact:"feat" --remote origin')
     })
 
+    it('the pushes that select bookmarks, and only those, say that tags stay', async () => {
+      mockBookmarks.mockResolvedValue([localBm('feat')])
+      mockRemotes.mockResolvedValue({ remotes: ['origin'], github_repo: '', forge: '', repo_url: '', repo_urls: {} })
+      const { container } = render(GitModal, { props: defaultProps({ currentRevisionId: 'abcdefghijklmnop' }) })
+
+      await waitForCmds(container)
+      const saying = Array.from(container.querySelectorAll('.git-item'))
+        .filter(row => Array.from(row.querySelectorAll('.git-scope-chip')).some(c => c.textContent === 'no tags'))
+        .map(row => row.querySelector('.git-cmd')?.textContent?.trim())
+      expect(saying).toEqual([
+        'git push --remote origin',
+        'git push --all --remote origin',
+        'git push --deleted --remote origin',
+        'git push --tracked --remote origin',
+      ])
+    })
+
     it('currentBookmarks → those push ops sort first, hotkey 1 fires it', async () => {
       const onexecute = vi.fn()
       mockBookmarks.mockResolvedValue([localBm('aaa'), localBm('bbb'), localBm('ccc')])

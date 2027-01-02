@@ -2299,7 +2299,11 @@ func TestHandleGitPush_PlainRemoteNames(t *testing.T) {
 		{"--remote=ünï", "--all"},
 	} {
 		runner := testutil.NewMockRunner(t)
-		runner.Expect(jj.GitPush(flags...)).SetOutput([]byte("Nothing changed.\n"))
+		if jj.PushNamesBookmarks(flags) {
+			runner.Expect(jj.GitPush(flags...)).SetOutput([]byte("Nothing changed.\n"))
+		} else {
+			runner.Expect(jj.GitPushPlan(flags...)).SetOutput([]byte("Nothing changed.\n"))
+		}
 		srv := newTestServer(runner)
 		body, _ := json.Marshal(gitFlagsRequest{Flags: flags})
 		w := httptest.NewRecorder()
@@ -2419,12 +2423,12 @@ func TestHandleGitPush_ExpectWorkingCopy(t *testing.T) {
 		})
 	}
 	// Files changed or the description was edited since: a new commit id, the
-	// same change. One look at @, then the push.
+	// same change. One look at @, then the push (its dry run: nothing to push).
 	t.Run("@ was rewritten: pushed", func(t *testing.T) {
 		runner := testutil.NewMockRunner(t)
 		defer runner.Verify()
 		runner.Expect(jj.SnapshotIdentity("@")).SetOutput(at("c2", "z1"))
-		runner.Expect(jj.GitPush(remote.Flags...)).SetOutput([]byte("Nothing changed.\n"))
+		runner.Expect(jj.GitPushPlan(remote.Flags...)).SetOutput([]byte("Nothing changed.\n"))
 		w := post(runner, gitPushRequest{gitFlagsRequest: remote, ExpectChangeId: "z1"})
 		assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
 		assert.Contains(t, w.Body.String(), `"done":true`)
@@ -2433,7 +2437,7 @@ func TestHandleGitPush_ExpectWorkingCopy(t *testing.T) {
 		runner := testutil.NewMockRunner(t)
 		defer runner.Verify()
 		runner.Expect(jj.SnapshotIdentity("@")).SetOutput(at("c1", "z1"))
-		runner.Expect(jj.GitPush(remote.Flags...)).SetOutput([]byte("Nothing changed.\n"))
+		runner.Expect(jj.GitPushPlan(remote.Flags...)).SetOutput([]byte("Nothing changed.\n"))
 		w := post(runner, gitPushRequest{gitFlagsRequest: remote, ExpectCommitId: "c1"})
 		assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	})
@@ -2460,7 +2464,7 @@ func TestHandleGitPush_RunnerError(t *testing.T) {
 	// then exits non-zero (surfaces on Close). streamMutation echoes the streamed
 	// content as the error message — closeErr.Error() is just "exit status 1".
 	runner := testutil.NewMockRunner(t)
-	runner.Expect(jj.GitPush("--all")).
+	runner.Expect(jj.GitPushPlan("--all")).
 		SetOutput([]byte("Error: bookmark main is conflicted\n")).
 		SetError(errors.New("exit status 1"))
 	defer runner.Verify()
@@ -2484,7 +2488,7 @@ func TestHandleGitPush_RunnerError(t *testing.T) {
 func TestHandleGitPush_RunnerErrorNoOutput(t *testing.T) {
 	// Pathological: exit-nonzero with nothing written. Fall back to closeErr text.
 	runner := testutil.NewMockRunner(t)
-	runner.Expect(jj.GitPush("--all")).SetError(errors.New("exit status 128"))
+	runner.Expect(jj.GitPushPlan("--all")).SetError(errors.New("exit status 128"))
 	defer runner.Verify()
 
 	srv := newTestServer(runner)
@@ -2559,7 +2563,7 @@ func TestStreamMutation_ReadsPastAnOverlongLine(t *testing.T) {
 	mock.Allow(jj.CurrentOpId()).SetOutput([]byte("abc123"))
 	r := &overlongRunner{MockRunner: mock, out: []byte("start\n" + strings.Repeat("x", 1<<20+10) + "\nlast\n")}
 	srv := NewServer(r, "")
-	body, _ := json.Marshal(gitFlagsRequest{Flags: []string{"--all"}})
+	body, _ := json.Marshal(gitFlagsRequest{Flags: []string{"--bookmark", "main"}})
 	w := httptest.NewRecorder()
 	srv.Mux.ServeHTTP(w, jsonPost("/api/git/push", body))
 	assert.Equal(t, http.StatusOK, w.Code)
