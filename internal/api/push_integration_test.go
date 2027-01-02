@@ -4,10 +4,15 @@ package api
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -96,6 +101,178 @@ func answerOfStream(t *testing.T, body string) string {
 	frame := body[strings.LastIndexByte(body, '\n')+1:]
 	require.Contains(t, frame, `"done":true`)
 	return frame
+}
+
+// trackingState is every bookmark, where it is and what tracks it.
+func trackingState(jjExec func(...string) string) string {
+	return jjExec("bookmark", "list", "-a", "--ignore-working-copy", "-T",
+		`name ++ "@" ++ remote ++ if(tracked, " tracked") ++ if(present, " " ++ if(normal_target, normal_target.description().first_line())) ++ "\n"`)
+}
+
+// refuse makes origin refuse the refs that match pattern, until the returned
+// func is called. One at a time, so that the rest of a push gets through.
+func refuse(t *testing.T, jjExec func(...string) string, pattern string) (accept func()) {
+	t.Helper()
+	var hook string
+	for line := range strings.Lines(jjExec("git", "remote", "list")) {
+		if name, dir, _ := strings.Cut(strings.TrimSpace(line), " "); name == "origin" {
+			hook = filepath.Join(dir, "hooks", "update")
+		}
+	}
+	require.NoError(t, os.WriteFile(hook, []byte("#!/bin/sh\ncase \"$1\" in "+pattern+") echo not now >&2; exit 1;; esac\n"), 0o755))
+	return func() { require.NoError(t, os.Remove(hook)) }
+}
+
+// A push that fails leaves the tracking as it was, as jj's own does. Left
+// tracked, a new bookmark would go with the next `p`, which leaves it alone
+// otherwise; someone may press that to push less.
+func TestIntegrationGitPush_RefusedLeavesTracking(t *testing.T) {
+	for _, tt := range []struct {
+		name, refused string
+		got           map[string]string // what origin got all the same
+	}{
+		{"all", "*", nil},
+		{"the one that another remote tracks", "refs/heads/multi",
+			map[string]string{"heads/main": "second", "heads/feat": "second, beside", "heads/fresh": "second"}},
+		{"the one that nothing tracks", "refs/heads/fresh",
+			map[string]string{"heads/main": "second", "heads/feat": "second, beside", "heads/multi": "first"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r, jjExec, refs := pushRepo(t)
+			t.Parallel()
+			accept := refuse(t, jjExec, tt.refused)
+			want, state := refs("origin"), trackingState(jjExec)
+			srv := NewServer(r, r.RepoDir)
+			w := apiPost(t, srv, "/api/git/push", gitFlagsRequest{Flags: []string{"--all", "--remote", "origin"}})
+			assert.Contains(t, answerOfStream(t, w.Body.String()), `"error"`)
+			for name, subject := range tt.got {
+				want[name] = subject
+			}
+			assert.Equal(t, want, refs("origin"))
+			if tt.got == nil {
+				assert.Equal(t, state, trackingState(jjExec))
+			}
+			for _, name := range []string{"fresh", "multi"} {
+				_, there := tt.got["heads/"+name]
+				assert.Equal(t, there, strings.Contains(trackingState(jjExec), name+"@origin tracked"), name)
+			}
+
+			accept()
+			pushed(t, srv, "--remote", "origin") // p: the tracked bookmarks up to @
+			want["heads/main"] = "second"
+			assert.Equal(t, want, refs("origin"))
+		})
+	}
+}
+
+// failing fails every command that has word in it, and doesn't run it.
+type failing struct {
+	*runner.LocalRunner
+	word string
+}
+
+func (f failing) StreamCombined(ctx context.Context, args []string) (io.ReadCloser, error) {
+	if slices.Contains(args, f.word) {
+		return nil, errors.New("Error: the disk is full")
+	}
+	return f.LocalRunner.StreamCombined(ctx, args)
+}
+
+// When the tracking can't be taken back either, the answer ends with what that
+// means and what to do; the page shows the text from the last "Error:" on.
+func TestIntegrationGitPush_RefusedAndNotUntracked(t *testing.T) {
+	r, jjExec, _ := pushRepo(t)
+	t.Parallel()
+	refuse(t, jjExec, "*")
+	w := apiPost(t, NewServer(failing{r, "untrack"}, r.RepoDir), "/api/git/push", gitFlagsRequest{Flags: []string{"--all", "--remote", "origin"}})
+	var frame struct{ Error string }
+	require.NoError(t, json.Unmarshal([]byte(answerOfStream(t, w.Body.String())), &frame))
+	assert.Contains(t, frame.Error, "not now")
+	assert.Contains(t, frame.Error, "the disk is full")
+	lines := strings.Split(frame.Error, "\n")
+	assert.Equal(t, "Error: The push failed. multi is still marked as tracked on origin: unless it is there, p or Push tracked would publish it. "+
+		"To stop that: jj bookmark untrack NAME --remote origin", lines[len(lines)-1])
+}
+
+// A long push is made in parts. A bookmark deleted here while the first one
+// runs stays on the remote, and a failure says how far the push got.
+func TestIntegrationGitPush_LongPush(t *testing.T) {
+	const many = 300
+	name := func(i int) string { return fmt.Sprintf("b%03d-%s", i, strings.Repeat("x", 40)) }
+	setup := func(t *testing.T) (r *runner.LocalRunner, jjExec func(...string) string, refs func(string) map[string]string) {
+		r, jjExec, refs = pushRepo(t)
+		var names []string
+		for i := range many {
+			names = append(names, name(i))
+		}
+		jjExec(append([]string{"bookmark", "create", "-r", "main@origin"}, names...)...)
+		pushed(t, NewServer(r, r.RepoDir), "--all", "--remote", "origin")
+		jjExec(append([]string{"bookmark", "set", "-r", "main"}, names...)...)
+		return
+	}
+	// after runs once the first part has been pushed.
+	after := func(r *runner.LocalRunner, act func()) *betweenParts { return &betweenParts{LocalRunner: r, act: act} }
+
+	t.Run("one deleted meanwhile", func(t *testing.T) {
+		r, jjExec, refs := setup(t)
+		t.Parallel()
+		last := name(many - 1)
+		pushed(t, NewServer(after(r, func() { jjExec("bookmark", "delete", last) }), r.RepoDir), "--tracked", "--remote", "origin")
+		got := refs("origin")
+		assert.Equal(t, "first", got["heads/"+last])
+		for i := range many - 1 {
+			assert.Equal(t, "second", got["heads/"+name(i)])
+		}
+	})
+	t.Run("refused on the way", func(t *testing.T) {
+		r, jjExec, refs := setup(t)
+		t.Parallel()
+		w := apiPost(t, NewServer(after(r, func() { refuse(t, jjExec, "*") }), r.RepoDir), "/api/git/push", gitFlagsRequest{Flags: []string{"--tracked", "--remote", "origin"}})
+		frame := answerOfStream(t, w.Body.String())
+		there := 0
+		for ref, subject := range refs("origin") {
+			if strings.HasPrefix(ref, "heads/b") && subject == "second" {
+				there++
+			}
+		}
+		assert.Greater(t, there, 1)
+		assert.Contains(t, frame, fmt.Sprintf("Before that, %d of %d bookmarks were pushed.", there, many))
+	})
+}
+
+// betweenParts runs act once the first part has been pushed: before the command
+// that comes next.
+type betweenParts struct {
+	*runner.LocalRunner
+	act    func()
+	pushes int
+}
+
+func (b *betweenParts) StreamCombined(ctx context.Context, args []string) (io.ReadCloser, error) {
+	if b.pushes == 1 {
+		b.act()
+	}
+	if b.pushes > 0 || slices.Contains(args, "--bookmark") {
+		b.pushes++
+	}
+	return b.LocalRunner.StreamCombined(ctx, args)
+}
+
+// Only tags differ: the page's message is the first warning, so it says that.
+func TestIntegrationGitPush_OnlyTags(t *testing.T) {
+	r, jjExec, refs := pushRepo(t)
+	t.Parallel()
+	srv := NewServer(r, r.RepoDir)
+	pushed(t, srv, "--all", "--deleted", "--remote", "origin")
+	before := refs("origin")
+	jjExec("tag", "set", "later", "-r", "main")
+	frame := pushed(t, srv, "--all", "--deleted", "--remote", "origin")
+	assert.Equal(t, before, refs("origin"))
+	if strings.Contains(frame, "later") { // jj 0.44 on
+		assert.Contains(t, frame, `"warnings":"Warning: Nothing was pushed: only tags differ`)
+	} else {
+		assert.Contains(t, frame, "Nothing changed.")
+	}
 }
 
 // Every push that doesn't name its bookmarks pushes the ones jj would, and no
@@ -214,7 +391,7 @@ func TestIntegrationGitPush_UnreadableDryRun(t *testing.T) {
 	before := refs("origin")
 	w := apiPost(t, NewServer(rewordedPlan{r}, r.RepoDir), "/api/git/push", gitFlagsRequest{Flags: []string{"--all", "--remote", "origin"}})
 	frame := answerOfStream(t, w.Body.String())
-	assert.Contains(t, frame, `"error":"Nothing was pushed`)
+	assert.Contains(t, frame, `"error":"Error: Nothing was pushed: this lightjj can't read`)
 	assert.Contains(t, frame, "from its own row in the Git dialog")
 	assert.Equal(t, before, refs("origin"))
 	pushed(t, NewServer(rewordedPlan{r}, r.RepoDir), "--bookmark", `exact:"main"`, "--remote", "origin")

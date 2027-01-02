@@ -12,7 +12,7 @@ import (
 // new ones, moves moved ones, deletes deleted ones. jj has no flag or setting
 // that leaves them out. A push that names its bookmarks never takes a tag, on
 // any version. So lightjj asks jj what the push would do (GitPushPlan), and then
-// pushes the bookmarks jj listed, by name (PushPlan.Commands).
+// pushes the bookmarks jj listed, by name (PushPart.Push).
 //
 // The list is read from the dry run's text, since `git push` takes no template,
 // and `bookmark list`, which does, can't say what jj would skip: a commit with
@@ -22,6 +22,12 @@ import (
 // out and pushes the rest (jj 0.43 on). The text changed once, in jj 0.43. When
 // it does again, ParsePushPlan fails, nothing is pushed, and
 // TestIntegrationGitPush_LeavesTags fails on that jj (jj-latest.yml runs it daily).
+//
+// The push isn't made at the dry run's operation (--at-operation), which would
+// keep a bookmark that is deleted here in between. Undo then no longer undoes
+// the push: jj 0.48 adds an "export git refs" operation to each such push of a
+// colocated repo, and any other operation in between leaves a merge, which
+// `jj undo` refuses. It would also push a commit that has been rewritten since.
 
 // PushNamesBookmarks reports whether flags say which bookmarks go: jj then
 // pushes those and no tag. Of the flags that do, the server admits these two
@@ -87,7 +93,7 @@ func ParsePushPlan(output string) (PushPlan, error) {
 	var plan PushPlan
 	lines := strings.Split(strings.TrimRight(strings.ReplaceAll(output, "\r\n", "\n"), "\n"), "\n")
 	unread := func(line string) (PushPlan, error) {
-		return PushPlan{}, fmt.Errorf("Nothing was pushed: this lightjj can't read which bookmarks your version of jj would push. "+
+		return PushPlan{}, fmt.Errorf("this lightjj can't read which bookmarks your version of jj would push. "+
 			"You can still push a bookmark from its own row in the Git dialog (g). A newer lightjj may fix this. jj printed: %q", line)
 	}
 	ended, ofTag, ofWarning := false, false, false
@@ -156,46 +162,152 @@ func parsePlanLine(line string) (kind, name, action string, ok bool) {
 	return "", "", "", false
 }
 
-// PushStep is one command of PushPlan.Commands. What a Quiet one prints is of
-// interest only when it fails.
-type PushStep struct {
-	Args  CommandArgs
-	Quiet bool
-}
+// PushPart is a run of a plan's bookmarks that one push names, all for one remote.
+type PushPart struct{ remotePush }
 
-// pushNamesBudget is the most bytes of names one push gets, about 200
+// pushNamesBudget is the most bytes of names one part gets, about 200
 // bookmarks: half of ExpectRevsetBudget, since each is an argument of its own
 // here, which the SSH runner quotes one by one.
 const pushNamesBudget = ExpectRevsetBudget / 2
 
-// Commands returns what pushes the plan's bookmarks and no tag, in order, for
-// the flags the plan was made from. No commands: there is nothing to push.
-//
-// A named bookmark that the remote doesn't have yet is refused when another
-// remote tracks it, where `--all` pushes it, so those are tracked first, as the
-// push would do itself. Naming a bookmark also lets jj delete it on the remote:
-// a plan lists a deletion only when that was asked for (--deleted).
-func (p PushPlan) Commands(flags []string) []PushStep {
-	var steps []PushStep
-	rest := withoutSelection(flags)
+// Parts returns the plan's bookmarks in the runs to push them in. No parts:
+// there is nothing to push.
+func (p PushPlan) Parts() []PushPart {
+	var parts []PushPart
 	for _, r := range p.remotes {
-		remote := r.remote
-		if !IsBareSymbol(remote) {
-			remote = exactSymbol(remote) // only jj 0.46 on can read it; before, such a push fails
-		}
-		for _, batch := range batchNames(r.added) {
-			args := append(CommandArgs{"bookmark", "track"}, batch...)
-			steps = append(steps, PushStep{Args: append(args, "--remote", exactSymbol(r.remote)), Quiet: true})
-		}
-		for _, batch := range batchNames(r.bookmarks) {
-			named := slices.Clone(rest)
-			for _, b := range batch {
-				named = append(named, "--bookmark", b)
+		size := pushNamesBudget
+		for _, name := range r.bookmarks {
+			if size += len(exactSymbol(name)) + len("--bookmark") + 2; size > pushNamesBudget {
+				parts = append(parts, PushPart{remotePush{remote: r.remote}})
+				size = 0
 			}
-			steps = append(steps, PushStep{Args: GitPush(append(named, "--remote", remote)...)})
+			part := &parts[len(parts)-1]
+			part.bookmarks = append(part.bookmarks, name)
+			if slices.Contains(r.added, name) {
+				part.added = append(part.added, name)
+			}
 		}
 	}
-	return steps
+	return parts
+}
+
+// Only returns what of part, one of an earlier plan's, this plan still has.
+func (p PushPlan) Only(part PushPart) PushPart {
+	still := PushPart{remotePush{remote: part.remote}}
+	for _, r := range p.remotes {
+		if r.remote != part.remote {
+			continue
+		}
+		for _, name := range part.bookmarks {
+			if slices.Contains(r.bookmarks, name) {
+				still.bookmarks = append(still.bookmarks, name)
+			}
+			if slices.Contains(r.added, name) {
+				still.added = append(still.added, name)
+			}
+		}
+	}
+	return still
+}
+
+// Bookmarks is how many bookmarks the part pushes.
+func (p PushPart) Bookmarks() int { return len(p.bookmarks) }
+
+// Adds reports whether the remote lacks some of the part's bookmarks.
+func (p PushPart) Adds() bool { return len(p.added) > 0 }
+
+// Remote is the part's remote, as jj prints it.
+func (p PushPart) Remote() string { return p.remote }
+
+// Push is the push of the part's bookmarks and no tag, for the flags the plan
+// was made from. Naming a bookmark also lets jj delete it on the remote: a plan
+// lists a deletion only when that was asked for (--deleted), but one that has
+// been deleted here since the plan goes too.
+func (p PushPart) Push(flags []string) CommandArgs {
+	named := withoutSelection(flags)
+	for _, name := range p.bookmarks {
+		named = append(named, "--bookmark", exactSymbol(name))
+	}
+	remote := p.remote
+	if !IsBareSymbol(remote) {
+		remote = exactSymbol(remote) // only jj 0.46 on can read it; before, such a push fails
+	}
+	return GitPush(append(named, "--remote", remote)...)
+}
+
+// Tracking lists which remotes track the bookmarks that the part's remote
+// doesn't have yet, one trackingRecord per line.
+func (p PushPart) Tracking() CommandArgs {
+	return p.named(CommandArgs{"bookmark", "list", "-a", "--color", "never", "--ignore-working-copy", "-T",
+		`if(remote, '{"name":' ++ json(name) ++ ',"remote":' ++ json(remote) ++ ',"tracked":' ++ json(tracked) ++ ',"present":' ++ json(present) ++ "}\n")`}, p.added)
+}
+
+type trackingRecord struct {
+	Name    string `json:"name"`
+	Remote  string `json:"remote"`
+	Tracked bool   `json:"tracked"`
+	Present bool   `json:"present"` // false: tracked before the remote has it
+}
+
+// NeedTracking returns, of the bookmarks the remote doesn't have yet, those that
+// jj would refuse to create by name ("Refusing to create new remote bookmark"):
+// another remote tracks them, and this one doesn't. `--all` creates those too,
+// so the push tracks them first. The others stay untracked until jj has pushed
+// them: a tracked one goes with every later push of tracked bookmarks, also
+// when this push fails.
+func (p PushPart) NeedTracking(listed string) []string {
+	here, elsewhere := map[string]bool{}, map[string]bool{}
+	for rec := range decodeLines[trackingRecord](listed) {
+		switch {
+		case !rec.Tracked || rec.Remote == "git": // the colocated Git repo, which jj doesn't count either
+		case rec.Remote == unquoteSymbol(p.remote):
+			here[rec.Name] = true
+		default:
+			elsewhere[rec.Name] = true
+		}
+	}
+	var need []string
+	for _, name := range p.added {
+		if bare := unquoteSymbol(name); elsewhere[bare] && !here[bare] {
+			need = append(need, name)
+		}
+	}
+	return need
+}
+
+// StillMissing returns which of tracked the part's remote is listed as tracking
+// without having them: what to untrack when the push has failed. The ones that
+// got there stay tracked, as jj leaves them.
+func (p PushPart) StillMissing(tracked []string, listed string) []string {
+	missing := map[string]bool{}
+	for rec := range decodeLines[trackingRecord](listed) {
+		if rec.Tracked && !rec.Present && rec.Remote == unquoteSymbol(p.remote) {
+			missing[rec.Name] = true
+		}
+	}
+	var still []string
+	for _, name := range tracked {
+		if missing[unquoteSymbol(name)] {
+			still = append(still, name)
+		}
+	}
+	return still
+}
+
+// Track and Untrack are for what NeedTracking and StillMissing return.
+func (p PushPart) Track(names []string) CommandArgs {
+	return append(p.named(CommandArgs{"bookmark", "track"}, names), "--remote", exactSymbol(p.remote))
+}
+
+func (p PushPart) Untrack(names []string) CommandArgs {
+	return append(p.named(CommandArgs{"bookmark", "untrack"}, names), "--remote", exactSymbol(p.remote))
+}
+
+func (p PushPart) named(args CommandArgs, names []string) CommandArgs {
+	for _, name := range names {
+		args = append(args, exactSymbol(name))
+	}
+	return args
 }
 
 // withoutSelection drops from a push's flags what the plan has answered: which
@@ -214,6 +326,9 @@ func withoutSelection(flags []string) []string {
 	return rest
 }
 
+// unquoteSymbol is the name that jj prints as symbol.
+func unquoteSymbol(symbol string) string { return remoteName(symbol) }
+
 // exactSymbol is exactName for a name as jj prints it, whose quotes and escapes
 // are those of a string literal already.
 func exactSymbol(symbol string) string {
@@ -221,19 +336,4 @@ func exactSymbol(symbol string) string {
 		return "exact:" + symbol
 	}
 	return exactName(symbol)
-}
-
-// batchNames returns names as exact patterns, in runs of at most pushNamesBudget.
-func batchNames(names []string) [][]string {
-	var batches [][]string
-	size := 0
-	for _, name := range names {
-		pattern := exactSymbol(name)
-		if n := len(batches); n == 0 || size+len(pattern) > pushNamesBudget {
-			batches, size = append(batches, nil), 0
-		}
-		size += len(pattern) + len("--bookmark") + 2
-		batches[len(batches)-1] = append(batches[len(batches)-1], pattern)
-	}
-	return batches
 }

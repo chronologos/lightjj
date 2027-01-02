@@ -212,6 +212,36 @@ func TestIntegration_ConnectionLost(t *testing.T) {
 	}
 }
 
+// The connection breaks during a push of a bookmark that lightjj had to track
+// first: the push may get through, so the tracking stays, and the answer says so.
+func TestIntegration_ConnectionLost_PushTracked(t *testing.T) {
+	srv, jjExec, repo, dir := cuttableRemote(t, nil)
+	writeFile(t, repo, "f", "one\n")
+	jjExec("commit", "-m", "one")
+	jjExec("bookmark", "create", "main", "-r", "@-")
+	for _, remote := range []string{"origin", "up"} {
+		bare := filepath.Join(t.TempDir(), remote+".git")
+		out, err := exec.Command("git", "init", "-q", "--bare", bare).CombinedOutput()
+		require.NoError(t, err, string(out))
+		jjExec("git", "remote", "add", remote, bare)
+	}
+	jjExec("bookmark", "track", "main", "--remote", "up")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "hold"), []byte("--bookmark"), 0o644))
+	t.Cleanup(func() { _ = os.WriteFile(filepath.Join(dir, "go"), nil, 0o644) })
+	go func() {
+		for range 1000 {
+			if _, err := os.Stat(filepath.Join(dir, "started")); err == nil {
+				_ = os.WriteFile(filepath.Join(dir, "cut"), nil, 0o644)
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	frame := answerOf(t, apiPost(t, srv, "/api/git/push", map[string][]string{"flags": {"--all", "--remote", "origin"}}))
+	assert.Equal(t, "connection_lost", frame["code"], "%v", frame)
+	assert.Contains(t, frame["error"], outcomeUnknown+". main may now be marked as tracked on origin: unless it is there, p or Push tracked would publish it. To stop that: jj bookmark untrack NAME --remote origin")
+}
+
 // A command that fails by itself keeps its own words, also with the status that
 // ssh has for a lost connection: jj's for an internal error, and an alias's
 // program's.

@@ -54,12 +54,13 @@ Dry-run requested, not pushing.
 	assert.Equal(t, []string{`fromupstream`, `"v 1"`}, p.Tags)
 	assert.Equal(t, strings.Split(newer, "\n")[:4], p.Notes, "nothing about tags")
 	assert.NotContains(t, strings.Join(p.Changes, "\n"), "tag")
-	assert.Equal(t, []PushStep{
-		{CommandArgs{"bookmark", "track", `exact:"multi"`, `exact:"q\"b"`, "--remote", `exact:"origin"`}, true},
-		{CommandArgs{"git", "push", "--option", "ci.skip", "--bookmark", `exact:"feat"`, "--bookmark", `exact:"multi"`,
-			"--bookmark", `exact:"q\"b"`, "--bookmark", `exact:"old"`, "--remote", "origin"}, false},
-		{CommandArgs{"git", "push", "--option", "ci.skip", "--bookmark", `exact:"main"`, "--remote", `exact:"up|stream"`}, false},
-	}, p.Commands([]string{"--all", "--remote", "origin", "--option", "ci.skip"}))
+	assert.Equal(t, []CommandArgs{
+		{"git", "push", "--option", "ci.skip", "--bookmark", `exact:"feat"`, "--bookmark", `exact:"multi"`,
+			"--bookmark", `exact:"q\"b"`, "--bookmark", `exact:"old"`, "--remote", "origin"},
+		{"git", "push", "--option", "ci.skip", "--bookmark", `exact:"main"`, "--remote", `exact:"up|stream"`},
+	}, pushes(p, "--all", "--remote", "origin", "--option", "ci.skip"))
+	assert.Equal(t, []string{"multi", `"q\"b"`}, p.Parts()[0].added)
+	assert.False(t, p.Parts()[1].Adds())
 
 	p, err = ParsePushPlan(`Changes to push to origin:
   Move forward bookmark feat from 7268701c78fc to b4ab62cab05b
@@ -70,11 +71,55 @@ Dry-run requested, not pushing.
 `)
 	require.NoError(t, err)
 	assert.Empty(t, p.Tags)
-	assert.Equal(t, []PushStep{
-		{CommandArgs{"bookmark", "track", `exact:"été/a.b"`, "--remote", `exact:"origin"`}, true},
-		{CommandArgs{"git", "push", "--bookmark", `exact:"feat"`, "--bookmark", `exact:"from x to"`,
-			"--bookmark", `exact:"été/a.b"`, "--bookmark", `exact:"gone"`, "--remote", "origin"}, false},
-	}, p.Commands([]string{"--deleted", "--remote=origin"}))
+	assert.Equal(t, []CommandArgs{
+		{"git", "push", "--bookmark", `exact:"feat"`, "--bookmark", `exact:"from x to"`,
+			"--bookmark", `exact:"été/a.b"`, "--bookmark", `exact:"gone"`, "--remote", "origin"},
+	}, pushes(p, "--deleted", "--remote=origin"))
+	assert.Equal(t, []string{"été/a.b"}, p.Parts()[0].added)
+}
+
+func pushes(p PushPlan, flags ...string) []CommandArgs {
+	var all []CommandArgs
+	for _, part := range p.Parts() {
+		all = append(all, part.Push(flags))
+	}
+	return all
+}
+
+// Tracked first is only what jj wouldn't create by name, and untracked again
+// only what the remote still lacks.
+func TestPushPart_Tracking(t *testing.T) {
+	part := PushPart{remotePush{remote: "origin", bookmarks: []string{"moved", "fresh", "multi", `"q\"b"`, "already"}, added: []string{"fresh", "multi", `"q\"b"`, "already"}}}
+	listed := `{"name":"already","remote":"origin","tracked":true,"present":false}
+{"name":"already","remote":"up","tracked":true,"present":true}
+{"name":"fresh","remote":"git","tracked":true,"present":true}
+{"name":"fresh","remote":"up","tracked":false,"present":true}
+{"name":"moved","remote":"up","tracked":true,"present":true}
+{"name":"multi","remote":"up","tracked":true,"present":true}
+{"name":"q\"b","remote":"up","tracked":true,"present":false}
+Warning: No matching bookmarks for names: x
+`
+	need := part.NeedTracking(listed)
+	assert.Equal(t, []string{"multi", `"q\"b"`}, need)
+	assert.Equal(t, CommandArgs{"bookmark", "track", `exact:"multi"`, `exact:"q\"b"`, "--remote", `exact:"origin"`}, part.Track(need))
+	assert.Equal(t, CommandArgs{"bookmark", "untrack", `exact:"multi"`, "--remote", `exact:"origin"`}, part.Untrack(need[:1]))
+
+	got := `{"name":"already","remote":"origin","tracked":true,"present":false}
+{"name":"multi","remote":"origin","tracked":true,"present":true}
+{"name":"multi","remote":"up","tracked":true,"present":false}
+{"name":"q\"b","remote":"origin","tracked":true,"present":false}
+`
+	assert.Equal(t, []string{`"q\"b"`}, part.StillMissing(need, got), "multi got there; already was tracked before")
+}
+
+func TestPushPlan_Only(t *testing.T) {
+	part := PushPart{remotePush{remote: "origin", bookmarks: []string{"a", "b", "c", "d"}, added: []string{"a", "b"}}}
+	now := PushPlan{remotes: []remotePush{
+		{remote: "up", bookmarks: []string{"c"}},
+		{remote: "origin", bookmarks: []string{"a", "b", "d", "later"}, added: []string{"a", "later"}},
+	}}
+	assert.Equal(t, PushPart{remotePush{remote: "origin", bookmarks: []string{"a", "b", "d"}, added: []string{"a"}}}, now.Only(part))
+	assert.Zero(t, PushPlan{}.Only(part).Bookmarks())
 }
 
 func TestParsePushPlan_NothingToPush(t *testing.T) {
@@ -87,7 +132,7 @@ func TestParsePushPlan_NothingToPush(t *testing.T) {
 	} {
 		p, err := ParsePushPlan(out)
 		require.NoError(t, err, out)
-		assert.Empty(t, p.Commands([]string{"--all"}), out)
+		assert.Empty(t, p.Parts(), out)
 	}
 }
 
@@ -107,31 +152,34 @@ func TestParsePushPlan_RefusesWhatItCannotRead(t *testing.T) {
 		"a line among them":  head + "Warning: what is this\n  bookmark: main [add to 7268701c78fc]\n" + end,
 	} {
 		_, err := ParsePushPlan(out)
-		assert.ErrorContains(t, err, "Nothing was pushed", name)
+		assert.ErrorContains(t, err, "can't read which bookmarks", name)
 	}
 }
 
-func TestPushPlanCommands_ManyBookmarks(t *testing.T) {
+func TestPushPlanParts_ManyBookmarks(t *testing.T) {
 	var out strings.Builder
 	out.WriteString("Changes to push to origin:\n")
 	var want []string
 	for i := range 1000 {
 		name := fmt.Sprintf("team/some-longer-bookmark-name-%d", i)
 		want = append(want, `exact:"`+name+`"`)
-		fmt.Fprintf(&out, "  bookmark: %s [delete from 7268701c78fc]\n", name)
+		fmt.Fprintf(&out, "  bookmark: %s [add to 7268701c78fc]\n", name)
 	}
 	out.WriteString("Dry-run requested, not pushing.\n")
 	p, err := ParsePushPlan(out.String())
 	require.NoError(t, err)
 	var got []string
-	steps := p.Commands([]string{"--deleted"})
-	assert.Greater(t, len(steps), 1)
-	for _, s := range steps {
-		// Windows takes 32,767 characters; SSH mode's quoting at most triples these.
-		assert.Less(t, len(strings.Join(s.Args, " ")), 32767/3)
-		for i, a := range s.Args {
+	parts := p.Parts()
+	assert.Greater(t, len(parts), 1)
+	for _, part := range parts {
+		push := part.Push([]string{"--all"})
+		for _, args := range []CommandArgs{push, part.Tracking(), part.Track(part.added)} {
+			// Windows takes 32,767 characters; SSH mode's quoting at most triples these.
+			assert.Less(t, len(strings.Join(args, " ")), 32767/3)
+		}
+		for i, a := range push {
 			if a == "--bookmark" {
-				got = append(got, s.Args[i+1])
+				got = append(got, push[i+1])
 			}
 		}
 	}
