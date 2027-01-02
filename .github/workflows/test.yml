@@ -222,6 +222,10 @@ jobs:
           cache: pnpm
           cache-dependency-path: frontend/pnpm-lock.yaml
 
+      # Which release runs release.yml's timer may try again.
+      - run: node --test .github/scripts/release-retry.test.mjs
+        working-directory: .
+
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
       # bundle.test.ts guards the startup JS (size, no editor) and skips when there is no

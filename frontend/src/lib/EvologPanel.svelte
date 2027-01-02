@@ -61,7 +61,7 @@
     oncontextmenu([
       { label: `Copy commit ID (${entry.commit_id})`, action: () => navigator.clipboard.writeText(entry.commit_id) },
       { separator: true },
-      { label: canRestore ? 'Restore this version (overwrites current tree)' : 'Restore this version', danger: true,
+      { label: canRestore ? 'Restore this version (replaces this revision\'s changes)' : 'Restore this version', danger: true,
         disabled: !canRestore, action: () => onrestoreversion?.(entry.commit_id) },
     ], e.clientX, e.clientY)
   }
@@ -73,8 +73,10 @@
   }
 
   // Auto-focus entry list once when entries first load — enables immediate arrow-key
-  // step-through. The {#key} wrapper in App.svelte remounts this component on revision
-  // nav, resetting `didAutoFocus`. Guard prevents focus-steal on future live-refresh.
+  // step-through. The arrows are this list's keys: j/k also move the revision cursor
+  // (App's handleLogKeys), and the list follows it to that revision's versions. The
+  // {#key} wrapper in App.svelte remounts this component on revision nav, resetting
+  // `didAutoFocus`. Guard prevents focus-steal on future live-refresh.
   let didAutoFocus = false
   $effect(() => {
     if (!didAutoFocus && entries.length > 0 && entryListEl) {
@@ -87,7 +89,7 @@
 <div class="evolog-panel" style:height="{height}px">
   <div class="panel-header">
     <span class="panel-title">
-      Evolution Log <kbd class="nav-hint">j</kbd><kbd class="nav-hint">k</kbd>
+      Evolution Log <kbd class="nav-hint">↑</kbd><kbd class="nav-hint">↓</kbd>
       {#if selectedRevision}
         <span class="header-change-id">{selectedRevision.commit.change_id.slice(0, 12)}</span>
       {/if}

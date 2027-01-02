@@ -140,10 +140,11 @@ func TestSession_Signal(t *testing.T) {
 }
 
 // However often Signal is called, each signal is sent once.
+// (Each handler has a file handle of its own: HUP can interrupt INT's.)
 func TestSession_SignalOnce(t *testing.T) {
 	needs(t, "ps", "perl")
 	s, dir := startSession(t, t.Context(), `perl -e '
-		$SIG{$_} = sub { open F, ">>", "got"; print F "$_[0] "; close F } for qw(INT HUP);
+		$SIG{$_} = sub { open my $f, ">>", "got"; print $f "$_[0] "; close $f } for qw(INT HUP);
 		open F, ">", "left.up"; close F;
 		for (1 .. 600) { last if -e "left.stop"; select undef, undef, undef, 0.1 }' &
 		until [ -e left.up ]; do sleep 0.01; done`)

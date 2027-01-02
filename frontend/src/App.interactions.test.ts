@@ -282,6 +282,69 @@ describe('App.svelte interactions', () => {
     await waitFor(() => qs('.oplog-panel') === null)
   })
 
+  describe('j/k with a drawer open', () => {
+    const op = (id: string) => ({ id, description: id, time: 'now', is_current: id === 'op1' })
+    const selectedOp = () => qs('.oplog-entry.selected .oplog-id')?.textContent
+    const on = (selector: string, key: string) => fireEvent.keyDown(qs(selector)!, { key })
+    async function openOplog() {
+      setApiHandler('oplog', async () => [op('op1'), op('op2'), op('op3')])
+      await mountApp()
+      await press('4')
+      await waitFor(() => document.activeElement === qs('.oplog-content') && selectedOp() === undefined)
+    }
+
+    it('the focused operation log: only its own cursor moves', async () => {
+      await openOplog()
+      await on('.oplog-content', 'j')
+      await on('.oplog-content', 'j')
+      expect([selectedOp(), selectedEntry()]).toEqual(['op2', '0'])
+      await fireEvent.click(qs('.graph-row.node-row[data-entry="1"]')!)
+      await on('.oplog-content', 'k')
+      await on('.oplog-content', 'k') // clamped at the first operation
+      expect([selectedOp(), selectedEntry()]).toEqual(['op1', '1'])
+    })
+
+    it('focus on the graph: the revision moves, the operation log stays', async () => {
+      await openOplog()
+      await on('.oplog-content', 'j')
+      await on('.graph-row.node-row[data-entry="0"]', 'j')
+      expect([selectedOp(), selectedEntry()]).toEqual(['op1', '1'])
+      await press('k')
+      expect([selectedOp(), selectedEntry()]).toEqual(['op1', '0'])
+    })
+
+    it('no operation listed: the revision moves', async () => {
+      setApiHandler('oplog', async () => [])
+      await mountApp()
+      await press('4')
+      await waitFor(() => qs('.oplog-content') !== null)
+      await on('.oplog-content', 'j')
+      expect(selectedEntry()).toBe('1')
+    })
+
+    it('rebase started from the operation log still gets j for its destination', async () => {
+      await openOplog()
+      await on('.oplog-content', 'R')
+      await on('.oplog-content', 'j')
+      expect(selectedEntry()).toBe('1')
+    })
+
+    it('the focused evolution log: j moves the revision and the log follows, ArrowDown steps its versions', async () => {
+      const entry = (commit_id: string) => ({ commit_id, time: '', operation: '', predecessor_ids: [], diff: '' })
+      setEvologHandler(async id => [entry(`v-${id}`), entry(`old-${id}`)])
+      await mountApp()
+      await press('5')
+      const listed = (id: string) => waitFor(() =>
+        qs('.entry-id')?.textContent === `v-${id}` && document.activeElement === qs('.entry-list'))
+      await listed('cwc')
+      await on('.entry-list', 'ArrowDown')
+      expect([qs('.evolog-entry.selected .entry-id')?.textContent, selectedEntry()]).toEqual(['v-cwc', '0'])
+      await on('.entry-list', 'j')
+      expect(selectedEntry()).toBe('1')
+      await listed('cmid')
+    })
+  })
+
   it("'2' switches to branches view, '1' returns to log", async () => {
     await mountApp()
     expect(qs('.bp-list')).toBeNull()
@@ -1492,7 +1555,7 @@ describe('App write targets', () => {
       await save()
       await waitFor(() => writes().length === n)
       expect(writes()[n - 1]).toMatchObject({ method: 'commit', args: ['TYPED', 'kwc', at] })
-      await waitFor(() => qs('.message-text')?.textContent?.includes(`Not committed — the working copy is no longer at ${id}`) === true)
+      await waitFor(() => qs('.message-text')?.textContent === `Not committed — the working copy is no longer at ${id}. Your text is still here: choose Describe to save it there.`)
       expect(editor()!.value).toBe('TYPED')
     }
     // What the message offers.
@@ -4642,7 +4705,7 @@ describe('App Escape closes one layer', () => {
   it('dismissing About raises an older tutorialVersion, never lowers a newer one', async () => {
     const dismissAbout = async () => {
       await runPaletteCommand('About lightjj')
-      await waitFor(() => qs('.welcome-backdrop') !== null)
+      await waitFor(() => qs('.welcome-feature') !== null) // its notes have loaded
       await fireEvent.click(qs('.welcome-backdrop')!)
       await waitFor(() => qs('.welcome-backdrop') === null)
     }
@@ -5166,7 +5229,7 @@ describe('a push that names nothing is bound to the working copy on screen', () 
     })
     await open()
     await go()
-    await waitFor(() => qs('.message-text')?.textContent?.includes('Not pushed — the working copy is no longer at cwc') === true)
+    await waitFor(() => qs('.message-text')?.textContent === 'Not pushed — the working copy is no longer at cwc, and this pushes the bookmarks up to it. Push again to push from where it is now.')
     expect(pushes()).toEqual([[flags, { expectChangeId: 'cwc' }]])
     await waitFor(() => shown() === '1')
     await open()

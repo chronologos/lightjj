@@ -120,8 +120,8 @@
   import { createCommentVisibility } from './lib/comment-visibility.svelte'
   import { config, FONT_SIZE_MIN, FONT_SIZE_MAX, FONT_SIZE_DEFAULT } from './lib/config.svelte'
   import { THEMES, isThemeDark, loadGhosttyThemes, applyGhosttyTheme, type GhosttyTheme } from './lib/themes'
-  import { APP_VERSION, CURRENT_RELEASE_URL, RELEASES_URL, parseSemver, semverGt, semverMinorGt, checkForUpdate, type UpdateInfo } from './lib/version'
-  import { FEATURES, type TutorialFeature } from './lib/tutorial-content'
+  import { APP_VERSION, CURRENT_RELEASE_URL, RELEASES_URL, parseSemver, semverGt, semverMinorGt, checkForUpdate, type Semver, type UpdateInfo } from './lib/version'
+  import type { TutorialFeature } from './lib/tutorial-content'
   import WelcomeModal from './lib/WelcomeModal.svelte'
   import ConfigModal from './lib/ConfigModal.svelte'
   import { bookmarkRevset, buildVisibilityRevset, syncVisibility } from './lib/remote-visibility'
@@ -215,7 +215,6 @@
   let evologOpen: boolean = $state(false)
   let oplogOpen: boolean = $state(false)
   let welcomeOpen: boolean = $state(false)
-  let welcomeFeatures: TutorialFeature[] = $state([])
   let welcomeTitle: string = $state('')
 
   // Set in onDestroy. An App is destroyed by a tab switch (AppShell's {#key}
@@ -1281,10 +1280,10 @@
     { label: 'Toggle operation log', shortcut: 'O', category: 'View', action: toggleOplog },
     { label: 'Toggle evolution log', shortcut: 'E', category: 'View', action: toggleEvolog, when: () => !!selectedRevision },
     // Help — showInCheatsheet lets shortcut-less entries appear in the empty-query grid
-    { label: 'Show welcome / keyboard shortcuts', category: 'Help', showInCheatsheet: true, action: () => { welcomeTitle = `Welcome to lightjj v${APP_VERSION}`; welcomeFeatures = FEATURES; welcomeOpen = true } },
+    { label: 'Show welcome / keyboard shortcuts', category: 'Help', showInCheatsheet: true, action: () => openWelcome(`Welcome to lightjj v${APP_VERSION}`) },
     { label: `Changelog for v${APP_VERSION}`, category: 'Help', showInCheatsheet: true, action: () => window.open(CURRENT_RELEASE_URL, '_blank', 'noopener') },
     { label: 'Full changelog (all releases)', category: 'Help', showInCheatsheet: true, action: () => window.open(RELEASES_URL, '_blank', 'noopener') },
-    { label: `About lightjj v${APP_VERSION}`, category: 'Help', showInCheatsheet: true, action: () => { welcomeTitle = `lightjj v${APP_VERSION}`; welcomeFeatures = FEATURES; welcomeOpen = true } },
+    { label: `About lightjj v${APP_VERSION}`, category: 'Help', showInCheatsheet: true, action: () => openWelcome(`lightjj v${APP_VERSION}`) },
 
     // Actions
     { label: 'Undo last operation', shortcut: 'u', category: 'Actions', action: handleUndo, when: () => !inlineMode },
@@ -2418,7 +2417,7 @@
   async function runMutation<R extends MutationResult>(
     fn: () => Promise<R>,
     successMsg: string | ((result: R) => string),
-    opts?: { before?: () => void, after?: () => void, changedText?: string, failure?: (e: unknown) => Message | undefined },
+    opts?: { before?: () => void, after?: () => void, changedText?: string | (() => string), failure?: (e: unknown) => Message | undefined },
   ) {
     return withMutation(async () => {
       try {
@@ -2430,7 +2429,7 @@
       } catch (e) {
         const failure = opts?.failure?.(e)
         if (failure) setMessage(failure)
-        else showChangedUnderneathError(e, { text: opts?.changedText })
+        else showChangedUnderneathError(e, { text: typeof opts?.changedText === 'function' ? opts.changedText() : opts?.changedText })
       }
     })
   }
@@ -2678,9 +2677,9 @@
     if (apiErrorCode(e) !== 'content_changed' || descEdit?.targetId !== targetId) return false
     descEdit.baseCommitId = undefined
     const msg = e instanceof Error ? e.message : String(e)
-    // Gone (a tab switch): the editor and its text went with the App.
-    setMessage({ kind: 'warning', text: destroyed ? `${notDone} — ${msg}.`
-      : `${notDone} — ${msg}. Your text is still here; save again to overwrite it (the other version stays in jj evolog).` })
+    // Gone (a tab switch): the editor went with the App, so the message has its text.
+    setMessage(destroyed ? { kind: 'warning', text: `${notDone} — ${msg}.`, details: descEdit.draft }
+      : { kind: 'warning', text: `${notDone} — ${msg}. Your text is still here; save again to overwrite it (the other version stays in jj evolog).` })
     return true
   }
 
@@ -2816,10 +2815,14 @@
     // @ moved while the editor was open (CLI `jj edit`, agent): committing now
     // would commit a different change with this message. The log may not show
     // it yet, so the server checks again (409 wc_moved).
-    // Gone (a tab switch): the editor and its text went with the App.
+    // Gone (a tab switch): the editor went with the App, so the message has its text.
     // An earlier press whose answer was lost may have committed, and `@` moved on since.
     const notDone = edit.unanswered === undefined ? 'Not committed' : 'It may have been committed already'
-    const moved = () => setMessage({ kind: 'warning', text: `${notDone} — the working copy is no longer at ${targetId.slice(0, 8)}.${destroyed ? '' : ' Your text is still here: choose Describe to save it there.'}` })
+    const moved = () => {
+      const text = `${notDone} — the working copy is no longer at ${targetId.slice(0, 8)}.`
+      setMessage(destroyed ? { kind: 'warning', text, details: edit.draft }
+        : { kind: 'warning', text: `${text} Your text is still here: choose Describe to save it there.` })
+    }
     if (!workingCopyEntry || effectiveId(workingCopyEntry.commit) !== targetId) {
       if (!await settleCommit(edit)) moved()
       return
@@ -2874,7 +2877,8 @@
       `Git ${type} complete`,
       // We caused the change — refresh both immediately, bypassing the throttle.
       { after: () => { void prsSync.refresh(); void staleImmSync.refresh() },
-        changedText: `Not pushed — the working copy is no longer at ${(at?.expectChangeId ?? at?.expectCommitId ?? '').slice(0, 8)}, and this pushes the bookmarks up to it. Push again to push from where it is now.` },
+        // Gone (a tab switch): pushing again would push the new tab's bookmarks.
+        changedText: () => `Not pushed — the working copy is no longer at ${(at?.expectChangeId ?? at?.expectCommitId ?? '').slice(0, 8)}, and this pushes the bookmarks up to it.${destroyed ? '' : ' Push again to push from where it is now.'}` },
     )
   }
 
@@ -4274,7 +4278,11 @@
   // avoids preventDefault on disallowed state; function gate protects
   // palette/context-menu callers.
   function handleLogKeys(e: KeyboardEvent): void {
-    if (navKey(e, selectRevision)) return
+    // j/k that the focused operation log took move its cursor alone. The evolution log
+    // is about the selected revision and follows it, so there they move the revision, and
+    // the arrows step through its versions. (An inline mode has j/k for itself: inlineNav.)
+    const inOplog = e.defaultPrevented && (e.target as Element).closest?.('.oplog-panel')
+    if (!inOplog && navKey(e, selectRevision)) return
 
     const singleOnly = selectedRevision && checkedRevisions.size === 0
     const oneOrMany = selectedRevision || checkedRevisions.size > 0
@@ -4579,25 +4587,34 @@
     const storedSemver = parseSemver(storedVersion)
 
     if (!storedVersion) {
-      welcomeTitle = `Welcome to lightjj v${APP_VERSION}`
-      welcomeFeatures = FEATURES
-      welcomeOpen = true
+      openWelcome(`Welcome to lightjj v${APP_VERSION}`)
     } else if (currentSemver && storedSemver && semverMinorGt(currentSemver, storedSemver)) {
-      const newFeatures = FEATURES.filter(f => {
-        const fv = parseSemver(f.version)
-        return fv && semverMinorGt(fv, storedSemver)
-      })
-      if (newFeatures.length > 0) {
-        welcomeTitle = `What's New in lightjj v${APP_VERSION}`
-        welcomeFeatures = newFeatures
-        welcomeOpen = true
-      } else {
-        markVersionSeen()
-      }
+      openWelcome(`What's New in lightjj v${APP_VERSION}`, storedSemver)
     } else {
       markVersionSeen()
     }
     })
+  }
+
+  // The notes load when the dialog opens: 60K of text that few page loads show.
+  // (Type-only import above; bundle.test.ts checks that they stay out of startup.)
+  const welcomeNotes = createLoader(async (since: Semver | null) => {
+    const { FEATURES } = await import('./lib/tutorial-content')
+    if (!since) return FEATURES
+    return FEATURES.filter(f => {
+      const fv = parseSemver(f.version)
+      return fv && semverMinorGt(fv, since)
+    })
+  }, undefined as TutorialFeature[] | undefined)
+
+  /** The dialog opens at once and fills when the notes are here, so it never lands
+   *  late, over what the user has begun meanwhile. `since`: only what is newer. */
+  async function openWelcome(title: string, since: Semver | null = null) {
+    welcomeTitle = title
+    welcomeOpen = true
+    welcomeNotes.reset()
+    await welcomeNotes.load(since)
+    if (welcomeNotes.value?.length === 0) dismissWelcome() // a release without notes
   }
 
   // Never lowers it: a newer lightjj sharing this config.json would show its
@@ -4612,7 +4629,8 @@
 
   function dismissWelcome() {
     welcomeOpen = false
-    markVersionSeen()
+    // Notes that couldn't load haven't been seen: the next launch shows them.
+    if (welcomeNotes.value) markVersionSeen()
   }
 </script>
 
@@ -5198,7 +5216,7 @@
   />
 
   {#if welcomeOpen}
-    <WelcomeModal version={APP_VERSION} features={welcomeFeatures} title={welcomeTitle} onclose={dismissWelcome} />
+    <WelcomeModal version={APP_VERSION} features={welcomeNotes.value} failed={!!welcomeNotes.error} title={welcomeTitle} onclose={dismissWelcome} />
   {/if}
 
   <ConfigModal

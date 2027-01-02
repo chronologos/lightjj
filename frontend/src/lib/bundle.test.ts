@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest'
 // @ts-ignore — @types/node not installed; vitest runs in Node so these resolve at runtime
 import { statSync, readFileSync, existsSync, readdirSync } from 'node:fs'
+import { FEATURES } from './tutorial-content'
 
 // Startup-bundle regression guard: the CodeMirror editor (and anything else
 // lazy) must stay out of the JS the browser loads before first paint.
@@ -61,12 +62,26 @@ runIf('startup bundle', () => {
     for (const f of files) expect(existsSync(f), f).toBe(true)
   })
 
-  // Measured Dec 2026: ~810K on Vite 8.3 and 8.4. Leaking the editor adds
-  // 217K (EditorView imported in main.ts) to 307K (FileEditor.svelte imported
-  // statically), so 900K keeps ~90K of growth room and still trips on a leak.
+  // Measured 28 Dec 2026: 840K, so 900K leaves 60K to grow. The room is less
+  // than what any lazy part adds when it is imported statically: the release
+  // notes 61K, MarkdownPreview 104K, EditorView alone 217K, DocView 299K,
+  // FileEditor 307K. At the limit, measure what grew before raising it (build
+  // with --sourcemap and add up the bytes per source): in Dec 2026 it was the
+  // release notes, 60K that only the What's New dialog shows. Keep the room
+  // under 100K, or a leaked MarkdownPreview fits in it.
   it('startup JS under 900K', () => {
     const total = files.reduce((sum, f) => sum + statSync(f).size, 0)
     expect(total).toBeLessThan(900_000)
+  })
+
+  it('the release notes are in a chunk of their own', () => {
+    // They grow with every release. Found by the title of the last entry, an old one.
+    const title = FEATURES.at(-1)!.title
+    const having = readdirSync(`${DIST}/assets`)
+      .filter((n: string) => n.endsWith('.js') && readFileSync(`${DIST}/assets/${n}`, 'utf-8').includes(title))
+      .map((n: string) => `${DIST}/assets/${n}`)
+    expect(having, `no chunk contains "${title}"`).toHaveLength(1)
+    expect(files).not.toContain(having[0])
   })
 
   it('the editor markers still identify CodeMirror\'s editor chunk', () => {
