@@ -1687,6 +1687,10 @@ func (s *Server) handleGitPush(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if !jj.PushNamesBookmarks(req.Flags) {
+		s.streamBookmarkPush(w, r, req.Flags)
+		return
+	}
 	// A --change on a hidden commit would bring it back (jj.GitPushChanges).
 	s.streamMutationOn(w, r, jj.GitPush(req.Flags...), jj.GitPushChanges(req.Flags))
 }

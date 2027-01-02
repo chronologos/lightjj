@@ -887,6 +887,16 @@ func (s *Server) streamMutationOn(w http.ResponseWriter, r *http.Request, args [
 // stream is streamMutationOn; run, when not nil, is the alias run that args
 // belong to, which handleCancelAlias can stop while it streams.
 func (s *Server) stream(w http.ResponseWriter, r *http.Request, args []string, revs []string, run *aliasRun) {
+	start := func(ctx context.Context) (io.ReadCloser, error) { return s.Runner.StreamCombined(ctx, args) }
+	if run != nil {
+		start = func(ctx context.Context) (io.ReadCloser, error) { return s.aliasRuns.start(ctx, run, args) }
+	}
+	s.streamFrom(w, r, start, revs, run)
+}
+
+// streamFrom is stream for whatever start starts: its output as one reader,
+// whose Close is how it ended.
+func (s *Server) streamFrom(w http.ResponseWriter, r *http.Request, start func(context.Context) (io.ReadCloser, error), revs []string, run *aliasRun) {
 	resume := s.pauseSnapshot()
 	defer resume()
 	if len(revs) > 0 {
@@ -897,12 +907,8 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, args []string, r
 			return
 		}
 	}
-	start := s.Runner.StreamCombined
 	var expired func()
 	if run != nil {
-		start = func(ctx context.Context, args []string) (io.ReadCloser, error) {
-			return s.aliasRuns.start(ctx, run, args)
-		}
 		expired = func() { _, _ = s.stopAlias(run.id) }
 	}
 	ctx, cancel := streamContext(r, expired)
@@ -915,7 +921,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, args []string, r
 		}
 		defer s.aliasRuns.done(run)
 	}
-	rc, err := start(ctx, args)
+	rc, err := start(ctx)
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return

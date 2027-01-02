@@ -60,6 +60,11 @@ minutes to finish. Read `GET <base>/api/oplog` to see whether it did, and
 don't send it again until then. Give a push or fetch a timeout long enough
 for the remote, so you see its outcome.
 
+A push through lightjj never creates, moves or deletes a tag on the remote,
+whatever its flags, where `jj git push --all`, `--tracked`, `--deleted` and a
+bare `jj git push` do from jj 0.44 on. (Git's own `push.followTags`, if the
+user turned it on, still sends annotated tags.)
+
 Their lines come as plain text, without colour codes. An alias runs with no
 terminal, and jj opens no editor for it: one that needs an editor fails with
 `"code": "needs_editor"` in its last line (a script the alias runs, or an

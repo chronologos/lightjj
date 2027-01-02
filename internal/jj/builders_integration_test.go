@@ -71,6 +71,7 @@ func TestBuilders_AcceptedByInstalledJJ(t *testing.T) {
 		// The remote is for the pinned --change: jj 0.48 checks for a remote
 		// before it parses the revision.
 		"GitPush":       {GitPush("--dry-run"), {"git", "remote", "add", "origin", "."}, GitPush("--dry-run", "--change", chg, "--change="+cmt)},
+		"GitPushPlan":   {GitPushPlan(), GitPushPlan("--all", "--remote", "origin"), GitPushPlan("--tracked"), GitPushPlan("--deleted", "--dry-run")},
 		"GitRemoteList": {GitRemoteList()},
 		"Rebase": {
 			Rebase(one, []string{"@-"}, "-r", "-d", RebaseOptions{}),

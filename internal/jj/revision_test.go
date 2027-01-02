@@ -72,7 +72,7 @@ var builderTakesNoRevision = []string{
 	"BookmarkDelete", "BookmarkForget", "BookmarkList", "BookmarkListAll", "BookmarkSetToRemote",
 	"BookmarkTrack", "BookmarkUntrack", "CommitWorkingCopy", "ConfigGet", "ConfigListAliases",
 	"ConfigRevsetAliases", "ConflictList", "CurrentOpId", "DebugSnapshot", "Divergence", "FileLog",
-	"GitFetch", "GitRemoteList", "IdIdentities", "IndexChangedPaths", "LogGraph", "OpAt", "OpLog", "OpRestore",
+	"GitFetch", "GitPushPlan", "GitRemoteList", "IdIdentities", "IndexChangedPaths", "LogGraph", "OpAt", "OpLog", "OpRestore",
 	"OpRevert", "OpShow", "PollOpId", "RemoteBookmarkTargets", "RunAlias", "StaleImmutable", "TagList", "Undo", "Version",
 	"WorkspaceForget", "WorkspaceList", "WorkspaceRename", "WorkspaceUpdateStale", "WorkspaceUpdateStaleAt",
 }

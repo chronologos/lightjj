@@ -19,6 +19,7 @@
     here?: boolean     // bookmark sits on the selected revision → sorts first, gets ▸ marker
     scope?: 'all' | 'deleted' | 'tracked' | 'all-remotes'  // → chip
     revisionId?: string  // short form, for the --change entry
+    noTags?: boolean  // → chip: jj's own push of these flags would take tags too; the server leaves them out
     flags: string[]
   }
 
@@ -79,8 +80,8 @@
     }
     // jj's own default set, remote_bookmarks(remote=…)..@: nothing on a branch beside @
     // or above it, and nothing untracked. The revset filter has no part in it.
-    ops.push({ type: 'push', group: 'common', title: 'Push tracked bookmarks up to the working copy', hotkey: 'p', flags: r })
-    ops.push({ type: 'push', group: 'common', title: 'Push all bookmarks (incl. new)', hotkey: 'a', scope: 'all', flags: ['--all', ...r] })
+    ops.push({ type: 'push', group: 'common', title: 'Push tracked bookmarks up to the working copy', hotkey: 'p', noTags: true, flags: r })
+    ops.push({ type: 'push', group: 'common', title: 'Push all bookmarks (incl. new)', hotkey: 'a', scope: 'all', noTags: true, flags: ['--all', ...r] })
 
     // Bookmarks get 1-9 (first 9 only — beyond that, j/k is faster than scanning for a digit).
     // Bookmarks on the selected revision sort first so `g 1` pushes the one under your cursor.
@@ -96,8 +97,8 @@
     }
 
     // Other — rarely-used scoped pushes + per-remote fetch variants.
-    ops.push({ type: 'push', group: 'other', title: 'Push deleted bookmarks', hotkey: 'd', scope: 'deleted', flags: ['--deleted', ...r] })
-    ops.push({ type: 'push', group: 'other', title: 'Push tracked bookmarks', hotkey: 't', scope: 'tracked', flags: ['--tracked', ...r] })
+    ops.push({ type: 'push', group: 'other', title: 'Push deleted bookmarks', hotkey: 'd', scope: 'deleted', noTags: true, flags: ['--deleted', ...r] })
+    ops.push({ type: 'push', group: 'other', title: 'Push tracked bookmarks', hotkey: 't', scope: 'tracked', noTags: true, flags: ['--tracked', ...r] })
     if (allRemotes.length > 1) {
       // Fetch's --remote is a pattern on every supported jj: bare, a remote
       // called `a|b` would fetch from remotes a and b.
@@ -306,6 +307,7 @@
                 {#if op.bookmark}<span class="git-bm-badge">⑂ {op.bookmark}</span>{/if}
                 {#if op.revisionId}<span class="git-change-chip">{op.revisionId}</span>{/if}
                 {#if op.scope}<span class="git-scope-chip">{op.scope}</span>{/if}
+                {#if op.noTags}<span class="git-scope-chip" title="Tags stay as they are on the remote, whether new, moved or deleted here. Only Git's own push.followTags, if you turned it on, still sends annotated tags.">no tags</span>{/if}
                 {#if op.hotkey}<kbd class="git-hotkey">{op.hotkey}</kbd>{/if}
               </div>
               <div class="git-cmd">git {op.type} {op.flags.join(' ')}</div>
@@ -435,7 +437,7 @@
     letter-spacing: 0.02em;
   }
 
-  /* Scope modifiers (--all, --deleted, --tracked) — hollow chip,
+  /* Scope modifiers (--all, --deleted, --tracked, no tags) — hollow chip,
      visually distinct from bookmark badges. */
   .git-scope-chip {
     font-size: var(--fs-xs);

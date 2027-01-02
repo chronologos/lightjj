@@ -1692,6 +1692,17 @@ func TestIntegrationGitPush_HiddenChange(t *testing.T) {
 // (jj 0.40, 0.48). The remote's pre-receive hook holds the push until the
 // server has seen the client go.
 func TestIntegrationGitPush_ClientGone(t *testing.T) {
+	t.Run("one command", func(t *testing.T) {
+		testPushClientGone(t, func(changeID string) (string, []string) { return "push-" + changeID, []string{"--change", changeID} })
+	})
+	t.Run("after its dry run", func(t *testing.T) { // streamBookmarkPush
+		testPushClientGone(t, func(string) (string, []string) { return "mine", []string{"--all"} })
+	})
+}
+
+// testPushClientGone pushes with the flags that push returns, which put the
+// bookmark it names on the remote.
+func testPushClientGone(t *testing.T, push func(changeID string) (bookmark string, flags []string)) {
 	r, jjExec := jjTestRepo(t)
 	t.Parallel()
 
@@ -1704,8 +1715,11 @@ func TestIntegrationGitPush_ClientGone(t *testing.T) {
 	jjExec("git", "remote", "add", "origin", remote)
 	writeFile(t, r.RepoDir, "a.txt", "a\n")
 	jjExec("describe", "-m", "c")
+	jjExec("bookmark", "create", "mine", "-r", "@")
 	srv := NewServer(r, r.RepoDir)
 	c := findRow(t, getLogRows(t, srv, ""), "c").Commit
+
+	bookmark, flags := push(c.ChangeId)
 
 	disconnected, served := make(chan struct{}), make(chan struct{})
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -1718,7 +1732,7 @@ func TestIntegrationGitPush_ClientGone(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	body, err := json.Marshal(gitFlagsRequest{Flags: []string{"--change", c.ChangeId, "--remote", "origin"}})
+	body, err := json.Marshal(gitFlagsRequest{Flags: append(flags, "--remote", "origin")})
 	require.NoError(t, err)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/git/push", bytes.NewReader(body))
 	require.NoError(t, err)
@@ -1744,7 +1758,7 @@ func TestIntegrationGitPush_ClientGone(t *testing.T) {
 	}
 
 	pushed := strings.TrimSpace(jjExec("log", "--no-graph", "--ignore-working-copy",
-		"-r", `remote_bookmarks(exact:"push-`+c.ChangeId+`", exact:"origin")`, "-T", "commit_id"))
+		"-r", `remote_bookmarks(exact:"`+bookmark+`", exact:"origin")`, "-T", "commit_id"))
 	assert.True(t, pushed != "" && strings.HasPrefix(pushed, c.CommitId), "jj recorded the push: %q, want %s", pushed, c.CommitId)
 	assert.Contains(t, jjExec("op", "log", "--no-graph", "--ignore-working-copy", "-n", "1", "-T", "description"), "push")
 }

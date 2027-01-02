@@ -135,6 +135,11 @@ func TestIntegration_ConnectionLost(t *testing.T) {
 			func(_ func(...string) string, origin string) bool {
 				return exec.Command("git", "-C", origin, "rev-parse", "--verify", "-q", "refs/heads/main").Run() == nil
 			}},
+		// Its dry run and the tracking are over by then (streamBookmarkPush).
+		{"push all", "/api/git/push", map[string][]string{"flags": {"--all"}}, "--bookmark", saysNothing,
+			func(_ func(...string) string, origin string) bool {
+				return exec.Command("git", "-C", origin, "rev-parse", "--verify", "-q", "refs/heads/main").Run() == nil
+			}},
 		{"fetch", "/api/git/fetch", map[string][]string{"flags": {}}, "fetch", saysClosed,
 			func(jjExec func(...string) string, _ string) bool {
 				return strings.Contains(jjExec("bookmark", "list", "--all"), "theirs")
