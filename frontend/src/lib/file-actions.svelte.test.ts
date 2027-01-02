@@ -3,6 +3,7 @@ import { createFileActions, type FileActionsDeps, type JJMutationLock } from './
 import { ApiError, answerCut } from './api-error'
 import type { Message } from './MessageBar.svelte'
 import { api, type DiffTarget, type FileChange } from './api'
+import { waitFor } from '../testutil/wait-for'
 
 // Mock api before importing — the factory captures api.* at module eval time.
 vi.mock('./api', async (orig) => {
@@ -37,6 +38,13 @@ function deferred<T>() {
 const changed = (path: string): FileChange => ({ type: 'M', path, additions: 1, deletions: 0, conflict: false, conflict_sides: 0 })
 
 const flush = () => new Promise(r => setTimeout(r, 0))
+
+/** Until the action has made this call. Edit and Merge load their editor's code
+ *  first, which takes far longer than a flush() the first time in a file's run:
+ *  any test may be that first one (shuffled, or run alone). The timeout is just
+ *  under the test's own, so that a slow machine isn't what fails it. */
+const reached = (call: { mock: { calls: unknown[][] } }, times = 1) =>
+  waitFor(() => call.mock.calls.length >= times, { timeout: 4500 })
 
 function target(commitId: string, changeId: string, over: Partial<Extract<DiffTarget, { kind: 'single' }>> = {}): DiffTarget {
   return { kind: 'single', commitId, changeId, isWorkingCopy: false, immutable: false, ...over }
@@ -188,7 +196,7 @@ describe('startEdit — post-await identity guards', () => {
     const fa = createFileActions(deps)
 
     const p = fa.startEdit('a.go')
-    await flush() // content read first; suspended in edit
+    await reached(mockApi.edit) // content read first; suspended in edit
     expect(mockApi.edit).toHaveBeenCalledWith('ch-A', false, {})
 
     liveTarget = target('co-B', 'ch-B') // j/k nav while edit pending
@@ -266,7 +274,7 @@ describe('startEdit — post-await identity guards', () => {
     mockApi.fileShow.mockReturnValueOnce(d.p)
     const fa = createFileActions(deps)
     const p = fa.startMerge('a.go')
-    await flush()
+    await reached(mockApi.fileShow, 2) // Merge's read, then the raw editor's: suspended there
     liveTarget = target('co-A2', 'ch-A', { isWorkingCopy: true })
     d.resolve({ content: 'raw conflict' })
     await p
@@ -1249,7 +1257,7 @@ describe('an action that lands after the panel is gone', () => {
     mockApi.edit.mockReturnValueOnce(d.p)
     const fa = createFileActions(goneDeps)
     const editing = fa.startEdit('a.ts')
-    await flush()
+    await reached(mockApi.edit)
     gone = true
     d.resolve({ output: '' })
     await editing
